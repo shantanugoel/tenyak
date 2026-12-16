@@ -425,6 +425,8 @@ fn main() {
     // the signals reach only the shutdown thread's sigwait
     let signal_set = signals::block_termination();
     let a = parse();
+    // host-only mark: no CUDA call before masking, parsing and the memory plan
+    tenyak_engine::memledger::mark_host("process_start");
     // after the arguments parse (so `--help` and a usage error print alone) and before any worker exists
     knobs::scan();
     let cors = Cors::parse(&a.cors).unwrap_or_else(|e| {

@@ -494,6 +494,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         eprintln!("{line}");
     }
     eprint!("{}", tenyak_engine::memplan::report::format_startup_summary(plan));
+    tenyak_engine::memledger::mark("engine_built");
     Ok((sched, info))
 }
 
@@ -510,7 +511,18 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self, sched: &mut Scheduler, cmd_rx: &Receiver<Command>) {
+        self.run_inner(sched, cmd_rx);
+        if tenyak_engine::memledger::enabled() {
+            tenyak_engine::memledger::mark("shutdown");
+            tenyak_engine::memplan::report::print_memledger("shutdown", sched.engine().memory_plan());
+        }
+    }
+
+    fn run_inner(&mut self, sched: &mut Scheduler, cmd_rx: &Receiver<Command>) {
         let stats = self.stats.clone();
+        let mut warm_done = false;
+        let mut warm_state: Option<&'static str> = None;
+        let mut steady_done = false;
         loop {
             // ---- commands ---------------------------------------------------
             loop {
@@ -529,6 +541,33 @@ impl Worker {
             sched.poll_prefix_disk();
             stats.active.store(self.active.len(), Ordering::Relaxed);
             publish(sched, &stats);
+            if !warm_done {
+                let store = sched.engine().store();
+                if let Some(state) =
+                    tenyak_engine::memguard::warm_state(store.all_resident(), store.warming(), store.warm_halted())
+                {
+                    warm_done = true;
+                    warm_state = Some(state);
+                    eprintln!(
+                        "[memory] warm_done resident_bytes={} state={state}",
+                        store.resident_bytes()
+                    );
+                    tenyak_engine::memledger::mark("warm_done");
+                }
+            }
+            if warm_done && !steady_done {
+                let coded_settled = matches!(
+                    sched.engine().coded_phase(),
+                    tenyak_engine::coded::CodedPhase::Absent
+                        | tenyak_engine::coded::CodedPhase::Off
+                        | tenyak_engine::coded::CodedPhase::Ready
+                );
+                if warm_state != Some("resident") || coded_settled {
+                    steady_done = true;
+                    tenyak_engine::memledger::mark("steady");
+                    tenyak_engine::memplan::report::print_memledger("steady", sched.engine().memory_plan());
+                }
+            }
 
             // ---- generate ---------------------------------------------------
             if sched.is_idle() {

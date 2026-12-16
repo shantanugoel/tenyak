@@ -158,6 +158,11 @@ impl crate::runner::Runtime {
             ));
         }
         let t0 = std::time::Instant::now();
+        let pool_owner = match self.common_cfg.arch {
+            tenyak_model::ModelArch::Qwen4Moe => "qwen4 kv pool",
+            _ => "inkling2 kv pool",
+        };
+        let _scope = tenyak_cuda::memledger::scope(pool_owner);
         let mut added = 0usize;
         for bank in banks {
             added += bank.kv_commit(slot, end)?;

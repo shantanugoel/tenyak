@@ -11,7 +11,7 @@ use tenyak_model::{
     Inkling2MtpConfig, Inkling2TextConfig, Inkling2VisionConfig, TextConfig, VisionConfig,
 };
 
-use crate::memguard::{gib128, MarginPolicy, QWEN_GAP, INKLING_GAP};
+use crate::memguard::{gib128, MarginPolicy};
 use crate::memplan::plan::{Phase, PhaseKind, PlannedRow};
 use crate::memplan::layout;
 
@@ -29,12 +29,6 @@ impl PlanArch {
         match self {
             PlanArch::Qwen4Moe => "Qwen4",
             PlanArch::Inkling2Loop => "Inkling-2",
-        }
-    }
-    pub const fn gap(self) -> u64 {
-        match self {
-            PlanArch::Qwen4Moe => QWEN_GAP,
-            PlanArch::Inkling2Loop => INKLING_GAP,
         }
     }
 }
@@ -214,9 +208,6 @@ pub struct PlanInputs {
 }
 
 impl PlanInputs {
-    pub fn gap(&self) -> u64 {
-        self.arch.gap()
-    }
     pub fn mtp_built(&self) -> bool {
         match &self.drafter {
             DrafterInfo::CheckpointOwn => match self.arch {
@@ -350,12 +341,13 @@ pub struct CandidateCheck {
     pub name: &'static str,
     pub whole_peak: u64,
     pub floor: u64,
-    pub historical_subtotal: u64,
     pub static_ok: bool,
     pub live_ok: bool,
     pub reason: Option<String>,
-    /// Minimum initial MemAvailable for this candidate (whole peak + floor,
-    /// never below the required boundary).
+    /// The forecast's own reason (even when live admission succeeds).
+    pub static_reason: Option<String>,
+    /// Printed keep minimum: whole peak + startup allowance + floor, never
+    /// below the required boundary (D3; the live check uses peak + floor).
     pub min_available: u64,
 }
 
@@ -639,9 +631,8 @@ impl MemoryPlan {
             self.projections.available = avail;
         }
 
-        let h_base = self.layout.historical_base;
-        let gap = inputs.gap();
-        // Candidate checks are evaluated against static and live constraints.
+        // Candidate checks are evaluated against the static forecast and the
+        // live sample; D3: the forecast is display/static-only, not a veto.
         let warmable_for_budget = if inputs.weights.imported { 0 } else { inputs.weights.warmable };
         let warm_claim_base = self.layout.warm_claim_without_slab;
         let warmer_ok = |slab: u64| -> Result<(), String> {
@@ -663,72 +654,69 @@ impl MemoryPlan {
             }
         };
 
-        // optional candidate check: T whole peak, H historical subtotal,
-        // floor, static corrected forecast and live whole-peak test.
+        // optional candidate check: T whole peak, static forecast S - (T + U),
+        // and the live whole-peak test.  The forecast feeds the static column
+        // and printed minima; it is not a veto (D3): the live check picks the
+        // effective choice.
         let check_candidate = |name: &'static str,
                                kind: CandidateKind,
                                ram: u64,
-                               slope_h: u64|
+                               _slope_h: u64|
          -> Result<CandidateCheck, String> {
             let whole_peak = self.layout.candidate_peak(kind, ram)?;
-            let h = h_base
-                .checked_add(slope_h)
-                .and_then(|v| v.checked_add(ram))
-                .ok_or_else(|| "historical subtotal overflows u64".to_string())?;
-            // Static capacity holds every optional feature to the 8 GiB
-            // forecast; live admission holds HC to 9 GiB (its 1 GiB drift).
-            let static_floor = policy.optional_floor;
+            // Both the forecast and live admission hold HC to 9 GiB (its
+            // 1 GiB drift) and the other optional candidates to 8 GiB.
             let live_floor = match kind {
                 CandidateKind::Hc => policy.hc_floor(),
                 _ => policy.optional_floor,
             };
+            let static_floor = live_floor;
             let min_available = policy.optional_min(whole_peak, live_floor, required_min);
-            let mut reason = None;
-            let static_ok = match total {
-                Some(t) => {
-                    let forecast = policy.corrected_forecast(Some(t), whole_peak, h, gap).unwrap_or(0);
-                    if forecast < static_floor as i128 {
-                        let adjusted = (whole_peak as u128).max(h as u128 + gap as u128);
-                        reason = Some(format!(
-                            "static capacity: corrected forecast {:.4} GiB < {:.4} GiB floor (T {:.4} GiB, H+gap {:.4} GiB, total {:.4} GiB)",
-                            gib128(forecast.max(0) as u128),
-                            crate::memguard::gib(static_floor),
-                            crate::memguard::gib(whole_peak),
-                            gib128(adjusted),
-                            crate::memguard::gib(t)
-                        ));
-                        false
-                    } else {
-                        true
-                    }
+            let mut static_reason = None;
+            let start = avail.or_else(|| total.map(|t| t.saturating_sub(crate::memguard::HOST_BASELINE)));
+            let static_ok = match (start, policy.optional_forecast(avail, total, whole_peak)) {
+                (Some(s), Some(forecast)) if forecast < static_floor as i128 => {
+                    static_reason = Some(format!(
+                        "static forecast {:.4} GiB < {:.4} GiB floor (T {:.4} GiB, S {:.4} GiB, U {:.4} GiB)",
+                        forecast as f64 / (1u64 << 30) as f64,
+                        crate::memguard::gib(static_floor),
+                        crate::memguard::gib(whole_peak),
+                        crate::memguard::gib(s),
+                        crate::memguard::gib(policy.startup_unmodeled)
+                    ));
+                    false
                 }
-                None => true,
+                _ => true,
             };
             // warmer constraint applies only to coding candidates
-            if static_ok && matches!(kind, CandidateKind::Dense | CandidateKind::Hc) {
+            let mut live_reason = None;
+            if matches!(kind, CandidateKind::Dense | CandidateKind::Hc) {
                 if let Err(why) = warmer_ok(match kind {
                     CandidateKind::Hc => coded.both_bytes(),
                     CandidateKind::Dense => coded.dense_bytes(),
                     _ => 0,
                 }) {
-                    reason = Some(why);
+                    live_reason = Some(why.clone());
+                    if static_reason.is_none() {
+                        static_reason = Some(why);
+                    }
                 }
             }
-            let static_ok = reason.is_none();
-            let live_ok = if skip {
+            let static_ok = static_ok && static_reason.is_none();
+            let live_ok = if live_reason.is_some() {
+                false
+            } else if skip {
                 true
             } else if let Some(a) = avail {
                 if (whole_peak as u128) + (live_floor as u128) > a as u128 {
-                    if reason.is_none() {
-                        let head = (a as u128).saturating_sub(whole_peak as u128);
-                        reason = Some(format!(
-                            "live headroom {:.4} GiB < {:.4} GiB floor (peak {:.4} GiB, MemAvailable {:.4} GiB)",
-                            gib128(head),
-                            crate::memguard::gib(live_floor),
-                            crate::memguard::gib(whole_peak),
-                            crate::memguard::gib(a)
-                        ));
-                    }
+                    let head = (a as u128).saturating_sub(whole_peak as u128);
+                    live_reason = Some(format!(
+                        "live headroom {:.4} GiB < {:.4} GiB floor (peak {:.4} GiB, MemAvailable {:.4} GiB)",
+                        gib128(head),
+                        crate::memguard::gib(live_floor),
+                        crate::memguard::gib(whole_peak),
+                        crate::memguard::gib(a)
+                    ));
                     false
                 } else {
                     true
@@ -736,15 +724,15 @@ impl MemoryPlan {
             } else {
                 true
             };
-            let ok = static_ok && live_ok;
+            let reason = live_reason.or_else(|| static_reason.clone());
             Ok(CandidateCheck {
                 name,
                 whole_peak,
                 floor: live_floor,
-                historical_subtotal: h,
                 static_ok,
                 live_ok,
-                reason: if ok { None } else { reason },
+                reason,
+                static_reason,
                 min_available,
             })
         };
@@ -805,7 +793,7 @@ impl MemoryPlan {
                 None => true, // raw with no RAM can never fail an optional check
                 Some(kind) => {
                     let c = check_of(kind, o.ram);
-                    c.static_ok && (!live || c.live_ok)
+                    if live { c.live_ok } else { c.static_ok }
                 }
             }
         };
@@ -847,21 +835,17 @@ impl MemoryPlan {
             }
         }
         let eff = eff_opt.ok_or_else(|| PlanError::Invalid("no candidate matched".into()))?;
-        let final_eff = if self.projections.required_refusal.is_some() {
-            static_eff.clone()
-        } else {
-            eff.clone()
-        };
-        // Candidate checks to report use the final effective choice: when a
-        // required refusal selects the static choice, dense/HC minima use its
-        // RAM setting so they do not drift with the live sample.
+        // Candidate minima are invariant figures: report the dense/HC checks
+        // at the requested RAM setting (not the live-dependent effective one)
+        // so neither the peaks nor the minima drift with MemAvailable.
+        let fixed_ram = ram_modes[0];
         let dense_check = if dense_planned {
-            Some(check_of(CandidateKind::Dense, final_eff.ram_store_bytes))
+            Some(check_of(CandidateKind::Dense, fixed_ram))
         } else {
             None
         };
         let hc_check = if dense_planned && hc_planned {
-            Some(check_of(CandidateKind::Hc, final_eff.ram_store_bytes))
+            Some(check_of(CandidateKind::Hc, fixed_ram))
         } else {
             None
         };
@@ -1192,42 +1176,6 @@ impl MemoryPlan {
                             crate::memguard::gib(a)
                         ));
                     }
-                }
-            }
-            if let Some(t) = self.snapshot.total {
-                let kind = if self.projections.effective.hc_coded {
-                    CandidateKind::Hc
-                } else if self.projections.effective.dense_coded {
-                    CandidateKind::Dense
-                } else {
-                    CandidateKind::Ram
-                };
-                let base_peak = self.layout.candidate_peak(kind, requested).map_err(PlanError::Invalid)?;
-                let whole = base_peak
-                    .checked_add(extra)
-                    .ok_or_else(|| PlanError::Invalid("prefix RAM whole peak overflows u64".into()))?;
-                let selected_slab = if self.projections.effective.hc_coded {
-                    self.layout.both_slab_bytes
-                } else if self.projections.effective.dense_coded {
-                    self.layout.dense_slab_bytes
-                } else {
-                    0
-                };
-                let historical = self.layout.historical_base
-                    .checked_add(snap_extra)
-                    .and_then(|v| v.checked_add(requested))
-                    .and_then(|v| v.checked_add(selected_slab))
-                    .ok_or_else(|| PlanError::Invalid("prefix historical subtotal overflows u64".into()))?;
-                let forecast = self
-                    .policy
-                    .corrected_forecast(Some(t), whole, historical, self.arch.gap())
-                    .unwrap_or(0);
-                if fail.is_none() && forecast < floor as i128 {
-                    fail = Some(format!(
-                        "static capacity: corrected forecast {:.4} GiB < {:.4} GiB floor",
-                        gib128(forecast.max(0) as u128),
-                        crate::memguard::gib(floor)
-                    ));
                 }
             }
             if let Some(reason) = fail {

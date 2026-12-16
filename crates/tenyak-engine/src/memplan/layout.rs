@@ -52,8 +52,6 @@ pub struct LayoutFacts {
     pub layout_max_len: usize,
     /// Bytes of the baseline required substep (for incremental demand).
     pub base_bytes: u64,
-    /// Historical total-based subtotal `H` without optional slab/RAM.
-    pub historical_base: u64,
     /// Qwen/Inkling warmer claim without the coded slab.
     pub warm_claim_without_slab: u64,
     /// Reachable/counted pooled KV bytes (0 for dense).
@@ -155,7 +153,6 @@ fn push_from_row(
     index: Option<usize>,
     lifetime: Lifetime,
     kind: RowKind,
-    historical: bool,
     transient: bool,
 ) -> usize {
     let alias_of = row.spec.alias_of.map(|r| (r, row.index));
@@ -170,7 +167,6 @@ fn push_from_row(
         stride_bytes: 0,
         lifetime,
         kind,
-        historical: historical && !row.is_alias() && PlanBacking::from(row.backing).is_committed(),
         transient,
         confidence: Confidence::Exact,
     })
@@ -187,15 +183,6 @@ fn variant(base: &[usize], remove: &[usize], add: &[usize]) -> Vec<usize> {
     v
 }
 
-fn historical_base(ledger: &Ledger) -> Result<u64, String> {
-    let mut sum = 0u64;
-    for r in &ledger.rows {
-        if r.historical && r.kind == RowKind::Required && !r.transient {
-            sum = sum.checked_add(r.charge()?).ok_or("historical subtotal overflows u64")?;
-        }
-    }
-    Ok(sum)
-}
 
 fn staging_rows(
     ledger: &mut Ledger,
@@ -220,9 +207,7 @@ fn staging_rows(
             STAGE_BUF_BYTES,
             Lifetime::Warm,
             RowKind::Required,
-            false,
-            false,
-        );
+            false);
         w.push(id);
     }
     let fg = ledger.add(
@@ -234,9 +219,7 @@ fn staging_rows(
         STAGE_BUF_BYTES,
         Lifetime::Warm,
         RowKind::Required,
-        false,
-        false,
-    );
+        false);
     Ok((w, vec![fg]))
 }
 
@@ -271,9 +254,7 @@ fn add_pre_prefix(
             seg,
             Lifetime::Steady,
             RowKind::Required,
-            true,
-            false,
-        );
+            false);
         pre.push(id);
     }
     if p.disk_dir {
@@ -292,9 +273,7 @@ fn add_pre_prefix(
             slot_bytes,
             Lifetime::Steady,
             RowKind::Required,
-            false,
-            false,
-        );
+            false);
         ring.push(id);
     }
     Ok((pre, ring, pre_seg, pre_bytes, ring_bytes))
@@ -332,7 +311,6 @@ fn add_packer_rows(
             stride_bytes: 0,
             lifetime: Lifetime::Warm,
             kind,
-            historical: false,
             transient: false,
             confidence: Confidence::Exact,
         });
@@ -401,14 +379,12 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         0,
         Lifetime::Boot,
         RowKind::Required,
-        true,
-        false,
-    );
+        false);
 
     // state rows
     let state_table = BufTable::from_array("qwen4 state", state_plan.specs());
     let mut state_ids = ledger
-        .add_table("qwen4 state", &state_table, Lifetime::Boot, RowKind::Required, false, |_| true)
+        .add_table("qwen4 state", &state_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
     let kv_pool_cap = inputs.kv_pool.unwrap_or(0);
     let kv_counted = if paged {
@@ -426,9 +402,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Boot,
             RowKind::Required,
-            true,
-            false,
-        );
+            false);
         state_ids.push(id);
     }
 
@@ -440,7 +414,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .map_err(|e| PlanError::Invalid(e.to_string()))
         .and_then(|v| u64::try_from(v).map_err(|_| PlanError::Invalid("workspace bytes exceed u64".into())))?;
     let ws_ids = ledger
-        .add_table("qwen4 workspace", &ws_table, Lifetime::Boot, RowKind::Required, false, |_| true)
+        .add_table("qwen4 workspace", &ws_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
 
     // runner forward rows
@@ -452,9 +426,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             &fwd_table,
             Lifetime::Boot,
             RowKind::Required,
-            false,
-            |row| row.spec.name != "gdn_params",
-        )
+            false)
         .map_err(PlanError::Invalid)?;
 
     // rotary table (initial)
@@ -463,7 +435,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         crate::rope::RopeTable::specs(cfg, layout_max_len, 0).map_err(PlanError::Invalid)?,
     );
     let rope_old_ids = ledger
-        .add_table("rope table", &rope_table, Lifetime::Boot, RowKind::Required, false, |_| true)
+        .add_table("rope table", &rope_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
 
     // rollback snapshot (initial one segment)
@@ -490,9 +462,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Boot,
             RowKind::Required,
-            true,
-            false,
-        ))
+            false))
     } else {
         None
     };
@@ -512,9 +482,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 &table,
                 Lifetime::Boot,
                 RowKind::Required,
-                false,
-                |_| true,
-            )
+                false)
             .map_err(PlanError::Invalid)?;
         for &id in &ids {
             let r = &ledger.rows[id];
@@ -534,7 +502,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             stride_bytes: 0,
             lifetime: Lifetime::Boot,
             kind: RowKind::Required,
-            historical: false,
             transient: true,
             confidence: Confidence::Exact,
         });
@@ -549,7 +516,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             stride_bytes: 0,
             lifetime: Lifetime::Boot,
             kind: RowKind::Required,
-            historical: false,
             transient: true,
             confidence: Confidence::Exact,
         });
@@ -568,9 +534,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 &bank_table,
                 Lifetime::Boot,
                 RowKind::Required,
-                false,
-                |_| true,
-            )
+                false)
             .map_err(PlanError::Invalid)?;
         let mws_sizes = Qwen4WorkspaceSizes::new(cfg, mrows, mrows.min(256));
         let mws_table = BufTable::from_array("qwen4 mtp workspace", mws_sizes.specs());
@@ -580,9 +544,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 &mws_table,
                 Lifetime::Boot,
                 RowKind::Required,
-                false,
-                |_| true,
-            )
+                false)
             .map_err(PlanError::Invalid)?;
         let head_table = mtp_head_specs(cfg, slots, mrows, mrows);
         let head_ids = ledger
@@ -591,9 +553,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 &head_table,
                 Lifetime::Boot,
                 RowKind::Required,
-                false,
-                |_| true,
-            )
+                false)
             .map_err(PlanError::Invalid)?;
         drafter_complete_ids.extend(bank_ids);
         drafter_complete_ids.extend(mws_ids);
@@ -603,7 +563,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     // cuBLASLt workspace + initial logits staging
     let lt_table = tenyak_cuda::Lt::specs(64).ok_or_else(|| PlanError::Invalid("Lt(64) overflow".into()))?;
     let lt_ids = ledger
-        .add_table("lt workspace", &lt_table, Lifetime::Boot, RowKind::Required, false, |_| false)
+        .add_table("lt workspace", &lt_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
     let init_stage_id = ledger.add(
         "logits staging",
@@ -614,9 +574,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         0,
         Lifetime::Boot,
         RowKind::Required,
-        false,
-        false,
-    );
+        false);
 
     let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs).map_err(PlanError::Invalid)?;
     let mut staging_ids = worker_stage_ids.clone();
@@ -641,9 +599,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 &vt,
                 Lifetime::Steady,
                 RowKind::Required,
-                false,
-                |_| false,
-            )
+                false)
             .map_err(PlanError::Invalid)?;
         let merge = tcfg.spatial_merge_size.max(1);
         let cap = match qinfo.mrope_pool {
@@ -668,9 +624,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 &grown,
                 Lifetime::Steady,
                 RowKind::Required,
-                false,
-                |_| false,
-            )
+                false)
             .map_err(PlanError::Invalid)?;
         let zeros = (cap as u64)
             .checked_mul(cfg.rotary_dim() as u64)
@@ -687,7 +641,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             stride_bytes: 0,
             lifetime: Lifetime::Boot,
             kind: RowKind::Required,
-            historical: false,
             transient: true,
             confidence: Confidence::Exact,
         }));
@@ -710,9 +663,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             &prompt_table,
             Lifetime::LongPrefill,
             RowKind::RequiredLazy,
-            false,
-            |_| false,
-        )
+            false)
         .map_err(PlanError::Invalid)?;
     let mut spec_id = None;
     if speculative {
@@ -728,7 +679,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             stride_bytes: 0,
             lifetime: Lifetime::LongPrefill,
             kind: RowKind::RequiredLazy,
-            historical: false,
             transient: false,
             confidence: Confidence::Exact,
         }));
@@ -752,7 +702,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             stride_bytes: 0,
             lifetime: Lifetime::LongPrefill,
             kind: RowKind::RequiredLazy,
-            historical: false,
             transient: true,
             confidence: Confidence::Exact,
         }));
@@ -767,7 +716,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             stride_bytes: 0,
             lifetime: Lifetime::LongPrefill,
             kind: RowKind::RequiredLazy,
-            historical: false,
             transient: false,
             confidence: Confidence::Exact,
         }));
@@ -785,9 +733,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         0,
         Lifetime::LongPrefill,
         RowKind::RequiredLazy,
-        false,
-        false,
-    );
+        false);
 
     // optional coded slab rows + prefix RAM row
     let (_dense_pack_ids, dense_slab_bytes, dense_pack_bytes) =
@@ -807,9 +753,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Steady,
             RowKind::OptionalRam,
-            false,
-            false,
-        );
+            false);
     }
 
     let mut base_ids: Vec<usize> = vec![weights_id];
@@ -959,7 +903,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let attach_workers_bytes = ledger.totals(&attach_workers).map_err(PlanError::Invalid)?.bytes;
     let ram_base_bytes = pack_base_bytes.max(attach_workers_bytes);
 
-    let historical_base = historical_base(&ledger).map_err(PlanError::Invalid)?;
     let warm_claim_without_slab = {
         let state_bytes = u64::try_from(state_plan.device_bytes())
             .map_err(|_| PlanError::Invalid("state bytes exceed u64".into()))?;
@@ -989,7 +932,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         phases,
         layout_max_len,
         base_bytes: boot_base_bytes,
-        historical_base,
         warm_claim_without_slab,
         kv_counted,
         required_peak,
@@ -1073,13 +1015,11 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         0,
         Lifetime::Boot,
         RowKind::Required,
-        true,
-        false,
-    );
+        false);
 
     let state_table = BufTable::from_rows("inkling2 state", state_plan.specs());
     let mut state_ids = ledger
-        .add_table("inkling2 state", &state_table, Lifetime::Boot, RowKind::Required, false, |_| true)
+        .add_table("inkling2 state", &state_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
     if paged && kv_counted > 0 {
         let id = ledger.add(
@@ -1091,9 +1031,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Boot,
             RowKind::Required,
-            true,
-            false,
-        );
+            false);
         state_ids.push(id);
     }
 
@@ -1103,7 +1041,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .map_err(|e| PlanError::Invalid(e.to_string()))
         .and_then(|v| u64::try_from(v).map_err(|_| PlanError::Invalid("workspace bytes exceed u64".into())))?;
     let ws_ids = ledger
-        .add_table("inkling2 workspace", &ws_table, Lifetime::Boot, RowKind::Required, false, |_| true)
+        .add_table("inkling2 workspace", &ws_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
 
     // derived trunk copies per physical layer
@@ -1118,9 +1056,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 Some(l),
                 Lifetime::Boot,
                 RowKind::Required,
-                false,
-                false,
-            );
+                false);
             let row_bytes = ledger.rows[id]
                 .bytes
                 .checked_mul(ledger.rows[id].count)
@@ -1153,7 +1089,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         dspark_state_bytes = dp.committed() as u64;
         let st = BufTable::from_rows("dspark state", dp.specs());
         dspark_state_ids = ledger
-            .add_table("dspark state", &st, Lifetime::Boot, RowKind::Required, false, |_| true)
+            .add_table("dspark state", &st, Lifetime::Boot, RowKind::Required, false)
             .map_err(PlanError::Invalid)?;
         let wt = crate::dspark::dspark_workspace_table(cfg, m, slots, max_tokens).map_err(PlanError::Invalid)?;
         dspark_ws_device = wt
@@ -1161,7 +1097,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             .map_err(|e| PlanError::Invalid(e.to_string()))
             .and_then(|v| u64::try_from(v).map_err(|_| PlanError::Invalid("DSpark workspace bytes exceed u64".into())))?;
         dspark_ws_ids = ledger
-            .add_table("dspark workspace", &wt, Lifetime::Boot, RowKind::Required, false, |_| false)
+            .add_table("dspark workspace", &wt, Lifetime::Boot, RowKind::Required, false)
             .map_err(PlanError::Invalid)?;
         for &id in &dspark_ws_ids {
             let r = &ledger.rows[id];
@@ -1182,7 +1118,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                     stride_bytes: 0,
                     lifetime: Lifetime::Boot,
                     kind: RowKind::Required,
-                    historical: false,
                     transient: false,
                     confidence: Confidence::Exact,
                 });
@@ -1208,7 +1143,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 stride_bytes: 0,
                 lifetime: Lifetime::LongPrefill,
                 kind: RowKind::RequiredLazy,
-                historical: false,
                 transient: false,
                 confidence: Confidence::Exact,
             });
@@ -1223,7 +1157,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 stride_bytes: 0,
                 lifetime: Lifetime::LongPrefill,
                 kind: RowKind::RequiredLazy,
-                historical: false,
                 transient: false,
                 confidence: Confidence::Exact,
             });
@@ -1245,9 +1178,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::LongPrefill,
             RowKind::RequiredLazy,
-            false,
-            false,
-        ));
+            false));
         // verify_sconv packed + desc
         let visits = cfg.effective_visits();
         let mut packed = 0u64;
@@ -1293,9 +1224,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::LongPrefill,
             RowKind::RequiredLazy,
-            false,
-            false,
-        ));
+            false));
         desc_id = Some(ledger.add(
             "inkling2 verify_sconv",
             "desc",
@@ -1305,9 +1234,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::LongPrefill,
             RowKind::RequiredLazy,
-            false,
-            false,
-        ));
+            false));
         // sconv snapshot bytes per slot (computed below for the rollback)
         let sconv_kv = checked_mul(state_plan.num_swa_visits as u64, 2, "sconv slot bytes")
             .and_then(|v| {
@@ -1334,9 +1261,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 0,
                 Lifetime::LongPrefill,
                 RowKind::RequiredLazy,
-                false,
-                true,
-            ));
+                true));
         }
         if new_slots > 0 {
             let bytes = checked_mul(new_slots, sconv_slot_bytes, "verify_sconv grown")
@@ -1350,9 +1275,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 0,
                 Lifetime::LongPrefill,
                 RowKind::RequiredLazy,
-                false,
-                false,
-            ));
+                false));
         }
     }
 
@@ -1408,9 +1331,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Boot,
             RowKind::Required,
-            true,
-            false,
-        ))
+            false))
     } else {
         None
     };
@@ -1438,9 +1359,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                     &vwt,
                     Lifetime::Steady,
                     RowKind::Required,
-                    false,
-                    |_| false,
-                )
+                    false)
                 .map_err(PlanError::Invalid)?,
         );
         let wrows = crate::vision_inkling2::vision_weight_rows(vcfg).map_err(PlanError::Invalid)?;
@@ -1454,9 +1373,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 Some(i / 2),
                 Lifetime::Steady,
                 RowKind::Required,
-                false,
-                false,
-            );
+                false);
             vision_ids.push(id);
         }
         let out_bytes = (max_tokens_img as u64)
@@ -1473,9 +1390,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Steady,
             RowKind::Required,
-            false,
-            false,
-        ));
+            false));
     }
 
     // prefix snapshots + ring
@@ -1490,7 +1405,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     // Lt + init staging + staging rows
     let lt_table = tenyak_cuda::Lt::specs(64).ok_or_else(|| PlanError::Invalid("Lt(64) overflow".into()))?;
     let lt_ids = ledger
-        .add_table("lt workspace", &lt_table, Lifetime::Boot, RowKind::Required, false, |_| false)
+        .add_table("lt workspace", &lt_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
     let init_stage_id = ledger.add(
         "logits staging",
@@ -1501,9 +1416,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         0,
         Lifetime::Boot,
         RowKind::Required,
-        false,
-        false,
-    );
+        false);
     let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs).map_err(PlanError::Invalid)?;
     let mut staging_ids = worker_stage_ids.clone();
     staging_ids.extend(fg_stage_ids.iter().copied());
@@ -1517,9 +1430,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             &prompt_table,
             Lifetime::LongPrefill,
             RowKind::RequiredLazy,
-            false,
-            |_| false,
-        )
+            false)
         .map_err(PlanError::Invalid)?;
     let prompt_host_id = ledger.push(PlannedRow {
         owner: "inkling2 prompt logits host",
@@ -1534,7 +1445,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         stride_bytes: 0,
         lifetime: Lifetime::LongPrefill,
         kind: RowKind::RequiredLazy,
-        historical: false,
         transient: false,
         confidence: Confidence::Exact,
     });
@@ -1551,9 +1461,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         0,
         Lifetime::LongPrefill,
         RowKind::RequiredLazy,
-        false,
-        false,
-    );
+        false);
     if dspark && slots.min(16) > 1 {
         let old_stage_rows_used = logits_rows.max(1).saturating_sub(1);
         if old_stage_rows_used > 0 {
@@ -1569,9 +1477,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 0,
                 Lifetime::LongPrefill,
                 RowKind::RequiredLazy,
-                false,
-                true,
-            ));
+                true));
         }
     }
     let ram_requested = crate::memplan::model::normalize_prefix_ram(
@@ -1587,9 +1493,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             0,
             Lifetime::Steady,
             RowKind::OptionalRam,
-            false,
-            false,
-        );
+            false);
     }
 
     let mut base_ids: Vec<usize> = vec![weights_id];
@@ -1729,7 +1633,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let attach_workers_bytes = ledger.totals(&attach_workers).map_err(PlanError::Invalid)?.bytes;
     let ram_base_bytes = pack_base_bytes.max(attach_workers_bytes);
 
-    let historical_base = historical_base(&ledger).map_err(PlanError::Invalid)?;
     let warm_claim_without_slab = {
         let state_bytes = u64::try_from(state_plan.device_bytes())
             .map_err(|_| PlanError::Invalid("Inkling state bytes exceed u64".into()))?;
@@ -1771,7 +1674,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         phases,
         layout_max_len,
         base_bytes: base_total,
-        historical_base,
         warm_claim_without_slab,
         kv_counted,
         required_peak,

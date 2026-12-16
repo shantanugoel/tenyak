@@ -2273,6 +2273,18 @@ class Gate:
 
         items.append(("unit", "knob policy tests", knob_policy_tests))
 
+        def maxctx_tests():
+            # the max-context harness's own unit tests (issue #114): log/slab parsing,
+            # warm states and timeouts against a fake server, calibration filters
+            rc, out = self.run("maxctx tests", ["python3", "tools/test_maxctx.py"], env=CPU_ENV)
+            m = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+            ok = rc == 0 and re.search(r"^OK$", out, re.M) is not None and m is not None and int(m.group(1)) > 0
+            tail = [l for l in out.strip().splitlines() if l and not l.startswith(("  ", "gate:", "== "))]
+            self.check("unit", "maxctx tests", ok,
+                       f"unittest OK ({m.group(1)} tests)" if ok else f"rc={rc}: {(tail or ['no output'])[-1][:110]}")
+
+        items.append(("unit", "maxctx tests", maxctx_tests))
+
         def test(name, cmd, **kw):
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
 

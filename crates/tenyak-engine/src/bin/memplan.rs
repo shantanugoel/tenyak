@@ -17,7 +17,7 @@ use std::path::Path;
 use tenyak_engine::memguard::MarginPolicy;
 use tenyak_engine::memplan::meta::{collect_snapshot, open_and_collect, PlanRequest};
 use tenyak_engine::memplan::model::{
-    format_gib, MemoryPlan, MemorySnapshot, PlanError, PrefixInfo,
+    format_gib, MemoryPlan, MemorySnapshot, PrefixInfo,
 };
 use tenyak_engine::memplan::PLAN_VMM_GRANULARITY;
 use tenyak_engine::KvDtype;
@@ -47,10 +47,11 @@ usage: memplan MODEL_DIR [options]\n\
   --vision-max-patches N     patches the vision tower allocates for (default 4096)\n\
   -h, --help                 show this help and exit\n\
 \n\
-Both models plan GPU-free.  The report has a static-capacity section (invariant\n\
-across MemAvailable samples) and a live-admission section (what this machine\n\
-admits now), plus minimum MemAvailable to boot and the plan-level figures to keep dense / keep HC and one\n\
-line for every automatic downgrade."
+Both models plan GPU-free.  The report has an invariant figures section (peaks\n\
+and minima independent of MemAvailable samples) and a live-admission section\n\
+(what this machine admits now, including the informational startup forecast\n\
+from S, its own reason, and the plan-level figures to keep dense / keep HC),\n\
+plus minimum MemAvailable to boot and one line for every automatic downgrade."
     );
     std::process::exit(0);
 }
@@ -351,10 +352,6 @@ fn main() {
     };
     let plan = match MemoryPlan::build(&inputs, &snapshot, &MarginPolicy::DEFAULT) {
         Ok(p) => p,
-        Err(PlanError::Invalid(e)) => {
-            println!("cannot plan: {e}");
-            std::process::exit(1);
-        }
         Err(e) => {
             println!("cannot plan: {e}");
             std::process::exit(1);
@@ -397,8 +394,8 @@ fn main() {
     for a in &plan.auto_offs {
         println!("{}", a.line());
     }
-    // ---- static capacity section (invariant across MemAvailable samples) ----
-    println!("--- Static capacity (total-based; invariant across live samples) ---");
+    // ---- invariant peaks and minima (independent of the live sample) ----
+    println!("--- Invariant peaks and minima (across MemAvailable samples) ---");
     println!(
         "total {} | required peak P {} ({:.4} GiB) | boot minimum P + {:.4} GiB = {} ({:.4} GiB)",
         snapshot
@@ -414,50 +411,27 @@ fn main() {
     print!("{}", tenyak_engine::memplan::report::format_phase_headroom_static(&plan));
     println!("  limiting substep {} / {} rows:", plan.peak_phase.name(), plan.phase(plan.peak_phase).substeps[plan.phase(plan.peak_phase).peak].name);
     print!("{}", tenyak_engine::memplan::report::format_peak_table(&plan));
-    let sc = &plan.projections.static_choices;
-    let coding_static = if plan.layout.dense_slab_bytes == 0 {
-        "n/a".to_string()
-    } else if sc.dense_coded && sc.hc_coded {
-        "dense+hc".to_string()
-    } else if sc.dense_coded {
-        "dense".to_string()
-    } else {
-        "raw".to_string()
-    };
-    println!(
-        "  optional static selection: coded={}, prefix RAM={}, snapshots={}, disk={}",
-        coding_static,
-        format_gib(sc.ram_store_bytes),
-        sc.snapshots,
-        sc.disk
-    );
     if let Some(d) = &plan.projections.dense {
         println!(
-            "  dense peak {} ({:.4} GiB): static {}; plan-level min MemAvailable to keep dense {:.4} GiB{}",
+            "  dense peak {} ({:.4} GiB): plan-level min MemAvailable to keep dense {:.4} GiB",
             d.whole_peak,
             gib(d.whole_peak),
-            if d.static_ok { "ok" } else { "blocked" },
             gib(d.min_available),
-            if let Some(r) = &d.reason { format!(" ({r})") } else { String::new() }
         );
     }
     if let Some(h) = &plan.projections.hc {
         println!(
-            "  HC peak {} ({:.4} GiB): static {}; plan-level min MemAvailable to keep HC {:.4} GiB{}",
+            "  HC peak {} ({:.4} GiB): plan-level min MemAvailable to keep HC {:.4} GiB",
             h.whole_peak,
             gib(h.whole_peak),
-            if h.static_ok { "ok" } else { "blocked" },
             gib(h.min_available),
-            if let Some(r) = &h.reason { format!(" ({r})") } else { String::new() }
         );
     }
     if let Some(r) = &plan.projections.ram {
         println!(
-            "  requested prefix RAM {}: static {}; min MemAvailable {:.4} GiB{}",
+            "  requested prefix RAM {}: min MemAvailable {:.4} GiB",
             format_gib(plan.layout.ram_store_max),
-            if r.static_ok { "ok" } else { "blocked" },
             gib(r.min_available),
-            if let Some(re) = &r.reason { format!(" ({re})") } else { String::new() }
         );
     }
     // assumptions
@@ -469,6 +443,58 @@ fn main() {
     match snapshot.available {
         Some(a) => println!("MemAvailable: {} ({:.4} GiB)", a, gib(a)),
         None => println!("MemAvailable: unknown (live admission unverified)"),
+    }
+    // The startup forecast choice from S (the starting MemAvailable, or
+    // total - host baseline when unknown): informational, not a veto.
+    let s_start = snapshot
+        .available
+        .or_else(|| snapshot.total.map(|t| t.saturating_sub(tenyak_engine::memguard::HOST_BASELINE)));
+    let sc = &plan.projections.static_choices;
+    let coding_static = if plan.layout.dense_slab_bytes == 0 {
+        "n/a".to_string()
+    } else if sc.dense_coded && sc.hc_coded {
+        "dense+hc".to_string()
+    } else if sc.dense_coded {
+        "dense".to_string()
+    } else {
+        "raw".to_string()
+    };
+    println!(
+        "  startup coding choice (forecast from S = {}): coded={}, prefix RAM={}, snapshots={}, disk={}",
+        s_start.map(|s| format!("{:.4} GiB", gib(s))).unwrap_or_else(|| "unknown".into()),
+        coding_static,
+        format_gib(sc.ram_store_bytes),
+        sc.snapshots,
+        sc.disk
+    );
+    if let Some(d) = &plan.projections.dense {
+        println!(
+            "  dense forecast: {} (T {:.4} GiB, S {}, U {:.4} GiB){}",
+            if d.static_ok { "ok" } else { "blocked" },
+            gib(d.whole_peak),
+            s_start.map(|s| format!("{:.4} GiB", gib(s))).unwrap_or_else(|| "unknown".into()),
+            gib(plan.policy.startup_unmodeled),
+            if let Some(r) = &d.static_reason { format!(" ({r})") } else { String::new() }
+        );
+    }
+    if let Some(h) = &plan.projections.hc {
+        println!(
+            "  HC forecast: {} (T {:.4} GiB, S {}, U {:.4} GiB){}",
+            if h.static_ok { "ok" } else { "blocked" },
+            gib(h.whole_peak),
+            s_start.map(|s| format!("{:.4} GiB", gib(s))).unwrap_or_else(|| "unknown".into()),
+            gib(plan.policy.startup_unmodeled),
+            if let Some(r) = &h.static_reason { format!(" ({r})") } else { String::new() }
+        );
+    }
+    if let Some(r) = &plan.projections.ram {
+        println!(
+            "  prefix RAM forecast: {} (S {}, U {:.4} GiB){}",
+            if r.static_ok { "ok" } else { "blocked" },
+            s_start.map(|s| format!("{:.4} GiB", gib(s))).unwrap_or_else(|| "unknown".into()),
+            gib(plan.policy.startup_unmodeled),
+            if let Some(re) = &r.static_reason { format!(" ({re})") } else { String::new() }
+        );
     }
     let total_headroom = snapshot.total.map(|t| t as i128 - plan.required_peak as i128);
     let live_headroom = snapshot.available.map(|a| a as i128 - plan.required_peak as i128);

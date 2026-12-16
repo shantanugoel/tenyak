@@ -1,0 +1,1265 @@
+#!/usr/bin/env python3
+"""Max-context verification harness and memory calibration (issue #114).
+
+    tools/maxctx run --model DIR --kv-cache-dtype {bf16,fp8} --max-len N \
+        [--mode long|boot] [--slots 4] [--prompt-frac 0.70] \
+        [--short-prompt-tokens 0] [--sample-s 0.1] [--kill-gib 6.0] \
+        [--floor-gib 8.0] [--min-start-gib 110] [--ledger] [--out DIR] [-- server args]
+    tools/maxctx corpus --stats
+    tools/maxctx calibrate DIR...
+
+The run starts one `tenyak-serve` with the published preset defaults, drives it
+through boot, one probe chat, warm completion (`[memory] warm_done` and, for
+Qwen with `state=resident`, `[memory] coded_slab_bytes`), four checked chats,
+a 20 s settle, optional three-slot fill, three streams plus the long prompt,
+and a final checked chat.  Every 0.1 s it samples MemAvailable and the full
+breakdown, timestamps each log line as it arrives (0.2 s poll), and SIGKILLs
+only its own child if MemAvailable drops below `--kill-gib`.  `--mode boot`
+stops after the settle phase.
+
+Calibration (`calibrate`) reads summary.json files from the run directories it
+is given.  A run is counted only if its binary is #113 fix round 1 or later
+(`tools/maxctx` runs are post-fix by construction; the #113 harness runs with
+no `harness` field are filtered by mtime >= the 2026-12-15 21:23 smokes),
+its start MemAvailable is >= 115.5 GiB, it completed or ended only by losing
+dense coding, and its pack was not a failed/empty pack (`[coded] off:` or
+`[coded] 0/N matrices coded`).  For #113 runs, which have no log arrival
+times, the slab is 0 for raw runs and the #113 slab constant (dense
+2,963,275,776 B, dense+hc 3,670,016,000 B) otherwise; `tools/maxctx` runs use
+the slab present at the minimum sample, from `since_ms` and the line's
+arrival time.  The reserve rule is fixed:
+
+    U = max(3.25 GiB, ceil_64MiB(max R_boot over counted runs) + 256 MiB)
+
+One constant for both models.  Calibration prints the dataset, R_boot and U;
+a U above 3.75 GiB is a stop rule for the pack orchestrator (never lowered).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+GIB = 1 << 30
+MIB = 1 << 20
+DEFAULT_KILL_GIB = 6.0
+DEFAULT_FLOOR_GIB = 8.0
+DEFAULT_MIN_START_GIB = 110.0
+LOG_POLL_S = 0.2
+WARM_TIMEOUT_S = 600.0
+WARM_PROBE_INTERVAL_S = 2.0
+SETTLE_MIN_S = 20.0
+SETTLE_MAX_DRIFT = GIB // 4
+BOOT_TIMEOUT_S = 1200.0
+FILL_TIMEOUT_S = 2400.0
+LONG_TIMEOUT_S = 3600.0
+SLAB_HC = 3_670_016_000
+SLAB_DENSE = 2_963_275_776
+SLAB_RAW = 0
+CORPUS_SUFFIXES = (".md", ".rs", ".cu", ".cuh", ".h", ".py", ".toml")
+CALIBRATION_MIN_START_GIB = 115.5
+CALIBRATION_MIN_RESERVE = 3328 << 20  # 3.25 GiB
+CALIBRATION_STOP_GIB = 3.75
+# The #113 harness has no build stamp; its runs from the 21:23 smokes on used
+# fix round 1 or later (plan #75 P3 #114 §C).
+FIX_ROUND1_CUTOFF = time.mktime((2026, 12, 15, 21, 23, 0, 0, 0, -1))
+
+MEM_KEYS = (
+    "MemAvailable",
+    "MemFree",
+    "Cached",
+    "Shmem",
+    "AnonPages",
+    "Slab",
+    "PageTables",
+    "Unevictable",
+    "Mlocked",
+)
+PROC_KEYS = ("RssAnon", "RssFile", "RssShmem")
+
+WARM_DONE_RE = re.compile(r"^\[memory\] warm_done resident_bytes=(\d+) state=(resident|halted|no_warmer)$")
+SLAB_RE = re.compile(r"^\[memory\] coded_slab_bytes=(\d+) since_ms=(\d+)$")
+REQ_RE = re.compile(r"^\[memory\] required_peak_bytes=(\d+)\b")
+EFF_RE = re.compile(r"^\[memory\] effective_peak_bytes=(\d+)\b")
+CODED_MATS_RE = re.compile(r"^\[coded\] (\d+)/(\d+) matrices coded(.*)$")
+LEDGER_RE = re.compile(r"^\[memledger\] stage=(\S+) component=(.*?) bytes=(-?\d+) source=(.*)$")
+
+
+# ---- procfs ---------------------------------------------------------------
+
+def meminfo():
+    out = {}
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":"):
+            key = parts[0][:-1]
+            if key in MEM_KEYS:
+                out[key] = int(parts[1]) * 1024
+    return out
+
+
+def proc_status(pid):
+    out = {k: 0 for k in PROC_KEYS}
+    if pid is None:
+        return out
+    try:
+        for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0][:-1] in out:
+                out[parts[0][:-1]] = int(parts[1]) * 1024
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        pass
+    return out
+
+
+def snapshot(pid=None):
+    s = meminfo()
+    s.update(proc_status(pid))
+    return s
+
+
+def oom_kill():
+    for line in pathlib.Path("/proc/vmstat").read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "oom_kill":
+            return int(parts[1])
+    return 0
+
+
+def mem_total():
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemTotal:"):
+            return int(line.split()[1]) * 1024
+    return None
+
+
+def start_is_low(start_bytes, min_start_gib):
+    return start_bytes < min_start_gib * GIB
+
+
+def kill_exceeded(avail_bytes, kill_gib):
+    return avail_bytes < kill_gib * GIB
+
+
+def r_boot(start_bytes, min_bytes, slab_at_min_bytes, required_peak_bytes):
+    return start_bytes - min_bytes - slab_at_min_bytes - required_peak_bytes
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+# ---- log parsing ----------------------------------------------------------
+
+class LogTailer:
+    """Read a growing log file, timestamping each complete line as it arrives."""
+
+    def __init__(self, path, poll_s=None):
+        self.path = pathlib.Path(path)
+        self.poll_s = LOG_POLL_S if poll_s is None else poll_s
+        self.offset = 0
+        self.partial = ""
+        self.lines = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(self.poll_s)
+        self.poll_once()
+
+    def poll_once(self, now=None):
+        try:
+            with self.path.open("rb") as f:
+                f.seek(self.offset)
+                chunk = f.read()
+        except FileNotFoundError:
+            return
+        if not chunk:
+            return
+        ts = time.monotonic() if now is None else now
+        self.offset += len(chunk)
+        text = self.partial + chunk.decode("utf-8", errors="replace")
+        parts = text.split("\n")
+        self.partial = parts.pop()
+        with self._lock:
+            for line in parts:
+                self.lines.append((ts, line.rstrip("\r")))
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.poll_once()
+
+    def snapshot(self):
+        with self._lock:
+            return list(self.lines)
+
+
+def log_text_lines(text):
+    return [(0.0, line.rstrip("\r")) for line in text.splitlines()]
+
+
+def find_warm_done(lines):
+    for ts, line in reversed(lines):
+        m = WARM_DONE_RE.match(line.strip())
+        if m:
+            return {
+                "state": m.group(2),
+                "resident_bytes": int(m.group(1)),
+                "ts": ts,
+            }
+    return None
+
+
+def find_coded_slab(lines):
+    for ts, line in reversed(lines):
+        m = SLAB_RE.match(line.strip())
+        if m:
+            return {
+                "bytes": int(m.group(1)),
+                "since_ms": int(m.group(2)),
+                "ts": ts,
+            }
+    return None
+
+
+def find_int(lines, regex):
+    for _ts, line in reversed(lines):
+        m = regex.match(line.strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def parse_coding(lines, is_qwen):
+    if not is_qwen:
+        return {"coding": "n/a", "pack_unreliable": False, "coded_off": False}
+    last = None
+    saw_off_fail = False
+    saw_off_auto = False
+    for _ts, line in lines:
+        line = line.strip()
+        if CODED_MATS_RE.match(line):
+            last = line
+        if re.match(r"^\[coded\] off:", line):
+            saw_off_fail = True
+        elif re.match(r"^\[coded\] off for this run:", line):
+            saw_off_auto = True
+    if last is not None:
+        m = CODED_MATS_RE.match(last)
+        n = int(m.group(1))
+        rest = m.group(3)
+        if n == 0:
+            return {"coding": "raw", "pack_unreliable": True, "coded_off": False}
+        hm = re.search(r"\(hc (\d+)/", rest)
+        coding = "dense+hc" if hm and int(hm.group(1)) > 0 else "dense"
+        return {"coding": coding, "pack_unreliable": False, "coded_off": False}
+    return {
+        "coding": "raw",
+        "pack_unreliable": saw_off_fail,
+        "coded_off": saw_off_auto,
+    }
+
+
+def parse_ledger(lines):
+    rows = []
+    for _ts, line in lines:
+        m = LEDGER_RE.match(line.strip())
+        if m:
+            rows.append({
+                "stage": m.group(1),
+                "component": m.group(2),
+                "bytes": int(m.group(3)),
+                "source": m.group(4),
+                "raw": line.strip(),
+            })
+    return rows
+
+
+def slab_at_minimum(min_ts, slab, poll_s=None):
+    """The slab bytes resident at the minimum sample.
+
+    A slab line is observed at `arrival`; the slab had been allocated for
+    `since_ms` by then, so it existed at the minimum when the minimum sample's
+    time is at least `arrival - since_ms/1000 - poll` (the poll allowance covers
+    the 0.2 s log poll).  No line means no slab for this run.
+    """
+    if slab is None:
+        return 0
+    allowance = LOG_POLL_S if poll_s is None else poll_s
+    allocated_start = slab["ts"] - slab["since_ms"] / 1000.0
+    return slab["bytes"] if min_ts >= allocated_start - allowance else 0
+
+
+def percentile(values, p):
+    if not values:
+        return None
+    xs = sorted(float(v) for v in values)
+    if len(xs) == 1:
+        return xs[0]
+    rank = (len(xs) - 1) * p / 100.0
+    lo = int(rank)
+    hi = min(lo + 1, len(xs) - 1)
+    frac = rank - lo
+    return xs[lo] + (xs[hi] - xs[lo]) * frac
+
+
+class PhaseTracker:
+    def __init__(self):
+        self.entries = []
+        self.current = None
+
+    def enter(self, phase, ts=None):
+        ts = time.monotonic() if ts is None else ts
+        self.current = phase
+        self.entries.append((ts, phase))
+
+    def phase_at(self, ts):
+        phase = self.entries[0][1] if self.entries else None
+        for t, name in self.entries:
+            if ts >= t:
+                phase = name
+            else:
+                break
+        return phase
+
+
+# ---- namespace env join (#108) -------------------------------------------
+
+def ns_join(var, a, b):
+    left = a.split(",") if a else []
+    right = b.split(",") if b else []
+    left_keys = {e.split("=", 1)[0] for e in left}
+    out = list(left)
+    for e in right:
+        if e in left:
+            continue
+        key = e.split("=", 1)[0]
+        if key in left_keys:
+            raise ValueError(f"{var}: {key} is set twice with different values")
+        out.append(e)
+    return ",".join(out)
+
+
+def merge_env(base, extra):
+    out = dict(base)
+    for k, v in extra.items():
+        out[k] = ns_join(k, out[k], v) if k in ("TENYAK_DEBUG", "TENYAK_CHECK") and k in out else v
+    return out
+
+
+# ---- corpus and tokenization ---------------------------------------------
+
+def corpus_files(root=ROOT):
+    p = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "v0.9.0", "--", "docs", "crates", "kernels", "tools"],
+        capture_output=True, text=True, check=True,
+    )
+    files = [line for line in p.stdout.splitlines() if line.endswith(CORPUS_SUFFIXES)]
+    return sorted(files)
+
+
+def build_corpus(root=ROOT):
+    files = corpus_files(root)
+    parts = []
+    source_bytes = 0
+    for path in files:
+        data = subprocess.run(
+            ["git", "-C", str(root), "show", f"v0.9.0:{path}"],
+            capture_output=True, check=True,
+        ).stdout
+        source_bytes += len(data)
+        parts.append(f"\n\n===== {path} =====\n".encode())
+        parts.append(data)
+    rendered = b"".join(parts)
+    return {
+        "text": rendered.decode("utf-8", errors="replace"),
+        "rendered_bytes": len(rendered),
+        "source_bytes": source_bytes,
+        "files": len(files),
+        "sha256": hashlib.sha256(rendered).hexdigest(),
+    }
+
+
+def tokenizer_bin():
+    return str(ROOT / "target" / "release" / "tenyak-tokenize")
+
+
+def encode_batch_count(texts, model_dir):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(list(texts), f)
+        path = f.name
+    try:
+        p = subprocess.run(
+            [tokenizer_bin(), "encode-batch", "--model-dir", str(model_dir), "--input", path],
+            capture_output=True, text=True, check=True,
+        )
+        out = json.loads(p.stdout)
+        return [len(item["ids"]) for item in out]
+    finally:
+        os.unlink(path)
+
+
+def bisect_prefix(text, target_tokens, encode_counts, tol=0.01):
+    """Largest prefix whose token count is within tol of target (or all of it).
+
+    `encode_counts` maps a list of strings to a list of token counts.  Pure
+    apart from its callback, so tests can pass a fake tokenizer.
+    """
+    full = encode_counts([text])[0]
+    if full <= target_tokens:
+        return text, full
+    lo, hi = 0, len(text)
+    best_text, best_count = "", 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cnt = encode_counts([text[:mid]])[0]
+        if cnt <= target_tokens:
+            if mid >= best_text.__len__():
+                best_text, best_count = text[:mid], cnt
+            if target_tokens == 0 or abs(cnt - target_tokens) <= target_tokens * tol:
+                return text[:mid], cnt
+            lo = mid + 1
+        else:
+            if target_tokens == 0 or abs(cnt - target_tokens) <= target_tokens * tol:
+                best_text, best_count = text[:mid], cnt
+                break
+            hi = mid - 1
+    return best_text, best_count
+
+
+# ---- HTTP helpers ---------------------------------------------------------
+
+def opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call(addr, path, data=None, timeout=300):
+    req = urllib.request.Request(
+        "http://" + addr + path,
+        data,
+        {"Content-Type": "application/json"},
+    )
+    with opener().open(req, timeout=timeout) as r:
+        if r.status != 200:
+            raise RuntimeError(f"HTTP {r.status}")
+        return json.load(r)
+
+
+def chat_body(content, max_tokens, stream=False):
+    return {
+        "model": "m",
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "stream": stream,
+        "reasoning_effort": "none",
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def checked_chat(addr, n, max_tokens):
+    a = 17 + n
+    want = str(a * 23)
+    body = chat_body(f"What is {a} * 23? Answer with just the number.", max_tokens)
+    r = call(addr, "/v1/chat/completions", json.dumps(body).encode(), timeout=600)
+    msg = r["choices"][0]["message"]
+    content = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+    ok = want in content
+    return {"ok": ok, "expected": want, "got": content[:200]}
+
+
+# ---- run ------------------------------------------------------------------
+
+def parse_run_argv(argv):
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], argv[i + 1:]
+    return argv, []
+
+
+def build_run_parser():
+    ap = argparse.ArgumentParser(prog="maxctx run")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--kv-cache-dtype", required=True, choices=["bf16", "fp8"])
+    ap.add_argument("--max-len", type=int, required=True)
+    ap.add_argument("--mode", choices=["long", "boot"], default="long")
+    ap.add_argument("--slots", type=int, default=4)
+    ap.add_argument("--prompt-frac", type=float, default=0.70)
+    ap.add_argument("--short-prompt-tokens", type=int, default=0)
+    ap.add_argument("--sample-s", type=float, default=0.1)
+    ap.add_argument("--kill-gib", type=float, default=DEFAULT_KILL_GIB)
+    ap.add_argument("--floor-gib", type=float, default=DEFAULT_FLOOR_GIB)
+    ap.add_argument("--min-start-gib", type=float, default=DEFAULT_MIN_START_GIB)
+    ap.add_argument("--ledger", action="store_true")
+    ap.add_argument("--out", default=None)
+    return ap
+
+
+def _server_flag_present(extra, flag):
+    return any(a == flag or a.startswith(flag + "=") for a in extra)
+
+
+def _stream_request(addr, prompt, max_tokens, closing, state):
+    """One streaming chat; records event timestamps for ITL."""
+    events = []
+    content_len = 0
+    chunks = 0
+    finish = None
+    err = None
+    body = json.dumps(chat_body(prompt, max_tokens, stream=True)).encode()
+    req = urllib.request.Request(
+        "http://" + addr + "/v1/chat/completions",
+        body,
+        {"Content-Type": "application/json"},
+    )
+    try:
+        with opener().open(req, timeout=LONG_TIMEOUT_S) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            for raw in r:
+                if closing.is_set():
+                    break
+                now = time.monotonic()
+                line = raw.decode(errors="replace").strip()
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload == "[DONE]":
+                    break
+                obj = json.loads(payload)
+                got = False
+                for ch in obj.get("choices", []):
+                    delta = ch.get("delta") or {}
+                    if delta.get("content"):
+                        content_len += len(delta["content"])
+                        got = True
+                    if delta.get("reasoning_content"):
+                        got = True
+                    if ch.get("finish_reason") is not None:
+                        finish = ch["finish_reason"]
+                    chunks += 1
+                if got or obj.get("choices"):
+                    events.append(now)
+                if chunks == 1 or not state.get("first"):
+                    state["first"] = True
+                    state["first_event"].set()
+    except Exception as e:  # noqa: BLE001 - connection errors reported in summary
+        if not closing.is_set():
+            err = str(e)[:300]
+    return {
+        "chunks": chunks,
+        "content_len": content_len,
+        "finish": finish,
+        "error": err,
+        "events": events,
+    }
+
+
+def _wait_log(tailer, proc, predicate, timeout_s, abort_state):
+    end = time.monotonic() + timeout_s
+    while True:
+        if predicate(tailer.snapshot()):
+            return True
+        if abort_state.get("reason") is not None:
+            return False
+        if proc.poll() is not None:
+            abort_state.setdefault("reason", f"server exited rc={proc.returncode}")
+            return False
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
+def run_cmd(args, server_bin=None):
+    """Run one maxctx session.  Returns the process exit code (0 recommended)."""
+    start_snap = snapshot(None)
+    start_bytes = start_snap["MemAvailable"]
+    if start_is_low(start_bytes, args.min_start_gib):
+        print(
+            f"MAXCTX: START_LOW start={start_bytes} gib={start_bytes / GIB:.4f} "
+            f"min_start_gib={args.min_start_gib}",
+            flush=True,
+        )
+        return 3
+
+    model_abs = pathlib.Path(args.model)
+    if not model_abs.is_absolute():
+        model_abs = pathlib.Path.cwd() / model_abs
+    is_qwen = "qwen" in model_abs.name.lower()
+
+    if args.out:
+        out = pathlib.Path(args.out)
+    else:
+        out = ROOT / "tmp" / "maxctx" / f"run-{model_abs.name}-{args.kv_cache_dtype}-{args.max_len}-{time.time_ns()}"
+    out.mkdir(parents=True, exist_ok=True)
+    disk = out / "disk"
+    disk.mkdir(parents=True, exist_ok=True)
+    log_path = out / "server.log"
+    mem_csv = out / "mem.csv"
+
+    bin_ = server_bin or str(ROOT / "target" / "release" / "tenyak-serve")
+    addr = f"127.0.0.1:{free_port()}"
+    extra = list(getattr(args, "server_args", []))
+    cmd = [
+        bin_, "--model", str(model_abs), "--listen", addr,
+        "--slots", str(args.slots), "--max-len", str(args.max_len),
+        "--kv-cache-dtype", args.kv_cache_dtype,
+    ]
+    if not _server_flag_present(extra, "--prefix-store-dir"):
+        cmd += ["--prefix-store-dir", str(disk), "--prefix-store-gb", "128"]
+    if not _server_flag_present(extra, "--drafter"):
+        if is_qwen:
+            cmd += ["--drafter", "dflash2", "--drafter-dir", str(ROOT / "models" / "dflash2")]
+        else:
+            cmd += ["--drafter", "auto"]
+    cmd += extra
+
+    env = dict(os.environ)
+    env.pop("TENYAK_API_KEY", None)
+    if args.ledger:
+        env = merge_env(env, {"TENYAK_DEBUG": "mem-ledger"})
+
+    before_oom = oom_kill()
+    samples = []
+    abort_state = {}
+    closing = threading.Event()
+    phases = PhaseTracker()
+    t0 = time.monotonic()
+    phases.enter("start", t0)
+    samples.append({"t": t0, "mem": start_snap})
+    proc = None
+    tailer = None
+    sampler_thread = None
+    threads = []
+    summary = None
+    long_start = long_end = None
+    streams_started_in_fill = False
+    streams = []
+    chat_results = []
+    requests_failed = []
+    long_result = {}
+    stream_states = []
+    fill_started_ts = None
+    warm_state = None
+
+    def record_failure(what, exc):
+        requests_failed.append({"what": what, "error": str(exc)[:300]})
+
+    def do_chat(tag, n, max_tokens):
+        try:
+            res = checked_chat(addr, n, max_tokens)
+            res["tag"] = tag
+            chat_results.append(res)
+            if not res["ok"]:
+                requests_failed.append({"what": tag, "error": "wrong answer"})
+            return res
+        except Exception as e:  # noqa: BLE001
+            record_failure(tag, e)
+            return None
+
+    try:
+        log_f = log_path.open("w")
+        tailer = LogTailer(log_path)
+        tailer.start()
+        csv_f = mem_csv.open("w")
+        cols = ["t"] + list(MEM_KEYS) + list(PROC_KEYS)
+        csv_f.write(",".join(cols) + "\n")
+        first_row = [f"{0.0:.3f}"] + [str(start_snap.get(k, 0)) for k in list(MEM_KEYS) + list(PROC_KEYS)]
+        csv_f.write(",".join(first_row) + "\n")
+        csv_f.flush()
+
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=env, cwd=str(ROOT))
+        t_start = time.monotonic()
+        phases.enter("boot", t_start)
+
+        def sampler():
+            last = t_start
+            while not closing.is_set() and proc.poll() is None:
+                now = time.monotonic()
+                snap = snapshot(proc.pid)
+                samples.append({"t": now, "mem": snap})
+                a = snap["MemAvailable"]
+                row = [f"{now - t_start:.3f}"] + [str(snap.get(k, 0)) for k in list(MEM_KEYS) + list(PROC_KEYS)]
+                csv_f.write(",".join(row) + "\n")
+                csv_f.flush()
+                if kill_exceeded(a, args.kill_gib):
+                    abort_state.setdefault(
+                        "reason", f"sample below {args.kill_gib:.1f} GiB: {a} B (min sample)"
+                    )
+                    try:
+                        if proc.poll() is None:
+                            os.kill(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
+                last = now
+                delay = args.sample_s - (time.monotonic() - now)
+                closing.wait(max(0.0, delay))
+
+        sampler_thread = threading.Thread(target=sampler, daemon=True)
+        sampler_thread.start()
+
+        # ---- boot -------------------------------------------------------
+        def listening(lines):
+            return any("listening on http://" + addr in line for _, line in lines)
+
+        def stop_abort():
+            return abort_state.get("reason") is not None
+
+        if not _wait_log(tailer, proc, listening, BOOT_TIMEOUT_S, abort_state):
+            if abort_state.get("reason") is None:
+                abort_state["reason"] = "boot_timeout"
+        else:
+            try:
+                call(addr, "/health", timeout=60)
+            except Exception as e:  # noqa: BLE001
+                record_failure("health", e)
+
+        # ---- probe ------------------------------------------------------
+        if abort_state.get("reason") is None and proc.poll() is None:
+            phases.enter("probe")
+            do_chat("probe", 0, 128)
+
+        # ---- warm -------------------------------------------------------
+        if abort_state.get("reason") is None and proc.poll() is None:
+            phases.enter("warm")
+            warm_start = time.monotonic()
+            next_probe = warm_start
+            last_done = None
+            while True:
+                if abort_state.get("reason") is not None:
+                    break
+                if proc.poll() is not None:
+                    abort_state.setdefault("reason", f"server exited rc={proc.returncode}")
+                    break
+                lines = tailer.snapshot()
+                wd = find_warm_done(lines)
+                slab_line = find_coded_slab(lines)
+                if wd is not None:
+                    last_done = wd
+                    state = wd["state"]
+                    if not is_qwen:
+                        warm_state = state
+                        break
+                    if state in ("no_warmer", "halted"):
+                        warm_state = state
+                        break
+                    if state == "resident" and slab_line is not None:
+                        warm_state = state
+                        break
+                now = time.monotonic()
+                if now - warm_start >= WARM_TIMEOUT_S:
+                    abort_state["reason"] = "warm_timeout"
+                    break
+                if now >= next_probe:
+                    do_chat(f"warm_probe_{int(now - warm_start)}", 1 + len(chat_results), 128)
+                    next_probe = time.monotonic() + WARM_PROBE_INTERVAL_S
+                time.sleep(min(0.05, max(0.0, WARM_TIMEOUT_S - (now - warm_start))))
+
+        # ---- short ------------------------------------------------------
+        if abort_state.get("reason") is None and proc.poll() is None:
+            phases.enter("short")
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda i: do_chat(f"short_{i}", 10 + i, 128), range(4)))
+
+        # ---- settle -----------------------------------------------------
+        if abort_state.get("reason") is None and proc.poll() is None:
+            phases.enter("settle")
+            settle_start = time.monotonic()
+            while True:
+                if abort_state.get("reason") is not None:
+                    break
+                if proc.poll() is not None:
+                    abort_state.setdefault("reason", f"server exited rc={proc.returncode}")
+                    break
+                now = time.monotonic()
+                if now - settle_start >= SETTLE_MIN_S:
+                    recent = [s["mem"]["MemAvailable"] for s in samples if s["t"] >= now - SETTLE_MIN_S]
+                    if len(recent) >= 2 and max(recent) - min(recent) <= SETTLE_MAX_DRIFT:
+                        break
+                if now - settle_start > BOOT_TIMEOUT_S:
+                    abort_state["reason"] = "settle_timeout"
+                    break
+                time.sleep(0.1)
+
+        corpus = None
+        model_dir = model_abs
+
+        def get_corpus():
+            nonlocal corpus
+            if corpus is None:
+                corpus = build_corpus()
+            return corpus["text"]
+
+        # ---- fill / long ------------------------------------------------
+        if args.mode == "long" and abort_state.get("reason") is None and proc.poll() is None:
+            enc_cache = {}
+
+            def encode_counts(texts):
+                # small cache for bisection (strings keyed by length + hash)
+                out = []
+                need = []
+                idx = []
+                for i, t in enumerate(texts):
+                    key = (len(t), hash(t))
+                    if key in enc_cache:
+                        out.append(enc_cache[key])
+                    else:
+                        out.append(None)
+                        need.append(t)
+                        idx.append(i)
+                if need:
+                    counts = encode_batch_count(need, model_dir)
+                    for i, t, c in zip(idx, need, counts):
+                        enc_cache[(len(t), hash(t))] = c
+                        out[i] = c
+                return out
+
+            def launch_stream(prompt, max_tokens):
+                st = {"first_event": threading.Event()}
+                holder = {"result": None}
+
+                def work():
+                    holder["result"] = _stream_request(addr, prompt, max_tokens, closing, st)
+                    st["first_event"].set()
+
+                th = threading.Thread(target=work, daemon=True)
+                th.start()
+                return {"thread": th, "state": st, "holder": holder}
+
+            verbose = (
+                "Write a long, detailed technical explanation number {i} of how a modern out-of-order "
+                "CPU pipeline works, covering fetch, decode, rename, issue, execution, memory ordering, "
+                "speculation and retirement. Keep going for as many tokens as allowed."
+            )
+
+            if args.short_prompt_tokens > 0:
+                phases.enter("fill")
+                fill_started_ts = time.monotonic()
+                text = get_corpus()
+                short_text, _ = bisect_prefix(text, args.short_prompt_tokens, encode_counts)
+                streams_started_in_fill = True
+                streams = [launch_stream(short_text, 16384) for _ in range(3)]
+                fill_end = time.monotonic() + FILL_TIMEOUT_S
+                while time.monotonic() < fill_end:
+                    if abort_state.get("reason") is not None or proc.poll() is not None:
+                        break
+                    if all(s["state"]["first_event"].is_set() for s in streams):
+                        break
+                    time.sleep(0.05)
+                if all(s["state"]["first_event"].is_set() for s in streams):
+                    phases.enter("long")
+                    long_start = time.monotonic()
+                else:
+                    abort_state["reason"] = "fill_timeout"
+
+            if abort_state.get("reason") is None and proc.poll() is None:
+                if long_start is None:
+                    phases.enter("long")
+                    long_start = time.monotonic()
+                if not streams_started_in_fill:
+                    streams = [
+                        launch_stream(verbose.format(i=i), 2048 if is_qwen else 8192)
+                        for i in range(3)
+                    ]
+                    wait_end = time.monotonic() + 120.0
+                    while time.monotonic() < wait_end and not all(
+                        s["state"]["first_event"].is_set() for s in streams
+                    ):
+                        time.sleep(0.05)
+
+                text = get_corpus()
+                target = int(round(args.prompt_frac * args.max_len))
+                long_prompt, _ = bisect_prefix(text, target, encode_counts)
+                try:
+                    t_long = time.monotonic()
+                    r = call(
+                        addr,
+                        "/v1/chat/completions",
+                        json.dumps(chat_body(long_prompt, 32)).encode(),
+                        timeout=LONG_TIMEOUT_S,
+                    )
+                    long_end = time.monotonic()
+                    msg = r["choices"][0]["message"]
+                    long_text = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+                    if not long_text and r["choices"][0].get("finish_reason") is None:
+                        record_failure("long", "empty response with no finish reason")
+                    usage = r.get("usage") or {}
+                    long_result = {
+                        "elapsed_s": long_end - t_long,
+                        "prompt_tokens": usage.get("prompt_tokens"),
+                        "completion_tokens": usage.get("completion_tokens"),
+                    }
+                except Exception as e:  # noqa: BLE001
+                    record_failure("long", e)
+                    abort_state.setdefault("reason", f"long request failed: {str(e)[:120]}")
+
+                # ---- final ------------------------------------------------
+                if abort_state.get("reason") is None and proc.poll() is None:
+                    phases.enter("final")
+                    do_chat("final", 99, 128)
+
+        # ---- cleanup ----------------------------------------------------
+        phases.enter("shutdown")
+    finally:
+        closing.set()
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        if sampler_thread is not None:
+            sampler_thread.join(timeout=3.0)
+        for s in streams:
+            if isinstance(s, dict):
+                s["state"]["first_event"].set()
+                s["thread"].join(timeout=5.0)
+        if tailer is not None:
+            tailer.stop()
+        if "csv_f" in locals():
+            try:
+                csv_f.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if "log_f" in locals():
+            try:
+                log_f.close()
+            except Exception:  # noqa: BLE001
+                pass
+        lines = tailer.snapshot() if tailer is not None else []
+        log = "\n".join(line for _, line in lines)
+        minimum = min(int(s["mem"]["MemAvailable"]) for s in samples) if samples else int(start_bytes)
+        min_idx = next(
+            (i for i, s in enumerate(samples) if int(s["mem"]["MemAvailable"]) == minimum),
+            0,
+        )
+        min_sample = samples[min_idx] if samples else {"t": t0, "mem": start_snap}
+        breakdown = {k: int(min_sample["mem"].get(k, 0)) for k in MEM_KEYS + PROC_KEYS}
+        required_peak = find_int(lines, REQ_RE)
+        effective_peak = find_int(lines, EFF_RE)
+        coding = parse_coding(lines, is_qwen)
+        wd = find_warm_done(lines)
+        slab_line = find_coded_slab(lines)
+        slab_min = slab_at_minimum(min_sample["t"], slab_line)
+        draw = int(start_bytes) - minimum
+        r_boot_val = (
+            r_boot(start_bytes, minimum, slab_min, required_peak)
+            if required_peak is not None else None
+        )
+        r_eff = draw - effective_peak if effective_peak is not None else None
+        oom_delta = oom_kill() - before_oom
+
+        long_events = []
+        stream_results = []
+        for s in streams:
+            if not isinstance(s, dict):
+                continue
+            res = s["holder"]["result"] or {
+                "chunks": 0, "content_len": 0, "finish": None, "error": "not finished", "events": []
+            }
+            stream_results.append({
+                "chunks": res["chunks"],
+                "content_len": res["content_len"],
+                "finish": res["finish"],
+                "error": res["error"],
+            })
+            if res["error"] and abort_state.get("reason") is None:
+                requests_failed.append({"what": "stream", "error": res["error"]})
+            if long_start is not None and long_end is not None and res["events"]:
+                evs = [t for t in res["events"] if long_start <= t <= long_end]
+                for a, b in zip(evs, evs[1:]):
+                    long_events.append((b - a) * 1000.0)
+        itl_p50 = percentile(long_events, 50)
+        itl_p99 = percentile(long_events, 99)
+
+        min_phase = phases.phase_at(min_sample["t"])
+        chats_ok = bool(chat_results) and all(c["ok"] for c in chat_results)
+        abort_reason = abort_state.get("reason")
+        requested_ok = not requests_failed
+        recommended = (
+            abort_reason is None
+            and minimum >= args.floor_gib * GIB
+            and oom_delta == 0
+            and chats_ok
+            and requested_ok
+            and required_peak is not None
+            and effective_peak is not None
+        )
+        summary = {
+            "harness": "tools/maxctx",
+            "model": args.model,
+            "model_name": model_abs.name,
+            "kv_cache_dtype": args.kv_cache_dtype,
+            "max_len": args.max_len,
+            "mode": args.mode,
+            "slots": args.slots,
+            "prompt_frac": args.prompt_frac,
+            "short_prompt_tokens": args.short_prompt_tokens,
+            "kill_gib": args.kill_gib,
+            "floor_gib": args.floor_gib,
+            "min_start_gib": args.min_start_gib,
+            "ledger": args.ledger,
+            "build_commit": _build_commit(),
+            "start_bytes": int(start_bytes),
+            "start_gib": start_bytes / GIB,
+            "total_bytes": mem_total(),
+            "min_bytes": minimum,
+            "min_gib": minimum / GIB,
+            "min_phase": min_phase,
+            "draw_bytes": draw,
+            "required_peak_bytes": required_peak,
+            "effective_peak_bytes": effective_peak,
+            "slab_bytes": slab_line["bytes"] if slab_line is not None else 0,
+            "slab_since_ms": slab_line["since_ms"] if slab_line is not None else None,
+            "slab_at_min_bytes": slab_min,
+            "r_boot_bytes": r_boot_val,
+            "r_eff_bytes": r_eff,
+            "coding": coding["coding"],
+            "coded_off": coding["coded_off"],
+            "slab_unreliable": coding["pack_unreliable"],
+            "warm_done": wd,
+            "warm_state": warm_state,
+            "chats": chat_results,
+            "chats_ok": chats_ok,
+            "requests_failed": requests_failed,
+            "long_prompt_tokens": long_result.get("prompt_tokens"),
+            "long_elapsed_s": long_result.get("elapsed_s"),
+            "streams": stream_results,
+            "itl_p50_ms": itl_p50,
+            "itl_p99_ms": itl_p99,
+            "min_sample_breakdown": breakdown,
+            "samples": len(samples),
+            "oom_delta": oom_delta,
+            "abort": abort_reason,
+            "ledger_rows": parse_ledger(lines),
+            "recommended": recommended,
+            "phases": [[name, t - t0] for t, name in phases.entries],
+        }
+        (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+        print(str(out), json.dumps(summary), flush=True)
+        with (out / "server.log").open("a") as f:
+            f.write("")
+        if required_peak is None:
+            print("MAXCTX: FAIL missing required_peak_bytes", flush=True)
+        return 0 if recommended else 1
+
+
+def _build_commit():
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        )
+        return p.stdout.strip()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ---- corpus command -------------------------------------------------------
+
+def corpus_cmd(args):
+    c = build_corpus()
+    print(
+        f"corpus files={c['files']} bytes={c['source_bytes']} "
+        f"rendered_bytes={c['rendered_bytes']} sha256={c['sha256']}",
+        flush=True,
+    )
+    return 0
+
+
+# ---- calibrate ------------------------------------------------------------
+
+def ceil_64mib(n):
+    unit = 64 << 20
+    return ((n + unit - 1) // unit) * unit
+
+
+def derive_reserve(r_boots):
+    if not r_boots:
+        raise ValueError("no counted runs")
+    m = max(r_boots)
+    return max(CALIBRATION_MIN_RESERVE, ceil_64mib(m) + (256 << 20))
+
+
+def run_has_unreliable_pack(summary, log_text):
+    if summary.get("slab_unreliable"):
+        return True
+    for line in log_text.splitlines():
+        line = line.strip()
+        if line.startswith("[coded] off:"):
+            return True
+        m = CODED_MATS_RE.match(line)
+        if m and int(m.group(1)) == 0:
+            return True
+    return False
+
+
+def calibration_check(summary, log_text, mtime, cutoff_ts=FIX_ROUND1_CUTOFF):
+    """Return (counts: bool, reason: str, r_boot: int|None)."""
+    harness = summary.get("harness")
+    if harness != "tools/maxctx" and mtime < cutoff_ts:
+        return False, "before #113 fix round 1", None
+    if run_has_unreliable_pack(summary, log_text):
+        return False, "failed/empty pack (slab not counted)", None
+    start = summary.get("start_bytes")
+    if start is None or start < CALIBRATION_MIN_START_GIB * GIB:
+        return False, "start below 115.5 GiB", None
+    abort = summary.get("abort")
+    if abort is not None and "lost dense" not in abort:
+        return False, f"aborted: {abort}", None
+    required = summary.get("required_peak_bytes")
+    minimum = summary.get("min_bytes")
+    if required is None or minimum is None:
+        return False, "missing required_peak_bytes or min_bytes", None
+    if harness == "tools/maxctx":
+        slab = summary.get("slab_at_min_bytes")
+        if slab is None:
+            slab = 0
+    else:
+        coding = summary.get("coding") or "raw"
+        if coding == "dense+hc":
+            slab = SLAB_HC
+        elif coding == "dense":
+            slab = SLAB_DENSE
+        else:
+            slab = SLAB_RAW
+    return True, "counted", r_boot(start, minimum, int(slab), int(required))
+
+
+def collect_summary_dirs(dirs):
+    out = []
+    seen = set()
+    for d in dirs:
+        p = pathlib.Path(d)
+        if p.is_dir() and (p / "summary.json").is_file():
+            cands = [p]
+        elif p.is_dir():
+            cands = sorted(x.parent for x in p.rglob("summary.json"))
+        else:
+            cands = []
+        for c in cands:
+            r = str(c.resolve())
+            if r in seen:
+                continue
+            seen.add(r)
+            out.append(c)
+    return out
+
+
+def calibrate_cmd(args):
+    runs = []
+    for d in collect_summary_dirs(args.dirs):
+        sp = d / "summary.json"
+        try:
+            s = json.loads(sp.read_text())
+        except Exception as e:  # noqa: BLE001
+            print(f"MAXCTX: calibrate skip {d}: {e}")
+            continue
+        lp = d / "server.log"
+        log = lp.read_text(errors="replace") if lp.is_file() else ""
+        runs.append({
+            "dir": str(d),
+            "summary": s,
+            "log": log,
+            "mtime": sp.stat().st_mtime,
+        })
+    counted = []
+    for r in runs:
+        ok, why, r_boot = calibration_check(r["summary"], r["log"], r["mtime"])
+        s = r["summary"]
+        model = s.get("model") or s.get("model_name")
+        coding = s.get("coding")
+        start_gib = (s.get("start_bytes") or 0) / GIB
+        line = (
+            f"MAXCTX: CALIBRATE {'COUNT' if ok else 'SKIP '} {r['dir']}: {why}"
+            f" model={model} coding={coding} start_gib={start_gib:.4f}"
+        )
+        if r_boot is not None:
+            line += f" r_boot={r_boot} ({r_boot / GIB:.4f} GiB)"
+        print(line)
+        if ok:
+            counted.append((r, r_boot))
+    if not counted:
+        print("MAXCTX: CALIBRATE no counted runs", flush=True)
+        return 1
+    r_boots = [rb for _, rb in counted]
+    reserve = derive_reserve(r_boots)
+    max_rb = max(r_boots)
+    total = mem_total()
+    host_baselines = []
+    if total:
+        for r, _ in counted:
+            st = r["summary"].get("start_bytes")
+            if st is not None:
+                host_baselines.append(total - st)
+    median_host = int(statistics.median(host_baselines)) if host_baselines else None
+    print(
+        f"MAXCTX: CALIBRATE counted={len(counted)} max_r_boot={max_rb} "
+        f"({max_rb / GIB:.4f} GiB) reserve={reserve} ({reserve / GIB:.4f} GiB) "
+        f"host_baseline_median={median_host}"
+    )
+    if reserve > CALIBRATION_STOP_GIB * GIB:
+        print(
+            f"MAXCTX: STOP calibration reserve {reserve / GIB:.4f} GiB > {CALIBRATION_STOP_GIB:.4f} GiB",
+            flush=True,
+        )
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    head, server_args = parse_run_argv(argv)
+    if not head:
+        print("usage: tools/maxctx {run,corpus,calibrate} ...", file=sys.stderr)
+        return 2
+    cmd = head[0]
+    if cmd == "run":
+        args = build_run_parser().parse_args(head[1:])
+        args.server_args = server_args
+        return run_cmd(args)
+    if cmd == "corpus":
+        ap = argparse.ArgumentParser(prog="maxctx corpus")
+        ap.add_argument("--stats", action="store_true")
+        args = ap.parse_args(head[1:])
+        return corpus_cmd(args)
+    if cmd == "calibrate":
+        ap = argparse.ArgumentParser(prog="maxctx calibrate")
+        ap.add_argument("dirs", nargs="+")
+        args = ap.parse_args(head[1:])
+        return calibrate_cmd(args)
+    print(f"maxctx: unknown command {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -24,7 +24,7 @@ slots, with the prefix cache on. Every row was measured under
 |---|---:|---:|---:|
 | max context per slot, 4 slots, bf16 KV | 704k | 320k | 512k |
 | max context per slot, 4 slots, fp8 KV | 1M | 576k | 896k |
-| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.86 GiB | 12.9 / 12.9 GiB |
+| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 8.2 / 20.4 GiB | 9.0 / 9.18 GiB | 11.6 / 11.9 GiB |
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
 | 1-stream decode, best drafter | **73.7 tok/s** (gate 1x) | 52.4 tok/s (gate 1x) | 42.0 tok/s (32-token chat, v0.8.1) |
 | 4-stream decode, total | **115.5 tok/s** (gate 4x) | 85.5 tok/s (gate 4x) | 132.9 tok/s (32-token chat, v0.8.1) |
@@ -65,18 +65,19 @@ how each number was taken.
   and survives restarts of the same build. `--prefix-cache-gb` is optional RAM: the memory
   plan drops it as a whole to 0 below the 8 GiB free floor, keeping snapshots and disk
   ([method](docs/bench/README.md#verified-maximum-context)). That leaves plenty of room: the FP8 checkpoint was verified up to
-  4 × 704k with bf16 KV (9.7 GiB free at the minimum; full speed needs about 116 GiB free), or 4 × 1M with
-  `--kv-cache-dtype fp8` (22.8 GiB free). The BF16 checkpoint fits 4 × 320k
-  (11.1 GiB free), or 4 × 576k with `--kv-cache-dtype fp8` (9.86 GiB free). The 640k config remains
+  4 × 704k with bf16 KV (8.2 GiB free at the minimum; stays recommended, starts near 116 GiB free have run both
+  with and without coded weights, about 15% slower without them), or 4 × 1M with
+  `--kv-cache-dtype fp8` (20.4 GiB free). The BF16 checkpoint fits 4 × 320k
+  (9.0 GiB free), or 4 × 576k with `--kv-cache-dtype fp8` (9.18 GiB free). The 640k config remains
   published and still boots, but it may run without coded weights below about 117 GiB free.
 - **Daily server, Inkling-2-Mini:** `--slots 4 --max-len 393216` with the same
   prefix-store flags. DSpark speculation is on by default. This leaves about
-  31 GiB free. Verified maxima: 4 × 512k with bf16 KV (12.9 GiB free), or
-  4 × 896k with `--kv-cache-dtype fp8` (12.9 GiB free). Past those the
+  31 GiB free. Verified maxima: 4 × 512k with bf16 KV (11.6 GiB free), or
+  4 × 896k with `--kv-cache-dtype fp8` (11.9 GiB free). Past those the
   headroom is thin, and a configuration that does not fit is refused at startup (Qwen4 too;
-  the one memory plan's provisional 3.25 GiB startup allowance and 8 GiB optional floor are in
+  the one memory plan's calibrated 3.5625 GiB startup allowance (#114) and 8 GiB optional floor are in
   [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)). Configurations that need more
-  than 115 GiB free under the provisional 3.25 GiB reserve (listed there) refuse at startup; the
+  than 115 GiB free under the calibrated reserve (listed there) refuse at startup; the
   recommended contexts above still boot at 110 GiB.
 - **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
   `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both

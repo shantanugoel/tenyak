@@ -110,6 +110,7 @@ impl Qwen4Runner {
         } else if !eff.hc_coded {
             coded.drop_hc_silent();
         }
+        coded.arm_slab_report();
         let max_len = if kv_cache.is_some() {
             Qwen4StatePool::paged_layout(&cfg, max_len).0
         } else {

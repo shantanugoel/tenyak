@@ -46,6 +46,7 @@ pub mod bf16 {
 pub use numerics_epoch::NUMERICS_EPOCH;
 pub use runner::{DraftVocabPolicy, GraphStats, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;
+pub use tenyak_cuda::memledger;
 pub use profile::{Profile, Stage};
 pub use rope::RopeTable;
 pub use row_window::ROW_INVARIANT_MAX_T;

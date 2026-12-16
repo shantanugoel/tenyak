@@ -757,6 +757,7 @@ impl PrefixCache {
         let n = cfg.checkpoints * slots;
         let table = Self::specs(n, seg);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let _scope = tenyak_cuda::memledger::scope("prefix cache");
         let mut bufs = Vec::with_capacity(n);
         for i in 0..n {
             if seg == 0 {

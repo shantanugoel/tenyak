@@ -18,6 +18,7 @@ pub mod dflash;
 pub mod inkling2;
 pub mod inkling2_mma;
 pub mod kernels;
+pub mod memledger;
 pub mod ns;
 pub mod nvfp4;
 pub mod ops;
@@ -41,6 +42,7 @@ pub struct LtHandle {
 }
 
 extern "C" {
+    fn ty_mem_info(free: *mut usize, total: *mut usize) -> c_int;
     fn ty_device_info(
         name: *mut c_char,
         name_len: c_int,
@@ -150,6 +152,16 @@ pub struct DeviceInfo {
     pub sm_count: i32,
 }
 
+/// `cudaMemGetInfo` as `(free, total)` bytes.
+pub fn mem_info() -> CudaResult<(usize, usize)> {
+    let (mut free, mut total) = (0usize, 0usize);
+    let rc = unsafe { ty_mem_info(&mut free, &mut total) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok((free, total))
+}
+
 pub fn device_info() -> CudaResult<DeviceInfo> {
     let mut buf = [0 as c_char; 256];
     let (mut major, mut minor, mut sm) = (0, 0, 0);
@@ -190,7 +202,7 @@ pub struct DeviceBuf {
 impl DeviceBuf {
     pub fn new(bytes: usize) -> CudaResult<Self> {
         let mut ptr = std::ptr::null_mut();
-        let rc = unsafe { ty_malloc(&mut ptr, bytes) };
+        let rc = memledger::device_malloc(&mut ptr, bytes);
         if rc != 0 {
             return Err(rc);
         }
@@ -266,7 +278,7 @@ impl DeviceBuf {
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if self.owned {
-            unsafe { ty_free(self.ptr) };
+            memledger::device_free(self.ptr);
         }
     }
 }
@@ -352,7 +364,7 @@ impl VmmRange {
         assert!(off.is_multiple_of(g) && len.is_multiple_of(g) && off + len <= self.bytes);
         let mut h = 0u64;
         let p = unsafe { (self.va as *mut u8).add(off) } as *mut c_void;
-        let rc = unsafe { ty_vmm_map(p, len, &mut h) };
+        let rc = memledger::vmm_map(p, len, &mut h);
         if rc != 0 {
             return Err(rc);
         }
@@ -368,7 +380,7 @@ impl VmmRange {
             return Err(-1);
         };
         let (_, _, h) = maps.swap_remove(k);
-        let rc = unsafe { ty_vmm_unmap((self.va as *mut u8).add(off) as *mut c_void, len, h) };
+        let rc = memledger::vmm_unmap(unsafe { (self.va as *mut u8).add(off) } as *mut c_void, len, h);
         if rc != 0 {
             return Err(rc);
         }
@@ -384,7 +396,7 @@ impl Drop for VmmRange {
     fn drop(&mut self) {
         let maps = std::mem::take(&mut *self.maps.lock().unwrap_or_else(|e| e.into_inner()));
         for (off, len, h) in maps {
-            unsafe { ty_vmm_unmap((self.va as *mut u8).add(off) as *mut c_void, len, h) };
+            let _ = memledger::vmm_unmap(unsafe { (self.va as *mut u8).add(off) } as *mut c_void, len, h);
         }
         unsafe { ty_vmm_free(self.va, self.bytes) };
     }
@@ -406,6 +418,7 @@ impl Stream {
         if rc != 0 {
             return Err(rc);
         }
+        memledger::mark("cuda_init");
         Ok(Self { ptr })
     }
     /// A non-blocking stream: it does not synchronise with the legacy default
@@ -416,6 +429,7 @@ impl Stream {
         if rc != 0 {
             return Err(rc);
         }
+        memledger::mark("cuda_init");
         Ok(Self { ptr })
     }
     pub fn as_ptr(&self) -> *mut c_void {
@@ -594,7 +608,7 @@ impl Lt {
         if workspace_mb * (1 << 20) != bytes {
             return None;
         }
-        let handle = unsafe { ty_lt_create(workspace_mb) };
+        let handle = memledger::lt_create(workspace_mb);
         if handle.is_null() {
             return None;
         }
@@ -711,7 +725,7 @@ impl Lt {
 
 impl Drop for Lt {
     fn drop(&mut self) {
-        unsafe { ty_lt_destroy(self.handle) };
+        memledger::lt_destroy(self.handle);
     }
 }
 
@@ -775,14 +789,14 @@ pub struct PinnedBuf {
 impl PinnedBuf {
     pub fn new(bytes: usize) -> CudaResult<Self> {
         let mut host = std::ptr::null_mut();
-        let rc = unsafe { ty_malloc_host(&mut host, bytes) };
+        let rc = memledger::pinned_malloc(&mut host, bytes);
         if rc != 0 {
             return Err(rc);
         }
         let mut device = std::ptr::null_mut();
         let rc = unsafe { ty_host_device_ptr(&mut device, host) };
         if rc != 0 {
-            unsafe { ty_free_host(host) };
+            memledger::pinned_free(host);
             return Err(rc);
         }
         Ok(Self {
@@ -810,7 +824,7 @@ impl PinnedBuf {
 
 impl Drop for PinnedBuf {
     fn drop(&mut self) {
-        unsafe { ty_free_host(self.host) };
+        memledger::pinned_free(self.host);
     }
 }
 

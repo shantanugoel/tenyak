@@ -324,6 +324,7 @@ impl Inkling2Weights {
             };
 
         let mut qkv_norms_packed = Vec::new();
+        let _scope = tenyak_cuda::memledger::scope("inkling2 derived weights");
         let mut layers = Vec::with_capacity(l_num);
 
         for l in 0..l_num {
@@ -1644,6 +1645,7 @@ fn vision_out_specs(bytes: usize) -> BufTable {
 }
 
 fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
+    let _scope = tenyak_cuda::memledger::scope("inkling2 vision_out");
     let table = vision_out_specs(bytes);
     let mut cur = table.cursor().map_err(|e| e.to_string())?;
     let buf = alloc_row(&mut cur, "vision_out", "inkling2 vision_out alloc")?;

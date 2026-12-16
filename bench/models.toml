@@ -10,8 +10,8 @@
 # once.  Arrays are iteration order; `model_order` is the report's column order and
 # `perf_order` the order perf measures in (the primary checkpoint first).
 #
-# Values are the published v0.9.0 numbers (docs/releases/v0.9.0.md, method in
-# docs/bench/README.md); #114 re-verifies them.  Nothing here is scheduled from:
+# Values are the recommended maxima, re-verified by #114 with `tools/maxctx`
+# (docs/bench/README.md).  Nothing here is scheduled from:
 # the floors are the bar later PRs are judged against, not a job list, and a
 # max-context floor is never a matrix row.
 version = 1
@@ -173,7 +173,7 @@ holder = { gib = 0, tag = "", exact = false }
 model = "qwen_bf16"
 slots = 4
 min_mem_available_gib = 8
-max_context_tokens = { bf16 = 327680, fp8 = 655360 }
+max_context_tokens = { bf16 = 327680, fp8 = 589824 }
 decode = ["decode_8k_ms", "decode_64k_ms"]
 prefill = ["prefill_8k_tps", "prefill_64k_tps"]
 multibench = ["multi_4x_plain_tps", "multi_4x_mtp_tps", "multi_4x_dflash_tps",

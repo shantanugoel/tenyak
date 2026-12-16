@@ -537,6 +537,7 @@ pub(crate) fn logits_stage_specs(bytes: usize) -> BufTable {
 }
 
 pub(crate) fn grow_logits_stage(bytes: usize) -> Result<PinnedBuf, String> {
+    let _scope = tenyak_cuda::memledger::scope("logits staging");
     let table = logits_stage_specs(bytes);
     let mut cur = table.cursor().map_err(|e| e.to_string())?;
     let buf = cur.alloc_pinned("logits_stage", None).map_err(|e| match e {
@@ -556,6 +557,7 @@ pub(crate) fn snap_buf_specs(bytes: usize) -> BufTable {
 }
 
 pub(crate) fn grow_snap_buf(bytes: usize) -> Result<DeviceBuf, String> {
+    let _scope = tenyak_cuda::memledger::scope("rollback snapshot");
     let table = snap_buf_specs(bytes);
     let mut cur = table.cursor().map_err(|e| e.to_string())?;
     let buf = cur.alloc_device("snap_buf", None).map_err(|e| match e {

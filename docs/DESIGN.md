@@ -311,20 +311,25 @@ charges the selected slab plus scratch while background loader staging is gone
 (the foreground staging pair persists). `Engine::build`, `memplan` and
 `tenyak-serve` all project this object; the old `Qwen4Plan`/`dflash_bytes` and
 ad-hoc coded/prefix guards are gone. `memguard::MarginPolicy` owns the one
-startup allowance `STARTUP_UNMODELED = 3328 MiB` (3.25 GiB = 3,489,660,928 B;
-provisional until #114; user-approved after the #113 policy decisions, 18-row
-comparison, six boot smokes and max-context replays), the 8 GiB optional
-floor and HC's 1 GiB live drift (9 GiB). Under this reserve some published
+calibrated startup allowance `STARTUP_UNMODELED = 3648 MiB` (3.5625 GiB =
+3,825,205,248 B; #114 D2 and "U stop": `U = max(3.25 GiB, ceil_64MiB(max R_boot over the
+counted runs) + 256 MiB)`, one constant for both models, max counted `R_boot`
+3,540,713,800 B; stop above 3.75 GiB, never lowered), the 8 GiB optional floor and HC's 1 GiB live drift (9 GiB). Under this reserve some published
 configurations need more than 115 GiB free and refuse there; the list is in
 [the benchmark notes](bench/README.md#verified-maximum-context). The README's
-recommended contexts still boot at 110 GiB. Static capacity uses `total`: `required peak + 3.25 GiB` and a
-corrected forecast `total - max(T, H + gap)` (H is the
-historical subtotal without newly itemised rows, gap 8.7 GiB Qwen / 10.1 GiB
-Inkling; provisional until #114). Live admission uses the fresh
-`MemAvailable`: the required check, then optional dense/RAM at `whole peak +
-8 GiB` and HC at `whole peak + 9 GiB`. Missing values or
-`TENYAK_SKIP_MEMGUARD=1` follow the existing guard semantics, while structural
-validation and total/warmer checks remain. Late checks reuse the same plan
+recommended contexts still boot at 110 GiB. Static capacity uses `total`: `required peak + U`. Optional
+candidates also carry an **informational** forecast `S - (T + U)` against the
+8 GiB floor (9 GiB for HC), where `T` is the candidate's whole peak and `S`
+is the snapshot's starting `MemAvailable` or, without a live sample,
+`total - HOST_BASELINE` (the median of `total - start` over the counted
+calibration runs). The forecast feeds the `memplan` static column and the
+printed keep-dense / keep-HC minima (`T + U + floor`) and is **not a veto**:
+the startup live check and the pack-time re-check decide the effective
+choice. Live admission uses the fresh `MemAvailable`: the required check,
+then optional dense/RAM at `whole peak + 8 GiB` and HC at `whole peak + 9
+GiB`; the forecast is printed under live admission with its `S` and its own
+reason. Missing values or `TENYAK_SKIP_MEMGUARD=1` follow the existing guard
+semantics, while structural validation and total/warmer checks remain. Late checks reuse the same plan
 with the updated outstanding rows (pending weights, remaining pooled pages,
 pending slab/scratch, lazy growth); they only downgrade still-unallocated
 choices. `memplan` and the startup log print the minimum `MemAvailable` to
