@@ -63,7 +63,7 @@ impl Default for PlanRequest {
             dflash_dir: None,
             include_mtp: true,
             warm_mode: 1,
-            warm_threads: 16,
+            warm_threads: crate::options::WARM_THREADS,
             vision_patches: None,
             prefix: None,
             dflash_fp8: false,

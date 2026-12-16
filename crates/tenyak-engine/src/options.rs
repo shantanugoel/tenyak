@@ -189,8 +189,8 @@ impl EngineOptions {
                 1 => 1,
                 _ => 2,
             },
-            threads: number("TENYAK_WARM_THREADS", 16),
-            window: number("TENYAK_WARM_WINDOW", 24),
+            threads: WARM_THREADS,
+            window: WARM_WINDOW,
         };
         Ok(EngineSpec {
             opts: self,
@@ -222,7 +222,14 @@ pub struct CheckValues {
     pub qsa_score_ws_mib: Option<String>,
 }
 
-/// The `TENYAK_WARM*` rows.
+/// Threads of the warmer and of staged promotion (7b9fb5b).
+pub const WARM_THREADS: usize = 16;
+
+/// The warmer's read-ahead window, in shards.  Staged promotion has none, so nothing reads it;
+/// the spec and its JSON still carry it (7b9fb5b).
+pub const WARM_WINDOW: usize = 24;
+
+/// What the background warm-up does (`TENYAK_WARM`), and its sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WarmKnobs {
     /// 0: no warm-up, 1: warmer with prefetch, 2: prefaulter.

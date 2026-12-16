@@ -354,7 +354,7 @@ and the memory/RSS breakdown.
    needed, at **expert granularity**: a layer's stacked expert tensor is
    reserved whole (VMM) and only the routed experts' slices are copied, so a short
    prompt reads only the experts it routes to. Copies are staged `O_DIRECT` reads into
-   pinned buffers and async DMA on 16 threads (`TENYAK_WARM_THREADS`); a background warmer fills in
+   pinned buffers and async DMA on 16 threads; a background warmer fills in
    the rest (`TENYAK_WARM`). Page-cache source pages are released with
    `posix_fadvise(DONTNEED)` once copied, so a restart is a cold load unless
    a holder runs.

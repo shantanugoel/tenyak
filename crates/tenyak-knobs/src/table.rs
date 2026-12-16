@@ -191,10 +191,4 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_WARM", Integer, "1", Rule::Int { default: 1 }, Config, Engine, EngineMem, STABLE,
         "cold start: `0` promote on demand, `1` promote in the background, `2` prefault everything (a control, expected to lose)",
         values = "0 | 1 | 2 (anything else is `2`)"),
-    knob!("TENYAK_WARM_THREADS", Integer, "16", Rule::Int { default: 16 }, Threshold, Engine, EngineMem, V010,
-        "threads of the weight warmer (`tools/coldboot-repeat` sweeps 12)",
-        values = ">= 1", tracking = "#109"),
-    knob!("TENYAK_WARM_WINDOW", Integer, "24", Rule::Int { default: 24 }, Threshold, Engine, EngineMem, V010,
-        "read-ahead window of the weight warmer; staged promotion has none, so it has no effect (`tools/coldboot-repeat` sweeps 48)",
-        values = ">= 1", tracking = "#109"),
 ];
