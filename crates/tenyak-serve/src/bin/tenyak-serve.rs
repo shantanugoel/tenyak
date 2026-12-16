@@ -647,7 +647,7 @@ fn main() {
         (Arc::new(NoImageProcessor), "none".to_string())
     };
     let (video, video_desc): (Arc<dyn VideoProcessor>, String) =
-        if info.has_vision && a.video && model_cfg.common.arch == ModelArch::Qwen4Moe {
+        if info.has_vision && a.video && model_cfg.caps().video {
         let mut p = FfmpegVideoProcessor::from_model_dir(&a.model, a.vision_max_patches)
             .unwrap_or_else(|e| {
                 eprintln!("video processor: {e}");

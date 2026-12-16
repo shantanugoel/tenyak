@@ -257,13 +257,13 @@ impl Engine {
         crate::profile::load_mark("engine: start");
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let common_cfg = model_cfg.common.clone();
-        match common_cfg.arch {
-            ModelArch::Qwen4Moe => {}
-            ModelArch::Inkling2Loop => {
-                // before the weights are opened (the runner and the plan check it too)
-                crate::runner::inkling2::inkling2_kv_dtype_ok(kv_dtype)?;
-                crate::runner::inkling2::inkling2_moed_max_t_ok()?;
-            }
+        // before the weights are opened (the runner and the plan check it too)
+        let caps = model_cfg.caps();
+        if !caps.supports_kv(kv_dtype) {
+            return Err(caps.kv_refusal(kv_dtype));
+        }
+        if caps.uses_moed_threshold {
+            crate::runner::inkling2::inkling2_moed_max_t_ok()?;
         }
 
         // Before the weights are opened (#85): the row-crossover knobs must not break

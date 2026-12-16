@@ -4,6 +4,8 @@
 
 #[path = "../build/ffi_check.rs"]
 mod ffi_check;
+#[path = "../build/gencode.rs"]
+mod gencode;
 
 use std::path::Path;
 

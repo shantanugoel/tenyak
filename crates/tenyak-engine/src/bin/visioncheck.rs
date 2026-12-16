@@ -360,9 +360,12 @@ fn main() {
     knobs::scan();
     let args = parse_args();
     let mcfg = ModelConfig::from_dir(Path::new(&args.model_dir)).expect("model config");
-    if mcfg.common.arch == ModelArch::Inkling2Loop {
-        run_inkling2_vision(&mcfg, &args);
-        return;
+    match mcfg.common.arch {
+        ModelArch::Inkling2Loop => {
+            run_inkling2_vision(&mcfg, &args);
+            return;
+        }
+        ModelArch::Qwen4Moe => {}
     }
 
     let t_cfg = Instant::now();

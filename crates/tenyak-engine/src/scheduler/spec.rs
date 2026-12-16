@@ -57,7 +57,7 @@ impl Live {
 /// that exercise it ask this instead of assuming it, so a checkpoint that does
 /// not support it says so rather than reporting zero drafts.
 pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
-    arch == tenyak_model::ModelArch::Qwen4Moe
+    arch.caps().prompt_lookup
 }
 
 /// Most rows a multi-sequence speculative verify uses (`TENYAK_SPEC_ROWS`
@@ -669,6 +669,16 @@ mod tests {
 
     fn test_cost(t: usize) -> f64 {
         22.9 + 1.08 * 256.0 * (1.0 - (31.0f64 / 32.0).powi(t as i32))
+    }
+
+    #[test]
+    fn lookup_supported_follows_the_capability_table() {
+        assert!(lookup_supported(tenyak_model::ModelArch::Qwen4Moe));
+        assert!(!lookup_supported(tenyak_model::ModelArch::Inkling2Loop));
+        assert_eq!(
+            lookup_supported(tenyak_model::ModelArch::Qwen4Moe),
+            tenyak_model::ModelArch::Qwen4Moe.caps().prompt_lookup
+        );
     }
 
     #[test]

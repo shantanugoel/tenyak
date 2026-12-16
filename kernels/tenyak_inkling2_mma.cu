@@ -1,7 +1,8 @@
+// ty-gencode: sm_121a
 // sm_121a NVFP4 (fouroversix_mae) & MXFP8 (ue8m0) MoE kernels for Inkling-2-Mini.
 //
-// Compiled exclusively with `-gencode arch=compute_121a,code=sm_121a` in
-// crates/tenyak-cuda/build.rs so hardware `cvt.rn.satfinite.e2m1x2.f32`,
+// The `ty-gencode: sm_121a` directive on line 1 compiles this unit with
+// `-gencode arch=compute_121a,code=sm_121a` in crates/tenyak-cuda/build.rs, so hardware `cvt.rn.satfinite.e2m1x2.f32`,
 // `mma.sync.aligned.m16n8k64...kind::mxf4nvf4.block_scale.scale_vec::4X`, and
 // `mma.sync.aligned.m16n8k32...kind::mxf8f6f4.block_scale.scale_vec::1X` are
 // available without affecting any sm_121 translation unit.

@@ -386,7 +386,7 @@ and the memory/RSS breakdown.
 ## 5. Architecture
 
 **Rust host + CUDA C++ kernels**, built with `cargo` and a `build.rs` that
-runs `nvcc` for `sm_121` (`sm_121a` for the block-scaled FP4/FP8 MMA kernels). Rust owns mmap, scheduling, batching, tokenization
+runs `nvcc` for `sm_121` (`sm_121a` for the block-scaled FP4/FP8 MMA kernels). Model capabilities (prompt lookup, coded weights, QSA indexer, drafters, vision/video/mrope, KV formats, prefix-store aux, the decode expert crossover) are one pure table in `tenyak_model::ModelArch::caps`; add a model's row there instead of comparing `ModelArch` at feature sites. Rust owns mmap, scheduling, batching, tokenization
 and the server; CUDA owns the math. Dense GEMMs go through cuBLASLt
 (autotuned, plans cached); everything else is hand-written in `kernels/`:
 the MoE (fused small-T GEMV path for decode and verify, a pipelined grouped

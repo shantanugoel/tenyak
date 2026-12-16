@@ -79,7 +79,7 @@ use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
-use tenyak_model::{ArchConfig, ModelConfig};
+use tenyak_model::ModelConfig;
 
 /// What one request produced.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -938,7 +938,7 @@ fn main() {
         return;
     }
     let tiny = vocab < 1024;
-    let has_indexer = matches!(cfg.arch, ArchConfig::Qwen4Moe(_));
+    let has_indexer = cfg.caps().qsa_indexer;
     let has_vision = cfg.vision.is_some() && cfg.image_token_id.is_some();
     let image_token = cfg.image_token_id;
     let video_token = cfg.video_token_id;

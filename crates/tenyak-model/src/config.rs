@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use serde::Deserialize;
+use tenyak_cuda::kernels::KvDtype;
 
 fn d_theta() -> f64 {
     10_000_000.0
@@ -538,6 +539,103 @@ impl Config {
 pub enum ModelArch {
     Qwen4Moe,
     Inkling2Loop,
+}
+
+/// A speculative drafter family a model can load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrafterKind {
+    Mtp,
+    Dflash2,
+    Dspark,
+}
+
+/// How the prefix store keeps a model's extra state when a drafter is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixStoreAux {
+    /// Separate head rows (Qwen4's MTP head).
+    SeparateHead,
+    /// DSpark pieces and the aligned full KV (Inkling2's DSpark drafter).
+    AlignedDrafter,
+}
+
+/// What a model architecture supports. Pure, allocation-free and derived from
+/// the architecture alone; loaded heads, processor availability and active
+/// options stay independent checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelCaps {
+    pub name: &'static str,
+    pub prompt_lookup: bool,
+    pub coded_weights: bool,
+    pub qsa_indexer: bool,
+    pub drafters: &'static [DrafterKind],
+    pub vision: bool,
+    pub video: bool,
+    pub mrope: bool,
+    pub kv_dtypes: &'static [KvDtype],
+    pub prefix_store_aux: PrefixStoreAux,
+    pub uses_moed_threshold: bool,
+}
+
+const QWEN4_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp, DrafterKind::Dflash2];
+const INKLING2_DRAFTERS: &[DrafterKind] = &[DrafterKind::Dspark];
+const QWEN4_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8, KvDtype::Nvfp4];
+const INKLING2_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8];
+
+impl ModelCaps {
+    pub fn supports_drafter(&self, kind: DrafterKind) -> bool {
+        self.drafters.contains(&kind)
+    }
+
+    pub fn supports_kv(&self, dtype: KvDtype) -> bool {
+        self.kv_dtypes.contains(&dtype)
+    }
+
+    /// The refusal text for a KV format the model does not support.
+    pub fn kv_refusal(&self, dtype: KvDtype) -> String {
+        let mut names = String::new();
+        for (i, d) in self.kv_dtypes.iter().enumerate() {
+            if i > 0 {
+                names.push_str(if i + 1 == self.kv_dtypes.len() { " and " } else { ", " });
+            }
+            names.push_str(d.name());
+        }
+        format!("{} supports {} KV caches (got {})", self.name, names, dtype.name())
+    }
+}
+
+impl ModelArch {
+    /// The one exhaustive capability table. Each architecture fills one row;
+    /// feature sites query it instead of comparing `ModelArch`.
+    pub const fn caps(self) -> ModelCaps {
+        match self {
+            ModelArch::Qwen4Moe => ModelCaps {
+                name: "Qwen4",
+                prompt_lookup: true,
+                coded_weights: true,
+                qsa_indexer: true,
+                drafters: QWEN4_DRAFTERS,
+                vision: true,
+                video: true,
+                mrope: true,
+                kv_dtypes: QWEN4_KV,
+                prefix_store_aux: PrefixStoreAux::SeparateHead,
+                uses_moed_threshold: false,
+            },
+            ModelArch::Inkling2Loop => ModelCaps {
+                name: "Inkling2",
+                prompt_lookup: false,
+                coded_weights: false,
+                qsa_indexer: false,
+                drafters: INKLING2_DRAFTERS,
+                vision: true,
+                video: false,
+                mrope: false,
+                kv_dtypes: INKLING2_KV,
+                prefix_store_aux: PrefixStoreAux::AlignedDrafter,
+                uses_moed_threshold: true,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1423,6 +1521,14 @@ impl ModelConfig {
         }
     }
 
+    /// The architecture's capability row with the effective vision view: image
+    /// support requires the parsed vision config.
+    pub fn caps(&self) -> ModelCaps {
+        let mut caps = self.common.arch.caps();
+        caps.vision = caps.vision && self.vision.is_some();
+        caps
+    }
+
     pub fn as_qwen4(&self) -> Option<&TextConfig> {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => Some(tc),
@@ -1677,6 +1783,7 @@ mod tests {
         assert!(qc.common.tie_word_embeddings);
         assert_eq!(qc.common.eos_token_ids, vec![1, 2]);
         assert!(qc.vision.is_none());
+        assert!(!qc.caps().vision, "text-only fixture has no effective vision");
         assert_eq!(qc.quant, QuantScheme::None);
 
         // Flat Inkling2 text-only config with HF flat loop_* keys
@@ -1699,6 +1806,8 @@ mod tests {
         let ic = ModelConfig::from_dir(&ink_tmp.0).expect("flat inkling2");
         assert_eq!(ic.common.arch, ModelArch::Inkling2Loop);
         assert_eq!(ic.common.eos_token_ids, vec![200_006]);
+        assert!(!ic.caps().vision, "text-only fixture has no effective vision");
+        assert!(ic.mtp.is_none(), "absent DSpark is a loaded-head fact, not a capability");
         let itc = ic.as_inkling2().unwrap();
         assert_eq!(itc.total_num_hidden_layers(), 8);
         assert_eq!(itc.loop_config.core_start, 2);
@@ -1811,5 +1920,99 @@ mod tests {
         )
         .unwrap();
         assert!(ModelConfig::from_dir(&stub_tmp.0).is_err());
+    }
+
+    fn assert_qwen4_caps(c: ModelCaps) {
+        assert_eq!(c.name, "Qwen4");
+        assert!(c.prompt_lookup);
+        assert!(c.coded_weights);
+        assert!(c.qsa_indexer);
+        assert_eq!(c.drafters, &[DrafterKind::Mtp, DrafterKind::Dflash2]);
+        assert!(c.supports_drafter(DrafterKind::Mtp));
+        assert!(c.supports_drafter(DrafterKind::Dflash2));
+        assert!(!c.supports_drafter(DrafterKind::Dspark));
+        assert!(c.vision);
+        assert!(c.video);
+        assert!(c.mrope);
+        assert_eq!(c.kv_dtypes, QWEN4_KV);
+        assert!(c.supports_kv(KvDtype::Bf16));
+        assert!(c.supports_kv(KvDtype::Fp8));
+        assert!(c.supports_kv(KvDtype::Nvfp4));
+        assert_eq!(c.prefix_store_aux, PrefixStoreAux::SeparateHead);
+        assert!(!c.uses_moed_threshold);
+    }
+
+    fn assert_inkling2_caps(c: ModelCaps) {
+        assert_eq!(c.name, "Inkling2");
+        assert!(!c.prompt_lookup, "Inkling lookup stays disabled until #134");
+        assert!(!c.coded_weights);
+        assert!(!c.qsa_indexer);
+        assert_eq!(c.drafters, &[DrafterKind::Dspark]);
+        assert!(!c.supports_drafter(DrafterKind::Mtp));
+        assert!(!c.supports_drafter(DrafterKind::Dflash2));
+        assert!(c.supports_drafter(DrafterKind::Dspark));
+        assert!(c.vision);
+        assert!(!c.video);
+        assert!(!c.mrope);
+        assert_eq!(c.kv_dtypes, INKLING2_KV);
+        assert!(c.supports_kv(KvDtype::Bf16));
+        assert!(c.supports_kv(KvDtype::Fp8));
+        assert!(!c.supports_kv(KvDtype::Nvfp4), "Inkling refuses NVFP4 KV");
+        assert_eq!(c.prefix_store_aux, PrefixStoreAux::AlignedDrafter);
+        assert!(c.uses_moed_threshold);
+    }
+
+    #[test]
+    fn capability_table_has_both_architecture_rows() {
+        assert_qwen4_caps(ModelArch::Qwen4Moe.caps());
+        assert_inkling2_caps(ModelArch::Inkling2Loop.caps());
+        let refused = ModelArch::Inkling2Loop.caps().kv_refusal(KvDtype::Nvfp4);
+        assert_eq!(refused, "Inkling2 supports bf16 and fp8 KV caches (got nvfp4)");
+    }
+
+    #[test]
+    fn effective_caps_come_from_the_parsed_vision_config() {
+        let tiny_q = ModelConfig::from_dir(&repo_root().join("tools/oracle/tiny-model-stacked")).unwrap();
+        assert!(tiny_q.vision.is_some());
+        assert_qwen4_caps(tiny_q.caps());
+        let tiny_i = ModelConfig::from_dir(&repo_root().join("tools/oracle/tiny-inkling2")).unwrap();
+        assert!(tiny_i.vision.is_some());
+        assert_inkling2_caps(tiny_i.caps());
+        assert!(tiny_i.mtp.is_some(), "tiny-inkling2 ships a DSpark head");
+
+        // Without a vision_config the effective view drops image support;
+        // the architecture row still describes support.
+        let mut q_text = tiny_q;
+        q_text.vision = None;
+        assert!(ModelArch::Qwen4Moe.caps().vision);
+        assert!(!q_text.caps().vision);
+        let mut i_text = tiny_i;
+        i_text.vision = None;
+        assert!(ModelArch::Inkling2Loop.caps().vision);
+        assert!(!i_text.caps().vision);
+
+        // Text-only fixtures (see loads_flat_text_only_configs) carry no vision
+        // and no DSpark head; the capability row is unchanged.
+        let d = TempDir::new("caps-text-only");
+        std::fs::write(
+            d.0.join("config.json"),
+            r#"{"model_type":"inkling2_loop_text","hidden_size":128,"num_hidden_layers":4,
+                "vocab_size":256,"loop_layer_index_start":1,"loop_layer_index_end":3,"loop_num_passes":2}"#,
+        )
+        .unwrap();
+        let ic = ModelConfig::from_dir(&d.0).unwrap();
+        assert!(ic.vision.is_none());
+        assert!(ic.mtp.is_none(), "absent DSpark");
+        assert_inkling2_caps(ic.common.arch.caps());
+        assert!(!ic.caps().vision);
+        assert!(ic.caps().supports_drafter(DrafterKind::Dspark));
+    }
+
+    #[test]
+    fn unknown_architecture_is_a_parse_error() {
+        let d = TempDir::new("unknown-arch");
+        std::fs::write(d.0.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        let e = ModelConfig::from_dir(&d.0).unwrap_err();
+        assert!(e.contains("unsupported or missing model_type"), "{e}");
     }
 }

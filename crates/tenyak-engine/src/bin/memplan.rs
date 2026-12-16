@@ -209,12 +209,16 @@ fn main() {
     let active = match &resolved.kind {
         tenyak_engine::drafter::Kind::Dflash2(_) => "dflash2",
         tenyak_engine::drafter::Kind::Off => "none",
-        tenyak_engine::drafter::Kind::Mtp => match model_cfg.common.arch {
-            tenyak_model::ModelArch::Qwen4Moe => "mtp",
-            tenyak_model::ModelArch::Inkling2Loop => {
-                if model_cfg.mtp.is_some() { "dspark" } else { "none" }
+        tenyak_engine::drafter::Kind::Mtp => {
+            let caps = model_cfg.caps();
+            if caps.supports_drafter(tenyak_model::DrafterKind::Mtp) {
+                "mtp"
+            } else if caps.supports_drafter(tenyak_model::DrafterKind::Dspark) && model_cfg.mtp.is_some() {
+                "dspark"
+            } else {
+                "none"
             }
-        },
+        }
     };
     println!("{}", resolved.describe(active, None));
     match &model_cfg.arch {
