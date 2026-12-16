@@ -519,9 +519,10 @@ class GateModelsTest(unittest.TestCase):
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
-        # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`
+        # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
+        # #114 added the `maxctx tests` row to `unit_items`
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 80, 4, 7])
+                         [10, 80, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -537,7 +538,9 @@ class GateModelsTest(unittest.TestCase):
         c = self.catalog()
         self.assertEqual(sorted(c["models"]), ["inkling", "qwen_bf16", "qwen_fp8"])
         self.assertEqual(sorted(c["presets"]), ["inkling", "qwen_bf16", "qwen_fp8"])
-        published = {"qwen_bf16": (327680, 655360), "qwen_fp8": (720896, 1048576), "inkling": (524288, 917504)}
+        # D4: the user decided in #113 that Qwen BF16/fp8 uses 576k (589824) as
+        # its recommended maximum; 640k stays published and may run raw.
+        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (720896, 1048576), "inkling": (524288, 917504)}
         for mid, (bf16, fp8) in published.items():
             p = c["presets"][mid]
             self.assertEqual(p["model"], mid)

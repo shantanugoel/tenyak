@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::memplan::model::{format_gib, MemoryPlan};
+use crate::memplan::plan::{PhaseKind, RowKind};
 
 fn headroom(v: Option<i128>) -> String {
     match v {
@@ -126,7 +127,7 @@ pub fn format_phase_headroom(plan: &MemoryPlan) -> String {
     phase_headroom(plan, true)
 }
 
-/// Sample-invariant per-phase planned headroom for `memplan`'s static section.
+/// Sample-invariant per-phase planned headroom for `memplan`'s invariant section.
 pub fn format_phase_headroom_static(plan: &MemoryPlan) -> String {
     phase_headroom(plan, false)
 }
@@ -240,4 +241,67 @@ pub fn format_lines(plan: &MemoryPlan) -> Vec<String> {
     v.push(format!("[memory] phases: {phases}"));
     v.push(format!("[memory] effective_peak_bytes={}", plan.effective_peak_bytes));
     v
+}
+
+/// The plan's Steady rows by owner under the effective choices, for the
+/// runtime memory ledger (issue #114).  Optional rows are included only when
+/// the effective plan keeps that feature; aliases, reserves and external rows
+/// charge nothing.
+pub fn steady_owner_rows(plan: &MemoryPlan) -> Vec<(&'static str, u64)> {
+    let eff = plan.effective();
+    let mut by: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let Some(sub) = plan.phase(PhaseKind::Steady).peak_substep() else {
+        return Vec::new();
+    };
+    for &id in &sub.rows {
+        let row = &plan.rows[id];
+        if row.is_alias() || !row.backing.is_committed() {
+            continue;
+        }
+        let active = match row.kind {
+            RowKind::OptionalDense => eff.dense_coded,
+            RowKind::OptionalHc => eff.hc_coded,
+            RowKind::OptionalScratch => eff.dense_coded,
+            RowKind::OptionalRam => eff.ram_store_bytes > 0,
+            _ => true,
+        };
+        if !active {
+            continue;
+        }
+        if row.owner == "prefix cache" && !eff.snapshots {
+            continue;
+        }
+        if row.owner == "prefix disk ring" && !eff.disk {
+            continue;
+        }
+        let bytes = row.charge().unwrap_or(0);
+        *by.entry(row.owner).or_default() += bytes;
+    }
+    // The coded slab lives in the Warm phase's ledger rows but stays resident
+    // at Steady; include the effective choice's slab + scratch (dense or both).
+    if eff.dense_coded {
+        let (want_slab, want_pack) = if eff.hc_coded && plan.layout.both_slab_bytes > 0 {
+            (plan.layout.both_slab_bytes, plan.layout.both_pack_bytes)
+        } else {
+            (plan.layout.dense_slab_bytes, plan.layout.dense_pack_bytes)
+        };
+        let scratch_bytes = want_pack.saturating_sub(want_slab);
+        let mut slab_added = false;
+        for row in plan.rows.iter().filter(|r| r.owner == "coded packer") {
+            if row.name == "slab" && row.bytes == want_slab && !slab_added {
+                slab_added = true;
+                *by.entry("coded packer").or_default() += row.charge().unwrap_or(0);
+            } else if slab_added && row.name == "scratch" && row.bytes == scratch_bytes {
+                *by.entry("coded packer").or_default() += row.charge().unwrap_or(0);
+                break;
+            }
+        }
+    }
+    by.into_iter().collect()
+}
+
+/// Print the runtime memory ledger table for `stage` with `plan`'s Steady rows.
+pub fn print_memledger(stage: &str, plan: &MemoryPlan) {
+    let rows = steady_owner_rows(plan);
+    tenyak_cuda::memledger::print_table(stage, &rows);
 }

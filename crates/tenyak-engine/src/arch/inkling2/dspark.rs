@@ -657,6 +657,7 @@ impl DsparkDrafter {
         stream: &Stream,
         lt: Rc<Lt>,
     ) -> Result<Self, String> {
+        let mut scope = tenyak_cuda::memledger::scope("dspark weights");
         if mtp_cfg.hidden_size != text_cfg.hidden_size {
             return Err(format!(
                 "dspark: mtp hidden_size {} != text hidden_size {}",
@@ -930,6 +931,7 @@ impl DsparkDrafter {
             _store: store,
         };
 
+        scope.set("dspark state");
         // every state buffer below comes from the pure state plan's table
         let state_plan = plan_state_with_granularity(
             mtp_cfg,
@@ -989,6 +991,7 @@ impl DsparkDrafter {
             ));
         }
 
+        scope.set("dspark workspace");
         let cap_tokens = max_tokens.max(1);
         let max_batch = slots.max(1);
         let max_rows = max_batch * block_size;
@@ -1750,6 +1753,7 @@ impl DsparkDrafter {
 
         let (draft_hidden_ptr, prefix_cols, tail_start, tail_len, base_tail_ptr, f_rnn_batch_ptr) = self.draft_tail_inputs(stream, reqs, rows, bs, k, b, return_logits, draft_cols, unembed_ptr)?;
         if return_logits && self.ws.step_logits_f32.is_none() {
+            let _scope = tenyak_cuda::memledger::scope("dspark step logits");
             // the lazily allocated per-step logits, as its own one-row request
             let table = BufTable::from_rows(
                 "dspark step logits",

@@ -23,8 +23,7 @@
 /// 115 GiB free and refuse there; the Inkling fp8 1M variants with the disk
 /// tier, vision, or both pass the startup check from about 114.35 / 114.44 /
 /// 114.69 GiB free after #133 (never completed a run, not recommended; use
-/// 896k), and the README's recommended contexts still boot at 110 GiB.
-/// Known limit: it is calibrated for startup and does not
+/// 896k), and the README's recommended contexts still boot at 110 GiB.  Known limit: it is calibrated for startup and does not
 /// guarantee unlimited request-time growth; a later live check still drops
 /// optional coding on the 8/9 GiB floors.  Every production comparison and
 /// display uses this one constant; nothing derives a margin from the old
@@ -39,12 +38,11 @@ pub const OPTIONAL_FLOOR: u64 = 8u64 << 30;
 /// coded part is resident: HC is held to 9 GiB, not 8.
 pub const HC_DRIFT: u64 = 1u64 << 30;
 
-/// The historical total-based gap for Qwen4 and Inkling-2-Mini: the measured
-/// amount by which the old plan headroom overstated the real minimum
-/// (8.0-8.7 GiB for Qwen4, 9.5-10.1 GiB for Inkling; binary GiB, provisional
-/// until #114).
-pub const QWEN_GAP: u64 = (87u64 << 30) / 10;
-pub const INKLING_GAP: u64 = (101u64 << 30) / 10;
+/// The median of `total - start MemAvailable` over the calibration's counted
+/// runs (issue #114 decisions.md D3): the host's own baseline memory use when
+/// no live MemAvailable sample is available.  That is the starting free
+/// memory a static forecast uses: `S = total - HOST_BASELINE`.
+pub const HOST_BASELINE: u64 = 6_101_463_040;
 
 /// The margin for an allocation made after the engine is up.
 pub const LATE_MARGIN: u64 = 512 << 20;
@@ -96,8 +94,12 @@ impl MarginPolicy {
 
     /// Minimum initial `MemAvailable` to keep a candidate whose whole-machine
     /// peak is `peak` under `floor`, never below the required boundary.
+    /// Decisions.md D3: the printed keep-dense / keep-HC minima are
+    /// `T + U + floor` (the required allowance sits above the optional floor).
     pub fn optional_min(&self, peak: u64, floor: u64, required_min: u64) -> u64 {
-        peak.saturating_add(floor).max(required_min)
+        peak.saturating_add(self.startup_unmodeled)
+            .saturating_add(floor)
+            .max(required_min)
     }
 
     /// Live optional test at `available`: the candidate's whole-machine peak
@@ -109,20 +111,13 @@ impl MarginPolicy {
         available.is_none_or(|a| (peak as u128) + (floor as u128) <= a as u128)
     }
 
-    /// The corrected static forecast (bytes) for an optional candidate:
-    /// `total - max(peak, historical_subtotal + gap)`.  `None` when total is
-    /// unknown.  Signed: negative means over capacity.
-    pub fn corrected_forecast(
-        &self,
-        total: Option<u64>,
-        peak: u64,
-        historical_subtotal: u64,
-        gap: u64,
-    ) -> Option<i128> {
-        total.map(|t| {
-            let adjusted = (peak as u128).max(historical_subtotal as u128 + gap as u128);
-            t as i128 - adjusted as i128
-        })
+    /// The static forecast (bytes) for an optional candidate (issue #114 D3):
+    /// `S - (peak + U)`, where `S` is the snapshot's starting MemAvailable or,
+    /// without a live sample, `total - HOST_BASELINE`.  `None` when neither is
+    /// known.  Signed: negative means over capacity.
+    pub fn optional_forecast(&self, available: Option<u64>, total: Option<u64>, peak: u64) -> Option<i128> {
+        let start = available.or_else(|| total.map(|t| t.saturating_sub(HOST_BASELINE)))?;
+        Some(start as i128 - (peak as i128 + self.startup_unmodeled as i128))
     }
 }
 
@@ -132,6 +127,24 @@ fn meminfo(key: &str) -> Option<u64> {
         .find_map(|l| l.strip_prefix(key))
         .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
         .map(|kb| kb * 1024)
+}
+
+/// The one warm-completion state a caller reports once: `resident` (all
+/// weights resident and no warmer running), `halted` (the warm budget stopped
+/// the warmer; urgent promoters keep `warming()` true), `no_warmer` (`!warming`
+/// and not all resident, i.e. `TENYAK_WARM=0`), or `None` while still making
+/// progress.  Pure, shared by the server's `[memory] warm_done` line and
+/// `steady_barrier`'s condition.
+pub fn warm_state(all_resident: bool, warming: bool, halted: bool) -> Option<&'static str> {
+    if all_resident && !warming {
+        Some("resident")
+    } else if halted {
+        Some("halted")
+    } else if !warming && !all_resident {
+        Some("no_warmer")
+    } else {
+        None
+    }
 }
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes.  `None` where it is absent.
@@ -206,6 +219,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warm_state_three_states_and_progress() {
+        assert_eq!(warm_state(true, false, false), Some("resident"));
+        assert_eq!(warm_state(true, false, true), Some("resident"));
+        assert_eq!(warm_state(false, true, false), None);
+        assert_eq!(warm_state(false, true, true), Some("halted"));
+        assert_eq!(warm_state(false, false, true), Some("halted"));
+        assert_eq!(warm_state(false, false, false), Some("no_warmer"));
+        assert_eq!(warm_state(true, true, false), None);
+    }
+
+    #[test]
     fn min_avail_samples_and_joins() {
         let t = std::time::Instant::now();
         let m = MinAvail::start();
@@ -238,23 +262,20 @@ mod tests {
         assert!(!p.optional_fits(peak, floor, Some(peak + floor - 1), false));
         // required boundary wins over a lower optional threshold
         assert_eq!(p.optional_min(peak, floor, peak + (100u64 << 30)), peak + (100u64 << 30));
-        // corrected static forecast: T vs H+gap
-        let total = 120u64 << 30;
-        let h = 100u64 << 30;
-        let gap = QWEN_GAP;
-        // T dominates
-        let t = 110u64 << 30;
-        assert_eq!(p.corrected_forecast(Some(total), t, h, gap), Some(total as i128 - t as i128));
-        // H + gap dominates
-        let t2 = 90u64 << 30;
+        // static forecast from the starting MemAvailable: S - (T + U)
+        let peak = 110u64 << 30;
+        let start = 120u64 << 30;
         assert_eq!(
-            p.corrected_forecast(Some(total), t2, h, gap),
-            Some(total as i128 - (h as i128 + gap as i128))
+            p.optional_forecast(Some(start), Some(start), peak),
+            Some(start as i128 - (peak as i128 + STARTUP_UNMODELED as i128))
         );
-        assert_eq!(p.corrected_forecast(None, t, h, gap), None);
-        // the two gaps are the documented binary values
-        assert_eq!(QWEN_GAP, 9_341_553_868);
-        assert_eq!(INKLING_GAP, 10_844_792_422);
+        // without a live sample: S = total - HOST_BASELINE
+        let total = 124u64 << 30;
+        assert_eq!(
+            p.optional_forecast(None, Some(total), peak),
+            Some((total - HOST_BASELINE) as i128 - (peak as i128 + STARTUP_UNMODELED as i128))
+        );
+        assert_eq!(p.optional_forecast(None, None, peak), None);
     }
 
 }

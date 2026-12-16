@@ -75,6 +75,7 @@ impl RopeTable {
         sin.resize((max_pos + extra) * rotary_dim, 0.0);
         let cos_bytes = cur.next_device("rope_cos", None).map_err(|e| e.to_string())?;
         let sin_bytes = cur.next_device("rope_sin", None).map_err(|e| e.to_string())?;
+        let _scope = tenyak_cuda::memledger::scope("rope table");
         let cos_buf = DeviceBuf::new(cos_bytes).map_err(|e| format!("rope cos alloc: {e}"))?;
         let sin_buf = DeviceBuf::new(sin_bytes).map_err(|e| format!("rope sin alloc: {e}"))?;
         cos_buf
@@ -119,6 +120,7 @@ impl RopeTable {
         );
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(2);
+        let _scope = tenyak_cuda::memledger::scope("rope table");
         for (name, src) in [("rope_cos", &self.cos), ("rope_sin", &self.sin)] {
             let n = cur.next_device(name, None).map_err(|e| e.to_string())?;
             let dst = DeviceBuf::new(n).map_err(|e| format!("rope grow alloc: {e}"))?;

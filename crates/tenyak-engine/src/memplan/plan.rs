@@ -2,7 +2,7 @@
 //! four phases and their simultaneous substeps.  No GPU, no device pointer,
 //! no environment, filesystem, procfs or mutable store is touched here.
 
-use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
+use tenyak_cuda::bufspec::{BufBacking, BufTable};
 
 /// The backing of a planned row.  [`BufBacking`] covers the allocators'
 /// storage; `Host` is a real host allocation (a Rust `Vec`, e.g. the DFlash2
@@ -141,9 +141,6 @@ pub struct PlannedRow {
     pub stride_bytes: u64,
     pub lifetime: Lifetime,
     pub kind: RowKind,
-    /// Included in the historical total-based subtotal `H` (old plan
-    /// composition: raw weights, engine, prefix, selected slab/RAM, rollback).
-    pub historical: bool,
     /// A transient overlap row (replacement predecessor, upload file/host,
     /// vision rope overlap) live only in one substep.
     pub transient: bool,
@@ -279,8 +276,6 @@ impl Ledger {
     }
 
     /// Add a table's rows, mapping each [`BufRow`] to a [`PlannedRow`].
-    /// `historical` decides the historical-subtotal flag per row (name/index
-    /// aware) so GDN parameter pairs and repacked rows can be excluded.
     #[allow(clippy::too_many_arguments)]
     pub fn add_table(
         &mut self,
@@ -289,7 +284,6 @@ impl Ledger {
         lifetime: Lifetime,
         kind: RowKind,
         transient: bool,
-        mut historical: impl FnMut(&BufRow) -> bool,
     ) -> Result<Vec<usize>, String> {
         table.validate().map_err(|e| format!("{owner}: {e}"))?;
         let mut ids = Vec::with_capacity(table.rows().len());
@@ -302,7 +296,6 @@ impl Ledger {
                     .and_then(|r| r.index);
                 (root, root_index)
             });
-            let hist = historical(row) && !row.is_alias() && PlanBacking::from(row.backing).is_committed();
             let bytes = u64::try_from(row.spec.bytes).map_err(|_| format!("{owner}: row bytes exceed u64"))?;
             ids.push(self.push(PlannedRow {
                 owner,
@@ -315,7 +308,6 @@ impl Ledger {
                 stride_bytes: 0,
                 lifetime,
                 kind,
-                historical: hist,
                 transient,
                 confidence: Confidence::Exact,
             }));
@@ -335,7 +327,6 @@ impl Ledger {
         stride_bytes: u64,
         lifetime: Lifetime,
         kind: RowKind,
-        historical: bool,
         transient: bool,
     ) -> usize {
         self.push(PlannedRow {
@@ -349,7 +340,6 @@ impl Ledger {
             stride_bytes,
             lifetime,
             kind,
-            historical: historical && backing.is_committed(),
             transient,
             confidence: Confidence::Exact,
         })
@@ -368,10 +358,9 @@ impl Ledger {
         stride_bytes: u64,
         lifetime: Lifetime,
         kind: RowKind,
-        historical: bool,
         transient: bool,
     ) -> usize {
-        self.add(owner, name, backing, bytes, count, stride_bytes, lifetime, kind, historical, transient)
+        self.add(owner, name, backing, bytes, count, stride_bytes, lifetime, kind, transient)
     }
 
     /// Sum a set of row ids, checked, into totals.
@@ -382,18 +371,6 @@ impl Ledger {
             t.add_row(row)?;
         }
         Ok(t)
-    }
-
-    /// Sum only the rows flagged historical among `ids`.
-    pub fn historical_bytes(&self, ids: &[usize]) -> Result<u64, String> {
-        let mut sum = 0u64;
-        for &id in ids {
-            let row = self.rows.get(id).ok_or_else(|| format!("plan row id {id} out of range"))?;
-            if row.historical {
-                sum = sum.checked_add(row.charge()?).ok_or("historical subtotal overflows u64")?;
-            }
-        }
-        Ok(sum)
     }
 
     /// Sum only the rows of the given kind(s) among `ids`.

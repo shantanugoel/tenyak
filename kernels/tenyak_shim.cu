@@ -59,6 +59,18 @@ extern "C" int ty_device_info(char *name, int name_len, int *cc_major,
     return 0;
 }
 
+extern "C" int ty_mem_info(size_t *free_bytes, size_t *total_bytes) {
+    size_t f = 0, t = 0;
+    cudaError_t e = cudaMemGetInfo(&f, &t);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        return (int)e;
+    }
+    if (free_bytes) *free_bytes = f;
+    if (total_bytes) *total_bytes = t;
+    return 0;
+}
+
 // #108: the namespace lookup every kernel reads its keys through.  Lookup only -- Rust validated
 // every entry at start-up, so there is nothing to reject here -- and no allocation: the caller
 // passes a stack buffer (or NULL, 0 for a flag key).

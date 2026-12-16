@@ -310,6 +310,7 @@ Debug and check switches are entries of `TENYAK_DEBUG` / `TENYAK_CHECK` (tables 
 | `grammar-trace` | flag | log each constrained request's mask counts and times | serve | no | `TENYAK_GRAMMAR_TRACE` |
 | `inv-trace` | flag | `schedcheck` prints the scheduler's shape after every step | engine/scheduler | no | `TENYAK_INV_TRACE` |
 | `load-trace` | flag | print the time of each engine-load stage (`[load]` lines; `tools/gate` reads them to tell a mapped weight holder from a cold load) | engine/core | no | `TENYAK_LOAD_TRACE` |
+| `mem-ledger` | flag | runtime memory ledger: bracket allocations and marks with `cudaMemGetInfo` and print the component table at steady and shutdown | engine/mem | no | — |
 | `mrope-trace` | flag | log where image rows land | engine/core | no | `TENYAK_MROPE_TRACE` |
 | `mtp-debug` | flag | `mtpcheck` prints the MTP head's per-row draft diagnostics | engine/qwen4 | no | `TENYAK_MTP_DEBUG` |
 | `nopdl` | flag | launch every kernel normally, without programmatic dependent launch (the same as `pdl=0`) | cuda/shim | no | — |

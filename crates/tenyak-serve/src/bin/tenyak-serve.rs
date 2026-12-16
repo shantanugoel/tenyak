@@ -421,6 +421,7 @@ fn parse() -> Args {
 }
 
 fn main() {
+    tenyak_engine::memledger::mark("process_start");
     // before any thread exists, so that every thread inherits the mask and
     // the signals reach only the shutdown thread's sigwait
     let signal_set = signals::block_termination();

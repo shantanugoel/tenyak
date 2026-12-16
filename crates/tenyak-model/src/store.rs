@@ -1205,6 +1205,7 @@ impl ModelStore {
     /// 67.7 GiB of disk reads: that is the warm boot.  The weights are
     /// read-only to every engine, so any number of them can share one arena.
     fn import_holder(&mut self) -> Result<bool, String> {
+        let _scope = tenyak_cuda::memledger::scope("model weights");
         let path = Self::holder_manifest_path(&self.dir);
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Ok(false);
@@ -1252,6 +1253,7 @@ impl ModelStore {
         let planned = holder_import_plan(bytes, &views)?;
         let arena = tenyak_cuda::IpcImport::open(&handle)
             .map_err(|e| format!("cudaIpcOpenMemHandle: cuda error {e}"))?;
+        tenyak_cuda::memledger::record_external(bytes);
         let base = arena.as_ptr() as *mut u8;
         for (id, off, n) in planned {
             let view = unsafe { DeviceBuf::borrowed(base.add(off) as *mut c_void, n) };
@@ -1273,6 +1275,7 @@ impl ModelStore {
     /// handle and layout at [`ModelStore::holder_manifest_path`].  The caller
     /// keeps the returned arena alive for as long as engines may use it.
     pub fn export_holder(&self, threads: usize) -> Result<(DeviceBuf, PathBuf), String> {
+        let _scope = tenyak_cuda::memledger::scope("model weights");
         // Tensors of 2 MiB and more start on a 2 MiB boundary, the GPU's large
         // page: packed at 4 KiB, every 4 MiB expert slice straddled three
         // pages instead of two, and the TLB misses of the scattered expert
@@ -1715,6 +1718,7 @@ impl ModelStore {
     /// serialise across threads, so the background order maps runs; a forward
     /// pass's scattered experts go one at a time.
     fn promote_run(&self, id: usize, e0: usize, e1: usize) -> Result<(), String> {
+        let _scope = tenyak_cuda::memledger::scope("model weights");
         let sl = self
             .sliced
             .get()
@@ -1816,6 +1820,7 @@ impl ModelStore {
     }
 
     fn copy_to_device(&self, id: usize) -> Result<DeviceBuf, String> {
+        let _scope = tenyak_cuda::memledger::scope("model weights");
         let t0 = std::time::Instant::now();
         let info = &self.infos[id];
         let table = tensor_promotion_specs(id, info.nbytes);
@@ -1927,6 +1932,7 @@ impl ModelStore {
         nbytes: usize,
         dst: *mut c_void,
     ) -> Result<(), String> {
+        let _scope = tenyak_cuda::memledger::scope("store thread staging");
         let info = &self.infos[id];
         let segs = self.segments(id, off0, nbytes);
         STAGE.with(|cell| -> Result<(), String> {

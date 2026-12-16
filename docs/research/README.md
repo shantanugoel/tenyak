@@ -142,6 +142,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Per-expert partial residency (VMM slices) | **adopted**: cold first token ~2.4 s | 3393d1d |
 | Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16) | 7b9fb5b |
 | Fuse Inkling attention projections at load | **adopted**: +0.89 GiB headroom | #133 |
+| Runtime memory ledger (plan vs driver vs host) | **adopted**: attributes the unmodeled draw; calibrated one reserve | #114 |
 | `posix_fadvise` eviction of promoted source pages | **adopted**: memory accounting, not speed (`MADV_DONTNEED` keeps the page cache) | ec7b767 |
 | Weight holder process + CUDA IPC | **adopted**: warm first token 0.84 s | `tenyak-hold` |
 | Slab allocator | **rejected**: 19.9 → 36.7 s; for small tensors saves ~13 MiB | aae07f4, 8c9fd21 |

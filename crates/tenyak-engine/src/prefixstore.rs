@@ -297,6 +297,7 @@ impl Store {
         if nblocks == 0 && disk_dir.is_none() {
             return Err(format!("prefix store: {bytes} bytes is less than one {BLOCK}-byte block"));
         }
+        let _scope = tenyak_cuda::memledger::scope("prefix store arena");
         let arena = if nblocks > 0 {
             let table = Self::specs(nblocks);
             let mut cur = table.cursor().map_err(|e| e.to_string())?;

@@ -440,6 +440,7 @@ impl DflashDraft {
     /// Load `dir/model.safetensors` and allocate the per-slot rings and the
     /// tap buffers for forwards of up to `max_rows` rows.
     pub fn load(dir: &Path, slots: usize, max_rows: usize, vocab: usize, block: usize) -> Result<Self, String> {
+        let _scope = tenyak_cuda::memledger::scope("dflash drafter");
         let block = block.clamp(2, MAX_BLOCK);
         let path = dir.join("model.safetensors");
         let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -284,6 +284,10 @@ pub struct CodedState {
     /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
     blocked_s: f64,
     pub ready_after_s: Option<f64>,
+    /// `[memory] coded_slab_bytes=` reporting: off until a live Qwen build arms it
+    /// (memplan's GPU-free `CodedState::new` never prints), and printed at most once.
+    report_slab: bool,
+    slab_reported: bool,
 }
 
 /// The short-lived context a late packing check borrows: the retained plan
@@ -359,7 +363,18 @@ impl CodedState {
         }
         let (plan, views) = plan_entries(entries, force);
         let phase = if plan.is_empty() { Phase::Off } else { Phase::Pending };
-        Self { mode, plan, views, hc_plan: Vec::new(), phase, started: None, blocked_s: 0.0, ready_after_s: None }
+        Self {
+            mode,
+            plan,
+            views,
+            hc_plan: Vec::new(),
+            phase,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+            report_slab: false,
+            slab_reported: false,
+        }
     }
 
     /// The hyper-connection part of the plan (#71), after the dense items: one item per HC matrix whose shape
@@ -581,6 +596,41 @@ impl CodedState {
             other => other,
         };
         self.phase = next;
+        self.report_if_settled();
+    }
+
+    /// The value `[memory] coded_slab_bytes=` would report now, once and only
+    /// when armed and settled; `None` while still pending/packing, unarmed, or
+    /// after the single report.
+    fn slab_report(&mut self) -> Option<(u64, u64)> {
+        if !self.report_slab || self.slab_reported || !self.settled() {
+            return None;
+        }
+        let (n, ms) = match &self.phase {
+            Phase::Ready { set, .. } => (
+                set.bytes as u64,
+                (self.ready_after_s.unwrap_or(0.0) * 1000.0).round() as u64,
+            ),
+            Phase::Off => (0, 0),
+            _ => return None,
+        };
+        self.slab_reported = true;
+        Some((n, ms))
+    }
+
+    fn report_if_settled(&mut self) {
+        if let Some((n, ms)) = self.slab_report() {
+            eprintln!("[memory] coded_slab_bytes={n} since_ms={ms}");
+            tenyak_cuda::memledger::mark("coded_done");
+        }
+    }
+
+    /// Arm the one `[memory] coded_slab_bytes=` line for this live Qwen run.
+    /// Prints `0 since_ms=0` at once when the plan or `TENYAK_CODED=0` left the
+    /// state `Off`.
+    pub(crate) fn arm_slab_report(&mut self) {
+        self.report_slab = true;
+        self.report_if_settled();
     }
 
     /// Wait for the pack (benchmarks and tests that must not time a raw/coded mix).
@@ -765,6 +815,30 @@ mod tests {
     /// Both projections come from the one shared layout walk, and an empty plan
     /// has no slab at all (the packer is never started, so no scratch or pinned
     /// buffer either).
+    #[test]
+    fn slab_report_is_armed_once_and_settled_only() {
+        let mk = |phase| CodedState {
+            mode: CodedMode::Off,
+            plan: Vec::new(),
+            views: Vec::new(),
+            hc_plan: Vec::new(),
+            phase,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+            report_slab: false,
+            slab_reported: false,
+        };
+        let mut unarmed = mk(Phase::Off);
+        assert_eq!(unarmed.slab_report(), None, "unarmed never reports");
+        let mut armed = mk(Phase::Pending);
+        armed.arm_slab_report();
+        assert_eq!(armed.slab_report(), None, "pending does not report yet");
+        armed.phase = Phase::Off;
+        assert_eq!(armed.slab_report(), Some((0, 0)));
+        assert_eq!(armed.slab_report(), None, "only once");
+    }
+
     #[test]
     fn bufspec_coded_projections() {
         let mk = |key: usize, n: usize, k: usize, ks: i32, raw_pct: u64| PlanItem {
@@ -994,6 +1068,8 @@ mod tests {
             started: None,
             blocked_s: 0.0,
             ready_after_s: None,
+            report_slab: false,
+            slab_reported: false,
         };
         st.disable_silent();
         assert!(st.plan.is_empty() && st.views.is_empty() && st.hc_plan.is_empty());

@@ -549,6 +549,7 @@ int ty_ns_find(const char *text, const char *key, char *buf, size_t cap);
 TY_CUDA_ONLY int ty_ns_get(const char *ns, const char *key, char *buf, size_t cap);
 int ty_device_info(char *name, int name_len, int *cc_major, int *cc_minor, size_t *total_mem,
                    int *sm_count);
+int ty_mem_info(size_t *free_bytes, size_t *total_bytes);
 int ty_malloc(void **p, size_t bytes);
 int ty_free(void *p);
 int ty_ipc_get(void *p, void *handle);

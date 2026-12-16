@@ -134,6 +134,7 @@ impl MtpHead {
         max_rows: usize,
         snap_rows: usize,
     ) -> Result<Self, String> {
+        let _scope = tenyak_cuda::memledger::scope("mtp head");
         // logits are only ever taken for a few rows (a draft is one row; the
         // checks take a chunk's worth), so the buffer is not sized by
         // max_rows: at 2048 rows it would be 1 GB

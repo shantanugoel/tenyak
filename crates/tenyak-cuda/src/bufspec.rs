@@ -785,6 +785,7 @@ pub fn check_drift(
             }
         }
     }
+    crate::memledger::bind(owner, observed.iter().filter(|o| o.owned).map(|o| o.base));
     Ok(())
 }
 

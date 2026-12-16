@@ -308,7 +308,7 @@ TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve
 | BF16 | fp8 | 512k | 98.4 / 23.3 | 14.8 | pass; 440k-token prompt |
 | BF16 | fp8 | 576k (589,824) | 99.9 / 21.8 | **9.86** | **recommended max**; #113 long run, 412,876-token prompt, 267 s |
 | BF16 | fp8 | 640k (655,360) | 103.9 / 17.7 | 9.19 | published, still boots; may run without coded weights below about 117 GiB free; 541k-token prompt, 360 s |
-| BF16 | fp8 | 704k | 106.7 / 15.0 | 6.66 | absolute max, not recommended; 592k-token prompt, 427 s |
+| BF16 | fp8 | 704k | 106.7 / 15.0 | 6.66 | absolute max, not recommended; 592k-token prompt, 427 s; may be planned dense at startup from about 115.7 GiB free, but keeping it needs about 119, so expect raw weights |
 | BF16 | fp8 | 768k | 109.5 / 12.2 | 5.88 | aborted by the watchdog while the weights warmed |
 | BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up, before anything is allocated (historical guard needed 116.7 GiB + 4 GiB, `MemAvailable` was 115.7 GiB; the itemised plan now needs 119.3 GiB peak + 3.25 GiB allowance = 122.5 GiB) |
 
@@ -350,9 +350,11 @@ dense/HC minima ~110.17/~111.83 GiB; FP8/bf16 704k boots from 105.35 GiB with pl
 full speed needs about 116 GiB free. Keeping dense live needs the measured start values in [README.md](README.md#verified-maximum-context) (the pack-time check
 also sees the unmodeled draw), and the 640k config remains published, still boots, and may run without coded weights
 below about 117 GiB free. The `memplan` report prints the boot/plan-level figures and every downgrade line. With MTP
-instead of DFlash2 at 115 GiB the recommended F/bf16 704k and Q/bf16 320k rows fall from dense to raw (the published
-Q/fp8 640k MTP row also runs raw), while the recommended Q/fp8 576k row keeps dense. The approved Qwen 768k MTP
-rows flip to refuse at 115 GiB under 3.25 GiB; all other published hard verdicts at 115 GiB are unchanged. Details and `TENYAK_SKIP_MEMGUARD=1`: [Inkling's memory section](inkling-2-mini.md#memory).
+instead of DFlash2 at 115 GiB the FP8/bf16 704k and BF16/fp8 640k rows run raw (the published
+Q/fp8 640k MTP row), while BF16/bf16 320k with MTP is now planned dense at startup, but
+keeping it needs about 118 GiB. The recommended Q/fp8 576k row keeps dense. The approved Qwen 768k MTP rows flip to refuse at 115 GiB under the calibrated reserve; the published
+Inkling fp8 1M variants pass the startup check from about 114.35 / 114.44 / 114.69 GiB free (never completed a run,
+not recommended; use 896k), and all other published hard verdicts at 115 GiB are unchanged. Details and `TENYAK_SKIP_MEMGUARD=1`: [Inkling's memory section](inkling-2-mini.md#memory).
 
 ## Serving: prefix cache, store, fork
 
