@@ -181,8 +181,8 @@ pub(crate) struct Inkling2LayerWeights {
     pub rel_extent: usize,
     pub window: usize,
 
-    pub qrg_sink_w: DeviceBuf,
-    pub kv_w: DeviceBuf,
+    pub qrg_sink_w: TensorId,
+    pub kv_w: TensorId,
     pub wo_ud: WeightMatrix,
     pub q_l2_clip_scale: TensorId,
     pub rel_l2_clip_scale: TensorId,
@@ -219,6 +219,9 @@ pub struct Inkling2Weights {
 /// The derived per-physical-layer weight rows (repacked copies), pure from
 /// the store's metadata.  The planner never calls device weight resolution;
 /// this helper mirrors the shape checks and tensor names `resolve` uses.
+/// The attention projections are fused at load by the layout adapter, so the
+/// only derived rows left are `rel_proj_t` and the global layers' input
+/// norms.
 pub(crate) fn derived_weight_rows(
     store: &ModelStore,
     cfg: &Inkling2TextConfig,
@@ -229,25 +232,12 @@ pub(crate) fn derived_weight_rows(
     let mut out = Vec::with_capacity(l_num);
     for l in 0..l_num {
         let is_global = cfg.is_global_layer(l);
-        let (nq, nkv, hd, rel_extent) = if is_global {
-            (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent)
+        let rel_extent = if is_global {
+            cfg.rel_extent
         } else {
-            (
-                cfg.swa_num_attention_heads,
-                cfg.swa_num_key_value_heads,
-                cfg.swa_head_dim,
-                cfg.sliding_window_size,
-            )
+            cfg.sliding_window_size
         };
-        let q_dim = nq * hd;
-        let kv_dim = nkv * hd;
         let lp = format!("model.llm.layers.{l}");
-        let wq_du = req_tensor(store, &format!("{lp}.attn.wq_du.weight"), &[q_dim, h], Dtype::BF16)?;
-        let wk_dv = req_tensor(store, &format!("{lp}.attn.wk_dv.weight"), &[kv_dim, h], Dtype::BF16)?;
-        let wv_dv = req_tensor(store, &format!("{lp}.attn.wv_dv.weight"), &[kv_dim, h], Dtype::BF16)?;
-        let gate_attn = req_tensor(store, &format!("{lp}.attn.gate_attn.weight"), &[q_dim, h], Dtype::BF16)?;
-        let attn_sink_proj = req_tensor(store, &format!("{lp}.attn.attn_sink_proj.weight"), &[nq, h], Dtype::BF16)?;
-        let wr_du = req_tensor(store, &format!("{lp}.attn.wr_du.weight"), &[nq * d_rel, h], Dtype::BF16)?;
         let norms = if is_global {
             Some((
                 req_tensor(store, &format!("{lp}.q_input_norm.weight"), &[h], Dtype::BF16)?,
@@ -257,16 +247,7 @@ pub(crate) fn derived_weight_rows(
         } else {
             None
         };
-        let mut rows = vec![
-            crate::weights::concat_row(
-                store,
-                &[wq_du, wr_du, gate_attn, attn_sink_proj],
-                256,
-                "qrg_sink_w",
-            ),
-            crate::weights::concat_row(store, &[wk_dv, wv_dv], 256, "kv_w"),
-            BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256)),
-        ];
+        let mut rows = vec![BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256))];
         if let Some((q, k, v)) = norms {
             rows.push(crate::weights::concat_row(store, &[q, k, v], 0, "qkv_input_norm"));
         }
@@ -369,48 +350,38 @@ impl Inkling2Weights {
             let kv_dim = nkv * hd;
             let lp = format!("model.llm.layers.{l}");
 
-            let wq_du = req_tensor(
+            // The layout adapter fuses the six attention projections into
+            // these two tensors at load, so only one resident copy exists.
+            let qrg_sink_w = req_tensor(
                 store,
-                &format!("{lp}.attn.wq_du.weight"),
-                &[q_dim, h],
+                &format!("{lp}.attn.qrg_sink_w"),
+                &[2 * q_dim + nq * d_rel + nq, h],
                 Dtype::BF16,
             )?;
-            let wk_dv = req_tensor(
+            if store.infos()[qrg_sink_w].nbytes < 256 {
+                return Err(format!(
+                    "{lp}.attn.qrg_sink_w: fused tensor is {} bytes, refusing under 256",
+                    store.infos()[qrg_sink_w].nbytes
+                ));
+            }
+            let kv_w = req_tensor(
                 store,
-                &format!("{lp}.attn.wk_dv.weight"),
-                &[kv_dim, h],
+                &format!("{lp}.attn.kv_w"),
+                &[2 * kv_dim, h],
                 Dtype::BF16,
             )?;
-            let wv_dv = req_tensor(
-                store,
-                &format!("{lp}.attn.wv_dv.weight"),
-                &[kv_dim, h],
-                Dtype::BF16,
-            )?;
+            if store.infos()[kv_w].nbytes < 256 {
+                return Err(format!(
+                    "{lp}.attn.kv_w: fused tensor is {} bytes, refusing under 256",
+                    store.infos()[kv_w].nbytes
+                ));
+            }
             let wo_ud = WeightMatrix::bf16(req_tensor(
                 store,
                 &format!("{lp}.attn.wo_ud.weight"),
                 &[h, q_dim],
                 Dtype::BF16,
             )?);
-            let gate_attn = req_tensor(
-                store,
-                &format!("{lp}.attn.gate_attn.weight"),
-                &[q_dim, h],
-                Dtype::BF16,
-            )?;
-            let attn_sink_proj = req_tensor(
-                store,
-                &format!("{lp}.attn.attn_sink_proj.weight"),
-                &[nq, h],
-                Dtype::BF16,
-            )?;
-            let wr_du = req_tensor(
-                store,
-                &format!("{lp}.attn.wr_du.weight"),
-                &[nq * d_rel, h],
-                Dtype::BF16,
-            )?;
             let q_l2_clip_scale = req_tensor(
                 store,
                 &format!("{lp}.attn.q_l2_clip.scale"),
@@ -443,13 +414,6 @@ impl Inkling2Weights {
                 None
             };
             let mut rows = BufTable::new("inkling2 layer weights");
-            rows.push(crate::weights::concat_row(
-                store,
-                &[wq_du, wr_du, gate_attn, attn_sink_proj],
-                256,
-                "qrg_sink_w",
-            ));
-            rows.push(crate::weights::concat_row(store, &[wk_dv, wv_dv], 256, "kv_w"));
             rows.push(BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256)));
             if let Some((q, k, v)) = norms {
                 rows.push(crate::weights::concat_row(store, &[q, k, v], 0, "qkv_input_norm"));
@@ -458,16 +422,6 @@ impl Inkling2Weights {
 
             // packed on the device from the resident weights, not from the
             // mmap (whose pages a holder or the warmer has evicted; #54)
-            let qrg_bytes = cur.next_device("qrg_sink_w", None).map_err(|e| e.to_string())?;
-            let qrg_sink_w = crate::weights::concat_resident_row(
-                store,
-                &[wq_du, wr_du, gate_attn, attn_sink_proj],
-                qrg_bytes,
-                "qrg_sink_w",
-            )?;
-            let kv_bytes = cur.next_device("kv_w", None).map_err(|e| e.to_string())?;
-            let kv_w = crate::weights::concat_resident_row(store, &[wk_dv, wv_dv], kv_bytes, "kv_w")?;
-
             let rel_src = &crate::weights::resident_bytes(store, rel_logits_proj.data_id(), "rel_logits_proj")?;
             let mut rel_t_host = vec![0u8; rel_extent * d_rel * 2];
             for u in 0..d_rel {
@@ -671,11 +625,7 @@ impl Inkling2Weights {
 
     pub fn device_bytes(&self) -> usize {
         let packed_norms: usize = self.qkv_norms_packed.iter().map(|b| b.bytes()).sum();
-        let layer_packed: usize = self
-            .layers
-            .iter()
-            .map(|l| l.qrg_sink_w.bytes() + l.kv_w.bytes() + l.rel_proj_t.bytes())
-            .sum();
+        let layer_packed: usize = self.layers.iter().map(|l| l.rel_proj_t.bytes()).sum();
         packed_norms + layer_packed
     }
 
@@ -3389,11 +3339,12 @@ impl Inkling2Runner {
         let kv_dim = nkv * hd;
 
         let x_q_c = x_q_ptr as *const c_void;
+        let qrg_w = rt.store.device_ptr(lw.qrg_sink_w)? as *const c_void;
         rt.lt
             .gemm_bf16_raw(
                 s,
                 x_q_c,
-                lw.qrg_sink_w.as_ptr() as *const c_void,
+                qrg_w,
                 self.ws.qrg_sink.as_ptr(),
                 t,
                 qrg_dim,
@@ -3439,11 +3390,12 @@ impl Inkling2Runner {
         };
 
         let (k_raw_ptr, v_raw_ptr): (*mut c_void, *mut c_void) = if x_k_in == x_v_in {
+            let kv_w = rt.store.device_ptr(lw.kv_w)? as *const c_void;
             rt.lt
                 .gemm_bf16_raw(
                     s,
                     x_k_in,
-                    lw.kv_w.as_ptr() as *const c_void,
+                    kv_w,
                     self.ws.kv_raw.as_ptr(),
                     t,
                     2 * kv_dim,
@@ -3467,9 +3419,8 @@ impl Inkling2Runner {
                 (self.ws.k_raw.as_ptr(), self.ws.v_raw.as_ptr())
             }
         } else {
-            let wk = lw.kv_w.as_ptr() as *const c_void;
-            let wv =
-                unsafe { (lw.kv_w.as_ptr() as *const u8).add(kv_dim * h * 2) } as *const c_void;
+            let wk = rt.store.device_ptr(lw.kv_w)? as *const c_void;
+            let wv = unsafe { (wk as *const u8).add(kv_dim * h * 2) } as *const c_void;
             rt.lt
                 .gemm_bf16_raw(s, x_k_in, wk, self.ws.k_raw.as_ptr(), t, kv_dim, h)
                 .map_err(|e| format!("v{v} wk: {e}"))?;

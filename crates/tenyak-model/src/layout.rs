@@ -22,6 +22,10 @@
 //! The concatenation order is upstream's: `gate_up_proj[e] = cat(gate_proj[e],
 //! up_proj[e])`, as `tools/oracle/tiny_model.py::write_stacked_expert_variant`
 //! and transformers' own expert-fusing loader both do.
+//!
+//! [`fuse_inkling_attn`] does the same for Inkling-2's concatenated attention
+//! projections: per layer it fuses the six source weights into `qrg_sink_w` and
+//! `kv_w` so the model has one resident copy instead of a repacked duplicate.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -38,6 +42,9 @@ pub enum LayoutAdapter {
     /// Fuse per-expert `experts.{e}.{gate,up,down}_proj.weight[_scale_inv]`
     /// into stacked `experts.{gate_up,down}_proj[_scale_inv]` logical tensors.
     FusePerExpert,
+    /// Fuse Inkling-2's six per-layer attention projections into `qrg_sink_w`
+    /// and `kv_w` logical tensors.
+    FuseInklingAttn,
 }
 
 impl LayoutAdapter {
@@ -49,6 +56,7 @@ impl LayoutAdapter {
         match self {
             LayoutAdapter::Identity => Ok(0),
             LayoutAdapter::FusePerExpert => fuse_per_expert(infos, index),
+            LayoutAdapter::FuseInklingAttn => fuse_inkling_attn(infos, index),
         }
     }
 }
@@ -235,6 +243,121 @@ pub fn fuse_per_expert(
         }
     }
 
+    replace_with_fused(infos, index, absorbed, fused, "per-expert tensors")?;
+    Ok(groups.len())
+}
+
+/// The six Inkling-2 attention projections fused per layer, in the order the
+/// runner concatenates them (`qrg_sink_w` = first four, `kv_w` = last two).
+const INKLING_ATTN_SOURCES: [&str; 6] = [
+    "wq_du",
+    "wr_du",
+    "gate_attn",
+    "attn_sink_proj",
+    "wk_dv",
+    "wv_dv",
+];
+
+/// `(prefix ending in "attn.", source index)` for an Inkling-2 attention
+/// projection weight, e.g. `model.llm.layers.0.attn.wq_du.weight`.
+fn parse_inkling_attn(name: &str) -> Option<(&str, usize)> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let (layer, rest) = rest.split_once(".attn.")?;
+    layer.parse::<usize>().ok()?;
+    let source = rest.strip_suffix(".weight")?;
+    let idx = INKLING_ATTN_SOURCES.iter().position(|s| *s == source)?;
+    Some((&name[..name.len() - rest.len()], idx))
+}
+
+/// Replace every complete Inkling-2 attention projection group with its two
+/// concatenated logical tensors `…attn.qrg_sink_w` and `…attn.kv_w`.  `infos`
+/// is rewritten (ids renumbered) and `index` rebuilt; returns the number of
+/// layers fused.
+///
+/// Every layer needs all six BF16 2-D sources with the same column count; a
+/// partial group, a wrong dtype/shape or an existing fused name is an error.
+/// Returns `Ok(0)` when no source is present.
+pub fn fuse_inkling_attn(
+    infos: &mut Vec<TensorInfo>,
+    index: &mut HashMap<String, usize>,
+) -> Result<usize, String> {
+    if !infos.iter().any(|i| parse_inkling_attn(&i.name).is_some()) {
+        return Ok(0);
+    }
+    let mut groups: BTreeMap<String, [Option<usize>; 6]> = BTreeMap::new();
+    for i in infos.iter() {
+        if let Some((prefix, src)) = parse_inkling_attn(&i.name) {
+            groups.entry(prefix.to_string()).or_insert([None; 6])[src] = Some(i.id);
+        }
+    }
+    let mut absorbed = vec![false; infos.len()];
+    let mut fused: Vec<TensorInfo> = Vec::new();
+    for (prefix, ids) in &groups {
+        let mut srcs = Vec::with_capacity(INKLING_ATTN_SOURCES.len());
+        for (s, name) in INKLING_ATTN_SOURCES.iter().enumerate() {
+            let id = ids[s].ok_or_else(|| format!("{prefix}{name}.weight missing"))?;
+            let info = &infos[id];
+            if info.dtype != Dtype::BF16 {
+                return Err(format!(
+                    "{prefix}{name}.weight: expected BF16, got {:?}",
+                    info.dtype
+                ));
+            }
+            if info.shape.len() != 2 {
+                return Err(format!(
+                    "{prefix}{name}.weight: expected a 2-D weight, got {:?}",
+                    info.shape
+                ));
+            }
+            srcs.push(id);
+        }
+        let h = infos[srcs[0]].shape[1];
+        for (s, &id) in srcs.iter().enumerate() {
+            let cols = infos[id].shape[1];
+            if cols != h {
+                return Err(format!(
+                    "{prefix}{}.weight: column count {cols} differs from {h}",
+                    INKLING_ATTN_SOURCES[s]
+                ));
+            }
+            absorbed[id] = true;
+        }
+        let pieces_of = |ids: &[usize]| -> Vec<Piece> {
+            coalesce(ids.iter().flat_map(|&id| infos[id].pieces.iter().copied()).collect())
+        };
+        let mut mk = |name: String, rows: usize, ids: &[usize]| {
+            let pieces = pieces_of(ids);
+            let nbytes = pieces.iter().map(|p| p.nbytes).sum();
+            fused.push(TensorInfo {
+                id: 0,
+                name,
+                shard: pieces[0].shard,
+                offset: pieces[0].offset,
+                nbytes,
+                shape: vec![rows, h],
+                dtype: Dtype::BF16,
+                pieces,
+            });
+        };
+        let qrg_rows: usize = srcs[..4].iter().map(|&id| infos[id].shape[0]).sum();
+        mk(format!("{prefix}qrg_sink_w"), qrg_rows, &srcs[..4]);
+        let kv_rows: usize = srcs[4..].iter().map(|&id| infos[id].shape[0]).sum();
+        mk(format!("{prefix}kv_w"), kv_rows, &srcs[4..]);
+    }
+    replace_with_fused(infos, index, absorbed, fused, "Inkling attention projections")?;
+    Ok(groups.len())
+}
+
+/// Remove the absorbed source tensors, append the fused ones, and renumber
+/// ids and rebuild `index`.  `origin` names the fused source kind in the
+/// existing-name error.
+fn replace_with_fused(
+    infos: &mut Vec<TensorInfo>,
+    index: &mut HashMap<String, usize>,
+    absorbed: Vec<bool>,
+    fused: Vec<TensorInfo>,
+    origin: &str,
+) -> Result<(), String> {
     let old = std::mem::take(infos);
     for i in old.into_iter() {
         if !absorbed[i.id] {
@@ -244,7 +367,7 @@ pub fn fuse_per_expert(
     for f in fused {
         if infos.iter().any(|i| i.name == f.name) {
             return Err(format!(
-                "{} exists in the checkpoint and would also be fused from per-expert tensors",
+                "{} exists in the checkpoint and would also be fused from {origin}",
                 f.name
             ));
         }
@@ -255,7 +378,7 @@ pub fn fuse_per_expert(
         i.id = id;
         index.insert(i.name.clone(), id);
     }
-    Ok(groups.len())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -316,5 +439,141 @@ mod tests {
             i.id = k;
         }
         assert!(fuse_per_expert(&mut infos, &mut HashMap::new()).is_err());
+    }
+
+    fn inkling_attn_group(layer: usize, h: usize, start: &mut usize, out: &mut Vec<TensorInfo>) {
+        let p = format!("model.llm.layers.{layer}.attn.");
+        // Checkpoint order deliberately differs from the runner's fused order.
+        for (name, rows) in [
+            ("wk_dv", 3),
+            ("wq_du", 4),
+            ("wv_dv", 3),
+            ("wr_du", 2),
+            ("gate_attn", 4),
+            ("attn_sink_proj", 1),
+        ] {
+            out.push(info(
+                &format!("{p}{name}.weight"),
+                0,
+                *start,
+                &[rows, h],
+                Dtype::BF16,
+            ));
+            *start += rows * h * 2;
+        }
+    }
+
+    #[test]
+    fn fuses_inkling_attention_in_runner_order() {
+        let mut infos = Vec::new();
+        let mut off = 0usize;
+        inkling_attn_group(0, 4, &mut off, &mut infos);
+        let mut off2 = off;
+        inkling_attn_group(2, 4, &mut off2, &mut infos);
+        infos.push(info("model.llm.layers.0.mlp_norm.weight", 1, 0, &[4], Dtype::BF16));
+        for (k, i) in infos.iter_mut().enumerate() {
+            i.id = k;
+        }
+        let mut index = HashMap::new();
+        assert_eq!(fuse_inkling_attn(&mut infos, &mut index).unwrap(), 2);
+        assert_eq!(infos.len(), 5);
+        // dense ids after renumbering
+        for (id, i) in infos.iter().enumerate() {
+            assert_eq!(i.id, id);
+            assert_eq!(index[&i.name], id);
+        }
+        assert_eq!(index.len(), 5);
+        assert!(!index.contains_key("model.llm.layers.0.attn.wq_du.weight"));
+        assert!(!index.contains_key("model.llm.layers.2.attn.wv_dv.weight"));
+
+        let qrg = &infos[index["model.llm.layers.0.attn.qrg_sink_w"]];
+        assert_eq!(qrg.shape, vec![11, 4]); // 2*q_dim(8) + nq*d_rel(2) + nq(1)
+        assert_eq!(qrg.dtype, Dtype::BF16);
+        assert_eq!(qrg.nbytes, 11 * 4 * 2);
+        // wq_du (24..56) is separate; wr_du(80..96) + gate_attn(96..128) +
+        // attn_sink_proj(128..136) coalesce in runner order.
+        assert_eq!(
+            qrg.pieces,
+            vec![
+                Piece { shard: 0, offset: 24, nbytes: 32 },
+                Piece { shard: 0, offset: 80, nbytes: 56 },
+            ]
+        );
+        let kv = &infos[index["model.llm.layers.0.attn.kv_w"]];
+        assert_eq!(kv.shape, vec![6, 4]); // 2*kv_dim
+        assert_eq!(kv.nbytes, 6 * 4 * 2);
+        assert_eq!(
+            kv.pieces,
+            vec![
+                Piece { shard: 0, offset: 0, nbytes: 24 },
+                Piece { shard: 0, offset: 56, nbytes: 24 },
+            ]
+        );
+        let qrg2 = &infos[index["model.llm.layers.2.attn.qrg_sink_w"]];
+        assert_eq!(qrg2.shape, vec![11, 4]);
+        let kv2 = &infos[index["model.llm.layers.2.attn.kv_w"]];
+        assert_eq!(kv2.shape, vec![6, 4]);
+        // total bytes preserved across the fusion
+        let total: usize = infos.iter().map(|i| i.nbytes).sum();
+        assert_eq!(total, 2 * (11 * 4 * 2 + 6 * 4 * 2) + 4 * 2);
+    }
+
+    #[test]
+    fn inkling_attention_fusion_returns_zero_without_sources() {
+        let mut infos = vec![info("m.other", 0, 0, &[3], Dtype::BF16)];
+        infos[0].id = 0;
+        let mut index = HashMap::new();
+        assert_eq!(fuse_inkling_attn(&mut infos, &mut index).unwrap(), 0);
+        assert_eq!(infos.len(), 1);
+    }
+
+    #[test]
+    fn inkling_attention_fusion_rejects_missing_dtype_shape_and_name_clash() {
+        let base = |dtype: Dtype, h: usize| {
+            let mut infos = Vec::new();
+            let mut off = 0usize;
+            inkling_attn_group(0, h, &mut off, &mut infos);
+            for (k, i) in infos.iter_mut().enumerate() {
+                i.id = k;
+                if i.name.ends_with(".wr_du.weight") {
+                    i.dtype = dtype;
+                }
+            }
+            infos
+        };
+        // missing source in a partial group
+        let mut infos = base(Dtype::BF16, 4);
+        infos.retain(|i| !i.name.ends_with(".wv_dv.weight"));
+        for (k, i) in infos.iter_mut().enumerate() {
+            i.id = k;
+        }
+        let err = fuse_inkling_attn(&mut infos, &mut HashMap::new()).unwrap_err();
+        assert!(err.contains("wv_dv.weight missing"), "{err}");
+
+        // wrong dtype
+        let mut infos = base(Dtype::F16, 4);
+        let err = fuse_inkling_attn(&mut infos, &mut HashMap::new()).unwrap_err();
+        assert!(err.contains("expected BF16"), "{err}");
+
+        // wrong number of dimensions
+        let mut infos = base(Dtype::BF16, 4);
+        infos[0].shape = vec![12];
+        let err = fuse_inkling_attn(&mut infos, &mut HashMap::new()).unwrap_err();
+        assert!(err.contains("2-D"), "{err}");
+
+        // column mismatch
+        let mut infos = base(Dtype::BF16, 4);
+        let wr = infos.iter_mut().find(|i| i.name.ends_with(".wr_du.weight")).unwrap();
+        wr.shape = vec![2, 5];
+        let err = fuse_inkling_attn(&mut infos, &mut HashMap::new()).unwrap_err();
+        assert!(err.contains("column count"), "{err}");
+
+        // existing fused name
+        let mut infos = base(Dtype::BF16, 4);
+        let mut clash = info("model.llm.layers.0.attn.kv_w", 0, 997, &[6, 4], Dtype::BF16);
+        clash.id = infos.len();
+        infos.push(clash);
+        let err = fuse_inkling_attn(&mut infos, &mut HashMap::new()).unwrap_err();
+        assert!(err.contains("exists in the checkpoint"), "{err}");
     }
 }

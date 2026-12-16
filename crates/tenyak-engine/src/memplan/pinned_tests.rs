@@ -21,6 +21,9 @@ use crate::memplan::PLAN_VMM_GRANULARITY;
 const GIB: u64 = 1 << 30;
 /// STARTUP_UNMODELED rose from 2 GiB to 3328 MiB (3.25 GiB).
 const BOOT_DELTA: u64 = 1_342_177_280;
+/// The repacked attention copy #133 removed: one `qrg_sink_w` plus `kv_w` per
+/// layer, 24 layers of the real (and fixture) Inkling config.
+const INKLING_ATTN_COPY: u64 = 951_091_200;
 const TOTAL_DEFAULT: u64 = 124608u64 << 20;
 const DF_FILE: u64 = 790_326_352;
 const DF_PACKED: u64 = 800_804_608;
@@ -73,25 +76,14 @@ fn derived_layers(cfg: &tenyak_model::Inkling2TextConfig) -> Vec<Vec<BufRow>> {
     let mut out = Vec::new();
     for l in 0..cfg.num_hidden_layers {
         let is_global = cfg.is_global_layer(l);
-        let (nq, nkv, hd, rel_extent) = if is_global {
-            (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent)
+        let rel_extent = if is_global {
+            cfg.rel_extent
         } else {
-            (
-                cfg.swa_num_attention_heads,
-                cfg.swa_num_key_value_heads,
-                cfg.swa_head_dim,
-                cfg.sliding_window_size,
-            )
+            cfg.sliding_window_size
         };
-        let q_dim = nq * hd;
-        let kv_dim = nkv * hd;
-        let qrg = (q_dim * h) + (nq * d_rel * h) + (q_dim * h) + (nq * h);
-        let kv = 2 * kv_dim * h;
-        let mut rows = vec![
-            BufRow::device("qrg_sink_w", (qrg * 2).max(256)),
-            BufRow::device("kv_w", (kv * 2).max(256)),
-            BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256)),
-        ];
+        // Attention projections are fused at load (#133); only rel_proj_t and
+        // the global layers' input norms are still derived copies.
+        let mut rows = vec![BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256))];
         if is_global {
             rows.push(BufRow::device("qkv_input_norm", 3 * h * 2));
         }
@@ -338,13 +330,13 @@ const PUBLISHED: &[(&str, &str, usize, &str, u64, &str, &str, bool)] = &[
     ("F", "bf16", 720896, "dflash2", 111779297976 + BOOT_DELTA, "H", "H", true),
     ("F", "bf16", 786432, "dflash2", 117339895992 + BOOT_DELTA, "R", "R", true),
     ("F", "fp8", 1048576, "dflash2", 98031416504 + BOOT_DELTA, "H", "H", true),
-    ("I", "bf16", 393216, "dspark", 92692686708 + BOOT_DELTA, "-", "-", true),
-    ("I", "bf16", 524288, "dspark", 112020039540 + BOOT_DELTA, "-", "-", true),
-    ("I", "bf16", 589824, "dspark", 121683715956 + BOOT_DELTA, "-", "-", true),
-    ("I", "fp8", 786432, "dspark", 100745750388 + BOOT_DELTA, "-", "-", true),
-    ("I", "fp8", 917504, "dspark", 111751604084 + BOOT_DELTA, "-", "-", true),
-    ("I", "fp8", 983040, "dspark", 117254530932 + BOOT_DELTA, "-", "-", true),
-    ("I", "fp8", 1048576, "dspark", 122757457780 + BOOT_DELTA, "-", "refuse", false),
+    ("I", "bf16", 393216, "dspark", 92692686708 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
+    ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
+    ("I", "bf16", 589824, "dspark", 121683715956 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
+    ("I", "fp8", 786432, "dspark", 100745750388 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
+    ("I", "fp8", 917504, "dspark", 111751604084 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
+    ("I", "fp8", 983040, "dspark", 117254530932 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
+    ("I", "fp8", 1048576, "dspark", 122757457780 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
 ];
 
 fn builder_for(model: &str, dtype: &str, len: usize, drafter: &'static str) -> Builder {
@@ -414,8 +406,8 @@ fn six_recommended_maxima_boot_at_110_gib() {
         ("Q", "fp8", 589824, "dflash2", 110_772_141_752u64),
         ("F", "bf16", 720896, "dflash2", 111779297976 + BOOT_DELTA),
         ("F", "fp8", 1048576, "dflash2", 98031416504 + BOOT_DELTA),
-        ("I", "bf16", 524288, "dspark", 112020039540 + BOOT_DELTA),
-        ("I", "fp8", 917504, "dspark", 111751604084 + BOOT_DELTA),
+        ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA),
+        ("I", "fp8", 917504, "dspark", 111751604084 - INKLING_ATTN_COPY + BOOT_DELTA),
     ];
     for (model, dtype, len, drafter, expected_new) in maxima {
         let inputs = builder_for(model, dtype, len, drafter).build();
@@ -460,13 +452,15 @@ fn recommended_dflash2_presets_boot_time_admission_keeps_dense_and_hc_at_115() {
     assert_eq!(fmt(m.dense.unwrap()), "112.9489");
     assert_eq!(fmt(m.hc.unwrap()), "114.6076");
     assert_eq!(p.layout.lazy_extra_bytes, 531_808_256);
-    // Inkling fp8 1M with vision and disk needs 115.5768 GiB under the
-    // 3.25 GiB reserve and now refuses at 115 GiB.
+    // Inkling fp8 1M with vision and disk passes the startup check from
+    // 114.6910 GiB under the 3.25 GiB reserve after #133 removed one attention
+    // copy (D1: passes the startup check, never completed a run, not
+    // recommended; use 896k).
     let iinputs = builder_for("I", "fp8", 1048576, "dspark").build();
     let ip = raw_plan(&iinputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
-    assert_eq!(fmt(ip.minima().boot), "115.5768");
-    assert!(ip.projections.required_refusal.is_some());
-    assert!(plan(&iinputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_err());
+    assert_eq!(fmt(ip.minima().boot), "114.6910");
+    assert!(ip.projections.required_refusal.is_none());
+    assert!(plan(&iinputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
     assert_eq!(ip.layout.lazy_extra_bytes, 467_259_504);
     // at one byte below each threshold the choice downgrades/refuses
     let dense_min = m.dense.unwrap();
@@ -564,10 +558,13 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
     // Inkling fp8 1M: the disk tier, vision, or both now need over 115 GiB;
     // the bare and prefix-only variants still fit.
     let i_cases = [
-        (true, false, true, 122_390_054_620u64 + 501_912 + BOOT_DELTA),
-        (true, true, false, 122_488_520_412u64 + 501_912 + BOOT_DELTA),
-        (true, true, true, 122_756_955_868u64 + 501_912 + BOOT_DELTA),
+        (true, false, true, 122_390_054_620u64 - INKLING_ATTN_COPY + 501_912 + BOOT_DELTA),
+        (true, true, false, 122_488_520_412u64 - INKLING_ATTN_COPY + 501_912 + BOOT_DELTA),
+        (true, true, true, 122_756_955_868u64 - INKLING_ATTN_COPY + 501_912 + BOOT_DELTA),
     ];
+    // D1: after #133 those three configs pass the startup check at 115 GiB
+    // (114.35 / 114.44 / 114.69 GiB free); they never completed a run and are
+    // not recommended.
     for (prefix, vision, disk, expected_new) in i_cases {
         let mut b = builder_for("I", "fp8", 1048576, "dspark");
         b.prefix = prefix;
@@ -576,8 +573,8 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
         let inputs = b.build();
         let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
         assert_eq!(p.required_min_available, expected_new, "I fp8 1M p={prefix} v={vision} d={disk}");
-        assert!(p.required_min_available > 115 * GIB);
-        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_err());
+        assert!(p.required_min_available < 115 * GIB);
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
     }
     for (prefix, vision, disk, old_corrected) in [
         (true, false, false, 122_121_619_164u64),
@@ -589,7 +586,7 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
         b.disk = disk;
         let inputs = b.build();
         let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
-        assert_eq!(p.required_min_available, old_corrected + 501_912 + BOOT_DELTA,
+        assert_eq!(p.required_min_available, old_corrected - INKLING_ATTN_COPY + 501_912 + BOOT_DELTA,
             "I fp8 1M p={prefix} v={vision} d={disk}");
         assert!(p.required_min_available < 115 * GIB);
         assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
@@ -717,7 +714,10 @@ fn pooled_kv_reach_clamps_caps_on_both_models_without_overflow() {
         assert!(p.required_peak > 0);
     }
     // Inkling 4x10432 cap64 rows from the inventory (dspark/off, no prefix)
-    for (drafter, expected_new) in [("dspark", 32_768_163_700u64 + BOOT_DELTA), ("off", 30_944_683_552 + BOOT_DELTA)] {
+    for (drafter, expected_new) in [
+        ("dspark", 32_768_163_700u64 - INKLING_ATTN_COPY + BOOT_DELTA),
+        ("off", 30_944_683_552 - INKLING_ATTN_COPY + BOOT_DELTA),
+    ] {
         let mut b = Builder::inkling("bf16", 10432, drafter);
         b.cap = Some(64 * GIB);
         b.prefix = false;
@@ -934,12 +934,12 @@ fn warm_budget_deltas_follow_the_pool_clamp_and_selected_slab() {
     i.disk = false;
     let ip = raw_plan(&i.build(), Some(TOTAL_DEFAULT), None);
     assert_eq!(format!("{:.6}", ip.layout.kv_counted as f64 / GIB as f64), "1.546875");
-    assert_eq!(gib(TOTAL_DEFAULT - ip.layout.warm_claim_without_slab), "105.1487");
+    assert_eq!(gib(TOTAL_DEFAULT - ip.layout.warm_claim_without_slab), "106.0345");
     let mut ioff = i.clone_builder();
     ioff.drafter = "off";
     let iop = raw_plan(&ioff.build(), Some(TOTAL_DEFAULT), None);
     assert_eq!(format!("{:.6}", iop.layout.kv_counted as f64 / GIB as f64), "1.375000");
-    assert_eq!(gib(TOTAL_DEFAULT - iop.layout.warm_claim_without_slab), "106.2062");
+    assert_eq!(gib(TOTAL_DEFAULT - iop.layout.warm_claim_without_slab), "107.0920");
     // Q/F 32x131072 pooled cap8 (counted in full), MTP and fp8 off
     for (model, dtype, drafter) in [("Q", "bf16", "mtp"), ("F", "bf16", "mtp"), ("Q", "fp8", "off")] {
         let mut b = builder_for(model, dtype, 131072, drafter);

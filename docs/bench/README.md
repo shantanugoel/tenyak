@@ -65,9 +65,10 @@ The KV cache is allocated up front, so the minimum is reached while the weights 
 (`memplan::MemoryPlan`, [DESIGN.md](../DESIGN.md#3-memory-plan)). Until #114 calibrates it, a fixed **3.25 GiB (3328
 MiB) startup allowance** (`STARTUP_UNMODELED`, provisional until #114) is added to the required peak; optional
 features (the dense/HC coded copy and the prefix store RAM) are held to an **8 GiB floor** of live `MemAvailable`
-(HC to 9 GiB, its 1 GiB live drift). Configurations that now need more than 115 GiB free under this reserve —
-Inkling fp8 1M with the disk tier, vision, or both, Qwen BF16/fp8 768k with MTP, and bare Qwen FP8/bf16 768k with
-MTP — refuse at 115 GiB. `memplan` and the server startup log print the minimum `MemAvailable` to boot, and the
+(HC to 9 GiB, its 1 GiB live drift). Qwen BF16/fp8 768k with MTP, and bare Qwen FP8/bf16 768k with MTP, refuse at
+115 GiB under this reserve. Inkling fp8 1M with the disk tier, vision, or both **passes the startup check** from about
+114.35 / 114.44 / 114.69 GiB free; it never completed a run and is not
+recommended — use 896k. `memplan` and the server startup log print the minimum `MemAvailable` to boot, and the
 **plan-level** figures to keep dense and to keep HC, plus one line per automatic downgrade. Those are not live
 safety floors: the pack-time live check also sees the unmodeled draw. The measured live start `MemAvailable` needed
 to keep dense coding is **115.5–117.0 GiB** for BF16/fp8 640k, **115.1–115.9 GiB** for FP8/bf16 704k and
