@@ -19,6 +19,8 @@ and its `--update-baseline` reference decision) and `SasscmpTest`
 (tools/test_sasscmp.py, issue #99: the KERNEL_ID modes of `tools/sasscmp`).
 `AbTest` (tools/test_ab.py, issue #103) is imported the same way: the A/B
 tool's provenance rules, verdicts, lease refusals and results schema.
+`ReadmeNumbersTest` (tools/test_readme_numbers.py, issue #104) is imported the
+same way: the README headline renderer, source anchors and check/write modes.
 """
 
 import contextlib
@@ -53,6 +55,7 @@ from test_provenance import ProvenanceTest  # noqa: E402,F401  the bench --json 
 from test_numerics_epoch import NumericsEpochTest  # noqa: E402,F401  the gate's epoch drift rule (#99)
 from test_sasscmp import SasscmpTest  # noqa: E402,F401  sasscmp's KERNEL_ID modes (#99)
 from test_ab import AbTest  # noqa: E402,F401  tools/ab's provenance and verdict tests (#103)
+from test_readme_numbers import ReadmeNumbersTest  # noqa: E402,F401  README headline tests (#104)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""
@@ -1281,11 +1284,12 @@ class QuietTest(unittest.TestCase):
             g.record("ctxbench 8k ab-base-abc123456", time.time(), 1.0, 0)
             g.record("ctxbench 8k new", time.time(), 1.0, 0)
         g.ab_metrics = ["decode_8k_ms"]
+        g.ab_suspect = ["decode_8k_ms"]
         g.check("perf", "all metrics", True, "1 within tolerance")
         lines = "\n".join(g.time_report(time.time() - 60))
         self.assertIn("perf quiet waited", lines)
         self.assertIn("total exclusive wait", lines)
-        self.assertIn("1 suspect metric(s) (decode_8k_ms); 2 tagged steps; 2 base steps", lines)
+        self.assertIn("A/B: 1 metric(s) outside tolerance (suspect decode_8k_ms; improved none); 2 tagged steps; 2 base steps", lines)
         self.assertIn("base build 36.2 s", lines)
         rc = g.finish("abc123456", False, time.time() - 60)
         self.assertEqual(rc, 0)

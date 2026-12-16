@@ -7,17 +7,14 @@
 
 ## Headline: a daily multi-agent coding server
 
+The generated headline table (gate metrics and sourced non-gate values, with
+prompt-set labels) is in the [README](../../README.md#performance); this table
+keeps the detail it does not render.
+
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini |
 |---|---:|---:|---:|
-| max context per slot, 4 slots, bf16 KV | 704k | 320k | 512k |
-| max context per slot, 4 slots, fp8 KV | 1M | 576k | 896k |
-| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.86 GiB | 12.9 / 12.9 GiB |
 | resident weights | 37.0 GiB | 67.7 GiB | 18.8 GiB |
-| cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
-| 1-stream decode, best drafter | 73.7 tok/s (DFlash2) | 52.4 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
-| 4-stream decode, best drafter | 111.5 tok/s | 85.5 tok/s | 132.9 tok/s |
 | plain decode at 8k / 64k / 128k | 42.7 / 41.4 / 41.1 | 35.4 / 35.3 / 34.4 | 32.6 / 25.3 / 18.3 |
-| prefill at 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
 | agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 389 ms / 27.2 s | 516 ms / 36.6 s | 614 ms / 36.4 s |

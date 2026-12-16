@@ -514,7 +514,7 @@ class GateModelsTest(unittest.TestCase):
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 71, 4, 6])
+                         [9, 71, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -948,9 +948,11 @@ class GateModelsTest(unittest.TestCase):
         for status in ("new", "SUSPECT"):
             cells, _ = self.cells([], [row("decode_8k_ms", status)])
             self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.NOT_RUN, status)
-        for status in ("FAIL", "REGRESSION"):
+        for status in ("FAIL", "REGRESSION", "IMPROVED (A/B)"):
             cells, _ = self.cells([], [row("decode_8k_ms", status)])
             self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.FAIL, status)
+        cells, _ = self.cells([], [row("decode_8k_ms", "ok (improved, unconfirmed)")])
+        self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.PASS)
         cells, _ = self.cells([], [])
         self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.NOT_RUN)
         # an exact-only run cannot turn perf green
@@ -1192,6 +1194,179 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(rows["mixed_itl_p99_ms"][6],
                          "A/B run failed: rc=1: mixed: agent 0 (x) DIFFERS at token 5 of 512: 1 vs 2")
         self.assertEqual(rows["decode_8k_ms"][6], "A/B run failed")
+
+    # ---- #104: the perf ratchet ------------------------------------------
+    def ratchet(self, baseline, fresh, news, bases, base_shas=None, stages=("exact", "perf")):
+        """Run `_perf_body` with a stubbed measure/base_bins; return (gate, measure calls, base_bins calls)."""
+        mod = gate_module()
+        g = self._gate(mod, stages=stages)
+        g.baseline = {"commit": "base000", "metrics": baseline}
+        g.metrics = dict(fresh)
+        calls, bins_calls = [], []
+        news = {k: list(v) for k, v in news.items()}
+        bases = {k: list(v) for k, v in bases.items()}
+
+        def measure(bin_dir, tag, which=None):
+            keys = list(which) if which is not None else []
+            calls.append((bin_dir, tag, tuple(keys)))
+            if tag == "new":
+                return {}
+            src = news if tag == "ab-new" else bases
+            out = {}
+            for k in keys:
+                if k in src:
+                    out[k] = src[k].pop(0) if src[k] else None
+                else:
+                    out[k] = fresh.get(k)
+            return out
+
+        def base_bins(metric=None):
+            sha = (base_shas or {}).get(metric) or "base000"
+            bins_calls.append((metric, sha))
+            return (f"<bins {sha}>", sha)
+
+        g.measure, g.base_bins = measure, base_bins
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            g._perf_body()
+        return g, calls, bins_calls, out.getvalue()
+
+    @staticmethod
+    def bm(value, higher, tol=2.0, commit=None):
+        d = {"value": value, "higher_is_better": higher, "tol_pct": tol}
+        if commit:
+            d["commit"] = commit
+        return d
+
+    def test_ratchet_unconfirmed_and_one_pair_better(self):
+        # IMPROVED fresh (80 ms vs 100 ms baseline), A/B pairs disagree -> unconfirmed, pass with warning
+        g, calls, _, out = self.ratchet({"decode_8k_ms": self.bm(100.0, False)},
+                                        {"decode_8k_ms": 80.0},
+                                        {"decode_8k_ms": [80.0, 84.0]},
+                                        {"decode_8k_ms": [82.0, 83.0]})
+        rows = {r[0]: r for r in g.metric_rows}
+        self.assertEqual(rows["decode_8k_ms"][5], "ok (improved, unconfirmed)")
+        self.assertTrue(any(ok and n == "all metrics" for _, n, ok, _ in g.checks))
+        self.assertFalse(any(n == "decode_8k_ms" for _, n, ok, _ in g.checks if not ok))
+        self.assertIn("warning", out)
+        # matrix cell for the unconfirmed row passes
+        cells, _ = self.cells([], g.metric_rows)
+        self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.PASS)
+        # one pair better, one not is also unconfirmed even when the mean gain exceeds tolerance
+        g, _, _, _ = self.ratchet({"decode_8k_ms": self.bm(100.0, False)},
+                                  {"decode_8k_ms": 70.0},
+                                  {"decode_8k_ms": [60.0, 84.0]},
+                                  {"decode_8k_ms": [80.0, 80.0]})
+        self.assertEqual({r[0]: r for r in g.metric_rows}["decode_8k_ms"][5], "ok (improved, unconfirmed)")
+
+    def test_ratchet_confirmed_in_both_pairs_and_record_command(self):
+        g, calls, _, _ = self.ratchet({"decode_8k_ms": self.bm(100.0, False)},
+                                      {"decode_8k_ms": 80.0},
+                                      {"decode_8k_ms": [80.0, 80.5]},
+                                      {"decode_8k_ms": [84.0, 84.5]})
+        row = {r[0]: r for r in g.metric_rows}["decode_8k_ms"]
+        self.assertEqual(row[5], "IMPROVED (A/B)")
+        self.assertIn("(-", row[6])  # raw signed delta: a faster ms metric is negative
+        fails = [(n, d) for st, n, ok, d in g.checks if not ok]
+        self.assertTrue(any(n == "decode_8k_ms" for n, _ in fails))
+        rerecord = [d for n, d in fails if n == "re-record the baseline"]
+        self.assertEqual(rerecord, ["tools/gate perf --merge-baseline --metrics decode_8k_ms"])
+        # the matrix cell shows FAIL for IMPROVED (A/B)
+        cells, _ = self.cells([], g.metric_rows)
+        self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.FAIL)
+        # an improved multibench metric names the exact stage; a mixed group lists every key
+        g2, _, _, _ = self.ratchet({"multi_4x_dflash_tps": self.bm(100.0, True, tol=3.0, commit="base000")},
+                                   {"multi_4x_dflash_tps": 120.0},
+                                   {"multi_4x_dflash_tps": [118.0, 119.0]},
+                                   {"multi_4x_dflash_tps": [110.0, 110.0]})
+        cmd = [d for _, n, ok, d in g2.checks if not ok and n == "re-record the baseline"]
+        self.assertEqual(cmd, ["tools/gate exact perf --merge-baseline --metrics multi_4x_dflash_tps"])
+        mixed = ("mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms")
+        g3, calls3, _, _ = self.ratchet(
+            {k: self.bm(100.0, False, tol=5.0) for k in mixed},
+            {k: 80.0 for k in mixed},
+            {k: [80.0, 80.0] for k in mixed},
+            {k: [90.0, 90.0] for k in mixed})
+        cmd = [d for _, n, ok, d in g3.checks if not ok and n == "re-record the baseline"]
+        self.assertEqual(cmd, ["tools/gate perf --merge-baseline --metrics " + ",".join(sorted(mixed))])
+        # the mixed keys were A/B'd as one group of three keys on both arms
+        ab = [keys for _, tag, keys in calls3 if tag in ("ab-new",) or tag.startswith("ab-base")]
+        self.assertEqual(len(ab), 4)
+        self.assertTrue(all(set(k) == set(mixed) for k in ab))
+
+    def test_ratchet_rerecord_stage_hint_only_for_multibench_prefixes(self):
+        # non-multibench FP8/Inkling metrics are produced by perf alone; only
+        # *_multi_* metrics need their holder stage in the hint.
+        for key, higher, tol, stages in [
+            ("fp8_decode_8k_ms", False, 2.0, "perf"),
+            ("inkling_decode_8k_ms", False, 2.0, "perf"),
+            ("fp8_multi_1x_mtp_tps", True, 3.0, "fp8 perf"),
+            ("inkling_multi_1x_plain_tps", True, 3.0, "inkling perf"),
+        ]:
+            with self.subTest(key=key):
+                fresh, ab_new, ab_base = (120.0, [118.0, 119.0], [110.0, 110.0]) if higher else \
+                                         (80.0, [80.0, 80.5], [84.0, 84.5])
+                g, _, _, _ = self.ratchet(
+                    {key: self.bm(100.0, higher, tol=tol)},
+                    {key: fresh},
+                    {key: ab_new},
+                    {key: ab_base})
+                cmd = [d for _, n, ok, d in g.checks if not ok and n == "re-record the baseline"]
+                self.assertEqual(cmd, [f"tools/gate {stages} --merge-baseline --metrics {key}"])
+
+    def test_ratchet_improved_to_regression(self):
+        g, _, _, _ = self.ratchet({"decode_8k_ms": self.bm(100.0, False)},
+                                  {"decode_8k_ms": 80.0},
+                                  {"decode_8k_ms": [110.0, 111.0]},
+                                  {"decode_8k_ms": [100.0, 100.0]})
+        row = {r[0]: r for r in g.metric_rows}["decode_8k_ms"]
+        self.assertEqual(row[5], "REGRESSION")
+        self.assertTrue(any(n == "decode_8k_ms" and not ok for _, n, ok, _ in g.checks))
+        self.assertFalse(any(n == "re-record the baseline" for _, n, _, _ in g.checks))
+        cells, _ = self.cells([], g.metric_rows)
+        self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.FAIL)
+
+    def test_ratchet_new_metric_passes_stage_and_shows_not_run(self):
+        g, _, _, _ = self.ratchet({"decode_8k_ms": self.bm(100.0, False)},
+                                  {"decode_8k_ms": 100.0, "decode_64k_ms": 50.0},
+                                  {}, {})
+        rows = {r[0]: r for r in g.metric_rows}
+        self.assertEqual(rows["decode_64k_ms"][5], "new")
+        self.assertTrue(all(ok for _, _, ok, _ in g.checks))
+        cells, _ = self.cells([], g.metric_rows)
+        self.assertEqual(cells["perf.decode_64k"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        self.assertEqual(cells["perf.decode_8k"]["cells"]["qwen_bf16"], gm.PASS)
+
+    def test_ratchet_groups_sorted_by_base_sha(self):
+        base = {"decode_8k_ms": self.bm(100.0, False, commit="bbbb"),
+                "decode_64k_ms": self.bm(100.0, False, commit="aaaa")}
+        fresh = {"decode_8k_ms": 80.0, "decode_64k_ms": 80.0}
+        news = {k: [80.0, 80.0] for k in fresh}
+        bases = {k: [90.0, 90.0] for k in fresh}
+        g, calls, bins_calls, _ = self.ratchet(base, fresh, news, bases,
+                                               base_shas={"decode_8k_ms": "bbbb", "decode_64k_ms": "aaaa"})
+        # the A/B pairs are measured in sorted base-SHA order: aaaa then bbbb, each new/base/new/base
+        order = [(bin_dir, tag) for bin_dir, tag, keys in calls if tag != "new"]
+        self.assertEqual([x[1] for x in order],
+                         ["ab-new", "ab-base-aaaa", "ab-new", "ab-base-aaaa",
+                          "ab-new", "ab-base-bbbb", "ab-new", "ab-base-bbbb"])
+        self.assertEqual(order[1][0], "<bins aaaa>")
+        self.assertEqual(order[5][0], "<bins bbbb>")
+        self.assertEqual([c[1] for c in bins_calls], ["aaaa", "bbbb"])
+        # reporting names both buckets
+        report = "\n".join(g.time_report(time.time() - 1))
+        self.assertIn("A/B: 2 metric(s) outside tolerance (suspect none; improved decode_64k_ms, decode_8k_ms)", report)
+
+    def test_ratchet_improved_stage_reporting(self):
+        g, _, _, _ = self.ratchet({"decode_8k_ms": self.bm(100.0, False)},
+                                  {"decode_8k_ms": 80.0},
+                                  {"decode_8k_ms": [80.0, 80.0]},
+                                  {"decode_8k_ms": [84.0, 84.0]})
+        self.assertEqual(g.ab_metrics, ["decode_8k_ms"])
+        self.assertEqual(g.ab_improved, ["decode_8k_ms"])
+        self.assertEqual(g.ab_suspect, [])
+        report = "\n".join(g.time_report(time.time() - 1))
+        self.assertIn("A/B: 1 metric(s) outside tolerance (suspect none; improved decode_8k_ms)", report)
 
     def test_write_baseline_uses_the_manifest_tolerance(self):
         """A mixed metric's recorded tolerance comes from bench/models.toml, not from the

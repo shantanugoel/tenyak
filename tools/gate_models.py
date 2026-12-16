@@ -47,6 +47,8 @@ SET_RE = re.compile(r"^([1-9]\d*)x$")
 REF_PROOF = ("identical tokens",)
 
 PASS, FAIL, NOT_RUN, NA = "PASS", "FAIL", "not run", "not applicable"
+PERF_PASS = ("ok", "ok (A/B)", "ok (improved, unconfirmed)")
+PERF_FAIL = ("FAIL", "REGRESSION", "IMPROVED (A/B)")
 
 _TOP = {"version", "model_order", "perf_order", "prompt_sets", "fixtures", "drafters", "tiny", "oracles",
         "models", "presets", "mixed"}
@@ -957,7 +959,7 @@ def _cell(evidence, checks, metrics):
     failed = False
     for e in evidence:
         if e[0] == "metric":
-            failed |= any(r[5] in ("FAIL", "REGRESSION") for r in metrics.get(e[1], ()))
+            failed |= any(r[5] in PERF_FAIL for r in metrics.get(e[1], ()))
         else:
             failed |= any(not ok for ok, _ in checks.get((e[1], e[2]), ()))
     if failed:
@@ -967,7 +969,7 @@ def _cell(evidence, checks, metrics):
             continue  # only ever emitted on failure: it cannot be required for PASS
         if e[0] == "metric":
             hits = metrics.get(e[1], ())
-            if not hits or not all(r[5] in ("ok", "ok (A/B)") for r in hits):
+            if not hits or not all(r[5] in PERF_PASS for r in hits):
                 return NOT_RUN  # new, uncompared, filtered out or never measured
             continue
         hits = checks.get((e[1], e[2]), ())

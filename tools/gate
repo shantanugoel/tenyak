@@ -54,7 +54,8 @@ Stages
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
            responses accepted, corrupted ones rejected where they go wrong; Qwen4,
-           and Inkling when it is present)
+           and Inkling when it is present); the README headline table against
+           bench/baseline.json and bench/headlines.toml (tools/readme-numbers --check)
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~11 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
@@ -119,7 +120,10 @@ Stages
            their oracles)
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
-           alternating runs, before it is called a regression.
+           alternating runs: a worse one beyond tolerance still fails only if
+           the A/B confirms it (REGRESSION), while a better one (IMPROVED) needs
+           repeated A/B evidence to fail as IMPROVED (A/B) and asks for a
+           baseline re-record; an unconfirmed improvement only warns.
 
 Everything runs inside one `tools/gpu --exclusive` lease, one real model at a
 time, real-model runs under `tools/memwatch` (the CPU-only `unit` and `cpu`
@@ -1560,6 +1564,8 @@ class Gate:
         self.holders = Holders(self)
         self.quiet_windows = []  # one record per exclusive host window this run took
         self.ab_metrics = []  # the perf metrics that fell outside tolerance and were re-measured A/B
+        self.ab_suspect = []  # worse than baseline beyond tolerance
+        self.ab_improved = []  # better than baseline beyond tolerance
         self.in_quiet_window = False  # a gate-owned exclusive window is open (its own builds need no shared one)
         self.unit_floor = None  # base, source, minimum, observed and acknowledgement of the lib row
         for dropped in sorted(self.policy["dropped"]):
@@ -2311,6 +2317,9 @@ class Gate:
         if os.path.isdir(os.path.join(ROOT, INK_MODEL)):  # CPU only; the one run of Inkling's grammar cases
             check("grammarcheck inkling", [f"{T}/grammarcheck", INK_MODEL], r"grammarcheck: PASS",
                   detail_re=r"^(all cases: .*?);")
+        check("README headline", ["python3", "tools/readme-numbers", "--check"],
+              r"^readme-numbers: README headline matches$",
+              detail_re=r"^(readme-numbers: README headline matches)$")
         return items
 
     def stage_unit(self):
@@ -3082,7 +3091,7 @@ class Gate:
         if self.args.update_baseline or self.args.merge_baseline:
             return
         base = self.baseline.get("metrics", {})
-        suspect = []
+        suspect, improved = [], []
         for k, v in sorted(self.metrics.items()):
             b = base.get(k)
             if v is None:
@@ -3093,21 +3102,33 @@ class Gate:
                 self.metric_rows.append((k, v, None, None, None, "new", "no baseline"))
                 continue
             d = (v - b["value"]) / b["value"] * 100
-            worse = -d if b["higher_is_better"] else d
-            ok = worse <= b["tol_pct"]
-            self.metric_rows.append([k, v, b["value"], d, b["tol_pct"], "ok" if ok else "SUSPECT", ""])
-            if not ok:
-                suspect.append(k)
+            better = d if b["higher_is_better"] else -d
+            worse = -better
+            if worse > b["tol_pct"]:
+                status, bucket = "SUSPECT", suspect
+            elif better > b["tol_pct"]:
+                status, bucket = "IMPROVED", improved
+            else:
+                status, bucket = "ok", None
+            self.metric_rows.append([k, v, b["value"], d, b["tol_pct"], status, ""])
+            if bucket is not None:
+                bucket.append(k)
+        self.ab_suspect.extend(suspect)
+        self.ab_improved.extend(improved)
         self.ab_metrics.extend(suspect)
-        if suspect:
-            print(f"  {len(suspect)} metric(s) outside tolerance; re-measuring A/B against the base build", flush=True)
+        self.ab_metrics.extend(improved)
+        if suspect or improved:
+            print(f"  {len(suspect) + len(improved)} metric(s) outside tolerance; "
+                  f"re-measuring A/B against the base build", flush=True)
             # a preset's mixed metrics are re-measured as one group (one run per arm), each
             # keyed by the commit it is compared against; every other metric keeps its own
             groups = {}
-            for k in suspect:
+            for k in suspect + improved:
                 gid = (MIXED_KEYS[k] + "mixed", self.base_commit(k)) if k in MIXED_KEYS else (k, self.base_commit(k))
                 groups.setdefault(gid, []).append(k)
-            for keys in groups.values():
+            # sorted by base SHA, so each base is built once per run (base_bins caches one)
+            ordered = sorted(groups.values(), key=lambda keys: (self.base_commit(keys[0]) or "", keys[0]))
+            for keys in ordered:
                 rows = [r for r in self.metric_rows if r[0] in keys]
                 bins, sha = self.base_bins(keys[0])
                 if not bins:
@@ -3125,21 +3146,55 @@ class Gate:
                         bases.setdefault(k, []).append(v)
                 for row in rows:
                     k = row[0]
-                    n, b = news[k], bases[k]
-                    if not n or not b or None in n or None in b:
+                    was = row[5]
+                    n_list, b_list = news[k], bases[k]
+                    if (len(n_list) != 2 or len(b_list) != 2 or None in n_list or None in b_list):
                         detail = self.metric_fail_ab.get(k, "")
                         row[5], row[6] = "FAIL", "A/B run failed" + (f": {detail}" if detail else "")
                         continue
-                    n, b = statistics.mean(n), statistics.mean(b)
+                    n, b = statistics.mean(n_list), statistics.mean(b_list)
                     hib = base[k]["higher_is_better"]
-                    worse = (b - n) / b * 100 if hib else (n - b) / b * 100
-                    ok = worse <= base[k]["tol_pct"]
-                    row[5] = "ok (A/B)" if ok else "REGRESSION"
-                    row[6] = f"A/B vs {sha}: new {n:.3f} base {b:.3f} ({-worse if hib else worse:+.2f}%)"
+                    raw = (n - b) / b * 100
+                    gain = raw if hib else -raw  # + means the new build is better
+                    tol = base[k]["tol_pct"]
+                    detail = f"A/B vs {sha}: new {n:.3f} base {b:.3f} ({raw:+.2f}%)"
+                    if was == "SUSPECT":
+                        row[5] = "ok (A/B)" if -gain <= tol else "REGRESSION"
+                        row[6] = detail
+                    else:  # IMPROVED: ratchet on repeated evidence only
+                        pairs_better = [(na > ba) if hib else (na < ba) for na, ba in zip(n_list, b_list)]
+                        if all(pairs_better) and gain > tol:
+                            row[5], row[6] = "IMPROVED (A/B)", detail
+                        elif -gain > tol:
+                            row[5], row[6] = "REGRESSION", detail
+                        else:
+                            row[5], row[6] = "ok (improved, unconfirmed)", detail + "; unconfirmed improvement"
+                            print(f"  warning: {k}: improved against baseline but not confirmed A/B ({detail}); "
+                                  "re-record only on repeated evidence", flush=True)
         for row in self.metric_rows:
-            if row[5] not in ("ok", "ok (A/B)", "new"):
+            if row[5] not in (*gate_models.PERF_PASS, "new"):
                 self.check("perf", row[0], False, row[6] or "outside tolerance")
-        if all(r[5] in ("ok", "ok (A/B)", "new") for r in self.metric_rows):
+        confirmed = [r for r in self.metric_rows if r[5] == "IMPROVED (A/B)"]
+        if confirmed:
+            record_keys = set()
+            for row in confirmed:
+                k = row[0]
+                record_keys.add(k)
+                if k in MIXED_KEYS:
+                    for p in CATALOG["presets"].values():
+                        if k in p["mixed"]:
+                            record_keys.update(p["mixed"])
+            prefix_stages = []
+            if any(k.startswith("multi_") for k in record_keys):
+                prefix_stages.append("exact")
+            if any(k.startswith("fp8_multi_") for k in record_keys):
+                prefix_stages.append("fp8")
+            if any(k.startswith("inkling_multi_") for k in record_keys):
+                prefix_stages.append("inkling")
+            stages = " ".join(prefix_stages + ["perf"])
+            cmd = f"tools/gate {stages} --merge-baseline --metrics {','.join(sorted(record_keys))}"
+            self.check("perf", "re-record the baseline", False, cmd)
+        if all(r[5] in (*gate_models.PERF_PASS, "new") for r in self.metric_rows) and not confirmed:
             self.check("perf", "all metrics", True, f"{len(self.metric_rows)} within tolerance")
 
     # ---- the whole thing ------------------------------------------------
@@ -3288,7 +3343,9 @@ class Gate:
         if "perf" in self.stages:
             base_steps, tagged = self.ab_counts()
             builds = [x["secs"] for x in self.steps if x["name"] == "build base"]
-            lines.append(f"A/B: {len(self.ab_metrics)} suspect metric(s) ({', '.join(self.ab_metrics) or 'none'}); "
+            lines.append(f"A/B: {len(self.ab_metrics)} metric(s) outside tolerance "
+                         f"(suspect {', '.join(self.ab_suspect) or 'none'}; "
+                         f"improved {', '.join(self.ab_improved) or 'none'}); "
                          f"{tagged} tagged steps; {base_steps} base steps"
                          + (f"; base build {' + '.join(f'{s:.1f} s' for s in builds)}" if builds else ""))
         lines += ["",

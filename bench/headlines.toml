@@ -1,0 +1,235 @@
+# The README headline table's schema (issue #104), rendered by tools/readme-numbers
+# between the two `headline` markers in README.md.  A cell is either a baseline
+# metric (`metric = "<baseline key>"`, with `set = "1x"|"4x"` for the decode
+# rows) or a `nongate` entry below; a multi-value cell uses `metrics = [...]`
+# (prefill's 8k / 64k pair) or `nongates = [...]` (bf16 / fp8 KV headroom).
+version = 1
+
+columns = [
+  { id = "qwen_fp8", label = "Qwen4-35B-A3B FP8" },
+  { id = "qwen_bf16", label = "Qwen4-35B-A3B BF16" },
+  { id = "inkling", label = "Inkling-2-Mini" },
+]
+
+[rows.max_context_bf16]
+label = "max context per slot, 4 slots, bf16 KV"
+unit = ""
+format = { decimals = 0, thousands = false }
+[rows.max_context_bf16.cells.qwen_fp8]
+nongate = "max_context_qwen_fp8_bf16"
+[rows.max_context_bf16.cells.qwen_bf16]
+nongate = "max_context_qwen_bf16_bf16"
+[rows.max_context_bf16.cells.inkling]
+nongate = "max_context_inkling_bf16"
+
+[rows.max_context_fp8]
+label = "max context per slot, 4 slots, fp8 KV"
+unit = ""
+format = { decimals = 0, thousands = false }
+[rows.max_context_fp8.cells.qwen_fp8]
+nongate = "max_context_qwen_fp8_fp8"
+[rows.max_context_fp8.cells.qwen_bf16]
+nongate = "max_context_qwen_bf16_fp8"
+[rows.max_context_fp8.cells.inkling]
+nongate = "max_context_inkling_fp8"
+
+[rows.headroom]
+label = "memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV"
+unit = "GiB"
+format = { decimals = 1, thousands = false }
+[rows.headroom.cells.qwen_fp8]
+nongates = ["headroom_qwen_fp8_bf16", "headroom_qwen_fp8_fp8"]
+[rows.headroom.cells.qwen_bf16]
+nongates = ["headroom_qwen_bf16_bf16", "headroom_qwen_bf16_fp8"]
+[rows.headroom.cells.inkling]
+nongates = ["headroom_inkling_bf16", "headroom_inkling_fp8"]
+
+[rows.cold_boot]
+label = "cold boot, every weight on the device"
+unit = "s"
+format = { decimals = 1, thousands = false }
+[rows.cold_boot.cells.qwen_fp8]
+metric = "fp8_cold_resident_s"
+[rows.cold_boot.cells.qwen_bf16]
+metric = "cold_resident_s"
+[rows.cold_boot.cells.inkling]
+metric = "inkling_cold_resident_s"
+
+[rows.decode_1x]
+label = "1-stream decode, best drafter"
+unit = "tok/s"
+format = { decimals = 1, thousands = false }
+bold = "max"
+labels = true
+[rows.decode_1x.cells.qwen_fp8]
+metric = "fp8_multi_1x_dflash_tps"
+set = "1x"
+[rows.decode_1x.cells.qwen_bf16]
+metric = "multi_1x_dflash_tps"
+set = "1x"
+[rows.decode_1x.cells.inkling]
+nongate = "inkling_chat_1x_dspark_tps"
+
+[rows.decode_4x]
+label = "4-stream decode, total"
+unit = "tok/s"
+format = { decimals = 1, thousands = false }
+bold = "max"
+labels = true
+[rows.decode_4x.cells.qwen_fp8]
+metric = "fp8_multi_4x_dflash_tps"
+set = "4x"
+[rows.decode_4x.cells.qwen_bf16]
+metric = "multi_4x_dflash_tps"
+set = "4x"
+[rows.decode_4x.cells.inkling]
+nongate = "inkling_chat_4x_dspark_tps"
+
+[rows.prefill]
+label = "prefill, 8k / 64k"
+unit = "tok/s"
+format = { decimals = 0, thousands = true }
+[rows.prefill.cells.qwen_fp8]
+metrics = ["fp8_prefill_8k_tps", "fp8_prefill_64k_tps"]
+[rows.prefill.cells.qwen_bf16]
+metrics = ["prefill_8k_tps", "prefill_64k_tps"]
+[rows.prefill.cells.inkling]
+metrics = ["inkling_prefill_8k_tps", "inkling_prefill_64k_tps"]
+
+[rows.ttft]
+label = "next-turn TTFT, cached, about 64k history"
+unit = "s"
+format = { decimals = 2, thousands = false }
+bold = "min"
+[rows.ttft.cells.qwen_fp8]
+nongate = "qwen_ttft_fp8_cached"
+cold = "qwen_ttft_fp8_cold"
+[rows.ttft.cells.qwen_bf16]
+nongate = "qwen_ttft_bf16_cached"
+cold = "qwen_ttft_bf16_cold"
+[rows.ttft.cells.inkling]
+nongate = "inkling_ttft_cached"
+cold = "inkling_ttft_cold"
+
+# ---- non-gate values, each from one unique source line --------------------
+[nongate.max_context_qwen_fp8_bf16]
+value = "704k"
+display = "704k"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) |" }
+measured = "96bff14"
+
+[nongate.max_context_qwen_fp8_fp8]
+value = "1M"
+display = "1M"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) |" }
+measured = "96bff14"
+
+[nongate.max_context_qwen_bf16_bf16]
+value = "320k"
+display = "320k"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) |" }
+measured = "96bff14"
+
+[nongate.max_context_qwen_bf16_fp8]
+value = "576k"
+display = "576k"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) |" }
+measured = "96bff14"
+
+[nongate.max_context_inkling_bf16]
+value = "512k"
+display = "512k"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94**" }
+measured = "96bff14"
+
+[nongate.max_context_inkling_fp8]
+value = "896k"
+display = "896k"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93**" }
+measured = "96bff14"
+
+[nongate.headroom_qwen_fp8_bf16]
+value = "9.73"
+display = "9.7"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) | 103.4 / 18.3 | **9.73**" }
+measured = "96bff14"
+
+[nongate.headroom_qwen_fp8_fp8]
+value = "22.82"
+display = "22.8"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | 90.6 / 31.1 | **22.82**" }
+measured = "96bff14"
+
+[nongate.headroom_qwen_bf16_bf16]
+value = "11.14"
+display = "11.1"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5 | **11.14**" }
+measured = "96bff14"
+
+[nongate.headroom_qwen_bf16_fp8]
+value = "9.86"
+display = "9.86"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | 99.9 / 21.8 | **9.86**" }
+measured = "96bff14"
+
+[nongate.headroom_inkling_bf16]
+value = "12.94"
+display = "12.9"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94**" }
+measured = "96bff14"
+
+[nongate.headroom_inkling_fp8]
+value = "12.93"
+display = "12.9"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93**" }
+measured = "96bff14"
+
+[nongate.qwen_ttft_fp8_cached]
+value = "0.21"
+display = "0.21"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |" }
+measured = "v0.7.0"
+
+[nongate.qwen_ttft_fp8_cold]
+value = "13.3"
+display = "13.3"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| RAM prefix store, 6 convs on 4 slots, 4k / 8k / 32k / 64k | 0.30 / 0.33 / 0.36 / 0.36 | **0.22 / 0.23 / 0.26 / 0.27** | 0.9 / 1.7 / 6.5 / 13.3 |" }
+measured = "v0.7.0"
+
+[nongate.qwen_ttft_bf16_cached]
+value = "0.30"
+display = "0.30"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |" }
+measured = "v0.7.0"
+
+[nongate.qwen_ttft_bf16_cold]
+value = "13.4"
+display = "13.4"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |" }
+measured = "v0.7.0"
+
+[nongate.inkling_ttft_cached]
+value = "0.47"
+display = "0.47"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |" }
+measured = "v0.8.1"
+
+[nongate.inkling_ttft_cold]
+value = "29.61"
+display = "29.6"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |" }
+measured = "v0.8.1"
+
+[nongate.inkling_chat_1x_dspark_tps]
+value = "42.0"
+display = "42.0"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| DSpark MTP | **42.0 tok/s** (23.8 ms/token) | **132.9 tok/s** (61.7 ms/step) |" }
+measured = "v0.8.1"
+prompt_set = "32-token chat"
+
+[nongate.inkling_chat_4x_dspark_tps]
+value = "132.9"
+display = "132.9"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |" }
+measured = "v0.8.1"
+prompt_set = "32-token chat"
