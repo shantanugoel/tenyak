@@ -244,7 +244,7 @@ environment.
 **Merge to `main` only on a full `tools/gate` PASS:**
 
 ```bash
-tools/gate                  # everything, ~63–77 min, exit 0 = pass
+tools/gate                  # everything, ~80–85 min, exit 0 = pass
 tools/gate unit fast cpu    # ~5–7 min: run at least this before calling a change safe
 tools/gate correct exact    # any subset of: unit fast cpu sanitize correct exact fp8 inkling perf
 tools/gate unit             # seconds after the tree is built, no GPU lease: the CPU-only tests while the GPU is busy

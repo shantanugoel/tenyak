@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
-    tools/gate                 # everything (about 63-77 min); run before merging to main
+    tools/gate                 # everything (~80–85 min); run before merging to main
     tools/gate unit            # CPU-only tests, no GPU lease (seconds after build)
     tools/gate unit fast cpu   # the same plus the tiny-model suite and CPU checks (about 5-7 min); the minimum before calling a change safe
     tools/gate fast --allow-env    # run with TENYAK_* set (recorded; never a baseline)
