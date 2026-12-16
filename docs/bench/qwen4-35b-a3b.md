@@ -14,14 +14,16 @@ hardware: [README](README.md).
 | resident weights (+ n-gram table in page cache) | 67.7 GiB (+38.2) | **37.0 GiB** (+19.1) |
 | 1 stream, prose: plain / MTP k=2 / DFlash2 / DFlash2 with FP8 drafter (tok/s) | 38.2 / 49.3 / 52.4 / 48.5 | **45.1 / 66.4 / 73.7 / 67.3** |
 | 1 stream, code: MTP best k / DFlash2 with FP8 drafter (tok/s) | 55.8 (k=3) / 66.2 | **72.3 (k=4) / 90.7** |
-| 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 73.7 / 81.1 / 85.5 | **103.4 / 110.4 / 111.5** |
+| 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 73.7 / 81.1 / 85.5 | **103.9 / 110.9 / 115.5** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
 | plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
 | prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,227 |
 | boot: cold first token / cold fully resident / warm first token (s) | 2.40 / 8.13 / 0.84 | **2.36 / 5.19 / 0.67** |
 
-Plain, MTP and DFlash2 rows: the #186 baseline refresh on `M` (`fb0304b`, per-metric median of four
-gate runs on the same engine; runs in [bench/README.md](README.md)).
+The 1-stream row and the BF16 4-stream cells: the #186 baseline refresh on `M` (`fb0304b`,
+per-metric median of four gate runs on the same engine; runs in [bench/README.md](README.md)).
+The FP8 4-stream cells: the #111 re-record on `8023c3d` (per-metric median of three clean gate runs
+on that head; runs in [bench/README.md](README.md)).
 Prefill and boot rows: gate run `20261212-221803` on `96bff14`. The FP8-drafter, code and 32-stream rows and the
 warm-first-token column were not re-measured (DFlash2 with the FP8 drafter predates #60).
 FP8 64k prefill is the gate's `fp8_prefill_64k_tps` (#91, `ctxbench --chunk 16384`, pass 2), recorded by

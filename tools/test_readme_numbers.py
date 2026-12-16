@@ -81,7 +81,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertIn("**73.7 tok/s** (gate 1x)", readme)
         self.assertIn("52.4 tok/s (gate 1x)", readme)
         self.assertIn("42.0 tok/s (32-token chat, v0.8.1)", readme)
-        self.assertIn("**111.5 tok/s** (gate 4x)", readme)
+        self.assertIn("**115.5 tok/s** (gate 4x)", readme)
         self.assertIn("132.9 tok/s (32-token chat, v0.8.1)", readme)
         self.assertNotIn("**132.9 tok/s**", readme)
         # every non-gate display is rendered
