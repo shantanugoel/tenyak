@@ -460,22 +460,13 @@ fn check(rc: c_int) -> CudaResult<()> {
 /// Which kernel the loop-state wrappers ([`attn_res`], [`cross_pass_msgs_layer`], [`msg_gate_prep`])
 /// launch.  `Batched` is the engine's (Fix A of #66: one shared-memory round per pass instead of up
 /// to 23 serial block reductions, bit-identical to `Reference`); `Reference` is the original
-/// serial kernel (`TENYAK_INKLING_ATTN_RES=ref`, read once); `NegCtl` is `inkattncheck`'s
-/// negative control (one reduction tree changed; an error for shapes it does not cover).
+/// serial kernel, `inkattncheck`'s bit reference; `NegCtl` is `inkattncheck`'s negative
+/// control (one reduction tree changed; an error for shapes it does not cover).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LoopKernel {
     Batched,
     Reference,
     NegCtl,
-}
-
-/// `TENYAK_INKLING_ATTN_RES=ref` selects the reference kernels, for A/B runs and checks.
-pub fn loop_kernel_from_env() -> LoopKernel {
-    static MODE: std::sync::OnceLock<LoopKernel> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("TENYAK_INKLING_ATTN_RES").as_deref() {
-        Ok("ref") => LoopKernel::Reference,
-        _ => LoopKernel::Batched,
-    })
 }
 
 /// Block attention residual over `blocks[..num_blocks]` (BF16 `[T, H]`) plus `partial`
@@ -498,7 +489,7 @@ pub fn attn_res(
     eps: f32,
 ) -> CudaResult<()> {
     attn_res_with(
-        loop_kernel_from_env(),
+        LoopKernel::Batched,
         s,
         blocks,
         partial,
@@ -577,7 +568,7 @@ pub fn cross_pass_msgs_layer(
     eps: f32,
 ) -> CudaResult<()> {
     cross_pass_msgs_layer_with(
-        loop_kernel_from_env(),
+        LoopKernel::Batched,
         s,
         b_prev,
         partial_prev,
@@ -641,7 +632,7 @@ pub fn msg_gate_prep(
     eps: f32,
 ) -> CudaResult<()> {
     msg_gate_prep_with(
-        loop_kernel_from_env(),
+        LoopKernel::Batched,
         s,
         h_ptr,
         m_ptr,

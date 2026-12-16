@@ -3055,19 +3055,17 @@ impl Inkling2Runner {
         let low_bytes = self.ws.msg_cat_bf16.bytes();
         let tmp = self.ws.msg_tmp_f32.as_ptr() as *mut f32;
         let tmp_floats = self.ws.msg_tmp_f32.bytes() / 4;
-        if inkling2::loop_kernel_from_env() == inkling2::LoopKernel::Batched
-            && inkling2::msg_gate_decode_ok(
-                ptrs,
-                t,
-                h,
-                gate_rank,
-                eps,
-                low as *const c_void,
-                low_bytes,
-                tmp as *const f32,
-                tmp_floats,
-            )
-        {
+        if inkling2::msg_gate_decode_ok(
+            ptrs,
+            t,
+            h,
+            gate_rank,
+            eps,
+            low as *const c_void,
+            low_bytes,
+            tmp as *const f32,
+            tmp_floats,
+        ) {
             inkling2::msg_gate_decode(
                 inkling2::MsgGateDecode::Fused,
                 s,

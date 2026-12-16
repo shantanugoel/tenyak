@@ -130,7 +130,7 @@ Two changes made the difference (each measured alone with `ctxbench`, base and n
   save files byte-identical, `rowinv` at T = 8 / 16 identical across all 48 visits, `bench/ref` reproduced exactly with
   `TENYAK_CHECK=moed-max-t=0`). `k_attn_res` goes 30.1 → 7.5 µs a call with PDL off (96 calls), `k_cross_pass_msgs_layer`
   13.8 → 6.9, `k_msg_gate_prep` 3.6 → 1.8. Step: −2.7 ms at 32 tokens, −2.4 at 64, −2.7 at 8k.
-  `TENYAK_INKLING_ATTN_RES=ref` runs the old kernels.
+  The old serial kernels stay as `inkattncheck`'s bit reference.
 - **Decode expert kernels** (`k_moed_*`, `TENYAK_CHECK=moed-max-t`, default 16): for T ≤ 16 rows the expert
   GEMMs are memory-bound GEMV-style kernels instead of the tensor-core GEMM, whose 36 × 129 grid at T = 1 has only 288
   live blocks, two stages and 69% of the bandwidth. They read the 1.58 GB of NVFP4 experts at 198 GB/s (84%; w13 114 µs
