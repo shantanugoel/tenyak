@@ -494,7 +494,7 @@ class GateModelsTest(unittest.TestCase):
             if p.startswith("refdata/oracle/"):
                 self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
         # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 22, 10])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 14, 4, 14, 11, 7, 10, 22, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
@@ -504,7 +504,10 @@ class GateModelsTest(unittest.TestCase):
             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer",
             "refdata/prompts/prompt-16k.txt", "tools/oracle/tiny-inkling2",
             "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors",
-            "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", "tools/oracle/goldens/tiny-inkling2-bf16-w4a4"]))
+            "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", "tools/oracle/goldens/tiny-inkling2-bf16-w4a4",
+            "tools/oracle/tiny-inkling2-tokenizer",
+            "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode",
+            "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
@@ -514,7 +517,7 @@ class GateModelsTest(unittest.TestCase):
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 71, 4, 7])
+                         [9, 80, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -2642,6 +2645,126 @@ class GateModelsTest(unittest.TestCase):
             self.assertEqual(x.exception.code, 2)
             self.assertIn("missing reference data", out.getvalue())
             self.assertIn("models/inkling-2-mini", out.getvalue())
+
+
+    # ---- #167: tiny recipes, N/A reasons and the new gate patterns -------
+    def test_tiny_not_applicable_validation_and_footnotes(self):
+        """The manifest N/A table needs a real row id, no evidence for that
+        family and a non-empty reason; the matrix footnotes each manifest N/A."""
+        def add_na(r, fam, rid, why):
+            r["tiny"].setdefault(fam, {}).setdefault("not_applicable", {})[rid] = why
+
+        for name, mutate, needle in [
+            ("unknown id", lambda r: add_na(r, "inkling", "no.such.row", "why"), "not a model x check matrix ID"),
+            ("evidence plus N/A", lambda r: add_na(r, "qwen", "fast.tiny_forward", "why"), "already has evidence"),
+            ("empty reason", lambda r: r["tiny"]["inkling"]["not_applicable"].__setitem__("fast.tiny_stage", "   "), "non-empty reason"),
+        ]:
+            with self.subTest(name):
+                raw = self.raw()
+                mutate(raw)
+                self.assert_rejected(raw, needle)
+        cells, m = self.cells([], [])
+        self.assertEqual(cells["fast.tiny_stage"]["cells"]["inkling"], gm.NA)
+        self.assertEqual(cells["sanitize.memcheck_stage"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        self.assertEqual(cells["sanitize.racecheck_stage"]["cells"]["inkling"], gm.NA)
+        notes = m["manifest_na"]
+        self.assertEqual(len(notes), 3)
+        md = "\n".join(gm.matrix_markdown(m))
+        self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / Inkling:", md)
+        self.assertIn("not applicable (bench/models.toml): sanitize · memcheck tiny stagecheck (shared by arch) / Inkling:", md)
+        self.assertIn("not applicable (bench/models.toml): sanitize · racecheck tiny stage checks (shared by arch) / Inkling:", md)
+        # structural N/A is not footnoted as a manifest N/A
+        self.assertNotIn("not applicable (bench/models.toml): fast · tiny mtpcheck", md)
+
+    def test_tiny_new_patterns(self):
+        """Each #167 gate pattern passes a real excerpt and every required line
+        is load-bearing."""
+        mod = gate_module()
+        decode_excerpt = (
+            "ok   input_ids: forward fp32/bf16 and both decode manifests agree (48 prompt tokens)\n"
+            "ok   decode.input_ids: fp32 and bf16 agree (8 decode steps)\n"
+            + "".join(f"ok   step.{i}: 94 checks, 0 failed\n" for i in range(8))
+            + "ok   shifted-step negative control: step N against step N+1 rejected for 7 of 7 adjacent pairs\n"
+            "inkdecodecheck: 755 checks, all passed\n")
+        decode_req = decode_excerpt.strip().splitlines()
+        for line in decode_req:
+            self.assertIsNone(re.search(mod.INK_DECODE_PATTERN,
+                                        "\n".join(l for l in decode_excerpt.splitlines() if l != line), re.M),
+                              f"inkdecodecheck passed without {line!r}")
+        self.assertIsNotNone(re.search(mod.INK_DECODE_PATTERN, decode_excerpt, re.M))
+        self.assertIsNone(re.search(mod.INK_DECODE_PATTERN, decode_excerpt + "FAIL something\n", re.M))
+        logprob_excerpt = (
+            "ok   forward: vs HF log_softmax: within twice forwardcheck's logit drift bound: max |Δ logprob| 1.4152, mean 0.4480 over 47 positions, top-1 agrees 15/47 [bound 8.129]\n"
+            "ok   forward: logits_of_rows equals the forward's own logits rows, bit for bit: 47 rows in 64-row calls (0 bits differ)\n"
+            "ok   forward: CONTROL: the same comparison one row off fails: max |Δ| 3.395\n"
+            "ok   prefix cache: after a request it extends, a prompt-logprobs request is admitted as a miss: cached 0 of 330 (cache hits so far 0)\n"
+            "ok   CONTROL: allowed to take the hit, it resumes and the reused rows have no logprobs: cached 322, 322 positions without logprobs\n"
+            "logprobcheck: PASS\n")
+        for line in logprob_excerpt.strip().splitlines():
+            self.assertIsNone(re.search(mod.INK_TINY_LOGPROB_PATTERN,
+                                        "\n".join(l for l in logprob_excerpt.splitlines() if l != line), re.M),
+                              f"tiny logprob passed without {line!r}")
+        self.assertIsNotNone(re.search(mod.INK_TINY_LOGPROB_PATTERN, logprob_excerpt, re.M))
+        smoke_excerpt = (
+            "ok   smoke: tenyak-serve ready: after 1.0s\n"
+            "ok   smoke: streamed chat [DONE]: 5 chunks\n"
+            "ok   smoke: streamed chat has chunks and a finish_reason: status 200, finish_reasons [None, 'length']\n"
+            "ok   smoke: usage.completion_tokens >= 1: completion_tokens 8\n"
+            "ok   smoke: /metrics parses strictly and counts the request: status 200, requests 1, 238 samples\n"
+            "ok   smoke: SIGTERM exits 0: exit 0\n"
+            "serve_e2e smoke: PASS\n")
+        for line in smoke_excerpt.strip().splitlines():
+            self.assertIsNone(re.search(mod.SERVE_SMOKE_PATTERN,
+                                        "\n".join(l for l in smoke_excerpt.splitlines() if l != line), re.M),
+                              f"serve smoke passed without {line!r}")
+        self.assertIsNotNone(re.search(mod.SERVE_SMOKE_PATTERN, smoke_excerpt, re.M))
+        self.assertIsNone(re.search(mod.SERVE_SMOKE_PATTERN, smoke_excerpt.replace("serve_e2e smoke: PASS", "serve_e2e smoke: FAIL"), re.M))
+
+    def test_tiny_dimensions_are_labelled(self):
+        """The manifest's tiny tokenizer/decode golden paths are pinned."""
+        c = self.catalog()
+        ti = c["tiny"]["inkling"]
+        self.assertEqual(ti["tokenizer"], "tools/oracle/tiny-inkling2-tokenizer")
+        self.assertEqual(ti["goldens"]["decode_fp32"], "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode")
+        self.assertEqual(ti["goldens"]["decode_bf16"], "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode")
+        self.assertEqual(sorted(ti["not_applicable"]), ["fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage"])
+
+    def test_synthetic_all_pass_covers_the_167_cells(self):
+        """With synthetic PASS evidence for every row the matrix covers, the
+        #167 cells are PASS or the manifest N/A; the two batchcheck Inkling cells
+        are the documented disabled-row gap."""
+        c = self.catalog()
+        rows = gm.matrix_rows(c)
+        checks, metrics = [], {}
+        for r in rows:
+            for mid in c["model_order"]:
+                spec = r["cells"][mid]
+                if spec["na"]:
+                    continue
+                for e in spec["evidence"]:
+                    if e[0] == "metric":
+                        metrics[e[1]] = (e[1], 1.0, 1.0, 0.0, 1.0, "ok", "")
+                    elif e[0] in ("check", "ref"):
+                        checks.append((e[1], e[2], True, "identical tokens" if e[0] == "ref" else "ok"))
+        cells, _ = self.cells(checks, metrics.values())
+        listed = [
+            ("fast.tiny_stage", "inkling"), ("fast.tiny_batch", "inkling"), ("fast.tiny_decode", "inkling"),
+            ("fast.tiny_logprob", "inkling"), ("fast.tiny_serve", "inkling"),
+            ("sanitize.memcheck_stage", "inkling"), ("sanitize.memcheck_batch", "inkling"),
+            ("sanitize.memcheck_decode", "inkling"), ("sanitize.memcheck_logprob", "inkling"),
+            ("sanitize.racecheck_stage", "inkling"), ("sanitize.racecheck_decode", "inkling"),
+            ("fast.tiny_graph", "qwen_bf16"), ("fast.tiny_rowinv", "qwen_bf16"), ("fast.tiny_detcheck", "qwen_bf16"),
+        ]
+        statuses = {key: cells[key[0]]["cells"][key[1]] for key in listed}
+        self.assertEqual(statuses[("fast.tiny_stage", "inkling")], gm.NA)
+        self.assertEqual(statuses[("sanitize.memcheck_stage", "inkling")], gm.NA)
+        self.assertEqual(statuses[("sanitize.racecheck_stage", "inkling")], gm.NA)
+        # The Inkling batchcheck cells stay a visible gap until the engine issue #190 is fixed
+        self.assertEqual(statuses[("fast.tiny_batch", "inkling")], gm.NOT_RUN)
+        self.assertEqual(statuses[("sanitize.memcheck_batch", "inkling")], gm.NOT_RUN)
+        for key, status in statuses.items():
+            if key not in (("fast.tiny_batch", "inkling"), ("sanitize.memcheck_batch", "inkling")):
+                self.assertIn(status, (gm.PASS, gm.NA), f"{key}: {status}")
 
 
 if __name__ == "__main__":

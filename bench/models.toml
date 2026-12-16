@@ -77,7 +77,14 @@ tokenizer = "refdata/tiny-tokenizer"
 
 [tiny.inkling]
 paths = { default = "tools/oracle/tiny-inkling2" }
-goldens = { dspark = "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors", fp32 = "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", bf16 = "tools/oracle/goldens/tiny-inkling2-bf16-w4a4" }
+goldens = { dspark = "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors", fp32 = "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", bf16 = "tools/oracle/goldens/tiny-inkling2-bf16-w4a4", decode_fp32 = "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode", decode_bf16 = "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode" }
+tokenizer = "tools/oracle/tiny-inkling2-tokenizer"
+# The tiny Inkling serve row is a smoke test (one streamed chat, /metrics, clean
+# exit); the full serve_e2e run stays on tiny Qwen.
+[tiny.inkling.not_applicable]
+"fast.tiny_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); Inkling's stage tensors are compared one by one by forwardcheck tiny Inkling (94 checks)."
+"sanitize.memcheck_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); Inkling's stage tensors are compared one by one by forwardcheck tiny Inkling (94 checks)."
+"sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; Inkling's kernels are racechecked by racecheck forwardcheck tiny Inkling, inkattncheck and inkmoedcheck."
 
 # real-checkpoint oracle directories
 [oracles.qwen]

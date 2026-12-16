@@ -60,7 +60,7 @@ _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primar
 _PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "decode", "prefill",
                 "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
 _DRAFTER_KEYS = {"path", "env", "with_head", "fp8_drafter"}
-_TINY_KEYS = {"paths", "goldens", "tokenizer"}
+_TINY_KEYS = {"paths", "goldens", "tokenizer", "not_applicable"}
 # the mixed-load workload (#105): one table for every preset, and per preset the
 # metrics it gates, the drafter the server's `--drafter auto` would run, and
 # their tolerances (set from the measured A/A spread)
@@ -210,6 +210,12 @@ def _validate(raw):
                 _relpath(v, f"{key}.{field}.{k}")
         if "tokenizer" in t:
             _relpath(t["tokenizer"], f"{key}.tokenizer")
+        if "not_applicable" in t:
+            na = _table(t["not_applicable"], f"{key}.not_applicable")
+            for rid, why in na.items():
+                _str(rid, f"{key}.not_applicable.{rid}")
+                if not isinstance(why, str) or not why.strip():
+                    _err(f"{key}.not_applicable.{rid}", "must be a non-empty reason")
 
     oracles = _table(raw.get("oracles"), "oracles")
     for name, o in oracles.items():
@@ -227,13 +233,36 @@ def _validate(raw):
     catalog = {"version": VERSION, "model_order": list(order), "perf_order": list(perf_order),
                "prompt_sets": {k: list(v) for k, v in prompt_sets.items()},
                "fixtures": dict(fixtures), "drafters": {k: dict(v) for k, v in drafters.items()},
-               "tiny": {k: dict(v) for k, v in tiny.items()}, "oracles": {k: dict(v) for k, v in oracles.items()},
+               "tiny": {k: {**v, "not_applicable": dict(v.get("not_applicable", {}))} for k, v in tiny.items()},
+               "oracles": {k: dict(v) for k, v in oracles.items()},
                "mixed": _mixed(raw.get("mixed")), "models": {}, "presets": {}}
     for mid in order:
         catalog["models"][mid] = _model(mid, models[mid], catalog)
 
     _cross(catalog)
     ids = {r["id"] for r in matrix_rows(catalog)}
+    # not-applicable reasons: a real row id, no evidence for that tiny family,
+    # and a non-empty reason (already checked in the tiny loop above).
+    for fam, t in catalog["tiny"].items():
+        na = t.get("not_applicable", {})
+        if not na:
+            continue
+        saved = {f: catalog["tiny"][f].get("not_applicable", {}) for f in catalog["tiny"]}
+        for f in catalog["tiny"]:
+            catalog["tiny"][f]["not_applicable"] = {}
+        base_rows = {r["id"]: r for r in matrix_rows(catalog)}
+        for f in catalog["tiny"]:
+            catalog["tiny"][f]["not_applicable"] = saved[f]
+        fam_models = [mid for mid in order if catalog["models"][mid]["tiny"] == fam]
+        for rid, why in na.items():
+            if not isinstance(why, str) or not why.strip():
+                _err(f"tiny.{fam}.not_applicable.{rid}", "must be a non-empty reason")
+            if rid not in ids:
+                _err(f"tiny.{fam}.not_applicable.{rid}", f"{rid!r} is not a model x check matrix ID")
+            for mid in fam_models:
+                if base_rows[rid]["cells"][mid]["evidence"]:
+                    _err(f"tiny.{fam}.not_applicable.{rid}",
+                         f"{rid!r} already has evidence for {mid} and cannot be not applicable")
     presets = _table(raw.get("presets"), "presets")
     for pid, p in presets.items():
         catalog["presets"][pid] = _preset(pid, p, catalog, ids)
@@ -673,15 +702,19 @@ def matrix_rows(catalog):
         return out
 
     # ---- fast: the tiny fixture families (one run per family, not per checkpoint)
-    add("fast.tiny_stage", "fast · tiny stage/batch checks",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck"), _c("fast", "batchcheck")]}), key="tiny")
+    add("fast.tiny_stage", "fast · tiny stagecheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck")]}), key="tiny")
+    # Inkling's batchcheck cell stays not run until #190 is fixed (batched-vs-sequential gap > 2%).
+    add("fast.tiny_batch", "fast · tiny batchcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "batchcheck")]}), key="tiny")
     add("fast.tiny_forward", "fast · tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
                                         _c("fast", "forwardcheck tiny per-expert")],
                                "inkling": [_c("fast", "forwardcheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_decode", "fast · tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded"),
-                                        _c("fast", "decodecheck uncapped")]}), key="tiny")
+                                        _c("fast", "decodecheck uncapped")],
+                               "inkling": [_c("fast", "inkdecodecheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_mtp", "fast · tiny mtpcheck",
         scoped(need={"drafter": "mtp"}, key="tiny", ev={"qwen": [_c("fast", "mtpcheck tiny")]}), key="tiny")
     add("fast.tiny_sched", "fast · tiny schedcheck (incl. invariants)",
@@ -704,20 +737,24 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")],
                                "inkling": [_c("fast", "kvpoolcheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_logprob", "fast · tiny logprobcheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")]}), key="tiny")
-    add("fast.tiny_serve", "fast · tiny serve_e2e",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "serve_e2e tiny")]}), key="tiny")
-    # tiny Inkling runs these three; tiny Qwen's gap is #167
+        scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")],
+                               "inkling": [_c("fast", "logprobcheck tiny Inkling")]}), key="tiny")
+    add("fast.tiny_serve", "fast · tiny serve_e2e (Inkling: smoke; the full serve_e2e runs on tiny Qwen)",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "serve_e2e tiny")],
+                               "inkling": [_c("fast", "serve smoke tiny Inkling")]}), key="tiny")
     add("fast.tiny_graph", "fast · tiny graphcheck",
-        scoped(key="tiny", ev={"inkling": [_c("fast", "graphcheck tiny Inkling")]
+        scoped(key="tiny", ev={"qwen": [_c("fast", "graphcheck tiny")],
+                               "inkling": [_c("fast", "graphcheck tiny Inkling")]
                                + [_c("fast", f"graphcheck tiny Inkling, {dt} KV") for dt in tiny_q["inkling"]]}),
         key="tiny")
     add("fast.tiny_rowinv", "fast · tiny rowinv",
-        scoped(key="tiny", ev={"inkling": [_c("fast", "rowinv tiny Inkling T=8"), _c("fast", "rowinv tiny Inkling T=16")]
+        scoped(key="tiny", ev={"qwen": [_c("fast", "rowinv tiny T=8"), _c("fast", "rowinv tiny T=16")],
+                               "inkling": [_c("fast", "rowinv tiny Inkling T=8"), _c("fast", "rowinv tiny Inkling T=16")]
                                + [_c("fast", f"rowinv tiny Inkling T=16, {dt} KV") for dt in tiny_q["inkling"]]}),
         key="tiny")
     add("fast.tiny_detcheck", "fast · tiny detcheck",
-        scoped(key="tiny", ev={"inkling": [_c("fast", f"detcheck tiny Inkling T={t}") for t in (1, 8, 16, 20, 400)]
+        scoped(key="tiny", ev={"qwen": [_c("fast", f"detcheck tiny T={t}") for t in (1, 32, 400)],
+                               "inkling": [_c("fast", f"detcheck tiny Inkling T={t}") for t in (1, 8, 16, 20, 400)]
                                + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]]}),
         key="tiny")
     for dt in qdts:
@@ -745,16 +782,20 @@ def matrix_rows(catalog):
         scoped(ev={"*": [_c("fast", "bufspec tables")]}))
 
     # ---- sanitize: the same tiny checks under compute-sanitizer
-    add("sanitize.memcheck_stage", "sanitize · memcheck tiny stage/batch checks",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck stagecheck"), _c("sanitize", "memcheck batchcheck")]}),
+    add("sanitize.memcheck_stage", "sanitize · memcheck tiny stagecheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck stagecheck")]}),
         key="tiny")
+    add("sanitize.memcheck_batch", "sanitize · memcheck tiny batchcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck batchcheck")]}),
+        key="tiny")  # Inkling: not run pending #190
     add("sanitize.memcheck_forward", "sanitize · memcheck tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forwardcheck tiny"),
                                         _c("sanitize", "memcheck forwardcheck tiny, coded")],
                                "inkling": [_c("sanitize", "memcheck forwardcheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_decode", "sanitize · memcheck tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck decodecheck"),
-                                        _c("sanitize", "memcheck decodecheck coded")]}), key="tiny")
+                                        _c("sanitize", "memcheck decodecheck coded")],
+                               "inkling": [_c("sanitize", "memcheck inkdecodecheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_mtp", "sanitize · memcheck tiny mtpcheck",
         scoped(need={"drafter": "mtp"}, key="tiny",
                ev={"qwen": [_c("sanitize", "memcheck mtpcheck tiny")]}), key="tiny")
@@ -765,7 +806,8 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forkcheck tiny")],
                                "inkling": [_c("sanitize", "memcheck forkcheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_logprob", "sanitize · memcheck tiny logprobcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck logprobcheck tiny")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck logprobcheck tiny")],
+                               "inkling": [_c("sanitize", "memcheck logprobcheck tiny Inkling")]}), key="tiny")
     for dt in qdts:
         add(f"sanitize.memcheck_prefix.{dt}", f"sanitize · memcheck tiny prefixcheck, {dt} KV",
             scoped(need={"kv": dt}, key="tiny",
@@ -777,7 +819,8 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck forwardcheck tiny")],
                                "inkling": [_c("sanitize", "racecheck forwardcheck tiny Inkling")]}), key="tiny")
     add("sanitize.racecheck_decode", "sanitize · racecheck tiny decodecheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck decodecheck")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck decodecheck")],
+                               "inkling": [_c("sanitize", "racecheck inkdecodecheck tiny Inkling")]}), key="tiny")
     add("sanitize.racecheck_mtp", "sanitize · racecheck tiny mtpcheck",
         scoped(need={"drafter": "mtp"}, key="tiny",
                ev={"qwen": [_c("sanitize", "racecheck mtpcheck tiny")]}), key="tiny")
@@ -933,6 +976,13 @@ def matrix_rows(catalog):
     add("perf.mixed", f"perf · mixed load ({mixed_label})", mixed_cells)
 
     for r in rows:
+        if r["_key"] == "tiny":
+            for mid in order:
+                fam = models[mid]["tiny"]
+                why = catalog["tiny"].get(fam, {}).get("not_applicable", {}).get(r["id"])
+                if why:
+                    r["cells"][mid] = {"evidence": [], "na": why}
+    for r in rows:
         r["label"] = _shared_label(r, models, order)
         del r["_key"]
     return rows
@@ -988,28 +1038,36 @@ def coverage(catalog, checks, metric_rows):
     for row in metric_rows or ():
         midx.setdefault(row[0], []).append(row)
     rows = []
+    notes = []
     for r in matrix_rows(catalog):
         cells, na = {}, {}
         for mid in catalog["model_order"]:
             spec = r["cells"][mid]
+            manifest_reason = catalog["tiny"].get(catalog["models"][mid]["tiny"], {}).get(
+                "not_applicable", {}).get(r["id"])
             if spec["na"]:
                 cells[mid], na[mid] = NA, spec["na"]
+                if manifest_reason and spec["na"] == manifest_reason:
+                    notes.append(f"not applicable (bench/models.toml): {r['label']} / "
+                                 f"{catalog['models'][mid]['label']}: {manifest_reason}")
             else:
                 cells[mid] = _cell(spec["evidence"], idx, midx)
         rows.append({"id": r["id"], "label": r["label"], "cells": cells, "na": na})
     return {"models": list(catalog["model_order"]),
             "labels": {mid: catalog["models"][mid]["label"] for mid in catalog["model_order"]},
-            "rows": rows}
+            "rows": rows, "manifest_na": notes}
 
 
 LEGEND = (
     "cells: PASS, FAIL, not run, not applicable. `not run` also covers a check the manifest expects that "
-    "no stage ran yet (the gaps #167 fills), a reference that was re-seeded or a drift that was "
-    "allowed, and a metric that was filtered out, is new or was never measured.",
+    "no stage ran yet (e.g. the tiny Inkling batchcheck cells disabled pending #190), a reference that "
+    "was re-seeded or a drift that was allowed, and a metric that was filtered out, is new or was never "
+    "measured.",
     "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
     "checkpoint, and never exercises the real weights; a combined row's failure flags every family it "
     "covers without naming a culprit. The `cpu` rows run against the primary checkpoint, plus "
-    "`grammarcheck` against Inkling when it is present; no `cpu` row runs against the FP8 checkpoint.",
+    "`grammarcheck` against Inkling when it is present; no `cpu` row runs against the FP8 checkpoint. "
+    "Reasons in bench/models.toml `not_applicable` are footnoted below the table.",
 )
 
 
@@ -1023,4 +1081,7 @@ def matrix_markdown(matrix):
               "|---" * (len(ids) + 1) + "|"]
     for r in matrix["rows"]:
         lines.append(f"| {r['label']} | " + " | ".join(r["cells"][m] for m in ids) + " |")
+    if matrix.get("manifest_na"):
+        lines.append("")
+        lines += matrix["manifest_na"]
     return lines

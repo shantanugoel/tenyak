@@ -303,6 +303,38 @@ The run is CPU-only in the oracle venv and deterministic (a re-run gives a
 byte-identical `forward.safetensors`), but another torch build will not match bit
 for bit: back the files up rather than rebuild them.
 
+### The tiny Inkling decode goldens and tokenizer
+
+`tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode/` and
+`tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode/` are the teacher-forced
+decode references `inkdecodecheck` reads (`bench/models.toml`
+`[tiny.inkling].goldens` `decode_fp32` / `decode_bf16`).  Each directory holds
+only `decode.safetensors` and `manifest.json`; the forward prompt ids come from
+the existing forward goldens.  `--decode-ids PATH` feeds each step from that
+file instead of the previous argmax; `--relative-paths ROOT` writes repo-relative
+paths and omits the uncommitted `.bin` `file` keys from the manifests.  Regenerate
+from the repo root with the oracle venv:
+
+```bash
+P=refdata/venv-oracle/bin/python
+G=tools/oracle/goldens
+$P -m tools.oracle.inkling2_dump --model tools/oracle/tiny-inkling2 --mode fp32-w4a4 --device cpu --seq-len 48 \
+   --decode 8 --relative-paths . --out $G/tiny-inkling2-fp32-w4a4-decode
+$P -m tools.oracle.inkling2_dump --model tools/oracle/tiny-inkling2 --mode bf16-w4a4 --device cpu --seq-len 48 \
+   --decode 8 --relative-paths . --out $G/tiny-inkling2-bf16-w4a4-decode \
+   --decode-ids $G/tiny-inkling2-fp32-w4a4-decode/decode.safetensors
+for d in $G/tiny-inkling2-{fp32,bf16}-w4a4-decode; do
+  find "$d" -maxdepth 1 -type f ! -name decode.safetensors ! -name manifest.json -delete
+done
+```
+
+Tiny Inkling-2 has no tokenizer in its checkpoint (320 unpadded tokens, image
+310, eos 318).  Its fixture `tools/oracle/tiny-inkling2-tokenizer/` (256 byte
+ranks plus the named Inkling specials) is generated without reading `models/` by
+`cargo run --release --bin mktinytok -- --inkling tools/oracle/tiny-inkling2-tokenizer`;
+`crates/tenyak-serve/src/tinytok.rs` writes the same bytes and a lib test
+compares them with the tracked files.
+
 How much the row proves: a random model amplifies tiny differences through the
 NVFP4 activation fake-quant, so the floor-derived bounds exceed `max|ref|` from
 `v1.moe_out` onwards.  The row is strict for `embed_out`, all of `v0` (router

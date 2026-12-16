@@ -28,7 +28,6 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use tenyak_engine::Engine;
-use tenyak_model::Config;
 
 const SLOTS: usize = 4;
 const STEPS: usize = 4;
@@ -83,19 +82,18 @@ fn main() {
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: batchcheck <model-dir>");
+        eprintln!("usage: batchcheck <model-dir> [--control]");
         std::process::exit(2);
     }
     let model_dir = Path::new(&args[1]);
-    let cfg = Config::load(model_dir).expect("config");
-    let tc = &cfg.text_config;
-    let vocab = tc.vocab_size;
-    let eos = tc.eos_token_id().unwrap_or(0);
+    let control = args.iter().skip(2).any(|a| a == "--control");
 
     // prefill lengths: all different, one of them a single token
     let lens = [5usize, 1, 9, 3];
     let max_tokens = lens.iter().sum::<usize>().max(SLOTS);
     let mut engine = Engine::new(model_dir, max_tokens, SLOTS, 512, SLOTS).expect("engine");
+    let vocab = engine.unpadded_vocab_size();
+    let eos = engine.eos() as u64;
     engine.set_capture(true);
 
     // ---- run 1: batched ------------------------------------------------
@@ -115,7 +113,7 @@ fn main() {
         }
     }
     let out = engine.forward_batch(&toks, &ids).expect("batched prefill");
-    batched.push(Call::take(&mut engine, groups, out));
+    batched.push(Call::take(&mut engine, groups.clone(), out));
 
     for step in 0..STEPS {
         let t: Vec<u32> = (0..SLOTS).map(|i| token(i, 100 + step, vocab, eos)).collect();
@@ -255,6 +253,62 @@ fn main() {
                     );
                 }
             }
+        }
+    }
+
+    // ---- negative control: perturb one batched slot's prefill token ----
+    let mut control_differ = 0usize;
+    if control {
+        let mut ctoks = toks.clone();
+        // slot 1's first prefill token is the second group's first row
+        let idx = lens[0];
+        ctoks[idx] = (ctoks[idx] + 1) % (vocab as u32 - 1);
+        for _ in 0..SLOTS {
+            engine.new_sequence().expect("slot");
+        }
+        let out = engine.forward_batch(&ctoks, &ids).expect("control prefill");
+        let ccall = Call::take(&mut engine, groups.clone(), out);
+        let bm = ccall.map();
+        let bmi = ccall.map_i();
+        let seq = &sequential[1][0];
+        for (name, want) in &seq.map() {
+            if is_state(name) {
+                continue;
+            }
+            let Some(got) = bm.get(name) else {
+                control_differ += 1;
+                continue;
+            };
+            let (start, len) = ccall.groups[1];
+            let per = got.len() / lens.iter().sum::<usize>();
+            let g = &got[start * per..(start + len) * per];
+            let (m, scale) = diff(g, want);
+            if m / scale.max(1e-6) > 0.02 {
+                control_differ += 1;
+            }
+        }
+        for (name, want) in &seq.map_i() {
+            let Some(got) = bmi.get(name) else {
+                control_differ += 1;
+                continue;
+            };
+            let (start, len) = ccall.groups[1];
+            let per = got.len() / lens.iter().sum::<usize>();
+            let g = &got[start * per..(start + len) * per];
+            if g != want.as_slice() {
+                control_differ += 1;
+            }
+        }
+        for i in 0..SLOTS {
+            engine.free_sequence(i);
+        }
+        println!(
+            "negative control: slot 1 token changed: {} tensors differ -> {}",
+            control_differ,
+            if control_differ > 0 { "detected" } else { "NOT DETECTED" }
+        );
+        if control_differ == 0 {
+            ok = false;
         }
     }
 

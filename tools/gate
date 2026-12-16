@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
-    tools/gate                 # everything (~56 min); run before merging to main
+    tools/gate                 # everything (~80–85 min); run before merging to main
     tools/gate unit            # CPU-only tests, no GPU lease (seconds after build)
-    tools/gate unit fast cpu   # the same plus the tiny-model suite and CPU checks (~2.5 min); the minimum before calling a change safe
+    tools/gate unit fast cpu   # the same plus the tiny-model suite and CPU checks (about 5-7 min); the minimum before calling a change safe
     tools/gate fast --allow-env    # run with TENYAK_* set (recorded; never a baseline)
     tools/gate correct exact   # pick stages: unit fast cpu sanitize correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
@@ -46,10 +46,13 @@ Stages
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
            grammar masks, logprobs, logit_bias, /tokenize, --max-queue,
            --request-timeout, graceful shutdown, CORS, /v1/messages and
-           /v1/responses, every stream's held-back tail); and tiny Inkling's own
+           /v1/responses, every stream's held-back tail); tiny Inkling's own
            8 checks (forwardcheck, schedcheck and its invariants, prefixcheck,
            forkcheck, kvpoolcheck, graphcheck, rowinv, detcheck) at default and
-           quantised KV (forwardcheck at default KV only)
+           quantised KV (forwardcheck at default KV only); inkdecodecheck
+           tiny Inkling, logprobcheck tiny Inkling and the serve smoke tiny
+           Inkling row (one streamed chat, /metrics, clean exit); and tiny Qwen
+           graphcheck, rowinv T=8/16 and detcheck T=1/32/400
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
@@ -59,9 +62,9 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~11 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck (26 rows, four of them tiny Inkling's: forwardcheck, schedcheck, forkcheck and the pooled prefixcheck under fp8 KV); racecheck
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck (28 rows, six of them tiny Inkling's: forwardcheck, schedcheck, forkcheck, inkdecodecheck, logprobcheck and the pooled prefixcheck under fp8 KV); racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
-           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck (13 rows, one of them tiny Inkling's forwardcheck); those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
+           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck (14 rows, two of them tiny Inkling's forwardcheck and inkdecodecheck); those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
@@ -808,14 +811,16 @@ def _project(c):
         entry("drafters", name, ("env",))
     dflash = entry("drafters", "dflash", ("path", "env", "with_head", "fp8_drafter"))
     tq = entry("tiny", "qwen", ("paths", "goldens", "tokenizer"))
-    ti = entry("tiny", "inkling", ("paths", "goldens"))
+    ti = entry("tiny", "inkling", ("paths", "goldens", "tokenizer"))
     for k in ("stacked", "mtp", "per_expert"):
         need(k in tq["paths"], f"tiny.qwen.paths.{k}", "the gate's tiny recipes need it")
     for k in ("bf16", "fp32", "mtp"):
         need(k in tq["goldens"], f"tiny.qwen.goldens.{k}", "the gate's tiny recipes need it")
     need("default" in ti["paths"], "tiny.inkling.paths.default", "the gate's tiny recipes need it")
-    for k in ("dspark", "fp32", "bf16"):
+    for k in ("dspark", "fp32", "bf16", "decode_fp32", "decode_bf16"):
         need(k in ti["goldens"], f"tiny.inkling.goldens.{k}", "the gate's tiny recipes need it")
+    need(isinstance(ti.get("tokenizer"), str) and ti["tokenizer"], "tiny.inkling.tokenizer",
+         "the gate's tiny Inkling recipes need it")
     oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
     oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc", "forward_fp32", "forward_bf16"))
 
@@ -962,7 +967,10 @@ TINY_INKLING = _P["TINY_INKLING"]
 
 # with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
 # the rest follow in report order
-FAST_PRIO = {"serve_e2e tiny": 51, "inkmoedcheck": 53.9,
+FAST_PRIO = {"serve_e2e tiny": 51, "inkmoedcheck": 53.9, "serve smoke tiny Inkling": 8,
+             "inkdecodecheck tiny Inkling": 1.5, "logprobcheck tiny Inkling": 2,
+             "graphcheck tiny": 1.7, "rowinv tiny T=8": 1.7, "rowinv tiny T=16": 1.7,
+             "detcheck tiny T=1": 1.2, "detcheck tiny T=32": 1.2, "detcheck tiny T=400": 1.2,
              **{f"kvpoolcheck tiny Inkling, {dt} KV": 39 for dt in INK_KV_DTYPES},
              "kvpoolcheck tiny Inkling": 21,
              **{f"schedcheck tiny Inkling, {dt} KV": 8 for dt in INK_KV_DTYPES},
@@ -1129,6 +1137,34 @@ INK_REAL_DETAIL = {
     "structcheck": r"^(ok   CONTROL: rows of a verify.*)$",
 }
 
+# The tiny Inkling rows added by #167 (inkdecodecheck, logprobcheck and the
+# serve smoke) and the tiny Qwen graph/rowinv/detcheck rows.  The tiny Inkling
+# batchcheck row is disabled pending #190.
+INK_DECODE_PATTERN = need_lines_no(
+    r"^ok   input_ids: forward fp32/bf16 and both decode manifests agree \(\d+ prompt tokens\)$",
+    r"^ok   decode.input_ids: fp32 and bf16 agree \(\d+ decode steps\)$",
+    *[rf"^ok   step\.{i}: [1-9]\d* checks, 0 failed$" for i in range(8)],
+    rf"^ok   shifted-step negative control: step N against step N\+1 rejected for [1-9]\d* of [1-9]\d* adjacent pairs$",
+    end=r"^inkdecodecheck: [1-9]\d* checks, all passed$",
+    forbid=(r"^FAIL",))
+INK_TINY_LOGPROB_PATTERN = need_lines_no(
+    rf"^ok   forward: vs HF log_softmax: within twice forwardcheck's logit drift bound: max \|Δ logprob\| {L} over 47 positions",
+    r"^ok   forward: logits_of_rows equals the forward's own logits rows, bit for bit",
+    r"^ok   forward: CONTROL: the same comparison one row off fails",
+    rf"^ok   prefix cache: after a request it extends, a prompt-logprobs request is admitted as a miss: cached 0 of \d+ \(cache hits so far \d+\)$",
+    rf"^ok   CONTROL: allowed to take the hit, it resumes and the reused rows have no logprobs: cached [1-9]\d*, [1-9]\d* positions without logprobs$",
+    end=r"^logprobcheck: PASS$",
+    forbid=(r"^FAIL",))
+SERVE_SMOKE_PATTERN = need_lines_no(
+    r"^ok   smoke: tenyak-serve ready",
+    r"^ok   smoke: streamed chat \[DONE\]",
+    r"^ok   smoke: streamed chat has chunks and a finish_reason",
+    r"^ok   smoke: usage\.completion_tokens >= 1",
+    r"^ok   smoke: /metrics parses strictly and counts the request",
+    r"^ok   smoke: SIGTERM exits 0",
+    end=r"^serve_e2e smoke: PASS$",
+    forbid=(r"^FAIL",))
+
 # ---- required files, and the test that fails without each ------------------
 # `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
 # `--lib`; the two optional checkpoints' weights and FP8 config have a standalone target each,
@@ -1180,8 +1216,11 @@ NEEDS = {
     # (the per-expert tiny checkpoint is used by a `fast` command but stays out of the preflight)
     "fast": [TINY_QWEN["paths"]["stacked"], TINY_QWEN["goldens"]["bf16"], TINY_QWEN["goldens"]["fp32"],
              TINY_QWEN["paths"]["mtp"], TINY_QWEN["goldens"]["mtp"], TINY_QWEN["tokenizer"], FIX["prompt_16k"],
-             TINY_INKLING, _P["TINY_INKLING_TABLE"]["goldens"]["dspark"],
-             _P["TINY_INKLING_TABLE"]["goldens"]["fp32"], _P["TINY_INKLING_TABLE"]["goldens"]["bf16"]],
+             TINY_INKLING, _P["TINY_INKLING_TABLE"]["tokenizer"],
+             _P["TINY_INKLING_TABLE"]["goldens"]["dspark"],
+             _P["TINY_INKLING_TABLE"]["goldens"]["fp32"], _P["TINY_INKLING_TABLE"]["goldens"]["bf16"],
+             _P["TINY_INKLING_TABLE"]["goldens"]["decode_fp32"],
+             _P["TINY_INKLING_TABLE"]["goldens"]["decode_bf16"]],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
                 _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
@@ -1271,12 +1310,13 @@ SANITIZE_MEMCHECK += [f"prefixcheck tiny pooled, {dt} KV" for dt in KV_DTYPES]
 SANITIZE_MEMCHECK += ["skinnycoded selftest small", "hccheck small-coded quick", "forwardcheck tiny, coded",
                       "decodecheck coded"]
 # tiny Inkling's rows (issue #95): the same set Qwen gets, less kvpoolcheck (172 s, as for Qwen)
-SANITIZE_MEMCHECK += ["forwardcheck tiny Inkling", "schedcheck tiny Inkling", "forkcheck tiny Inkling"] \
+SANITIZE_MEMCHECK += ["forwardcheck tiny Inkling", "schedcheck tiny Inkling", "forkcheck tiny Inkling",
+                      "inkdecodecheck tiny Inkling", "logprobcheck tiny Inkling"] \
     + [f"prefixcheck tiny Inkling pooled, {dt} KV" for dt in INK_KV_DTYPES]
 # shared-memory hazards: the kernels with cp.async pipelines and block reductions
 SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
                       "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small",
-                      "hccheck small-coded quick", "forwardcheck tiny Inkling"]
+                      "hccheck small-coded quick", "forwardcheck tiny Inkling", "inkdecodecheck tiny Inkling"]
 
 
 def _killpg(pid):
@@ -2138,6 +2178,29 @@ class Gate:
                 [f"{T}/rowinv", I, "--prompt", FIX["prompt_16k"], "--t", "16", "--control"], env=kv, t=16)
             ink(f"detcheck tiny Inkling T=400, {dt} KV", "detcheck",
                 [f"{T}/detcheck", I, "--t", "400", "--control"], env=kv)
+        # ---- #167: tiny Inkling decode/logprob/serve, tiny Qwen graph/rowinv/detcheck ----
+        check("inkdecodecheck tiny Inkling",
+              [f"{T}/inkdecodecheck", I, GI["fp32"], GI["bf16"], GI["decode_fp32"], GI["decode_bf16"]],
+              INK_DECODE_PATTERN, detail_re=r"^(inkdecodecheck: \d+ checks, all passed)$")
+        check("logprobcheck tiny Inkling",
+              [f"{T}/logprobcheck", I, "--tokenizer", TINY_INKLING_TABLE["tokenizer"],
+               "--golden", GI["fp32"], "--ink-floor", GI["bf16"]],
+              INK_TINY_LOGPROB_PATTERN, detail_re=r"^(logprobcheck: PASS)$")
+        check("serve smoke tiny Inkling",
+              ["python3", "tools/serve_e2e.py", "--smoke", "--model", I,
+               "--tokenizer", TINY_INKLING_TABLE["tokenizer"], "--server", f"{T}/tenyak-serve"],
+              SERVE_SMOKE_PATTERN, detail_re=r"^(serve_e2e smoke: PASS)$")
+        check("graphcheck tiny", [f"{T}/graphcheck", mtp], INK_REQUIRE["graphcheck"],
+              detail_re=INK_DETAIL["graphcheck"])
+        for t in (8, 16):
+            check(f"rowinv tiny T={t}",
+                  [f"{T}/rowinv", mtp, "--prompt", os.path.join(self.dir, "tiny-qwen.ids"),
+                   "--t", str(t), "--control"],
+                  INK_REQUIRE["rowinv"](t) + rowinv_rows(t), detail_re=INK_DETAIL["rowinv"])
+        for t in (1, 32, 400):
+            check(f"detcheck tiny T={t}",
+                  [f"{T}/detcheck", mtp, "--t", str(t), "--runs", "2", "--control"],
+                  INK_REAL["detcheck"], detail_re=INK_REAL_DETAIL["detcheck"])
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
             check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
@@ -2325,7 +2388,20 @@ class Gate:
     def stage_unit(self):
         self.run_items(self.unit_items())
 
+    def write_prompt_ids(self, name, n=1104):
+        """Write the first n ids of prompt_16k atomically into the run directory."""
+        p = os.path.join(ROOT, FIX["prompt_16k"])
+        with open(p) as f:
+            ids = f.read().split()
+        assert len(ids) == 16384, f"{FIX['prompt_16k']}: expected 16384 ids, got {len(ids)}"
+        dst = os.path.join(self.dir, name)
+        tmp = dst + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(" ".join(ids[:n]) + "\n")
+        os.replace(tmp, dst)
+
     def stage_fast(self):
+        self.write_prompt_ids("tiny-qwen.ids")
         gpu, tests, lanes = self.tiny_items(), self.gpu_test_items(), self.args.lanes
         items = gpu + tests
         if lanes == 1:

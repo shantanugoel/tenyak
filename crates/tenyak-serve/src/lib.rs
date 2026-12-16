@@ -36,6 +36,7 @@ pub mod proc;
 pub mod sampler;
 pub mod signals;
 pub mod stop;
+pub mod tinytok;
 pub mod video;
 pub mod worker;
 
