@@ -43,8 +43,6 @@ pub struct LookupCfg {
     pub k: usize,
     /// A match this long is used without weighing it against the model's draft.
     pub strong: usize,
-    /// Skip the model's draft when the match is strong and has been right.
-    pub skip_draft: bool,
     /// One sequence alone verifies its whole proposal instead of the width
     /// the planner picks (verification: it makes the check reach 16-row
     /// verifies on a model whose lookup acceptance is low).
@@ -52,10 +50,9 @@ pub struct LookupCfg {
 }
 
 impl LookupCfg {
-    pub const OFF: Self = Self { on: false, min: 6, k: crate::ROW_INVARIANT_MAX_T - 1, strong: 16, skip_draft: false, full_width: false };
+    pub const OFF: Self = Self { on: false, min: 6, k: crate::ROW_INVARIANT_MAX_T - 1, strong: 16, full_width: false };
 
-    /// `TENYAK_LOOKUP` (0/1), `TENYAK_LOOKUP_MIN`, `TENYAK_LOOKUP_K`,
-    /// `TENYAK_LOOKUP_SKIP_DRAFT`.
+    /// `TENYAK_LOOKUP` (0/1), `TENYAK_LOOKUP_MIN`, `TENYAK_LOOKUP_K`.
     pub fn from_env() -> Self {
         let num = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let flag = |k: &str, d: bool| std::env::var(k).map_or(d, |v| v != "0");
@@ -64,7 +61,6 @@ impl LookupCfg {
             min: num("TENYAK_LOOKUP_MIN", Self::OFF.min).max(NGRAM),
             k: num("TENYAK_LOOKUP_K", Self::OFF.k).clamp(1, crate::ROW_INVARIANT_MAX_T - 1),
             strong: Self::OFF.strong,
-            skip_draft: flag("TENYAK_LOOKUP_SKIP_DRAFT", false),
             full_width: false,
         }
     }

@@ -240,13 +240,6 @@ pub struct OneDraft {
     pub mtp: bool,
 }
 
-impl OneDraft {
-    /// No draft (a plain decode row), as when a step skips its drafter.
-    pub fn none(mtp: bool) -> Self {
-        Self { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp }
-    }
-}
-
 /// Where one speculative step's wall clock went.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpecTiming {
