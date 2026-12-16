@@ -14,7 +14,7 @@ use crate::runner::{decode_u32_slice, encode_u32_slice, DraftVocabPolicy, MropeS
 use crate::spec::Drafter;
 use crate::state::{StatePlan, StatePool};
 use crate::vision::VisionTower;
-use crate::weights::{ExpertFormat, Weights};
+use crate::weights::{expert_format_bit, hash_drafter_format, Weights};
 use crate::workspace::Workspace;
 
 /// Architecture-specific state and workspaces for Qwen4-MoE.
@@ -376,7 +376,7 @@ impl Qwen4Runner {
         // 3. Weight format per layer (FP8 vs BF16) + n-gram FP8 decode flag.
         h.update_u64(self.w.layers.len() as u64);
         for l in &self.w.layers {
-            let is_fp8 = matches!(l.moe.format, ExpertFormat::Fp8Block { .. }) as u64;
+            let is_fp8 = expert_format_bit(l.moe.gate_up_proj, l.moe.down_proj);
             h.update_u64(is_fp8);
         }
         let ngram_fp8 = rt.store.ngram.as_ref().is_some_and(|n| n.decode.is_some()) as u64;
@@ -399,13 +399,7 @@ impl Qwen4Runner {
         );
 
         // 5. Active drafter identity (MTP head weight format or DFlash2 checkpoint identity).
-        match self.drafter.mtp() {
-            Some(m) => {
-                h.update_u64(1);
-                h.update_u64(matches!(m.w.moe.format, ExpertFormat::Fp8Block { .. }) as u64);
-            }
-            None => h.update_u64(0),
-        }
+        hash_drafter_format(&mut h, self.drafter.mtp().map(|m| &m.w.moe));
         match self.drafter.dflash() {
             Some(df) => {
                 let (file_len, hdr_hash, block, fp8) = df.fingerprint();

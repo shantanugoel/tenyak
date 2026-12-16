@@ -50,7 +50,7 @@ pub use crate::runner::{
 };
 use crate::state::QsaState;
 use crate::vision::{splice_image_embeddings_device, VisionTower};
-use crate::weights::{ExpertFormat, GdnWeights, MoeWeights, QsaWeights};
+use crate::weights::{expert_scale_pair, GdnWeights, MoeWeights, QsaWeights};
 use crate::workspace::Workspace;
 
 /// Longest DeltaNet segment that still takes the recurrent kernel.
@@ -1605,7 +1605,7 @@ impl Qwen4Runner {
         let vocab = self.cfg.vocab_size;
 
         // ---- embedding: [T, h] -> [T, hc*h] -----------------------------
-        let emb = rt.store.device_ptr(self.w.embed_tokens)?;
+        let emb = rt.store.device_ptr(self.w.embed_tokens.data_id())?;
         ops::gather_rows(
             &rt.stream,
             emb as *const c_void,
@@ -1770,11 +1770,11 @@ impl Qwen4Runner {
         )
         .map_err(|e| format!("logits gather: {e}"))?;
         rt.gmark(Stage::Other);
-        let head = rt.store.device_ptr(self.w.lm_head)?;
+        let head = rt.store.device_ptr(self.w.lm_head.data_id())?;
         self.gemm_w(
             rt,
             self.ws.logits_in.as_ptr() as *const c_void,
-            self.w.lm_head,
+            self.w.lm_head.data_id(),
             head as *const c_void,
             self.ws.logits.as_ptr(),
             nrows,
@@ -1797,7 +1797,7 @@ impl Qwen4Runner {
         if let Some(bad) = rows.iter().find(|&&r| r >= self.ws.max_tokens) {
             return Err(format!("logits row {bad} out of range"));
         }
-        let head = rt.store.device_ptr(self.w.lm_head)?;
+        let head = rt.store.device_ptr(self.w.lm_head.data_id())?;
         let _ = rt.ensure_extra_logits(h, vocab)?;
         let x = rt.extra_logits.as_ref().expect("allocated above");
         for (c, chunk) in rows.chunks(EXTRA_LOGITS_ROWS).enumerate() {
@@ -1882,17 +1882,17 @@ impl Qwen4Runner {
         };
 
         let ple = self.w.layers[layer].ple.unwrap();
-        let w_key = rt.store.device_ptr(ple.key_proj)?;
-        let w_val = rt.store.device_ptr(ple.value_proj)?;
+        let w_key = rt.store.device_ptr(ple.key_proj.data_id())?;
+        let w_val = rt.store.device_ptr(ple.value_proj.data_id())?;
         let w_nk = rt.store.device_ptr(ple.norm_key)?;
         let w_nq = rt.store.device_ptr(ple.norm_query)?;
         let w_nc = rt.store.device_ptr(ple.norm_conv)?;
         let w_conv = rt.store.device_ptr(ple.conv)?;
         let s = &rt.stream;
 
-        self.gemm_w(rt, emb, ple.key_proj, w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
+        self.gemm_w(rt, emb, ple.key_proj.data_id(), w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
             .map_err(|e| format!("ple key: {e}"))?;
-        self.gemm_w(rt, emb, ple.value_proj, w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
+        self.gemm_w(rt, emb, ple.value_proj.data_id(), w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
             .map_err(|e| format!("ple value: {e}"))?;
         ops::rmsnorm_grouped(s, self.ws.ple_key.as_ptr() as *const c_void, w_nk as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
             .map_err(|e| format!("ple norm_key: {e}"))?;
@@ -1942,17 +1942,17 @@ impl Qwen4Runner {
         let val_dim = dv * hv;
         let conv_dim = key_dim * 2 + val_dim;
 
-        let wqkv = rt.store.device_ptr(gdn.in_proj_qkv)?;
-        let wz = rt.store.device_ptr(gdn.in_proj_z)?;
-        let wb = rt.store.device_ptr(gdn.in_proj_b)?;
-        let wa = rt.store.device_ptr(gdn.in_proj_a)?;
+        let wqkv = rt.store.device_ptr(gdn.in_proj_qkv.data_id())?;
+        let wz = rt.store.device_ptr(gdn.in_proj_z.data_id())?;
+        let wb = rt.store.device_ptr(gdn.in_proj_b.data_id())?;
+        let wa = rt.store.device_ptr(gdn.in_proj_a.data_id())?;
         let wconv = rt.store.device_ptr(gdn.conv)?;
         let wnorm = rt.store.device_ptr(gdn.norm)?;
-        let wout = rt.store.device_ptr(gdn.out_proj)?;
+        let wout = rt.store.device_ptr(gdn.out_proj.data_id())?;
 
-        self.gemm_w(rt, self.ws.mixed.as_ptr() as *const c_void, gdn.in_proj_qkv, wqkv as *const c_void, self.ws.qkv.as_ptr(), t, conv_dim, h)
+        self.gemm_w(rt, self.ws.mixed.as_ptr() as *const c_void, gdn.in_proj_qkv.data_id(), wqkv as *const c_void, self.ws.qkv.as_ptr(), t, conv_dim, h)
             .map_err(|e| format!("qkv: {e}"))?;
-        self.gemm_w(rt, self.ws.mixed.as_ptr() as *const c_void, gdn.in_proj_z, wz as *const c_void, self.ws.z.as_ptr(), t, val_dim, h)
+        self.gemm_w(rt, self.ws.mixed.as_ptr() as *const c_void, gdn.in_proj_z.data_id(), wz as *const c_void, self.ws.z.as_ptr(), t, val_dim, h)
             .map_err(|e| format!("z: {e}"))?;
         rt.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wb as *const c_void, self.ws.b.as_ptr(), t, hv, h)
             .map_err(|e| format!("b: {e}"))?;
@@ -2073,7 +2073,7 @@ impl Qwen4Runner {
         .map_err(|e| format!("gdn norm: {e}"))?;
         rt.cap(&format!("deltanet.{l}.norm_out"), self.ws.core.as_ptr(), t * val_dim);
 
-        self.gemm_w(rt, self.ws.core.as_ptr() as *const c_void, gdn.out_proj, wout as *const c_void, self.ws.block_out.as_ptr(), t, h, val_dim)
+        self.gemm_w(rt, self.ws.core.as_ptr() as *const c_void, gdn.out_proj.data_id(), wout as *const c_void, self.ws.block_out.as_ptr(), t, h, val_dim)
             .map_err(|e| format!("gdn out: {e}"))?;
         rt.cap(&format!("deltanet.{l}.out"), self.ws.block_out.as_ptr(), t * h);
         Ok(())
@@ -2104,17 +2104,17 @@ impl Qwen4Runner {
         let ratio = cfg.indexer_compress_ratio;
         let width = budget + ratio - 1;
 
-        let wq = rt.store.device_ptr(qsa.q_proj)?;
-        let wk = rt.store.device_ptr(qsa.k_proj)?;
-        let wv = rt.store.device_ptr(qsa.v_proj)?;
-        let wo = rt.store.device_ptr(qsa.o_proj)?;
+        let wq = rt.store.device_ptr(qsa.q_proj.data_id())?;
+        let wk = rt.store.device_ptr(qsa.k_proj.data_id())?;
+        let wv = rt.store.device_ptr(qsa.v_proj.data_id())?;
+        let wo = rt.store.device_ptr(qsa.o_proj.data_id())?;
         let wqn = rt.store.device_ptr(qsa.q_norm)?;
         let wkn = rt.store.device_ptr(qsa.k_norm)?;
-        let widx = rt.store.device_ptr(qsa.index_qk_proj)?;
+        let widx = rt.store.device_ptr(qsa.index_qk_proj.data_id())?;
         let wiq = rt.store.device_ptr(qsa.index_q_norm)?;
         let wik = rt.store.device_ptr(qsa.index_k_norm)?;
 
-        self.gemm_w(rt, ws.mixed.as_ptr() as *const c_void, qsa.q_proj, wq as *const c_void, ws.q.as_ptr(), t, nh * hd * 2, h)
+        self.gemm_w(rt, ws.mixed.as_ptr() as *const c_void, qsa.q_proj.data_id(), wq as *const c_void, ws.q.as_ptr(), t, nh * hd * 2, h)
             .map_err(|e| format!("q_proj: {e}"))?;
         rt.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wk as *const c_void, ws.k.as_ptr(), t, nkv * hd, h)
             .map_err(|e| format!("k_proj: {e}"))?;
@@ -2230,7 +2230,7 @@ impl Qwen4Runner {
             rt.cap(&format!("qsa.{tag}.values"), slot_off(st.kv_v), per_slot);
         }
 
-        self.gemm_w(rt, ws.attn.as_ptr() as *const c_void, qsa.o_proj, wo as *const c_void, ws.block_out.as_ptr(), t, h, nh * hd)
+        self.gemm_w(rt, ws.attn.as_ptr() as *const c_void, qsa.o_proj.data_id(), wo as *const c_void, ws.block_out.as_ptr(), t, h, nh * hd)
             .map_err(|e| format!("o_proj: {e}"))?;
         Ok(())
     }
@@ -2253,16 +2253,18 @@ impl Qwen4Runner {
         let i = cfg.moe_intermediate_size;
         let si = cfg.shared_expert_intermediate_size;
 
-        let wr = rt.store.device_ptr(moe.router)?;
-        let wgu = rt.store.base_ptr(moe.gate_up_proj)?;
-        let wd = rt.store.base_ptr(moe.down_proj)?;
-        let wsg = rt.store.device_ptr(moe.shared_gate_proj)?;
-        let wsu = rt.store.device_ptr(moe.shared_up_proj)?;
-        let wsd = rt.store.device_ptr(moe.shared_down_proj)?;
-        let wgate = rt.store.device_ptr(moe.shared_gate)?;
-        let fp8 = match moe.format {
-            ExpertFormat::Bf16 => None,
-            ExpertFormat::Fp8Block { gate_up_scale, down_scale } => Some(kernels::Fp8Scales {
+        let wr = rt.store.device_ptr(moe.router.data_id())?;
+        let wgu = rt.store.base_ptr(moe.gate_up_proj.data_id())?;
+        let wd = rt.store.base_ptr(moe.down_proj.data_id())?;
+        let wsg = rt.store.device_ptr(moe.shared_gate_proj.data_id())?;
+        let wsu = rt.store.device_ptr(moe.shared_up_proj.data_id())?;
+        let wsd = rt.store.device_ptr(moe.shared_down_proj.data_id())?;
+        let wgate = rt.store.device_ptr(moe.shared_gate.data_id())?;
+        let fp8 = match expert_scale_pair(moe.gate_up_proj, moe.down_proj)
+            .map_err(|e| format!("moe.{tag}: {e}"))?
+        {
+            None => None,
+            Some((gate_up_scale, down_scale)) => Some(kernels::Fp8Scales {
                 gate_up: rt.store.device_ptr(gate_up_scale)? as *const f32,
                 down: rt.store.device_ptr(down_scale)? as *const f32,
             }),
@@ -2300,7 +2302,9 @@ impl Qwen4Runner {
             )
             .map_err(|e| format!("route: {e}"))?;
         }
-        if !(rt.store.is_resident(moe.gate_up_proj) && rt.store.is_resident(moe.down_proj)) {
+        if !(rt.store.is_resident(moe.gate_up_proj.data_id())
+            && rt.store.is_resident(moe.down_proj.data_id()))
+        {
             let mut idx = vec![0i32; t * k];
             ws.route_idx.copy_to_host(&mut idx).map_err(|e| format!("route_idx d2h: {e}"))?;
             let mut used = vec![false; e];
@@ -2310,8 +2314,8 @@ impl Qwen4Runner {
                 }
             }
             let which: Vec<usize> = (0..e).filter(|&x| used[x]).collect();
-            rt.store.ensure_slices(moe.gate_up_proj, &which)?;
-            rt.store.ensure_slices(moe.down_proj, &which)?;
+            rt.store.ensure_slices(moe.gate_up_proj.data_id(), &which)?;
+            rt.store.ensure_slices(moe.down_proj.data_id(), &which)?;
         }
         if t <= moe_decode_max_t() && kernels::moe_decode_ok(t, k, h, i, si)
             && kernels::moe_decode_workspace_bytes(t, k, i, si) <= self.moe_ws.bytes()

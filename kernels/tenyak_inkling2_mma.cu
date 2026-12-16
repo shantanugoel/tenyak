@@ -550,6 +550,35 @@ extern "C" int ty_inkling_swiglu_interleaved_bf16(const void *w13_out, void *out
     return 0;
 }
 
+/* Format-named host forwarders (issue #122): every argument is passed through
+   unchanged, stream last.  The old ty_inkling_* symbols above stay exported. */
+extern "C" int ty_nvfp4_quant(const void *x, void *x_q, void *x_s, float *x_amax, int R, int K,
+                              void *stream) {
+    return ty_inkling_quant_nvfp4(x, x_q, x_s, x_amax, R, K, stream);
+}
+
+extern "C" int ty_mxfp8_quant(const void *x, void *x_q, void *x_s, int R, int K, void *stream) {
+    return ty_inkling_quant_mxfp8(x, x_q, x_s, R, K, stream);
+}
+
+extern "C" int ty_nvfp4_swiglu_quant(const void *w13_out, void *mid_q, void *mid_s,
+                                     float *mid_amax, int R, int I, float gate_cap, float up_cap,
+                                     int in_is_f32, void *stream) {
+    return ty_inkling_swiglu_quant_nvfp4(w13_out, mid_q, mid_s, mid_amax, R, I, gate_cap, up_cap,
+                                         in_is_f32, stream);
+}
+
+extern "C" int ty_mxfp8_swiglu_quant(const void *w13_out, void *mid_q, void *mid_s, int R, int I,
+                                     float gate_cap, float up_cap, int in_is_f32, void *stream) {
+    return ty_inkling_swiglu_quant_mxfp8(w13_out, mid_q, mid_s, R, I, gate_cap, up_cap, in_is_f32,
+                                         stream);
+}
+
+extern "C" int ty_bf16_swiglu_interleaved(const void *w13_out, void *out, int R, int I,
+                                          float gate_cap, float up_cap, void *stream) {
+    return ty_inkling_swiglu_interleaved_bf16(w13_out, out, R, I, gate_cap, up_cap, stream);
+}
+
 // ================================================================== 2. Decode GEMVs
 
 #define INK_MD_WARPS 8
@@ -952,6 +981,41 @@ extern "C" int ty_inkling_moed_w2_mxfp8(const void *mid_q, const void *mid_s, co
                             router_idx, router_w, (bf16 *)out, E, top_k, H, I));
     }
     return 0;
+}
+
+/* Format-named host forwarders for the row-invariant decode GEMVs (issue #122). */
+extern "C" int ty_nvfp4_moed_w13(const void *x_q, const void *x_s, const float *x_amax,
+                                 const void *w_q, const void *w_s, const float *w_amax,
+                                 const float *w_denom, const int *router_idx, void *out, int T,
+                                 int E, int top_k, int H, int I, float gate_cap, float up_cap,
+                                 void *stream) {
+    return ty_inkling_moed_w13_nvfp4(x_q, x_s, x_amax, w_q, w_s, w_amax, w_denom, router_idx, out,
+                                     T, E, top_k, H, I, gate_cap, up_cap, stream);
+}
+
+extern "C" int ty_nvfp4_moed_w2(const void *mid_q, const void *mid_s, const float *mid_amax,
+                                const void *w_q, const void *w_s, const float *w_amax,
+                                const float *w_denom, const int *router_idx,
+                                const float *router_w, void *out, int T, int E, int top_k, int H,
+                                int I, void *stream) {
+    return ty_inkling_moed_w2_nvfp4(mid_q, mid_s, mid_amax, w_q, w_s, w_amax, w_denom,
+                                    router_idx, router_w, out, T, E, top_k, H, I, stream);
+}
+
+extern "C" int ty_mxfp8_moed_w13(const void *x_q, const void *x_s, const void *w_q,
+                                 const void *w_s, const int *router_idx, void *out, int T, int E,
+                                 int top_k, int H, int I, float gate_cap, float up_cap,
+                                 void *stream) {
+    return ty_inkling_moed_w13_mxfp8(x_q, x_s, w_q, w_s, router_idx, out, T, E, top_k, H, I,
+                                     gate_cap, up_cap, stream);
+}
+
+extern "C" int ty_mxfp8_moed_w2(const void *mid_q, const void *mid_s, const void *w_q,
+                                const void *w_s, const int *router_idx, const float *router_w,
+                                void *out, int T, int E, int top_k, int H, int I,
+                                void *stream) {
+    return ty_inkling_moed_w2_mxfp8(mid_q, mid_s, w_q, w_s, router_idx, router_w, out, T, E,
+                                    top_k, H, I, stream);
 }
 
 // ================================================================== 3. Prefill Sort & MMA
@@ -1639,6 +1703,26 @@ extern "C" int ty_inkling_moe_gemm_mxfp8(const void *x_q, const void *x_s, const
                             (bf16 *)out, N, K));
     }
     return 0;
+}
+
+/* Format-named host forwarders for the grouped MMA GEMMs (issue #122). */
+extern "C" int ty_nvfp4_moe_gemm(const void *x_q, const void *x_s, const float *x_amax,
+                                 const void *w_q, const void *w_s, const float *w_amax,
+                                 const float *w_denom, const int *tile_expert,
+                                 const int *tile_start, const int *tile_count,
+                                 const int *pair_token, void *out, int N, int K, int max_tiles,
+                                 int BM, void *stream) {
+    return ty_inkling_moe_gemm_nvfp4(x_q, x_s, x_amax, w_q, w_s, w_amax, w_denom, tile_expert,
+                                     tile_start, tile_count, pair_token, out, N, K, max_tiles,
+                                     BM, stream);
+}
+
+extern "C" int ty_mxfp8_moe_gemm(const void *x_q, const void *x_s, const void *w_q,
+                                 const void *w_s, const int *tile_expert, const int *tile_start,
+                                 const int *tile_count, const int *pair_token, void *out, int N,
+                                 int K, int max_tiles, int BM, void *stream) {
+    return ty_inkling_moe_gemm_mxfp8(x_q, x_s, w_q, w_s, tile_expert, tile_start, tile_count,
+                                     pair_token, out, N, K, max_tiles, BM, stream);
 }
 
 // ------------------------------------------------------------------ Scatter-reduce & Combine

@@ -306,25 +306,25 @@ impl CodedState {
         if mode != CodedMode::Off {
             // the MTP head is coded like the rest, but plain decode never reads it
             let mut add = |id: usize, mtp: bool| sources.push((CodedLabel { key: id, plain_decode: !mtp }, CodedSource::Store(id)));
-            add(w.lm_head, false);
+            add(w.lm_head.data_id(), false);
             for l in &w.layers {
                 if let Some(g) = &l.gdn {
-                    add(g.in_proj_qkv, false);
-                    add(g.in_proj_z, false);
-                    add(g.out_proj, false);
+                    add(g.in_proj_qkv.data_id(), false);
+                    add(g.in_proj_z.data_id(), false);
+                    add(g.out_proj.data_id(), false);
                 }
                 if let Some(q) = &l.qsa {
-                    add(q.q_proj, false);
-                    add(q.o_proj, false);
+                    add(q.q_proj.data_id(), false);
+                    add(q.o_proj.data_id(), false);
                 }
                 if let Some(p) = &l.ple {
-                    add(p.key_proj, false);
-                    add(p.value_proj, false);
+                    add(p.key_proj.data_id(), false);
+                    add(p.value_proj.data_id(), false);
                 }
             }
             if let Some(m) = &w.mtp {
-                add(m.qsa.q_proj, true);
-                add(m.qsa.o_proj, true);
+                add(m.qsa.q_proj.data_id(), true);
+                add(m.qsa.o_proj.data_id(), true);
             }
         }
         let mut st = Self::from_sources(sources, store, mode);
@@ -374,8 +374,8 @@ impl CodedState {
         // (tensor, in the MTP head, what reads its copy)
         let mut want: Vec<(usize, bool, Kind)> = Vec::new();
         let mut hc_pair = |m: &HcWeights, mtp: bool| {
-            want.push((m.down, mtp, Kind::HcDown));
-            want.push((m.up, mtp, Kind::HcUp));
+            want.push((m.down.data_id(), mtp, Kind::HcDown));
+            want.push((m.up.data_id(), mtp, Kind::HcUp));
         };
         for l in &w.layers {
             hc_pair(&l.attn_hc, false);
@@ -472,7 +472,7 @@ impl CodedState {
     /// The coded copies of a hyper-connection's `down` and `up`, once packed (`None` for a matrix that
     /// has none: HC off, rejected by the packer, or not yet packed), as `hc::hyper_connection` takes them.
     pub fn hc(&self, hcw: &HcWeights) -> HcCoded<'_> {
-        (self.get(hcw.down), self.get(hcw.up))
+        (self.get(hcw.down.data_id()), self.get(hcw.up.data_id()))
     }
 
     /// No further state change: packed, or not coding.  Graph capture waits for this.

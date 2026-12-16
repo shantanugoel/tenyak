@@ -114,6 +114,32 @@ fn cuda_only_with_a_rust_declaration() {
 }
 
 #[test]
+fn a_missing_format_alias_declaration_is_refused() {
+    let hdr = HDR.replace(
+        "void ty_d(void);",
+        "void ty_d(void);\nint ty_nvfp4_quant(const void *x, int r, void *stream);",
+    );
+    must_fail(&hdr, RS, "`ty_nvfp4_quant` has no Rust declaration");
+}
+
+#[test]
+fn a_changed_format_alias_argument_type_is_refused() {
+    let hdr = HDR.replace(
+        "void ty_d(void);",
+        "void ty_d(void);\nint ty_nvfp4_quant(const void *x, int r, void *stream);",
+    );
+    let rs = RS.replace(
+        "fn ty_d();",
+        "fn ty_d();\n    fn ty_nvfp4_quant(x: *const c_void, r: i64, stream: *mut c_void) -> c_int;",
+    );
+    must_fail(
+        &hdr,
+        &rs,
+        "ty_nvfp4_quant: signature mismatch (parameter 2: Rust `i64` vs header `i32`)",
+    );
+}
+
+#[test]
 fn unknown_types() {
     must_fail(&HDR.replace("size_t ty_b(int t);", "size_t ty_b(unsigned int t);"), RS, "unknown C type `unsigned int`");
     must_fail(HDR, &RS.replace("t: i32", "t: u8"), "unsupported Rust type `u8`");

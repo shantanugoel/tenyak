@@ -1,6 +1,6 @@
 //! Kernel-level check of Inkling's decode expert kernels, `k_moed_*` (#66, B2).
 //!
-//! `ty_inkling_moed_{w13,w2}_{nvfp4,mxfp8}` replace the tensor-core expert GEMM for T <= 16 rows
+//! `ty_{nvfp4,mxfp8}_moed_{w13,w2}` replace the tensor-core expert GEMM for T <= 16 rows
 //! (plain decode and every speculative verify batch).  This runs all four on synthetic packed
 //! experts and holds each against two host models:
 //!

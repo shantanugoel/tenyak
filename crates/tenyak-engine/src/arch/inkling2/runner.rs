@@ -129,9 +129,9 @@ fn check_matrix_info(
 
 #[derive(Clone, Copy)]
 pub(crate) struct ControllerWeights {
-    pub down_weight: TensorId,
-    pub forget_weight: TensorId,
-    pub gain_weight: TensorId,
+    pub down_weight: WeightMatrix,
+    pub forget_weight: WeightMatrix,
+    pub gain_weight: WeightMatrix,
 }
 
 #[derive(Clone, Copy)]
@@ -161,10 +161,10 @@ pub(crate) enum LayerSconvAndNorm {
         attn_norm: TensorId,
     },
     Global {
-        k_sconv_static_w: TensorId,
-        k_sconv_weight_proj: TensorId,
-        v_sconv_static_w: TensorId,
-        v_sconv_weight_proj: TensorId,
+        k_sconv_static_w: WeightMatrix,
+        k_sconv_weight_proj: WeightMatrix,
+        v_sconv_static_w: WeightMatrix,
+        v_sconv_weight_proj: WeightMatrix,
         q_input_norm: TensorId,
         k_input_norm: TensorId,
         v_input_norm: TensorId,
@@ -183,10 +183,10 @@ pub(crate) struct Inkling2LayerWeights {
 
     pub qrg_sink_w: DeviceBuf,
     pub kv_w: DeviceBuf,
-    pub wo_ud: TensorId,
+    pub wo_ud: WeightMatrix,
     pub q_l2_clip_scale: TensorId,
     pub rel_l2_clip_scale: TensorId,
-    pub rel_logits_proj: TensorId,
+    pub rel_logits_proj: WeightMatrix,
     pub rel_proj_t: DeviceBuf,
 
     pub sconv_and_norm: LayerSconvAndNorm,
@@ -194,7 +194,7 @@ pub(crate) struct Inkling2LayerWeights {
     pub mlp_norm: TensorId,
     pub mlp_sconv: TensorId,
 
-    pub gate_weight: TensorId,
+    pub gate_weight: WeightMatrix,
     pub gate_bias: Option<TensorId>,
     pub w13: WeightMatrix,
     pub w2: WeightMatrix,
@@ -203,15 +203,15 @@ pub(crate) struct Inkling2LayerWeights {
 }
 
 pub struct Inkling2Weights {
-    pub embed: TensorId,
+    pub embed: WeightMatrix,
     pub embed_norm: TensorId,
     pub norm: TensorId,
-    pub unembed: TensorId,
-    pub attn_queries: Vec<Option<TensorId>>,
-    pub mlp_queries: Vec<TensorId>,
-    pub output_query: TensorId,
-    pub cross_pass_queries: Option<TensorId>,
-    pub cross_pass_kv_queries: Option<TensorId>,
+    pub unembed: WeightMatrix,
+    pub attn_queries: Vec<Option<WeightMatrix>>,
+    pub mlp_queries: Vec<WeightMatrix>,
+    pub output_query: WeightMatrix,
+    pub cross_pass_queries: Option<WeightMatrix>,
+    pub cross_pass_kv_queries: Option<WeightMatrix>,
     pub qkv_norms_packed: Vec<DeviceBuf>,
     pub(crate) layers: Vec<Inkling2LayerWeights>,
 }
@@ -298,10 +298,10 @@ impl Inkling2Weights {
             ));
         }
 
-        let embed = req_tensor(store, "model.llm.embed.weight", &[vocab, h], Dtype::BF16)?;
+        let embed = WeightMatrix::bf16(req_tensor(store, "model.llm.embed.weight", &[vocab, h], Dtype::BF16)?);
         let embed_norm = req_tensor(store, "model.llm.embed_norm.weight", &[h], Dtype::BF16)?;
         let norm = req_tensor(store, "model.llm.norm.weight", &[h], Dtype::BF16)?;
-        let unembed = req_tensor(store, "model.llm.unembed.weight", &[vocab, h], Dtype::BF16)?;
+        let unembed = WeightMatrix::bf16(req_tensor(store, "model.llm.unembed.weight", &[vocab, h], Dtype::BF16)?);
 
         let mut attn_queries = Vec::with_capacity(l_num);
         attn_queries.push(None);
@@ -312,31 +312,31 @@ impl Inkling2Weights {
             } else {
                 &[h]
             };
-            attn_queries.push(Some(req_tensor(store, &name, shape, Dtype::F32)?));
+            attn_queries.push(Some(WeightMatrix::f32(req_tensor(store, &name, shape, Dtype::F32)?)));
         }
 
         let mut mlp_queries = Vec::with_capacity(l_num);
         for l in 0..l_num {
             let name = format!("model.llm.attn_res.mlp_queries.{l}");
-            mlp_queries.push(req_tensor(store, &name, &[h], Dtype::F32)?);
+            mlp_queries.push(WeightMatrix::f32(req_tensor(store, &name, &[h], Dtype::F32)?));
         }
-        let output_query = req_tensor(store, "model.llm.attn_res.output_query", &[h], Dtype::F32)?;
+        let output_query = WeightMatrix::f32(req_tensor(store, "model.llm.attn_res.output_query", &[h], Dtype::F32)?);
 
         let (cross_pass_queries, cross_pass_kv_queries) =
             if cfg.loop_config.num_passes > 1 && l_core > 0 {
                 (
-                    Some(req_tensor(
+                    Some(WeightMatrix::f32(req_tensor(
                         store,
                         "model.llm.middle_cycle_cross_pass_queries",
                         &[2 * l_core, h],
                         Dtype::F32,
-                    )?),
-                    Some(req_tensor(
+                    )?)),
+                    Some(WeightMatrix::f32(req_tensor(
                         store,
                         "model.llm.middle_cycle_cross_pass_kv_queries",
                         &[2 * l_core, h],
                         Dtype::F32,
-                    )?),
+                    )?)),
                 )
             } else {
                 (None, None)
@@ -387,12 +387,12 @@ impl Inkling2Weights {
                 &[kv_dim, h],
                 Dtype::BF16,
             )?;
-            let wo_ud = req_tensor(
+            let wo_ud = WeightMatrix::bf16(req_tensor(
                 store,
                 &format!("{lp}.attn.wo_ud.weight"),
                 &[h, q_dim],
                 Dtype::BF16,
-            )?;
+            )?);
             let gate_attn = req_tensor(
                 store,
                 &format!("{lp}.attn.gate_attn.weight"),
@@ -423,12 +423,12 @@ impl Inkling2Weights {
                 &[nq, d_rel],
                 Dtype::BF16,
             )?;
-            let rel_logits_proj = req_tensor(
+            let rel_logits_proj = WeightMatrix::bf16(req_tensor(
                 store,
                 &format!("{lp}.attn.rel_logits_proj.proj"),
                 &[d_rel, rel_extent],
                 Dtype::BF16,
-            )?;
+            )?);
 
             // This layer's derived copies, in the order they are allocated:
             // every row's bytes come from the checkpoint's own tensor lengths
@@ -468,7 +468,7 @@ impl Inkling2Weights {
             let kv_bytes = cur.next_device("kv_w", None).map_err(|e| e.to_string())?;
             let kv_w = crate::weights::concat_resident_row(store, &[wk_dv, wv_dv], kv_bytes, "kv_w")?;
 
-            let rel_src = &crate::weights::resident_bytes(store, rel_logits_proj, "rel_logits_proj")?;
+            let rel_src = &crate::weights::resident_bytes(store, rel_logits_proj.data_id(), "rel_logits_proj")?;
             let mut rel_t_host = vec![0u8; rel_extent * d_rel * 2];
             for u in 0..d_rel {
                 for d in 0..rel_extent {
@@ -486,30 +486,30 @@ impl Inkling2Weights {
                 .map_err(|e| format!("rel_proj_t copy: {e}"))?;
 
             let sconv_and_norm = if is_global {
-                let k_sconv_static_w = req_tensor(
+                let k_sconv_static_w = WeightMatrix::bf16(req_tensor(
                     store,
                     &format!("{lp}.attn.k_sconv.static_w"),
                     &[k_sz, kv_dim],
                     Dtype::BF16,
-                )?;
-                let k_sconv_weight_proj = req_tensor(
+                )?);
+                let k_sconv_weight_proj = WeightMatrix::bf16(req_tensor(
                     store,
                     &format!("{lp}.attn.k_sconv.weight_proj"),
                     &[nkv * k_sz, h],
                     Dtype::BF16,
-                )?;
-                let v_sconv_static_w = req_tensor(
+                )?);
+                let v_sconv_static_w = WeightMatrix::bf16(req_tensor(
                     store,
                     &format!("{lp}.attn.v_sconv.static_w"),
                     &[k_sz, kv_dim],
                     Dtype::BF16,
-                )?;
-                let v_sconv_weight_proj = req_tensor(
+                )?);
+                let v_sconv_weight_proj = WeightMatrix::bf16(req_tensor(
                     store,
                     &format!("{lp}.attn.v_sconv.weight_proj"),
                     &[nkv * k_sz, h],
                     Dtype::BF16,
-                )?;
+                )?);
                 let (q_input_norm, k_input_norm, v_input_norm) = norms.expect("a global layer's input norms");
 
                 let norm_bytes = cur.next_device("qkv_input_norm", None).map_err(|e| e.to_string())?;
@@ -569,12 +569,12 @@ impl Inkling2Weights {
                 Dtype::BF16,
             )?;
 
-            let gate_weight = req_tensor(
+            let gate_weight = WeightMatrix::bf16(req_tensor(
                 store,
                 &format!("{lp}.mlp.gate.weight"),
                 &[e, h],
                 Dtype::BF16,
-            )?;
+            )?);
             let gate_bias = if cfg.use_gate_bias {
                 Some(req_tensor(
                     store,
@@ -597,24 +597,24 @@ impl Inkling2Weights {
             let controllers = if l >= core_start && l < core_end && cfg.loop_config.num_passes > 1 {
                 let load_ctrl = |sub: &str| -> Result<ControllerWeights, String> {
                     Ok(ControllerWeights {
-                        down_weight: req_tensor(
+                        down_weight: WeightMatrix::bf16(req_tensor(
                             store,
                             &format!("{lp}.controllers.{sub}.down_weight"),
                             &[gate_rank, 2 * h],
                             Dtype::BF16,
-                        )?,
-                        forget_weight: req_tensor(
+                        )?),
+                        forget_weight: WeightMatrix::bf16(req_tensor(
                             store,
                             &format!("{lp}.controllers.{sub}.forget_weight"),
                             &[h, gate_rank],
                             Dtype::BF16,
-                        )?,
-                        gain_weight: req_tensor(
+                        )?),
+                        gain_weight: WeightMatrix::bf16(req_tensor(
                             store,
                             &format!("{lp}.controllers.{sub}.gain_weight"),
                             &[h, gate_rank],
                             Dtype::BF16,
-                        )?,
+                        )?),
                     })
                 };
                 Some(LayerControllers {
@@ -705,7 +705,7 @@ impl Inkling2Weights {
                         "{name}: NVFP4 in_dim {in_dim} must be divisible by 16"
                     ));
                 }
-                check_matrix_info(store, wm.data, &[e, out_dim, in_dim / 2], Dtype::U8, "w_q")?;
+                check_matrix_info(store, wm.data_id(), &[e, out_dim, in_dim / 2], Dtype::U8, "w_q")?;
                 check_matrix_info(
                     store,
                     scale,
@@ -729,7 +729,7 @@ impl Inkling2Weights {
                         "{name}: MXFP8 in_dim {in_dim} must be divisible by 32"
                     ));
                 }
-                check_matrix_info(store, wm.data, &[e, out_dim, in_dim], Dtype::F8E4M3, "w_q")?;
+                check_matrix_info(store, wm.data_id(), &[e, out_dim, in_dim], Dtype::F8E4M3, "w_q")?;
                 check_matrix_info(store, scale, &[e, out_dim, in_dim / 32], Dtype::U8, "w_s")?;
             }
             other => {
@@ -2672,7 +2672,7 @@ impl Inkling2Runner {
         if let Some(bad) = rows.iter().find(|&&r| r >= self.ws.max_tokens) {
             return Err(format!("logits row {bad} out of range"));
         }
-        let head = rt.store.device_ptr(self.w.unembed)?;
+        let head = rt.store.device_ptr(self.w.unembed.data_id())?;
         let cap = self.cfg.final_logit_softcapping;
         self.ensure_extra_logits()?;
         let final_norm_ptr = self.ws.final_norm.as_ptr() as *const c_void;
@@ -2799,7 +2799,7 @@ impl Inkling2Runner {
         let num_passes = self.cfg.loop_config.num_passes;
         let s = &rt.stream;
 
-        let emb = rt.store.device_ptr(self.w.embed)?;
+        let emb = rt.store.device_ptr(self.w.embed.data_id())?;
         let emb_norm = rt.store.device_ptr(self.w.embed_norm)?;
         ops::gather_rows(
             s,
@@ -2940,7 +2940,7 @@ impl Inkling2Runner {
             }
         }
 
-        let out_q = rt.store.device_ptr(self.w.output_query)? as *const f32;
+        let out_q = rt.store.device_ptr(self.w.output_query.data_id())? as *const f32;
         let out_norm = rt.store.device_ptr(self.w.norm)?;
         let block_ptrs: Vec<*const c_void> = self.ws.blocks[..num_blocks]
             .iter()
@@ -2978,7 +2978,7 @@ impl Inkling2Runner {
         )
         .map_err(|e| format!("logits gather: {e}"))?;
 
-        let head = rt.store.device_ptr(self.w.unembed)?;
+        let head = rt.store.device_ptr(self.w.unembed.data_id())?;
         let v_unpad = self.cfg.unpadded_vocab_size();
         self.compute_logits_f32(
             rt,
@@ -3023,9 +3023,9 @@ impl Inkling2Runner {
         let eps = self.cfg.rms_norm_eps;
         let s = &rt.stream;
 
-        let down_w = rt.store.device_ptr(ctrl.down_weight)?;
-        let forget_w = rt.store.device_ptr(ctrl.forget_weight)?;
-        let gain_w = rt.store.device_ptr(ctrl.gain_weight)?;
+        let down_w = rt.store.device_ptr(ctrl.down_weight.data_id())?;
+        let forget_w = rt.store.device_ptr(ctrl.forget_weight.data_id())?;
+        let gain_w = rt.store.device_ptr(ctrl.gain_weight.data_id())?;
 
         inkling2::msg_gate_prep(s, h_f32, m_f32, self.ws.msg_cat_bf16.as_ptr(), t, h, eps)
             .map_err(|e| format!("msg_gate_prep: {e}"))?;
@@ -3085,9 +3085,9 @@ impl Inkling2Runner {
             ptrs[i] = inkling2::MsgGatePtrs {
                 h: g.h,
                 m: g.m,
-                down_w: rt.store.device_ptr(g.ctrl.down_weight)? as *const c_void,
-                forget_w: rt.store.device_ptr(g.ctrl.forget_weight)? as *const c_void,
-                gain_w: rt.store.device_ptr(g.ctrl.gain_weight)? as *const c_void,
+                down_w: rt.store.device_ptr(g.ctrl.down_weight.data_id())? as *const c_void,
+                forget_w: rt.store.device_ptr(g.ctrl.forget_weight.data_id())? as *const c_void,
+                gain_w: rt.store.device_ptr(g.ctrl.gain_weight.data_id())? as *const c_void,
                 norm_w: g.norm_w,
                 out: g.out,
             };
@@ -3160,12 +3160,14 @@ impl Inkling2Runner {
             let q_mlp_q = rt.store.device_ptr(
                 self.w
                     .cross_pass_queries
-                    .ok_or("missing cross_pass_queries")?,
+                    .ok_or("missing cross_pass_queries")?
+                    .data_id(),
             )? as *const f32;
             let kv_q = rt.store.device_ptr(
                 self.w
                     .cross_pass_kv_queries
-                    .ok_or("missing cross_pass_kv_queries")?,
+                    .ok_or("missing cross_pass_kv_queries")?
+                    .data_id(),
             )? as *const f32;
             let b_prev = if has_prev_pass_b {
                 self.ws.prev_pass_b.as_ptr() as *const c_void
@@ -3224,7 +3226,7 @@ impl Inkling2Runner {
                 } else {
                     let aq = rt
                         .store
-                        .device_ptr(self.w.attn_queries[phys].ok_or("missing attn_query")?)?
+                        .device_ptr(self.w.attn_queries[phys].ok_or("missing attn_query")?.data_id())?
                         as *const f32;
                     if loop_layer_idx.is_some() {
                         let ctrl = lw.controllers.as_ref().ok_or("missing controllers")?;
@@ -3293,7 +3295,7 @@ impl Inkling2Runner {
                 } else {
                     let aq = rt
                         .store
-                        .device_ptr(self.w.attn_queries[phys].ok_or("missing attn_query")?)?
+                        .device_ptr(self.w.attn_queries[phys].ok_or("missing attn_query")?.data_id())?
                         as *const f32;
                     if loop_layer_idx.is_some() {
                         let ctrl = lw.controllers.as_ref().ok_or("missing controllers")?;
@@ -3518,10 +3520,10 @@ impl Inkling2Runner {
                 },
                 VisitKv::Global(g_idx),
             ) => {
-                let k_sw = rt.store.device_ptr(*k_sconv_static_w)?;
-                let k_wp = rt.store.device_ptr(*k_sconv_weight_proj)?;
-                let v_sw = rt.store.device_ptr(*v_sconv_static_w)?;
-                let v_wp = rt.store.device_ptr(*v_sconv_weight_proj)?;
+                let k_sw = rt.store.device_ptr(k_sconv_static_w.data_id())?;
+                let k_wp = rt.store.device_ptr(k_sconv_weight_proj.data_id())?;
+                let v_sw = rt.store.device_ptr(v_sconv_static_w.data_id())?;
+                let v_wp = rt.store.device_ptr(v_sconv_weight_proj.data_id())?;
 
                 rt.lt
                     .gemm_bf16_raw(
@@ -3643,7 +3645,7 @@ impl Inkling2Runner {
         .map_err(|e| format!("v{v} qkvr_prep: {e}"))?;
 
         if t <= SMALL_T_THRESHOLD {
-            let rel_proj = rt.store.device_ptr(lw.rel_logits_proj)?;
+            let rel_proj = rt.store.device_ptr(lw.rel_logits_proj.data_id())?;
             inkling2::rel_logits_pos(
                 s,
                 r_ptr as *const c_void,
@@ -3728,7 +3730,7 @@ impl Inkling2Runner {
         }
 
         // ---- 4. o_proj + attn_sconv + block boundary --------------------
-        let wo = rt.store.device_ptr(lw.wo_ud)?;
+        let wo = rt.store.device_ptr(lw.wo_ud.data_id())?;
         rt.lt
             .gemm_bf16_raw(
                 s,
@@ -3829,7 +3831,7 @@ impl Inkling2Runner {
         }
 
         // ---- 5. MLP input -----------------------------------------------
-        let mlp_q = rt.store.device_ptr(self.w.mlp_queries[phys])? as *const f32;
+        let mlp_q = rt.store.device_ptr(self.w.mlp_queries[phys].data_id())? as *const f32;
         let mlp_norm_w = rt.store.device_ptr(lw.mlp_norm)? as *const c_void;
         let post_attn_blocks: Vec<*const c_void> = self.ws.blocks[..*num_blocks]
             .iter()
@@ -3888,7 +3890,7 @@ impl Inkling2Runner {
         let gate_cap = self.cfg.mlp_gate_softcap;
         let up_cap = self.cfg.mlp_up_softcap;
 
-        let gw = rt.store.device_ptr(lw.gate_weight)?;
+        let gw = rt.store.device_ptr(lw.gate_weight.data_id())?;
         let gb = match lw.gate_bias {
             Some(id) => rt.store.device_ptr(id)? as *const f32,
             None => std::ptr::null(),
@@ -3956,8 +3958,8 @@ impl Inkling2Runner {
             t * top_k,
         );
 
-        let need_w13_sliced = !rt.store.is_resident(lw.w13.data) && rt.store.is_sliced(lw.w13.data);
-        let need_w2_sliced = !rt.store.is_resident(lw.w2.data) && rt.store.is_sliced(lw.w2.data);
+        let need_w13_sliced = !rt.store.is_resident(lw.w13.data_id()) && rt.store.is_sliced(lw.w13.data_id());
+        let need_w2_sliced = !rt.store.is_resident(lw.w2.data_id()) && rt.store.is_sliced(lw.w2.data_id());
         if need_w13_sliced || need_w2_sliced {
             let mut idx = vec![0i32; t * top_k];
             self.ws
@@ -3972,21 +3974,21 @@ impl Inkling2Runner {
             }
             let which: Vec<usize> = (0..e).filter(|&x| used[x]).collect();
             if need_w13_sliced {
-                rt.store.ensure_slices(lw.w13.data, &which)?;
+                rt.store.ensure_slices(lw.w13.data_id(), &which)?;
             }
             if need_w2_sliced {
-                rt.store.ensure_slices(lw.w2.data, &which)?;
+                rt.store.ensure_slices(lw.w2.data_id(), &which)?;
             }
         }
-        if !rt.store.is_resident(lw.w13.data) && !rt.store.is_sliced(lw.w13.data) {
+        if !rt.store.is_resident(lw.w13.data_id()) && !rt.store.is_sliced(lw.w13.data_id()) {
             rt.store.ensure_weight_matrix(lw.w13)?;
         }
-        if !rt.store.is_resident(lw.w2.data) && !rt.store.is_sliced(lw.w2.data) {
+        if !rt.store.is_resident(lw.w2.data_id()) && !rt.store.is_sliced(lw.w2.data_id()) {
             rt.store.ensure_weight_matrix(lw.w2)?;
         }
 
-        let w13_q = rt.store.base_ptr(lw.w13.data)? as *const c_void;
-        let w2_q = rt.store.base_ptr(lw.w2.data)? as *const c_void;
+        let w13_q = rt.store.base_ptr(lw.w13.data_id())? as *const c_void;
+        let w2_q = rt.store.base_ptr(lw.w2.data_id())? as *const c_void;
 
         match (lw.w13.format, lw.w2.format) {
             (

@@ -157,9 +157,11 @@ anything the engine does not implement is refused at load, never run:
    smaller (FP8 `down_proj` is 1 MiB: two experts per slice). The holder
    exports and imports fused tensors like any other.
 3. **The weight registry** (`weights.rs`) checks every tensor's dtype as well
-   as its shape. Routed experts (trunk and MTP head) are `ExpertFormat::Bf16` or
-   `ExpertFormat::Fp8Block`; everything else must be BF16, so a future
-   checkpoint that quantises, say, attention fails here until that path
+   as its shape. Every store-backed weight matrix is a `WeightMatrix` handle
+   carrying its `QuantFormat`. Routed experts (trunk and MTP head) are a
+   validated pair of `QuantFormat::Bf16` or `QuantFormat::Fp8Block128 { scale }`;
+   the remaining matrices are BF16 (or F32 for Inkling2's query vectors), so a
+   future checkpoint that quantises, say, attention fails here until that path
    exists. (The n-gram table is the one other FP8 tensor; vision, shared
    experts, attention, GDN, HC, embeddings and `lm_head` stay BF16.)
 

@@ -404,7 +404,7 @@ impl Engine {
         ws.positions.copy_from_host(&pos).map_err(|e| format!("mtp pos: {e}"))?;
         ws.slots.copy_from_host(&slots).map_err(|e| format!("mtp slots: {e}"))?;
 
-        let emb = rt.store.device_ptr(q.w.embed_tokens)?;
+        let emb = rt.store.device_ptr(q.w.embed_tokens.data_id())?;
         ops::gather_rows(
             s,
             emb as *const c_void,
@@ -468,7 +468,7 @@ impl Engine {
         }
         rt.cap("mtp.normed_hidden", ws.normed.as_ptr(), t * hdim);
 
-        let w_fe = rt.store.device_ptr(mtp.w.fc_embedding)?;
+        let w_fe = rt.store.device_ptr(mtp.w.fc_embedding.data_id())?;
         rt.lt
             .gemm_bf16_raw(
                 s,
@@ -482,7 +482,7 @@ impl Engine {
             .map_err(|e| format!("mtp fc_embedding: {e}"))?;
         rt.cap("mtp.z", mtp.z.as_ptr(), t * h);
 
-        let w_fh = rt.store.device_ptr(mtp.w.fc_hidden)?;
+        let w_fh = rt.store.device_ptr(mtp.w.fc_hidden.data_id())?;
         rt.lt
             .gemm_bf16_raw(
                 s,
@@ -655,11 +655,11 @@ impl Engine {
                 return Err(format!("{rows} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
             let h = q.cfg.hidden_size;
-            let head = rt.store.device_ptr(q.w.lm_head)?;
+            let head = rt.store.device_ptr(q.w.lm_head.data_id())?;
             let dst = mtp.ws.logits.as_ptr();
             // the first `cols` rows of the head are a row prefix of its coded copy (the draft vocabulary
             // prefix); the control-token tail below is a slice from the middle of the head: raw
-            q.gemm_w(rt, src, q.w.lm_head, head as *const c_void, dst, rows, cols, h)
+            q.gemm_w(rt, src, q.w.lm_head.data_id(), head as *const c_void, dst, rows, cols, h)
                 .map_err(|e| format!("mtp lm_head: {e}"))?;
             if nctrl > 0 {
                 // rows * (cols + nctrl) <= rows * vocab: the buffer is

@@ -107,11 +107,11 @@ pub fn hyper_connection(
     inv_ready: bool,
 ) -> Result<(), String> {
     let w_norm = store.device_ptr(hc.norm)?;
-    let w_down = store.device_ptr(hc.down)?;
-    let w_up = store.device_ptr(hc.up)?;
+    let w_down = store.device_ptr(hc.down.data_id())?;
+    let w_up = store.device_ptr(hc.up.data_id())?;
     if small(t, h, hc_count, low) {
         let w_inj = match hc.inject {
-            Some(i) => store.device_ptr(i)? as *const c_void,
+            Some(i) => store.device_ptr(i.data_id())? as *const c_void,
             None => std::ptr::null(),
         };
         return ops::hc_fused_small(
@@ -125,7 +125,7 @@ pub fn hyper_connection(
             ops::hc_stats(s, hidden, inv, t, h, hc_count, eps).map_err(|e| format!("hc stats: {e}"))?;
         }
         let w_inj = match hc.inject {
-            Some(i) => store.device_ptr(i)? as *const c_void,
+            Some(i) => store.device_ptr(i.data_id())? as *const c_void,
             None => std::ptr::null(),
         };
         return ops::hc_fused(
@@ -149,7 +149,7 @@ pub fn hyper_connection(
     ops::hc_mix_reduce_sigmoid(s, mix_w as *const c_void, normed as *const c_void, mixed, t, h, hc_count)
         .map_err(|e| format!("hc mix+sigmoid: {e}"))?;
     if let Some(inject) = hc.inject {
-        let w_inj = store.device_ptr(inject)?;
+        let w_inj = store.device_ptr(inject.data_id())?;
         lt.gemm_bf16_raw(s, normed as *const c_void, w_inj as *const c_void, inj, t, hc_count, hdim)
             .map_err(|e| format!("hc inject: {e}"))?;
         ops::scale(s, inj, t * hc_count, 1.0 / hc_count as f32)

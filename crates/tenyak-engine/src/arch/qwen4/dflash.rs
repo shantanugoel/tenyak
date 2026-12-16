@@ -753,7 +753,7 @@ impl Engine {
             let fp8 = self.dflash().map(|d| d.wq.is_some()).unwrap_or(false);
             if fp8 && want <= 65536 && have < want {
                 let need = want * H;
-                let head = self.rt.store.device_ptr(self.as_qwen4().w.lm_head)? as *const c_void;
+                let head = self.rt.store.device_ptr(self.as_qwen4().w.lm_head.data_id())? as *const c_void;
                 let mut h = vec![0u16; need];
                 let rc = unsafe { tenyak_cuda::device_to_host(h.as_mut_ptr() as *mut c_void, head, need * 2) };
                 if rc != 0 {
@@ -799,7 +799,7 @@ impl Engine {
         let anchors: Vec<i32> = seqs.iter().map(|q| q.1 as i32).collect();
         df.ids.copy_from_host(&ids).map_err(e("ids"))?;
         df.anchor.copy_from_host(&anchors).map_err(e("anchor"))?;
-        let emb = rt.store.device_ptr(q.w.embed_tokens)?;
+        let emb = rt.store.device_ptr(q.w.embed_tokens.data_id())?;
         ops::gather_rows(s, emb as *const c_void, df.ids.as_ptr(), df.x.as_ptr(), rows, H).map_err(e("embed"))?;
         let gemm = |a_: *const c_void, w_: *const c_void, c_: *mut c_void, mm: usize, n: usize, k: usize, what: &'static str| {
             rt.lt.gemm_bf16_raw(s, a_, w_, c_, mm, n, k).map_err(e(what))
@@ -852,10 +852,10 @@ impl Engine {
         }
         ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
         ops::rmsnorm(s, df.r.as_ptr(), df.wp(df.norm), df.n.as_ptr(), rows, H, EPS, false).map_err(e("norm"))?;
-        let head = rt.store.device_ptr(q.w.lm_head)? as *const c_void;
+        let head = rt.store.device_ptr(q.w.lm_head.data_id())? as *const c_void;
         // the first `cols` rows of the head are a row prefix of its coded copy when it has one
         let gemm_head = |a_: *const c_void, c_: *mut c_void, mm: usize, n: usize| {
-            q.gemm_w(rt, a_, q.w.lm_head, head, c_, mm, n, H).map_err(e("lm_head"))
+            q.gemm_w(rt, a_, q.w.lm_head.data_id(), head, c_, mm, n, H).map_err(e("lm_head"))
         };
         let (r0, nr) = if m == 1 { (1, np) } else { (0, rows) };
         let src = at(&df.n, r0 * H) as *const c_void;
