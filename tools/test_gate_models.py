@@ -460,9 +460,9 @@ class GateModelsTest(unittest.TestCase):
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
-        # to `gpu_test_items`
+        # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 70, 4, 6])
+                         [9, 71, 4, 6])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -810,6 +810,15 @@ class GateModelsTest(unittest.TestCase):
         cells, _ = self.cells([("fast", "prefixcheck tiny Inkling faults", True, "faults: all 6 sections passed")])
         self.assertEqual(cells["fast.tiny_prefix_faults"]["cells"]["inkling"], gm.PASS)
         self.assertEqual(cells["fast.tiny_prefix_faults"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        # fast.tiny_decode needs the uncapped FP32 row too: the two capped rows alone leave it incomplete
+        capped = [("fast", "decodecheck", True, "exactly the 3 known failures"),
+                  ("fast", "decodecheck coded", True, "exactly the 3 known failures")]
+        cells, _ = self.cells(capped)
+        self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        cells, _ = self.cells(capped + [("fast", "decodecheck uncapped", True, "ok")])
+        self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.PASS)
+        cells, _ = self.cells(capped + [("fast", "decodecheck uncapped", False, "rc=101")])
+        self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.FAIL)
 
     def test_matrix_tiny_inkling(self):
         """Tiny Inkling's rows (#95): every cell they fill is PASS, the Qwen cells of
@@ -2029,6 +2038,101 @@ class GateModelsTest(unittest.TestCase):
             "tokenizer crosscheck": (10, "skipping: no vocabulary"),
             "doc tests": (2, None),
         })
+
+    # ---- #170: the uncapped FP32 decodecheck row -------------------------
+    def _dc_good(self, checks=204, *, failures=(), status="all passed"):
+        lines = []
+        for i in range(8):
+            lines.append(f"{f'step.{i}.qsa.3.topk_indices':<40} ok (0 of 35 entries differ)")
+            for j in range(4):
+                n = f"step.{i}.router.{j}.topk_indices"
+                lines.append(f"{n:<40} ok (0 of 2 entries differ)")
+        for name in failures:
+            lines.append(f"{name:<40} FAIL (max abs 0.5 > 0.02)")
+        lines += ["", f"{checks} checks over 32 prefill tokens + 8 decode steps, {status}"]
+        return "\n".join(lines) + "\n"
+
+    def test_decodecheck_uncapped_callback_and_verdict(self):
+        """The new fast row's actual callback: exact argv/env (FP32 golden), and the
+        uncapped verdict accepts only a completed proof of all 8 QSA (I32, 35) and all
+        32 router (I64, 2) integer tensors with only the pinned floats failing."""
+        mod = gate_module()
+        known = ("step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out")
+        good = self._dc_good()
+        fp32 = self._dc_good(488, failures=known, status="SOME FAILED")
+        g = self._gate(mod, stages=("fast",))
+        items = g.tiny_items()
+        rows = [i for i in items if i[1] == "decodecheck uncapped"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([i[1] for i in items].index("decodecheck uncapped"),
+                         [i[1] for i in items].index("decodecheck coded") + 1)
+        calls = []
+
+        def run(name, cmd, env=None, real=False, timeout=3600, cwd=None, hold="default"):
+            calls.append((name, list(cmd), env))
+            return 1, fp32
+
+        g.run = run
+        rows[0][2]()
+        self.assertEqual(calls, [(
+            "decodecheck uncapped",
+            [f"{mod.T}/decodecheck", mod.TINY_MODELS[0], mod.TINY_QWEN["goldens"]["fp32"]],
+            None)])
+        self.assertEqual(g.checks[-1][:3], ("fast", "decodecheck uncapped", True))
+        v = mod.decodecheck_uncapped_verdict
+        self.assertTrue(v(0, good)[0])
+        self.assertTrue(v(1, fp32)[0])
+        self.assertTrue(v(1, "lease chatter\n" + fp32 + "\ntrailing\n")[0])
+        qsa_line = lambda i: f"{f'step.{i}.qsa.3.topk_indices':<40} ok (0 of 35 entries differ)"
+        router_line = lambda i, j: (f"{f'step.{i}.router.{j}.topk_indices':<40} "
+                                    f"ok (0 of 2 entries differ)")
+        bads = {
+            "panic despite matching prefix": (101, fp32 + "thread 'main' panicked\n"),
+            "rc 1 clean": (1, good),
+            "rc 0 pinned floats": (0, fp32),
+            "pinned floats with all-passed summary": (1, fp32.replace("SOME FAILED", "all passed")),
+            "empty zip": (0, ""),
+            "capped run": (0, "\n".join(router_line(i, j) for i in range(8) for j in range(4))
+                           + "\n8 checks over 32 prefill tokens + 8 decode steps, all passed\n"),
+            "missing QSA step": (1, fp32.replace(qsa_line(4) + "\n", "")),
+            "duplicate QSA step": (1, fp32 + qsa_line(4) + "\n"),
+            "wrong QSA length": (1, fp32.replace(
+                qsa_line(2),
+                f"{'step.2.qsa.3.topk_indices':<40} FAIL (length: engine 34, golden 35)")),
+            "one I32 difference": (1, fp32.replace(
+                qsa_line(0),
+                f"{'step.0.qsa.3.topk_indices':<40} FAIL (1 of 35 entries differ)")),
+            "one I32 difference with pinned floats": (1, fp32.replace(
+                qsa_line(3),
+                f"{'step.3.qsa.3.topk_indices':<40} FAIL (1 of 35 entries differ)")),
+            "missing router": (1, fp32.replace(router_line(5, 2) + "\n", "")),
+            "duplicate router": (1, fp32 + router_line(1, 0) + "\n"),
+            "router difference": (1, fp32.replace(
+                router_line(3, 1),
+                f"{'step.3.router.1.topk_indices':<40} FAIL (1 of 2 entries differ)")),
+            "missing pinned float": (1, fp32.replace(
+                f"{known[2]:<40} FAIL (max abs 0.5 > 0.02)\n", "")),
+            "unexpected float failure": (1, fp32.replace(
+                "\n\n", f"\n{'step.6.deltanet.0.core':<40} FAIL (max abs 0.5 > 0.02)\n\n", 1)),
+            "prefill failure": (1, fp32.replace(
+                "\n\n", f"\n{'prefill.foo':<40} FAIL (length: engine 1, golden 2)\n\n", 1)),
+            "missing summary": (1, fp32.replace(
+                "\n488 checks over 32 prefill tokens + 8 decode steps, SOME FAILED\n", "")),
+            "duplicate summary": (1, fp32 + "488 checks over 32 prefill tokens + 8 decode steps, SOME FAILED\n"),
+            "wrong step count in summary": (1, fp32.replace("8 decode steps", "7 decode steps")),
+            "zero checks summary": (1, fp32.replace("488 checks", "0 checks")),
+            "SOME FAILED without failures": (1, good.replace("all passed", "SOME FAILED")),
+            "trailing summary text": (1, fp32.replace("SOME FAILED", "SOME FAILED extra")),
+        }
+        for name, (rc, out) in bads.items():
+            with self.subTest(bad=name):
+                ok, why = v(rc, out)
+                self.assertFalse(ok, f"{name}: {why}")
+                self.assertTrue(why)
+        # the callback itself marks a bad log as a failed row
+        g.run = lambda name, cmd, **kw: (0, "")
+        rows[0][2]()
+        self.assertFalse(g.checks[-1][2])
 
 
 if __name__ == "__main__":

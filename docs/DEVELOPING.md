@@ -406,11 +406,19 @@ tokenizer and the server link it without CUDA, and it is re-exported as
   or build name, an unknown name and a name set to its own default are all
   stray at the gate, whatever the binary would print.
 
-`decodecheck`'s three known failures are tiny-magnitude DeltaNet tensors
-(`step.7.deltanet.2.{core,norm_out,out}`) — **exactly these and no more**. It
-has no two-run flip treatment, so it cannot tell a kernel error from a tie flip
+`decodecheck` has two contracts. The capped `fast` rows (`decodecheck`, FP32, and
+`decodecheck coded`) run with `TENYAK_CHECK=max-layers=3`, which skips the QSA layer;
+their three known failures are tiny-magnitude DeltaNet tensors
+(`step.7.deltanet.2.{core,norm_out,out}`) — **exactly these and no more**. They have
+no two-run flip treatment, so they cannot tell a kernel error from a tie flip
 accumulated over steps. (Count with `grep -E '^step.*FAIL'`: `grep -c FAIL`
-also matches the summary line.)
+also matches the summary line.) The distinct `fast / decodecheck uncapped` row runs
+the FP32 fixture at full depth with no layer cap and proves every captured integer
+tensor exactly: all eight QSA `topk_indices` (I32, 35 entries each, including the -1
+padding) and all 32 router `topk_indices` (I64, 2 entries each) with zero differing
+entries; only the same three pinned DeltaNet failures above may fail. Uncapped BF16
+differs in the order of the two near-tied step-0 QSA groups; the order-tolerant BF16
+check is tracked in #189.
 
 ### Sanitizer
 
