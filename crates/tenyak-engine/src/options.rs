@@ -174,8 +174,6 @@ impl EngineOptions {
         if let Some(k) = self.spec_k.filter(|&k| k > SPEC_MAX_K) {
             return Err(format!("spec_k {k}: at most {SPEC_MAX_K}"));
         }
-        // a row-crossover knob that breaks `speculative == plain` (#85)
-        crate::row_window::start_check(self.drafter.any(), effective_spec_k(self.spec_k))?;
         let check = CheckValues {
             graph_max_t: knobs::ns::value(Ns::Check, "graph-max-t").and_then(|v| v.parse().ok()).unwrap_or(64),
             moed_max_t: crate::memplan::meta::moed_max_t_from_env(),

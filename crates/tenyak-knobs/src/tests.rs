@@ -480,7 +480,7 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
     // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 24, "{} rows due", due.len());
+    assert_eq!(due.len(), 21, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -619,7 +619,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_CODED", "1"),            // an enum value that reads as the default
         ("TENYAK_DFLASH_FP8", "0"),       // `== "1"` is off, and off is the default
         ("TENYAK_SPEC_MULTI", "1"),       // `!= "0"` is on, and on is the default
-        ("TENYAK_SKINNY_MAX_M", "016"),   // the row-knob grammar reads 016 as 16
+        ("TENYAK_SPEC_ROWS", "016"),      // an equal integer
         ("TENYAK_LT_TUNE", "1"),          // `e[0] == '0'` is off, and on is the default
         ("TENYAK_LT_TUNE", "abc"),        // not starting with `0`: still on
     ] {
@@ -636,7 +636,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_DFLASH_FP8", "1"),
         ("TENYAK_SPEC_MULTI", "0"),
         ("TENYAK_LT_TUNE", "01"),         // a leading zero is off, whatever it parses to
-        ("TENYAK_SKINNY_MAX_M", "+16"),   // `ty_row_knob_parse` refuses it: not the default
+        ("TENYAK_SPEC_ROWS", "+16"),      // a `+` sign is never provably the default
     ] {
         let obs = classify(&pairs(&[(k, v)]));
         assert_eq!(names(&obs), [k], "{k}={v} should be an override");

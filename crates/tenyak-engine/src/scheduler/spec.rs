@@ -177,6 +177,17 @@ pub struct SpecCounts {
     pub lookup_max_rows: u64,
 }
 
+/// The longest lookup draft the bounds allow: the configured `k`, one less than
+/// the output still wanted, two less than the KV room, one less than the tokens a
+/// forward and its logits take, and one less than [`SPEC_MAX_ROWS`] (the input row).
+pub(crate) fn lookup_rows(k: usize, left: usize, room: usize, max_tokens: usize, logits_rows: usize) -> usize {
+    k.min(left.saturating_sub(1))
+        .min(room.saturating_sub(2))
+        .min(max_tokens.saturating_sub(1))
+        .min(logits_rows.saturating_sub(1))
+        .min(SPEC_MAX_ROWS - 1)
+}
+
 impl Scheduler {
     /// Speculative decoding with the checkpoint's MTP head: while exactly one
     /// sequence is live, decoding and nothing is queued, a step drafts `k`
@@ -193,20 +204,14 @@ impl Scheduler {
     /// With the DFlash2 drafter enabled ([`Engine::enable_dflash`]) the step
     /// drafts with it instead, up to its block length (any `k > 0` turns it
     /// on), and the MTP head is not kept in sync at all.
-    ///
-    /// Turning it on (a resulting draft length above 0) while a row-crossover
-    /// knob would break `speculative == plain` is refused
-    /// ([`crate::row_window`]): this panics with that message, where
-    /// [`Scheduler::try_set_speculative`] returns it.
     pub fn set_speculative(&mut self, k: usize) {
         if let Err(e) = self.try_set_speculative(k) {
             panic!("{e}");
         }
     }
 
-    /// [`Scheduler::set_speculative`] that reports a refused row-crossover knob
-    /// ([`crate::row_window::row_window_ok`]) instead of panicking; the draft
-    /// length stays as it was then.
+    /// [`Scheduler::set_speculative`] with a `Result`, for callers that propagate
+    /// errors; no draft length is refused today.
     pub fn try_set_speculative(&mut self, k: usize) -> Result<(), String> {
         let caps = self.engine.drafter_caps();
         let new_k = if caps.max_k == 0 || k == 0 {
@@ -222,9 +227,6 @@ impl Scheduler {
         } else {
             0
         };
-        if new_k > 0 {
-            crate::row_window::row_window_ok(true)?;
-        }
         self.spec_k = new_k;
         Ok(())
     }
@@ -255,14 +257,7 @@ impl Scheduler {
     fn lookup_width(&self, slot: usize, left: usize) -> usize {
         let seq_len = self.engine.seq_len(slot);
         let room = self.engine.max_len().saturating_sub(seq_len);
-        let mut k = self
-            .lookup_cfg
-            .k
-            .min(left.saturating_sub(1))
-            .min(room.saturating_sub(2))
-            .min(self.engine.max_tokens().saturating_sub(1))
-            .min(self.engine.logits_rows().saturating_sub(1))
-            .min(SPEC_MAX_ROWS - 1);
+        let mut k = lookup_rows(self.lookup_cfg.k, left, room, self.engine.max_tokens(), self.engine.logits_rows());
         if k > SPEC_MAX_K && self.engine.kv_budget().is_some() && self.engine.kv_need(slot, seq_len + k + 1) > 0 {
             k = SPEC_MAX_K;
         }

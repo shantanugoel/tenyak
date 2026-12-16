@@ -259,8 +259,8 @@ pub enum Rule {
     Default(&'static [&'static str]),
     /// An integer with a fixed default; an equal number written as plain
     /// digits (after an optional `-`) is the default.  A `+`-signed spelling is
-    /// not: the readers do not share one grammar (`ty_row_knob_parse` refuses
-    /// it), so it is never provably the default.
+    /// not: the readers do not share one grammar, so it is never provably the
+    /// default.
     Int { default: i64 },
     /// A float with a fixed default; equal numbers are the default.
     Float { default: f64 },
@@ -653,7 +653,7 @@ fn is_default(knob: &Knob, raw: &[u8]) -> bool {
         Rule::Default(lits) => lits.contains(&text),
         Rule::Int { default } => {
             // plain digits (after an optional `-`) only: `i64::from_str` also takes a
-            // leading `+`, which the row-crossover grammar refuses at start-up
+            // leading `+`, which not every reader accepts
             let digits = text.strip_prefix('-').unwrap_or(text);
             !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && text.parse::<i64>() == Ok(default)
         }

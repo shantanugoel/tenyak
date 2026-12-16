@@ -69,13 +69,12 @@ fn gdn_chunked(groups: &[Group]) -> bool {
     groups.iter().any(|g| g.len > GDN_RECURRENT_MAX_ROWS)
 }
 
-/// Largest row count that takes the fused small-T MoE path (`moe_decode`):
-/// `TENYAK_MOE_DECODE_MAX_T`, default 16 = [`crate::ROW_INVARIANT_MAX_T`].  0 takes the
-/// grouped tensor-core GEMM for every row; 1..15 are refused at start-up, and 0 while
-/// speculating (see [`crate::row_window`]).
-fn moe_decode_max_t() -> usize {
-    // a malformed value never gets here in an engine: `EngineOptions::resolve` refused it
-    crate::row_window::Knob::MoeDecodeMaxT.value().unwrap_or(crate::ROW_INVARIANT_MAX_T)
+/// Whether a call takes the fused small-T MoE path (`moe_decode`): inside the exactness window
+/// ([`crate::ROW_INVARIANT_MAX_T`]), a shape its kernels handle and a workspace that fits.
+pub(crate) fn takes_moe_decode(t: usize, k: usize, h: usize, i: usize, si: usize, ws_bytes: usize) -> bool {
+    t <= crate::ROW_INVARIANT_MAX_T
+        && kernels::moe_decode_ok(t, k, h, i, si)
+        && kernels::moe_decode_workspace_bytes(t, k, i, si) <= ws_bytes
 }
 
 /// Rows per DeltaNet chunk (`TENYAK_GDN_CHUNK`, default 32).
@@ -2142,9 +2141,7 @@ impl Qwen4Runner {
             rt.store.ensure_slices(moe.gate_up_proj.data_id(), &which)?;
             rt.store.ensure_slices(moe.down_proj.data_id(), &which)?;
         }
-        if t <= moe_decode_max_t() && kernels::moe_decode_ok(t, k, h, i, si)
-            && kernels::moe_decode_workspace_bytes(t, k, i, si) <= self.moe_ws.bytes()
-        {
+        if takes_moe_decode(t, k, h, i, si, self.moe_ws.bytes()) {
             let (dbg_e, dbg_s) = if rt.capture {
                 (ws.expert_out.as_ptr(), ws.sh_out.as_ptr())
             } else {

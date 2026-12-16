@@ -701,9 +701,6 @@ impl Engine {
         if !self.model_cfg().caps().supports_drafter(tenyak_model::DrafterKind::Dflash2) {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
-        // before the drafter's weights load: a drafter is about to exist, so a row-crossover knob
-        // that breaks `speculative == plain` is refused (`--spec-k 0` still allows it)
-        crate::row_window::start_check(true, self.spec_k())?;
         let slots = self.slots();
         let max_tokens = self.max_tokens();
         let vocab = self.unpadded_vocab_size();

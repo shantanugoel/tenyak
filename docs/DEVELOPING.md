@@ -575,12 +575,9 @@ digest only; the build identity is added after it by `with_build_identity`
 kernel on the verify path must compute row i of a T-row forward as a one-row
 forward would, or a near-tie flips. The window is `ROW_INVARIANT_MAX_T` = 16
 (`tenyak_engine::row_window`, mirrored as `TY_ROW_INVARIANT_MAX_T` in
-`kernels/tenyak_api.h`); the engine refuses, before it opens any weights, a
-row-crossover knob (`TENYAK_SKINNY_MAX_M`, `TENYAK_MOE_DECODE_MAX_T`,
-`TENYAK_HC_SMALL_MAX_T`) set to 1..15, to 0 while a drafter is configured and
-the draft length is not 0, or to anything that is not a non-negative integer. A
-plain-decode experiment with one of them at 0 needs `--spec-k 0` or
-`--drafter off`. Check with `rowinv`, then end to end:
+`kernels/tenyak_api.h`); the skinny GEMM, the fused small-T MoE and the
+decode-sized hyper-connection kernels all cross over at it, and no setting moves
+it. Check with `rowinv`, then end to end:
 
 ```bash
 tools/gpu ./target/release/rowinv M --prompt bench/prompts/math.ids --cont bench/prompts/math.sched0 --skip 148 --t 8

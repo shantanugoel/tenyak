@@ -1,29 +1,10 @@
-//! The exactness window: one constant, and the refusal of every knob value that moves it.
+//! The exactness window: one constant.
 //!
 //! Speculative decoding commits exactly what plain decoding would because, up to
 //! [`ROW_INVARIANT_MAX_T`] rows, every kernel on the verify path computes row `i` of a `T`-row call
-//! as a one-row call does (`rowinv` checks it).  Three knobs choose where a path crosses over to a
-//! different kernel; set below the window (or to 0, which sends *every* row down the other path)
-//! they would split a verify batch across two kernels and break `speculative == plain`.  The
-//! engine refuses such values at start-up, before any weights are opened:
-//!
-//! | knob | 0 means |
-//! |---|---|
-//! | `TENYAK_SKINNY_MAX_M` | cuBLASLt for every dense GEMM |
-//! | `TENYAK_MOE_DECODE_MAX_T` | the grouped tensor-core MoE GEMM |
-//! | `TENYAK_HC_SMALL_MAX_T` | the unfused hyper-connection path |
-//!
-//! `1..window` is always refused, `0` only while speculating (a drafter is configured and
-//! `spec_k` (`--spec-k`) above 0), a value that is not a non-negative integer always, and `>= window` never:
-//! above the window the kernels refuse the shape and fall back, which leaves the window alone.
-//!
-//! All three share one grammar, `ty_row_knob_parse` in `kernels/tenyak_skinny.cu`, so a typo is an
-//! error and not a silent 0.  Each value is parsed once and the readers (`forward::moe_decode_max_t`,
-//! `hc::small`, `ty_lt_gemm_bf16`) use the validated value.
-
-use std::sync::OnceLock;
-
-use tenyak_cuda::kernels;
+//! as a one-row call does (`rowinv` checks it).  The paths that pick a kernel by row count (the
+//! skinny GEMM, the fused small-T MoE and the decode-sized hyper-connection kernels) all cross over
+//! at this constant, so a verify batch is never split across two kernels (#85).
 
 /// Most rows a speculative verify may hold, and the boundary every row-crossover path keeps: up to
 /// this many rows, every kernel on the verify path computes row i of a T-row call exactly as a
@@ -35,159 +16,13 @@ const _: () = assert!(crate::scheduler::SPEC_MAX_ROWS <= ROW_INVARIANT_MAX_T);
 const _: () = assert!(crate::scheduler::SPEC_MAX_K < ROW_INVARIANT_MAX_T);
 const _: () = assert!(crate::dflash::MAX_BLOCK < ROW_INVARIANT_MAX_T);
 
-/// The three row-crossover knobs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Knob {
-    SkinnyMaxM,
-    MoeDecodeMaxT,
-    HcSmallMaxT,
-}
-
-impl Knob {
-    pub(crate) const ALL: [Knob; 3] = [Knob::SkinnyMaxM, Knob::MoeDecodeMaxT, Knob::HcSmallMaxT];
-
-    pub(crate) fn env(self) -> &'static str {
-        match self {
-            Knob::SkinnyMaxM => "TENYAK_SKINNY_MAX_M",
-            Knob::MoeDecodeMaxT => "TENYAK_MOE_DECODE_MAX_T",
-            Knob::HcSmallMaxT => "TENYAK_HC_SMALL_MAX_T",
-        }
-    }
-
-    /// What the knob's `0` selects.
-    fn zero_means(self) -> &'static str {
-        match self {
-            Knob::SkinnyMaxM => "cuBLASLt for every dense GEMM",
-            Knob::MoeDecodeMaxT => "the grouped tensor-core MoE GEMM",
-            Knob::HcSmallMaxT => "the unfused hyper-connection path",
-        }
-    }
-
-    /// The value the engine uses: `Ok(n)`, or `Err(raw text)` when the variable is malformed.
-    /// Parsed once (`TENYAK_SKINNY_MAX_M` in C, where `ty_lt_gemm_bf16` reads the same value).
-    pub(crate) fn value(self) -> Result<usize, String> {
-        static MOE: OnceLock<Result<usize, String>> = OnceLock::new();
-        static HC: OnceLock<Result<usize, String>> = OnceLock::new();
-        match self {
-            Knob::SkinnyMaxM => kernels::skinny_max_m().ok_or_else(|| raw_env(self.env())),
-            Knob::MoeDecodeMaxT => MOE.get_or_init(|| parse_env(self.env())).clone(),
-            Knob::HcSmallMaxT => HC.get_or_init(|| parse_env(self.env())).clone(),
-        }
-    }
-}
-
-/// The variable's text, for a message.
-fn raw_env(name: &str) -> String {
-    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-fn parse_env(name: &str) -> Result<usize, String> {
-    match std::env::var_os(name) {
-        None => Ok(ROW_INVARIANT_MAX_T),
-        Some(v) => match v.to_str() {
-            Some(s) => kernels::row_knob_parse(Some(s), ROW_INVARIANT_MAX_T).ok_or_else(|| s.to_string()),
-            None => Err(v.to_string_lossy().into_owned()),
-        },
-    }
-}
-
-/// Rejects a malformed value, `1..ROW_INVARIANT_MAX_T` always, and 0 while speculating.
-pub(crate) fn check_knob(k: Knob, v: Result<usize, String>, speculating: bool) -> Result<(), String> {
-    let env = k.env();
-    let w = ROW_INVARIANT_MAX_T;
-    match v {
-        Err(raw) => Err(format!("{env}=\"{raw}\": not a non-negative integer (unset = {w})")),
-        Ok(0) if speculating => Err(format!(
-            "{env}=0 while speculating: 0 means {}, which is not guaranteed row-invariant across \
-             verify batch sizes, so speculative output can differ from plain; use >= {w}, or turn \
-             speculation off (--spec-k 0 or --drafter off)",
-            k.zero_means()
-        )),
-        Ok(0) => Ok(()),
-        Ok(n) if n < w => Err(format!(
-            "{env}={n}: use 0 ({}) or >= {w}; a smaller value runs the rows of a speculative verify \
-             batch (up to {w}) through a different kernel than a one-row decode, so speculative \
-             output can differ from plain",
-            k.zero_means()
-        )),
-        Ok(_) => Ok(()),
-    }
-}
-
-/// [`check_knob`] over the three knobs with their live values; the first error wins.
-pub fn row_window_ok(speculating: bool) -> Result<(), String> {
-    Knob::ALL.into_iter().try_for_each(|k| check_knob(k, k.value(), speculating))
-}
-
-/// Whether an engine with (or about to get) a drafter will speculate: the drafter exists and
-/// `spec_k` (`--spec-k`) is not 0.
-pub fn speculating(drafter: bool, spec_k: usize) -> bool {
-    drafter && spec_k > 0
-}
-
-/// The check every engine entry runs before it opens any weights: [`row_window_ok`] for an engine
-/// that will speculate when `drafter` is true and `spec_k` (`--spec-k`) is not 0.
-pub fn start_check(drafter: bool, spec_k: usize) -> Result<(), String> {
-    row_window_ok(speculating(drafter, spec_k))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zero_is_refused_only_while_speculating() {
-        for k in Knob::ALL {
-            assert!(check_knob(k, Ok(0), false).is_ok(), "{k:?}");
-            let e = check_knob(k, Ok(0), true).unwrap_err();
-            assert!(e.contains(k.env()) && e.contains("=0") && e.contains("speculat"), "{e}");
-        }
-    }
-
-    #[test]
-    fn values_below_the_window_are_refused_either_way() {
-        for k in Knob::ALL {
-            for v in [1, 8, ROW_INVARIANT_MAX_T - 1] {
-                for spec in [false, true] {
-                    let e = check_knob(k, Ok(v), spec).unwrap_err();
-                    let want = format!(">= {ROW_INVARIANT_MAX_T}");
-                    assert!(e.contains(k.env()) && e.contains(&format!("={v}")) && e.contains(&want), "{e}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_window_and_above_are_accepted() {
-        for k in Knob::ALL {
-            for v in [ROW_INVARIANT_MAX_T, ROW_INVARIANT_MAX_T + 1, 1 << 20] {
-                for spec in [false, true] {
-                    assert!(check_knob(k, Ok(v), spec).is_ok(), "{k:?} {v} {spec}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_malformed_value_is_refused_either_way() {
-        for k in Knob::ALL {
-            for raw in ["abc", "-1", "", "+16", " 16"] {
-                for spec in [false, true] {
-                    let e = check_knob(k, Err(raw.into()), spec).unwrap_err();
-                    assert!(e.contains(k.env()) && e.contains("not a non-negative integer"), "{e}");
-                    assert!(e.contains(&format!("\"{raw}\"")), "{e}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn speculating_needs_a_drafter_and_a_draft_length() {
-        assert!(speculating(true, 2));
-        assert!(!speculating(true, 0));
-        assert!(!speculating(false, 2));
-        assert!(!speculating(false, 0));
-    }
+    use crate::forward::takes_moe_decode;
+    use crate::hc;
+    use crate::scheduler::lookup_rows;
+    use tenyak_cuda::kernels;
 
     #[test]
     fn the_cuda_header_mirrors_the_constant() {
@@ -199,5 +34,57 @@ mod tests {
     #[test]
     fn the_window_equals_the_names_derived_from_it() {
         assert_eq!(crate::scheduler::SPEC_MAX_ROWS, ROW_INVARIANT_MAX_T);
+    }
+    #[test]
+    fn hc_small_takes_exactly_the_window() {
+        for t in 1..=ROW_INVARIANT_MAX_T {
+            assert!(hc::small(t, 1024, 2, 256), "T={t}");
+        }
+        assert!(!hc::small(0, 1024, 2, 256));
+        assert!(!hc::small(ROW_INVARIANT_MAX_T + 1, 1024, 2, 256));
+    }
+
+    #[test]
+    fn hc_small_refuses_unsupported_shapes_inside_the_window() {
+        assert!(!hc::small(1, 1028, 2, 256), "h not a multiple of 8");
+        assert!(!hc::small(1, 1024, 5, 256), "more than four hyper-connections");
+        assert!(!hc::small(1, 1024, 2, 128), "low rank not a multiple of 256");
+    }
+
+    #[test]
+    fn fused_moe_stops_at_the_window_though_its_kernels_take_more_rows() {
+        let room = usize::MAX;
+        assert!(takes_moe_decode(ROW_INVARIANT_MAX_T, 8, 1024, 256, 256, room));
+        assert!(kernels::moe_decode_ok(ROW_INVARIANT_MAX_T + 1, 8, 1024, 256, 256));
+        assert!(!takes_moe_decode(ROW_INVARIANT_MAX_T + 1, 8, 1024, 256, 256, room));
+    }
+
+    #[test]
+    fn fused_moe_refuses_unsupported_shapes_inside_the_window() {
+        let room = usize::MAX;
+        assert!(!takes_moe_decode(1, 7, 1024, 256, 256, room), "top-7");
+        assert!(!takes_moe_decode(1, 8, 1028, 256, 256, room), "h");
+        assert!(!takes_moe_decode(1, 8, 1024, 260, 256, room), "intermediate size");
+        assert!(!takes_moe_decode(1, 8, 1024, 256, 260, room), "shared intermediate size");
+    }
+
+    #[test]
+    fn fused_moe_needs_its_whole_workspace() {
+        let need = kernels::moe_decode_workspace_bytes(ROW_INVARIANT_MAX_T, 8, 256, 256);
+        assert!(takes_moe_decode(ROW_INVARIANT_MAX_T, 8, 1024, 256, 256, need));
+        assert!(!takes_moe_decode(ROW_INVARIANT_MAX_T, 8, 1024, 256, 256, need - 1));
+    }
+
+    #[test]
+    fn a_lookup_draft_and_its_input_row_stay_inside_every_bound() {
+        let big = 1 << 20;
+        // the widest draft plus the input row fills the window
+        assert_eq!(lookup_rows(big, big, big, big, big) + 1, ROW_INVARIANT_MAX_T);
+        assert_eq!(lookup_rows(5, big, big, big, big), 5, "the configured length");
+        assert_eq!(lookup_rows(big, 5, big, big, big), 4, "remaining output");
+        assert_eq!(lookup_rows(big, big, 10, big, big), 8, "room left");
+        assert_eq!(lookup_rows(big, big, big, 4, big), 3, "tokens per forward");
+        assert_eq!(lookup_rows(big, big, big, big, 8), 7, "logits rows");
+        assert_eq!(lookup_rows(big, 0, 1, 0, 0), 0);
     }
 }

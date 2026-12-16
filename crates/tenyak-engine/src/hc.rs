@@ -42,18 +42,14 @@ pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
     on && t >= min_t && ops::hc_fused_ok(h, hc_count, low)
 }
 
-/// Whether a `t`-row call takes the decode-sized kernels: `t <=
-/// TENYAK_HC_SMALL_MAX_T` (default 16 = `ROW_INVARIANT_MAX_T`; 0 disables but is
-/// refused while speculating; 1..15 are refused at start-up, see
-/// [`crate::row_window`]).  Every row of a call goes through the same
+/// Whether a `t`-row call takes the decode-sized kernels: `t <=` [`crate::ROW_INVARIANT_MAX_T`]
+/// and a shape they handle.  Every row of a call goes through the same
 /// arithmetic in these kernels whatever `t` is, so a speculative verify of up to
 /// 16 rows computes each row bit-identically to a one-row decode step; the
 /// unfused path rounds differently, and a verify through it can flip a
 /// near-tie that plain decoding would not.
 pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
-    // a malformed value never gets here in an engine: `EngineOptions::resolve` refused it
-    let max_t = crate::row_window::Knob::HcSmallMaxT.value().unwrap_or(crate::ROW_INVARIANT_MAX_T);
-    t <= max_t && ops::hc_small_ok(t, h, hc_count, low)
+    t <= crate::ROW_INVARIANT_MAX_T && ops::hc_small_ok(t, h, hc_count, low)
 }
 
 /// `out = hidden + inj * block_out` per stream (`out` may alias `hidden`), and
