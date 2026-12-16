@@ -4,5 +4,5 @@
   "own_kernels": "TENYAK_KERNEL_DIR",
   "dropped": ["TENYAK_HOLD"],
   "secret": ["TENYAK_API_KEY"],
-  "earliest_expiry": {"release": [0, 10, 0], "name": "TENYAK_DFLASH_BLOCK", "owner": "engine/qwen4", "count": 39}
+  "earliest_expiry": {"release": [0, 10, 0], "name": "TENYAK_DFLASH_BLOCK", "owner": "engine/qwen4", "count": 38}
 }

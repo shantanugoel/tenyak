@@ -372,13 +372,12 @@ fn holder_enabled() -> bool {
 }
 
 /// Whether stacked expert tensors are promoted per expert
-/// (`TENYAK_SLICED=0` promotes them whole).  Needs staged promotion and the
-/// CUDA virtual memory API.
+/// (`TENYAK_SLICED=0` promotes them whole).  Needs the CUDA virtual memory
+/// API.
 fn sliced_promotion() -> bool {
     static M: OnceLock<bool> = OnceLock::new();
     *M.get_or_init(|| {
-        staged_promotion()
-            && std::env::var("TENYAK_SLICED").as_deref() != Ok("0")
+        std::env::var("TENYAK_SLICED").as_deref() != Ok("0")
             && VmmRange::granularity() > 0
     })
 }
@@ -726,30 +725,6 @@ const DIRECT_ALIGN: usize = 4096;
 
 thread_local! {
     static STAGE: std::cell::RefCell<Option<Stage>> = const { std::cell::RefCell::new(None) };
-}
-
-/// How promotion reads a tensor (`TENYAK_STAGED`):
-///   `0`         one synchronous `cudaMemcpy` straight out of the mmap (old)
-///   `buffered`  `pread` through the page cache into pinned staging
-///   default     `O_DIRECT` reads into pinned staging, except for a tensor whose
-///               pages are already mostly cached (a warm boot), which is read
-///               buffered
-#[derive(Clone, Copy, PartialEq)]
-enum Staging {
-    Off,
-    Buffered,
-    Direct,
-}
-fn staging() -> Staging {
-    static M: OnceLock<Staging> = OnceLock::new();
-    *M.get_or_init(|| match std::env::var("TENYAK_STAGED").as_deref() {
-        Ok("0") => Staging::Off,
-        Ok("buffered") => Staging::Buffered,
-        _ => Staging::Direct,
-    })
-}
-fn staged_promotion() -> bool {
-    staging() != Staging::Off
 }
 
 pub(crate) fn page_size() -> usize {
@@ -1831,19 +1806,7 @@ impl ModelStore {
         cur.finish().map_err(|e| e.to_string())?;
         let t_malloc = t0.elapsed();
         let t1 = std::time::Instant::now();
-        if staged_promotion() {
-            self.staged_copy_range(id, 0, info.nbytes, buf.as_ptr())?;
-        } else {
-            let r = if info.is_contiguous() {
-                buf.copy_from_host(self.host_bytes(id))
-            } else {
-                buf.copy_from_host(&self.host_copy(id))
-            };
-            r.map_err(|e| format!("H2D {}: {e}", info.name))?;
-            self.stream()?
-                .sync()
-                .map_err(|e| format!("stream sync: {e}"))?;
-        }
+        self.staged_copy_range(id, 0, info.nbytes, buf.as_ptr())?;
         let t_copy = t1.elapsed();
         let t2 = std::time::Instant::now();
         // The device copy is now authoritative; let the kernel reclaim the
@@ -2027,7 +1990,8 @@ impl ModelStore {
     }
 
     /// One segment through the two staging buffers, `STAGE_BYTES` at a time:
-    /// `O_DIRECT` unless its pages are mostly cached already (a warm boot).
+    /// `O_DIRECT` unless its pages are mostly cached already (a warm boot) or
+    /// the shard has no `O_DIRECT` descriptor.
     fn stage_segment(
         &self,
         stage: &Stage,
@@ -2038,7 +2002,7 @@ impl ModelStore {
     ) -> Result<(), String> {
         let shard = &self.shards[seg.shard];
         let cached = self.cached_fraction(seg.shard, seg.file_off, seg.len);
-        let direct = staging() == Staging::Direct && shard.dfd >= 0 && cached < 0.5;
+        let direct = shard.dfd >= 0 && cached < 0.5;
         let fd = if direct { shard.dfd } else { shard.fd };
         let mut off = 0usize;
         while off < seg.len {
@@ -2346,21 +2310,9 @@ impl ModelStore {
         })
     }
 
-    /// Promote tensors in the background, with a bounded look-ahead of
-    /// `prefetch` tensors read ahead of the promoter on `threads` threads.
-    ///
-    /// This is the cold-start path, and the look-ahead bound is the whole
-    /// point.  Reading *everything* ahead is worse than reading nothing: this
-    /// box has one memory pool, so a prefaulted weight is a page-cache page
-    /// that the promoter's `cudaMalloc` then has to evict to make room for the
-    /// device copy.  Measured on a 64k cold start, an unbounded 16-thread
-    /// prefault took 108.9 s to the first chunk against 82.6 s with no
-    /// prefault at all -- filling the cache made the load slower, because every
-    /// page was read twice.
-    ///
-    /// With the window bounded to a few tensors, the pages are still in cache
-    /// when the promoter reaches them, and the transient double-counting stays
-    /// at a few hundred MB instead of 67.7 GiB.
+    /// Promote tensors in the background on `threads` threads.  `_prefetch` has no
+    /// effect: staged promotion issues its own reads, so touching pages ahead of
+    /// it would only read everything twice.
     ///
     /// Dense weights come first (see [`ModelStore::warm_order`]) so a short
     /// prompt's first token does not wait behind 60 GiB of experts it will not
@@ -2368,18 +2320,13 @@ impl ModelStore {
     pub fn spawn_warmer_with_prefetch(
         self: &Arc<Self>,
         threads: usize,
-        prefetch: usize,
+        _prefetch: usize,
     ) -> std::thread::JoinHandle<()> {
         if self.is_imported() {
             return std::thread::spawn(|| {});
         }
         let order = self.warm_order();
         let threads = threads.max(1);
-        let prefetch = prefetch.max(1);
-        // Index of the tensor the promoters have reached; prefetchers stay
-        // within `prefetch` of it and wait otherwise.
-        let front = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicU64::new(0));
 
         // Promoters.  `copy_to_device` is a synchronous `cudaMemcpy` from a
         // file-backed mmap, so the cold page faults happen on the *calling*
@@ -2512,8 +2459,6 @@ impl ModelStore {
         }
         for k in 0..threads {
             let store = Arc::clone(self);
-            let front = Arc::clone(&front);
-            let done = Arc::clone(&done);
             let order = order.clone();
             self.warm_running.fetch_add(1, Ordering::AcqRel);
             WARM_THREADS.fetch_add(1, Ordering::AcqRel);
@@ -2529,7 +2474,6 @@ impl ModelStore {
                     if i % threads != k {
                         continue;
                     }
-                    front.fetch_max(i as u64, Ordering::Relaxed);
                     if store.is_resident(id) {
                         continue;
                     }
@@ -2539,42 +2483,8 @@ impl ModelStore {
                     if let Err(e) = store.device_ptr(id) {
                         eprintln!("[warmer] tensor {} failed: {e}", store.infos[id].name);
                     }
-                    done.fetch_add(1, Ordering::Relaxed);
                 }
             }));
-        }
-
-        // Prefetchers: touch the pages of tensors a bounded distance ahead of
-        // the promoters, so the copy finds them in RAM.  The bound is what keeps
-        // the double-counted memory small; see the doc comment.
-        //
-        // Not with staged promotion: its promoters issue their own 16 MiB reads
-        // (and O_DIRECT ones never look in the page cache), so page-at-a-time
-        // touching would only read everything twice.
-        let prefetchers = if staged_promotion() { 0 } else { threads };
-        for k in 0..prefetchers {
-            let store = Arc::clone(self);
-            let front = Arc::clone(&front);
-            let order = order.clone();
-            std::thread::spawn(move || {
-                store.wait_for_warm_gate();
-                for (i, &id) in order.iter().enumerate() {
-                    if i % threads != k {
-                        continue;
-                    }
-                    while (i as u64).saturating_sub(front.load(Ordering::Relaxed))
-                        > prefetch as u64
-                    {
-                        if store.stopping() {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_micros(200));
-                    }
-                    if !store.is_resident(id) {
-                        store.prefault(id);
-                    }
-                }
-            });
         }
 
         // The returned handle joins the first promoter only; the rest are
@@ -2587,7 +2497,10 @@ impl ModelStore {
     ///
     /// **Prefer [`ModelStore::spawn_warmer_with_prefetch`].**  This fills the
     /// whole page cache with weights, which on a single-memory-pool box makes a
-    /// cold load *slower* -- see that function's docs for the measurement.
+    /// cold load *slower*: the promoter's `cudaMalloc` has to evict each
+    /// prefaulted page again.  Measured on a 64k cold start, an unbounded
+    /// 16-thread prefault took 108.9 s to the first chunk against 82.6 s with no
+    /// prefault at all.
     /// Kept because it is the right tool when the destination is not device
     /// memory, and as the control for that measurement.
     pub fn spawn_prefaulter(self: &Arc<Self>, threads: usize) -> Vec<std::thread::JoinHandle<()>> {

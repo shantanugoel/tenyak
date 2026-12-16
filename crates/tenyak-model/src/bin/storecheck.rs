@@ -305,7 +305,7 @@ fn run_slice_fault() {
         let per_expert = info.nbytes.checked_div(n).unwrap_or(0);
         if gran == 0 || per_expert == 0 || !per_expert.is_multiple_of(gran) || !is_sl {
             println!(
-                "slice fault: SKIP/FAIL (preconditions unmet: gran={gran}, per_expert={per_expert}, is_sliced={is_sl}; ensure TENYAK_SLICED=1 and TENYAK_STAGED!=0)"
+                "slice fault: SKIP/FAIL (preconditions unmet: gran={gran}, per_expert={per_expert}, is_sliced={is_sl}; ensure TENYAK_SLICED=1)"
             );
             store.stop_warmers();
             let _ = std::fs::remove_dir_all(&dir);

@@ -193,7 +193,7 @@ Generated from `crates/tenyak-knobs/src/table.rs`: run `cargo run --release -p t
 | `TENYAK_SLICED` | switch (0 (off) or anything else (on)) | on | `0` promotes stacked expert tensors whole instead of per expert (needs staged promotion and the CUDA virtual memory API) | engine / config | model/store | stable | no |
 | `TENYAK_SPEC_MULTI` | switch (0 (off) or anything else (on)) | on | speculate only when one request is decoding | engine / config | engine/scheduler | stable | no |
 | `TENYAK_TOKCACHE_MB` | integer (>= 0) | 64 | `tenyak-serve` keeps the token ids of chat segments already encoded (text plus ids, cleared when full), so a later turn encodes only what is new: ~20 ms → under 1 ms at 64k tokens; `0` turns it off | engine / config | serve | stable | no |
-| `TENYAK_WARM` | integer (0 \| 1 \| 2 (anything else is `2`)) | 1 | cold start: `0` promote on demand, `1` bounded-window prefetch + promote, `2` prefault everything (a control, expected to lose) | engine / config | engine/mem | stable | no |
+| `TENYAK_WARM` | integer (0 \| 1 \| 2 (anything else is `2`)) | 1 | cold start: `0` promote on demand, `1` promote in the background, `2` prefault everything (a control, expected to lose) | engine / config | engine/mem | stable | no |
 
 
 ## Engine tuning and debugging
@@ -245,10 +245,9 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_SPEC_COST` | pair (A,B) | 22.9,1.08 (Qwen4) / 18.0,1.1 (Inkling-2-Mini) | the multi-stream planner's step cost model in milliseconds, `A + B * E[distinct experts per layer]`; the default is per model, so a value is only the default when it equals that model's own pair | engine / swept | engine/scheduler | stable | no |
 | `TENYAK_SPEC_MTP_K` | integer (1..7 (clamped)) | 2 at ≤ 2 streams, else 1 | MTP drafts per stream in a multi-stream step (the default depends on the stream count, so any value is an override) | engine / swept | engine/scheduler | stable | no |
 | `TENYAK_SPEC_ROWS` | integer (1..16) | 16 | cap on one multi-stream verify's rows (16 = `ROW_INVARIANT_MAX_T`, the row-invariant maximum); a larger value is clamped to 16 | engine / swept | engine/scheduler | stable | no |
-| `TENYAK_STAGED` | enum (0 \| buffered (anything else is `direct`)) | direct | weight promotion: `direct` (O_DIRECT → pinned → DMA), `buffered`, `0` (plain memcpy) | engine / delete | model/store | 0.10.0 ([#106](https://github.com/shantanugoel/tenyak/issues/106)) | no |
 | `TENYAK_VISION_ATTN` | enum (fma \| 0 (anything else is the tensor-core path)) | mma | `fma` (or `0`) selects the bf16 CUDA-core vision attention instead of the tensor-core path | engine / delete | cuda/vision | 0.10.0 ([#106](https://github.com/shantanugoel/tenyak/issues/106)) | yes |
-| `TENYAK_WARM_THREADS` | integer (>= 1) | 16 | threads of the bounded-window weight warmer (`tools/coldboot-repeat` sweeps 12) | engine / threshold | engine/mem | 0.10.0 ([#109](https://github.com/shantanugoel/tenyak/issues/109)) | no |
-| `TENYAK_WARM_WINDOW` | integer (>= 1) | 24 | window of the bounded-window weight warmer (`tools/coldboot-repeat` sweeps 48) | engine / threshold | engine/mem | 0.10.0 ([#109](https://github.com/shantanugoel/tenyak/issues/109)) | no |
+| `TENYAK_WARM_THREADS` | integer (>= 1) | 16 | threads of the weight warmer (`tools/coldboot-repeat` sweeps 12) | engine / threshold | engine/mem | 0.10.0 ([#109](https://github.com/shantanugoel/tenyak/issues/109)) | no |
+| `TENYAK_WARM_WINDOW` | integer (>= 1) | 24 | read-ahead window of the weight warmer; staged promotion has none, so it has no effect (`tools/coldboot-repeat` sweeps 48) | engine / threshold | engine/mem | 0.10.0 ([#109](https://github.com/shantanugoel/tenyak/issues/109)) | no |
 
 ### Debug, trace and self-checks
 
