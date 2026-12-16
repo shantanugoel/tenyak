@@ -105,7 +105,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | idea | outcome | pointer |
 |---|---|---|
 | MTP head, k=1, whole-forward rollback | **rejected**: 0.92× on real text; random-id prompts faked 1.64× | b729ba6 |
-| On rejection, replay only the stateful ops | **adopted**: rollback 6.0 → 0.87 ms/step, bit-exact | 9e37917 |
+| On rejection, replay only the stateful ops | **adopted**: rollback 6.0 → 0.87 ms/step, bit-exact | 9e37917; old: `crates/tenyak-engine/src/spec.rs` |
 | DeltaNet snapshot inside the kernel | **adopted**: prose k=1 26.58 → 23.48 ms/token | 827b8be |
 | Per-row DeltaNet states (vLLM) / inverting the delta rule | **superseded** by stateful replay (inversion is unstable as β → 1) | — |
 | Recurrent GDN for short verify segments | **adopted**: verify 58.22 → 54.56 ms/step | fb023fd |

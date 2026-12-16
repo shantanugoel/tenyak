@@ -87,9 +87,7 @@ pub(super) fn spec_multi_rows() -> usize {
 /// `TENYAK_SPEC_MULTI=0` keeps speculation to the one-stream case.
 pub(super) fn spec_multi_on() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *R.get_or_init(|| {
-        std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0") && crate::spec::spec_replay()
-    })
+    *R.get_or_init(|| std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0"))
 }
 
 /// `TENYAK_SPEC_CALIB` (default 1): scales a draft's predicted acceptance
