@@ -37,6 +37,10 @@ pub const STARTUP_UNMODELED: u64 = 3648u64 << 20;
 /// feature (dense coding, the prefix RAM store) resident.
 pub const OPTIONAL_FLOOR: u64 = 8u64 << 30;
 
+/// The pooled-KV growth guard's hard floor (issue #185): growth that would
+/// leave less than 1 GiB free is refused before the step maps anything.
+pub const KV_HARD_FLOOR: u64 = 1u64 << 30;
+
 /// Live drift kept beyond the optional floor while the hyper-connection (HC)
 /// coded part is resident: HC is held to 9 GiB, not 8.
 pub const HC_DRIFT: u64 = 1u64 << 30;

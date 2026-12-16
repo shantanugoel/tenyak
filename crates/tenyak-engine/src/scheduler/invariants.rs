@@ -233,7 +233,7 @@ impl Scheduler {
             // `slot_bytes` host-side to trip this invariant specifically.
             if !self.engine.kv_budget_shrunk() {
                 let (held, pre, in_use, idle) = self.kv_pool_components();
-                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle, 0);
                 let sum = crate::kvfloor::foot(&view);
                 if sum > budget as i128 {
                     return Err(format!(

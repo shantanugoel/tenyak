@@ -832,7 +832,18 @@ Policy (the scheduler; module docs "The pooled KV cache"):
   `max-len` while the others hold their floors.  The floor is a guarantee on
   the KV **budget**, not on live host memory: `--kv-cache-gb` and the floor
   can promise budget that host `MemAvailable` no longer has, so the live
-  checks below still govern startup and runtime growth.
+  checks below still govern startup and runtime growth and may release any
+  idle slot's physical pages, including a slot below its floor.
+* **Live memory guard (#185).**  Pooled growth reads `MemAvailable` once per
+  step (a registered `TENYAK_CHECK=kv-mem-available-kib` override treats it
+  as `N` KiB for checks).  Growth that would leave under 8 GiB free first
+  releases idle slots' cached pages (LRU), including below-floor idle slots
+  because unmapping returns their full pages to `MemAvailable`; below 1 GiB it refuses before
+  mapping anything, preempting the youngest eligible request or ending with
+  `Length` instead of failing the step.  Map-ahead maps only above 8 GiB.
+  Admission and forks that would leave under 8 GiB wait (the worker backs
+  off on its command channel rather than spinning) and resume when memory
+  recovers, so a waiting fork choice or queued request is not dropped.
 * **The prefix cache lives in the free pages.**  An idle slot keeps its pages
   as cached state (`--kv-cache-gb` counts them) until admission or growth
   needs them; evicting a slot drops its live end and the snapshots no other

@@ -675,8 +675,17 @@ dense (`docs/bench/qwen4-35b-a3b.md`).  What changes:
 * `--kv-slot-floor N` keeps a per-slot floor inside the pooled budget:
   every slot is accounted at least `kv_fresh(N)` bytes, admission needs
   `slot_cap = budget - (slots - 1) × floor` and idle slots below their floor
-  are not evicted for growth; `memplan --kv-slot-floor N` prints the floor,
-  cap and needed budget (`docs/DESIGN.md` §5.6);
+  are not evicted for budget growth; `memplan --kv-slot-floor N` prints the floor,
+  cap and needed budget (`docs/DESIGN.md` §5.6).  The floor guarantees the KV
+  **budget**, not live host memory;
+* a live-memory guard reads `MemAvailable` once per step: growth that would
+  leave under 8 GiB free releases idle slots' cached pages first (any idle
+  slot, including one below its KV floor: unmapping returns its full pages to
+  `MemAvailable`), and below 1 GiB it preempts the youngest eligible request
+  or ends with `length` before mapping; map-ahead only maps above 8 GiB, and
+  admission or a fork that would leave under 8 GiB waits and resumes when
+  memory recovers (a `TENYAK_CHECK=kv-mem-available-kib` override is
+  available for checks);
 * the prefix-cache snapshot pool is still `--prefix-checkpoints` × `--slots`
   × the aligned segment (~61.6 MiB on Qwen4, ~176.8 MiB on Inkling, +10.3 MiB
   with DFlash2), outside the budget: lower `--prefix-checkpoints` with many

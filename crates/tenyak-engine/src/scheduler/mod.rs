@@ -87,11 +87,15 @@
 //!   from prefilled rather than decoded rows, so it is not bit-identical to an
 //!   uninterrupted run.  A sequence that cannot grow even alone ends with
 //!   `Length`.
-//! * **Per-slot floor.**  `--kv-slot-floor N` (#136) keeps at least
+//! * **Floor and live guard.**  `--kv-slot-floor N` (#136) keeps at least
 //!   `kv_fresh(N)` bytes per slot inside the budget: admission reserves the
 //!   other slots' floors, idle slots below their floor cannot be evicted for
-//!   growth, and an `n > 1` fork credits the destination's unfilled floor
-//!   while protecting source and destination.
+//!   budget growth, and an `n > 1` fork credits the destination's unfilled floor
+//!   while protecting source and destination.  Pooled growth also reads
+//!   `MemAvailable` once per step (#185): under 8 GiB it releases idle
+//!   pages, under 1 GiB it refuses (preempt or end with `Length`) before
+//!   mapping, map-ahead maps only above 8 GiB, and admission/forks wait for
+//!   memory to recover (the worker backs off 50 ms on its command channel).
 //! * **Release.**  A finished request's pages are released at once without
 //!   the prefix cache (unless waiting `n > 1` choices need its rows), but
 //!   for the first page of each buffer and layer, which the free slot keeps
@@ -313,6 +317,9 @@ pub struct StepReport {
     pub emitted: Vec<(u64, u32)>,
     /// Request ids that finished this step.
     pub finished: Vec<u64>,
+    /// Set when the step ran nothing because an admission or a fork waited
+    /// on live KV room (the worker backs off 50 ms instead of spinning).
+    pub kv_waiting: bool,
 }
 
 pub(super) struct Pending {
@@ -406,6 +413,8 @@ pub struct Scheduler {
     pub(super) kv_counts: KvCounts,
     /// The per-slot KV floor (`--kv-slot-floor`, issue #136), when set.
     pub(super) kv_floor: Option<KvFloor>,
+    /// An admission or fork waited on live room in the current step (#185).
+    pub(super) live_wait: bool,
     /// Prompt-lookup drafting (see [`LookupCfg`], [`Scheduler::set_lookup`]).
     pub(super) lookup_cfg: LookupCfg,
 }
@@ -484,6 +493,7 @@ impl Scheduler {
             ngram_prefetch: std::env::var("TENYAK_NGRAM_PREFETCH").map_or(true, |v| v != "0"),
             kv_counts: KvCounts::default(),
             kv_floor: None,
+            live_wait: false,
             lookup_cfg: LookupCfg::from_env(),
         })
         .and_then(|mut sc| {
@@ -508,7 +518,6 @@ impl Scheduler {
         self.engine.set_spec_settle(true);
         Ok(())
     }
-
     /// Set the per-slot KV floor (`--kv-slot-floor N`, issue #136).  Must be
     /// called before any request is submitted, on a pooled KV cache; refuses
     /// `N == 0`, `N >= max_len` and a budget below `slots * kv_fresh(N)`.
@@ -533,6 +542,7 @@ impl Scheduler {
     pub fn kv_floor(&self) -> Option<usize> {
         self.kv_floor.map(|f| f.rows)
     }
+
     pub fn prefix_cache(&self) -> Option<&PrefixCache> {
         self.prefix.as_ref()
     }
@@ -790,7 +800,14 @@ impl Scheduler {
     /// Run one batched step.  Returns an empty report when there is nothing to
     /// do (no queued or live sequences).
     pub fn step(&mut self) -> Result<StepReport, String> {
-        let r = self.step_inner();
+        self.live_wait = false;
+        let mut r = self.step_inner();
+        if let Ok(report) = &mut r {
+            if report.rows == 0 && self.live_wait {
+                report.kv_waiting = true;
+            }
+        }
+        self.live_wait = false;
         if r.is_err() {
             // the slots' states can no longer be trusted
             if let Some(pc) = self.prefix.as_mut() {
@@ -803,6 +820,9 @@ impl Scheduler {
     fn step_inner(&mut self) -> Result<StepReport, String> {
         let mut report = StepReport::default();
         self.flush_sync();
+        if self.engine.kv_budget().is_some() && !self.is_idle() {
+            self.engine.refresh_kv_live();
+        }
         if !self.groups.is_empty() {
             self.end_orphans(&mut report);
             // choices waiting for their fork go before any queued request
@@ -814,10 +834,7 @@ impl Scheduler {
         // the pooled KV cache: running requests grow first, then admission
         // takes what is left
         if self.engine.kv_budget().is_some() {
-            match self.kv_floor {
-                Some(floor) => self.kv_grow_floor(floor)?,
-                None => self.kv_grow()?,
-            }
+            self.kv_grow_unified(self.kv_floor)?;
         }
 
         // ---- admit: fill free slots from the queue ----------------------
@@ -1087,7 +1104,7 @@ impl Scheduler {
                                 }
                             }
                             let (held, pre, in_use, idle) = self.kv_pool_components();
-                            let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                            let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle, 0);
                             if let Some(j) = kvfloor::bypass(&view, &deltas) {
                                 pick = j;
                             }

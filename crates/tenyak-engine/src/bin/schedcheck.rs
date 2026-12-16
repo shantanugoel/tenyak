@@ -1912,9 +1912,16 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     let (drv_fails, final_line) = run_randomized_driver(engine7, vocab, seed, rows_per_page);
 
     fails += neg_fails + drv_fails;
+    // ---- section 10: the live-memory KV growth guard (#185) --------------
+    let guard_fails = run_guard_block(model_dir, vocab);
+    if guard_fails > 0 {
+        fail!("10: {guard_fails} guard checks failed");
+    } else {
+        println!("invariants: guard block passed");
+    }
 
     if fails == 0 {
-        println!("invariants: all 9 sections passed");
+        println!("invariants: all sections passed");
     }
     println!("{final_line}");
     if fails == 0 {
@@ -1923,6 +1930,446 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
         println!("schedcheck: FAIL");
         std::process::exit(1);
     }
+}
+
+/// #185 guard block: pooled growth under the live mem guard override levels,
+/// a queued request that waits on live room and resumes, and an n > 1 fork
+/// under the guard.  Uses the test pin so both levels run in one process.
+fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
+    use tenyak_engine::memguard::{KV_HARD_FLOOR, OPTIONAL_FLOOR};
+    let page = 2u64 << 20;
+    let high = OPTIONAL_FLOOR + (64u64 << 20);
+    let mut fails = 0usize;
+    let mk_sc = || -> Scheduler {
+        let mut eng = Engine::with_kv_cache(model_dir, 32, 3, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+            .expect("guard engine");
+        if eng.kv_fresh(1) > 0 {
+            let unit = eng.kv_fresh(1);
+            eng.set_kv_budget(unit * 3).expect("guard budget");
+        }
+        eng.set_kv_live_for_test(Some(high));
+        Scheduler::new(eng, 32, 32).expect("guard scheduler")
+    };
+
+    // A: growth just under soft releases idle pages and continues without
+    // preemption; the request crosses a KV page boundary so the soft guard
+    // actually runs and must evict an idle slot's cached pages.
+    let mut sc = {
+        let mut eng = Engine::with_kv_cache(model_dir, 1024, 3, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+            .expect("guard A engine");
+        let unit = eng.kv_fresh(1);
+        if unit > 0 {
+            eng.set_kv_budget(unit * 3).expect("guard A budget");
+        }
+        eng.set_kv_live_for_test(Some(high));
+        Scheduler::new(eng, 1024, 1024).expect("guard A scheduler")
+    };
+    let ml = sc.engine().max_len();
+    let base_fresh = sc.engine().kv_fresh(1);
+    let mut lo = 1usize;
+    let mut hi = ml;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if sc.engine().kv_fresh(mid) > base_fresh { hi = mid; } else { lo = mid + 1; }
+    }
+    // Start the boundary request first (slot 0), then a short request in
+    // another slot that finishes and keeps its cached pages in an idle slot.
+    let prompt_len = lo.saturating_sub(5).max(2);
+    let p2 = inv_prompt_for(vocab, 12, prompt_len);
+    let p2_id = sc.submit_with(p2, 8, Vec::new(), None, Vec::new(), Some(Box::new(NoEos(8))))
+        .expect("guard A submit boundary");
+    let r0 = sc.step().expect("guard A admit boundary");
+    let p1 = inv_prompt_for(vocab, 11, 32);
+    let p1_id = sc
+        .submit_with(p1, 1, Vec::new(), None, Vec::new(), Some(Box::new(NoEos(8))))
+        .expect("guard A submit short");
+    let mut wait_short = 0usize;
+    while sc.is_active(p1_id) && wait_short < 16 {
+        sc.step().expect("guard A short steps");
+        wait_short += 1;
+    }
+    let dbg_p2_active = sc.is_active(p2_id);
+    let dbg_r0_rows = r0.rows;
+    let dbg_lo = lo;
+    let idle_pages = sc.engine().kv_used();
+    sc.engine_mut().set_kv_live_for_test(Some(OPTIONAL_FLOOR - page));
+    let before = sc.kv_counts();
+    let mut rows = 0usize;
+    let mut err = None;
+    let mut steps = 0usize;
+    while !sc.is_idle() && steps < 128 {
+        match sc.step() {
+            Ok(r) => rows += r.rows,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+        steps += 1;
+    }
+    let after = sc.kv_counts();
+    if err.is_some() || after.preemptions != before.preemptions || rows == 0 || !sc.is_idle()
+        || after.evictions <= before.evictions
+    {
+        fails += 1;
+        println!(
+            "FAIL guard soft-1page: err={err:?} rows={rows} evictions={}->{} preemptions={}->{} idle={} steps={steps} running={} waiting={} used={} lo={dbg_lo} wait_short={wait_short} p2_active={dbg_p2_active} r0_rows={dbg_r0_rows}",
+            before.evictions, after.evictions, before.preemptions, after.preemptions, !sc.is_idle(),
+            sc.running(), sc.waiting(), sc.engine().kv_used()
+        );
+    } else {
+        println!(
+            "guard soft-1page: rows={rows} idle_pages={idle_pages} evictions={} preemptions=0 (ok)",
+            after.evictions - before.evictions
+        );
+    }
+    drop(sc);
+
+    // B: hard + 1 page: a running prefill whose next page would cross the
+    // hard floor ends with Length before mapping, never errors.
+    let mut sc = mk_sc();
+    let ml = sc.engine().max_len();
+    let base = sc.engine().kv_fresh(1);
+    let mut lo = 1usize;
+    let mut hi = ml;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if sc.engine().kv_fresh(mid) > base {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if sc.engine().kv_fresh(lo) == base {
+        fails += 1;
+        println!("FAIL guard hard+1page: the tiny model has no second KV page at max_len {ml}");
+    } else {
+        let prompt_len = lo;
+        sc.submit_with(
+            inv_prompt_for(vocab, 21, prompt_len),
+            lo.min(8),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(Box::new(NoEos(8))),
+        )
+        .expect("guard B submit");
+        sc.step().expect("guard B prefill first chunk");
+        sc.engine_mut().set_kv_live_for_test(Some(KV_HARD_FLOOR + page));
+        let before = sc.kv_counts();
+        let mut err = None;
+        let mut steps = 0usize;
+        let mut rows_seen = 0usize;
+        while !sc.is_idle() && steps < 64 {
+            match sc.step() {
+                Ok(r) => rows_seen += r.rows,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+            steps += 1;
+        }
+        let after = sc.kv_counts();
+        if err.is_some() || !sc.is_idle() || (after.preemptions == before.preemptions && after.unfit == before.unfit) {
+            fails += 1;
+            println!(
+                "FAIL guard hard+1page: err={err:?} idle={} preemptions={}->{} unfit={}->{} steps={steps} rows={rows_seen} prompt_len={prompt_len}",
+                !sc.is_idle(),
+                before.preemptions,
+                after.preemptions,
+                before.unfit,
+                after.unfit,
+            );
+        } else {
+            println!(
+                "guard hard+1page: steps={steps} preemptions={} unfit={} (ok)",
+                after.preemptions - before.preemptions,
+                after.unfit - before.unfit
+            );
+        }
+    }
+    drop(sc);
+
+    // C: a queued request waits on live room (kv_waiting, rows == 0) and
+    // resumes once memory recovers.
+    let mut sc = mk_sc();
+    sc.engine_mut().set_kv_live_for_test(Some(0));
+    sc.submit_with(
+        inv_prompt_for(vocab, 31, 16),
+        4,
+        Vec::new(),
+        None,
+        Vec::new(),
+        Some(Box::new(NoEos(8))),
+    )
+    .expect("guard C submit");
+    match sc.step() {
+        Ok(r) if r.rows == 0 && r.kv_waiting => {
+            sc.engine_mut().set_kv_live_for_test(Some(high));
+            match sc.step() {
+                Ok(r2) if r2.rows > 0 && !r2.kv_waiting => {
+                    println!("guard wait/resume: waiting rows=0 kv_waiting=true then rows={} kv_waiting=false (ok)", r2.rows);
+                }
+                other => {
+                    fails += 1;
+                    println!("FAIL guard resume: {other:?}");
+                }
+            }
+        }
+        other => {
+            fails += 1;
+            println!("FAIL guard wait: {other:?}");
+        }
+    }
+    while !sc.is_idle() {
+        if let Err(e) = sc.step() {
+            fails += 1;
+            println!("FAIL guard wait drain: {e}");
+            break;
+        }
+    }
+    drop(sc);
+
+    // D: an n > 1 fork group under the live guard completes.
+    let mut sc = mk_sc();
+    let hooks = no_eos_hooks_for(vocab, 3);
+    sc.submit_n(inv_prompt_for(vocab, 41, 16), 4, Vec::new(), None, Vec::new(), hooks)
+        .expect("guard D submit_n");
+    let mut steps = 0usize;
+    while !sc.is_idle() && steps < 128 {
+        if let Err(e) = sc.step() {
+            fails += 1;
+            println!("FAIL guard fork: {e}");
+            break;
+        }
+        steps += 1;
+    }
+    if !sc.is_idle() {
+        fails += 1;
+        println!("FAIL guard fork: not idle after {steps} steps");
+    } else {
+        println!("guard fork n=3: steps={steps} preemptions={} (ok)", sc.kv_counts().preemptions);
+    }
+    drop(sc);
+
+    // E: a waiting fork group, with live and pending empty, waits on the
+    // soft level (rows == 0, kv_waiting) and admits once memory recovers.
+    {
+        let first_change = {
+            let mut eng = Engine::with_kv_cache(model_dir, 1024, 2, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+                .expect("guard E engine");
+            let unit = eng.kv_fresh(1);
+            eng.set_kv_budget(unit * 3).expect("guard E budget");
+            eng.set_kv_live_for_test(Some(high));
+            let ml = eng.max_len();
+            let base = eng.kv_fresh(1);
+            let mut lo = 1usize;
+            let mut hi = ml;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if eng.kv_fresh(mid) > base { hi = mid; } else { lo = mid + 1; }
+            }
+            let mut sc = Scheduler::new(eng, 1024, 1024).expect("guard E scheduler");
+            let hooks = no_eos_hooks_for(vocab, 2);
+            // prompt length just below the page change: prefill maps only the
+            // first page, and pos + SPEC_MAX_K + 1 needs the next page.
+            let prompt_len = lo.saturating_sub(8).max(2);
+            sc.submit_n(inv_prompt_for(vocab, 61, prompt_len), 1, Vec::new(), None, Vec::new(), hooks)
+                .expect("guard E submit_n");
+            // admit and prefill the first chunk at high memory
+            sc.step().expect("guard E first step");
+            sc.engine_mut().set_kv_live_for_test(Some(0));
+            let mut waiting_seen = false;
+            let mut err = None;
+            let mut steps = 0usize;
+            while steps < 128 {
+                match sc.step() {
+                    Ok(r) => {
+                        if r.rows == 0 && r.kv_waiting
+                            && sc.running() == 0
+                            && sc.waiting() == 0
+                            && sc.waiting_choices() > 0
+                        {
+                            waiting_seen = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                steps += 1;
+            }
+            if !waiting_seen || err.is_some() {
+                fails += 1;
+                println!("FAIL guard fork-wait: waiting_seen={waiting_seen} err={err:?} steps={steps} running={} waiting={} choices={}",
+                    sc.running(), sc.waiting(), sc.waiting_choices());
+            } else {
+                sc.engine_mut().set_kv_live_for_test(Some(high));
+                match sc.step() {
+                    Ok(r) if (r.rows > 0 || !r.emitted.is_empty()) && !r.kv_waiting => {
+                        let mut drain = 0usize;
+                        while !sc.is_idle() && drain < 128 {
+                            if let Err(e) = sc.step() {
+                                fails += 1;
+                                println!("FAIL guard fork-wait drain: {e}");
+                                break;
+                            }
+                            drain += 1;
+                        }
+                        if !sc.is_idle() {
+                            fails += 1;
+                            println!("FAIL guard fork-wait: not idle after recovery");
+                        } else {
+                            println!("guard fork-wait: rows=0 kv_waiting=true then rows={} emitted={} kv_waiting=false (ok)", r.rows, r.emitted.len());
+                        }
+                    }
+                    other => {
+                        fails += 1;
+                        println!("FAIL guard fork-wait resume: {other:?}");
+                    }
+                }
+            }
+            lo
+        };
+        let _ = first_change;
+    }
+
+    // F: two live sequences under a live hard shortfall preempt the younger
+    // and the older maps (budget fits; live memory is the constraint).
+    {
+        let mut eng = Engine::with_kv_cache(model_dir, 1024, 2, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+            .expect("guard F engine");
+        let unit = eng.kv_fresh(1);
+        eng.set_kv_budget(unit * 6).expect("guard F budget");
+        eng.set_kv_live_for_test(Some(OPTIONAL_FLOOR + (4u64 << 30)));
+        let mut sc = Scheduler::new(eng, 1024, 1024).expect("guard F scheduler");
+        let base = sc.engine().kv_fresh(1);
+        let ml = sc.engine().max_len();
+        let mut lo = 1usize;
+        let mut hi = ml;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if sc.engine().kv_fresh(mid) > base { hi = mid; } else { lo = mid + 1; }
+        }
+        // Prompt crosses into the next page: prefill reserves the second page.
+        let prompt_len = lo;
+        for seed in [71usize, 72] {
+            sc.submit_with(inv_prompt_for(vocab, seed, prompt_len), 4, Vec::new(), None, Vec::new(), Some(Box::new(NoEos(8))))
+                .expect("guard F submit");
+        }
+        sc.step().expect("guard F first chunk");
+        // Both prefills still need their next page.  Give just enough for the
+        // older slot's remaining reservation (and one page) so the two-live
+        // sum is short but the older maps after the younger is preempted.
+        let need0 = sc.engine().kv_need(0, prompt_len) as u64;
+        let need1 = sc.engine().kv_need(1, prompt_len) as u64;
+        let single = need0.max(need1);
+        let both = need0.saturating_add(need1);
+        if both <= single.saturating_add(page) {
+            fails += 1;
+            println!("FAIL guard two-live setup: need0={need0} need1={need1} page={page}");
+        }
+        sc.engine_mut().set_kv_live_for_test(Some(KV_HARD_FLOOR + single + page));
+        let before = sc.kv_counts();
+        let mut saw_map = false;
+        let mut err = None;
+        let mut steps = 0usize;
+        while steps < 64 {
+            let rows_before = sc.engine().kv_used();
+            match sc.step() {
+                Ok(_r) => {
+                    if sc.engine().kv_used() > rows_before {
+                        saw_map = true;
+                    }
+                }
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+            let after = sc.kv_counts();
+            if after.preemptions > before.preemptions && saw_map {
+                break;
+            }
+            if sc.is_idle() {
+                break;
+            }
+            steps += 1;
+        }
+        let after = sc.kv_counts();
+        if err.is_some() || after.preemptions == before.preemptions || !saw_map {
+            fails += 1;
+            println!("FAIL guard two-live hard: err={err:?} preemptions={}->{} unfit={}->{} mapped={saw_map} running={} waiting={} steps={steps} need0={need0} need1={need1}",
+                before.preemptions, after.preemptions, before.unfit, after.unfit, sc.running(), sc.waiting());
+        } else {
+            println!("guard two-live hard: preemptions={} mapped_after_preempt=true (ok)", after.preemptions - before.preemptions);
+        }
+        sc.engine_mut().set_kv_live_for_test(Some(high));
+        let mut drain = 0usize;
+        while !sc.is_idle() && drain < 128 {
+            if let Err(e) = sc.step() {
+                fails += 1;
+                println!("FAIL guard two-live drain: {e}");
+                break;
+            }
+            drain += 1;
+        }
+        drop(sc);
+    }
+
+    // G: map-ahead skips below the soft level (no map, no error) and maps
+    // above it.
+    {
+        let mut sc = mk_sc();
+        let base = sc.engine().kv_fresh(1);
+        let ml = sc.engine().max_len();
+        let mut lo = 1usize;
+        let mut hi = ml;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if sc.engine().kv_fresh(mid) > base { hi = mid; } else { lo = mid + 1; }
+        }
+        let end = lo.saturating_sub(32);
+        let want = end + 32;
+        let need = sc.engine().kv_fresh(want);
+        sc.engine_mut().set_kv_ahead(0, want);
+        sc.engine_mut().set_kv_live_for_test(Some(OPTIONAL_FLOOR.saturating_sub(1)));
+        let used_before = sc.engine().kv_used();
+        let skipped = sc.engine_mut().kv_map_ahead_for_test(0, end, want - end);
+        let used_after_skip = sc.engine().kv_used();
+        sc.engine_mut().set_kv_live_for_test(Some(OPTIONAL_FLOOR.saturating_add(need as u64 + (64 << 20))));
+        let mapped = sc.engine_mut().kv_map_ahead_for_test(0, end, want - end);
+        let used_after_map = sc.engine().kv_used();
+        if skipped.is_err() || mapped.is_err() || used_after_skip != used_before || used_after_map <= used_after_skip {
+            fails += 1;
+            println!("FAIL guard map-ahead soft: skipped={skipped:?} mapped={mapped:?} used {used_before}->{used_after_skip}->{used_after_map}");
+        } else {
+            println!("guard map-ahead soft: skipped_below_soft=true mapped_above_soft=true (ok)");
+        }
+        drop(sc);
+    }
+
+    // H: TENYAK_CHECK=kv-mem-available-kib, when set, is parsed as KiB and
+    // converted to bytes by refresh_kv_live().
+    if let Some(raw) = tenyak_engine::knobs::ns::value(tenyak_engine::knobs::Ns::Check, "kv-mem-available-kib") {
+        let expected = raw.parse::<u64>().ok().map(|kib| kib.saturating_mul(1024));
+        let mut eng = Engine::with_kv_cache(model_dir, 32, 3, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+            .expect("guard H engine");
+        let unit = eng.kv_fresh(1);
+        eng.set_kv_budget(unit * 3).expect("guard H budget");
+        eng.refresh_kv_live();
+        if eng.kv_live() != expected {
+            fails += 1;
+            println!("FAIL guard override: raw={raw:?} expected={expected:?} got={:?}", eng.kv_live());
+        } else {
+            println!("guard override: kv-mem-available-kib={raw} -> {:?} (ok)", eng.kv_live());
+        }
+    }
+
+    fails
 }
 
 /// #136 floor block: per-slot floor admission, an n > 1 fork under the floor,

@@ -25,6 +25,7 @@
 //! [`crate::scheduler`], "The pooled KV cache").  The recurrent state stays
 //! allocated per slot.  See `docs/DESIGN.md` §5.6.
 
+use knobs::Ns;
 use crate::forward::Engine;
 
 /// Verification only (`schedcheck --invariants`): break exactly one pooled-KV
@@ -157,6 +158,15 @@ impl crate::runner::Runtime {
                 budget as f64 / 1048576.0
             ));
         }
+        if let Some(avail) = self.kv_live {
+            let hard = crate::memguard::KV_HARD_FLOOR;
+            if avail < (need as u64).saturating_add(hard) {
+                return Err(format!(
+                    "KV growth refused: MemAvailable {avail} < need {need} + {} MiB",
+                    hard >> 20
+                ));
+            }
+        }
         let t0 = std::time::Instant::now();
         let pool_owner = match self.common_cfg.arch {
             tenyak_model::ModelArch::Qwen4Moe => "qwen4 kv pool",
@@ -166,6 +176,9 @@ impl crate::runner::Runtime {
         let mut added = 0usize;
         for bank in banks {
             added += bank.kv_commit(slot, end)?;
+        }
+        if let Some(a) = self.kv_live.as_mut() {
+            *a = a.saturating_sub(added as u64);
         }
         let s = &mut self.kv_stats;
         s.grows += 1;
@@ -199,11 +212,62 @@ impl crate::runner::Runtime {
         if need == 0 || need > free {
             return Ok(());
         }
+        // Map-ahead only above the soft (8 GiB) level; never fail a forward.
+        if let Some(avail) = self.kv_live {
+            if avail < (need as u64).saturating_add(crate::memguard::OPTIONAL_FLOOR) {
+                return Ok(());
+            }
+        }
         self.kv_ensure_banks(banks, slots, paged, slot, want)
     }
 }
 
 impl Engine {
+    /// Refresh the pooled-KV live-memory guard from `MemAvailable` (or the
+    /// registered `TENYAK_CHECK=kv-mem-available-kib` override), once per
+    /// step at the top of `Scheduler::step_inner` (#185).  `None` leaves the
+    /// guard off, as for dense layouts and direct `kv_ensure` callers.
+    pub fn refresh_kv_live(&mut self) {
+        if self.rt.kv_live_pinned {
+            return;
+        }
+        if self.rt.kv_budget.is_none() {
+            self.rt.kv_live = None;
+            return;
+        }
+        let override_kib = knobs::ns::value(Ns::Check, "kv-mem-available-kib")
+            .and_then(|v| v.parse::<u64>().ok());
+        self.rt.kv_live = override_kib
+            .map(|kb| kb.saturating_mul(1024))
+            .or_else(crate::memguard::mem_available);
+    }
+
+    /// Verification only: run the map-ahead path for `slot` up to `end + len`
+    /// and return without failing; used by `schedcheck` to check the soft floor.
+    #[doc(hidden)]
+    pub fn kv_map_ahead_for_test(&mut self, slot: usize, end: usize, len: usize) -> Result<(), String> {
+        let slots = self.runner.slots();
+        if slot >= slots {
+            return Err(format!("slot {slot} out of range for {slots} slots"));
+        }
+        let max_len = self.runner.max_len();
+        let paged = self.runner.is_paged();
+        let rt = &mut self.rt;
+        self.runner
+            .kv_banks_with(|banks| rt.kv_map_ahead_banks(banks, slots, max_len, paged, slot, end, len))
+    }
+
+    /// The last live `MemAvailable` reading for the pooled-KV guard.
+    pub fn kv_live(&self) -> Option<u64> {
+        self.rt.kv_live
+    }
+
+    #[doc(hidden)]
+    pub fn set_kv_live_for_test(&mut self, bytes: Option<u64>) {
+        self.rt.kv_live = bytes;
+        self.rt.kv_live_pinned = true;
+    }
+
     /// The KV rows' format (`--kv-cache-dtype`).
     pub fn kv_dtype(&self) -> crate::KvDtype {
         self.rt.kv_dtype
@@ -324,6 +388,9 @@ impl Engine {
             Ok::<_, String>(())
         })?;
         if freed > 0 {
+            if let Some(a) = self.rt.kv_live.as_mut() {
+                *a = a.saturating_add(freed as u64);
+            }
             self.rt.kv_stats.releases += 1;
             self.rt.kv_stats.released_bytes += freed as u64;
         }
