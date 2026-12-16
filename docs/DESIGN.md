@@ -209,9 +209,8 @@ trunk's 1e7. `hybrid`, `mtp_use_hidden_state_from_layer: null` and
 
 **Norms.** `x̃ = RMS(embed(t); pre_fc_norm_embedding)` over 2048, and
 `S̃ = RMS(S; pre_fc_norm_hidden)` as **one** reduction over all 8192
-hc-wide elements (vLLM, SGLang). llama.cpp reduces per 2048-wide stream
-(`TENYAK_MTP_HIDDEN_NORM=stream`); global measured better at depth (accept
-length at k=3 1.254 vs 0.816, ~4 SE; at k=1 inside the noise).
+hc-wide elements (vLLM, SGLang). llama.cpp reduces per 2048-wide stream;
+global measured better at depth ([research log](research/README.md)).
 
 **Fusion** is an **addition** broadcast over the 4 streams — not a concat, not
 a gate: `S'_j = fc_hidden(S̃_j) + fc_embedding(x̃)`, with one shared

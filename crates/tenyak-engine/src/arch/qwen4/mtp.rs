@@ -324,11 +324,6 @@ use crate::pick::argmax;
 pub(crate) use crate::spec::SpecRecord;
 pub use crate::spec::{SpecSeq, SpecStep, SpecTiming};
 
-fn mtp_hidden_norm_per_stream() -> bool {
-    static PER_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PER_STREAM.get_or_init(|| std::env::var("TENYAK_MTP_HIDDEN_NORM").as_deref() == Ok("stream"))
-}
-
 impl Engine {
     /// Run the MTP head's layer over `t` rows.
     ///
@@ -441,32 +436,17 @@ impl Engine {
         ops::rmsnorm(s, ws.emb.as_ptr(), w_pe as *const c_void, ws.emb.as_ptr(), t, h, eps, true)
             .map_err(|e| format!("mtp norm emb: {e}"))?;
         rt.cap("mtp.normed_emb", ws.emb.as_ptr(), t * h);
-        let per_stream = mtp_hidden_norm_per_stream();
-        if per_stream {
-            ops::rmsnorm_grouped(
-                s,
-                hidden,
-                w_ph as *const c_void,
-                ws.normed.as_ptr(),
-                t,
-                hdim,
-                h,
-                eps,
-            )
-            .map_err(|e| format!("mtp norm hidden (stream): {e}"))?;
-        } else {
-            ops::rmsnorm(
-                s,
-                hidden,
-                w_ph as *const c_void,
-                ws.normed.as_ptr(),
-                t,
-                hdim,
-                eps,
-                true,
-            )
-            .map_err(|e| format!("mtp norm hidden: {e}"))?;
-        }
+        ops::rmsnorm(
+            s,
+            hidden,
+            w_ph as *const c_void,
+            ws.normed.as_ptr(),
+            t,
+            hdim,
+            eps,
+            true,
+        )
+        .map_err(|e| format!("mtp norm hidden: {e}"))?;
         rt.cap("mtp.normed_hidden", ws.normed.as_ptr(), t * hdim);
 
         let w_fe = rt.store.device_ptr(mtp.w.fc_embedding.data_id())?;

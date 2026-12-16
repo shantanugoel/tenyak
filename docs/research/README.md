@@ -109,7 +109,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | DeltaNet snapshot inside the kernel | **adopted**: prose k=1 26.58 → 23.48 ms/token | 827b8be |
 | Per-row DeltaNet states (vLLM) / inverting the delta rule | **superseded** by stateful replay (inversion is unstable as β → 1) | — |
 | Recurrent GDN for short verify segments | **adopted**: verify 58.22 → 54.56 ms/step | fb023fd |
-| Global `pre_fc_norm_hidden` RMS (vLLM) vs per-stream (llama.cpp) | **adopted** global: k=3 accept 1.254 vs 0.816; k=1 inside noise | DESIGN §2.3 |
+| Global `pre_fc_norm_hidden` RMS (vLLM) vs per-stream (llama.cpp) | **adopted** global: k=3 accept 1.254 vs 0.816; k=1 inside noise | DESIGN §2.3; old: `crates/tenyak-engine/src/arch/qwen4/mtp.rs` |
 | MTP k=2 default with the `1207` head | **adopted**: prose 31.9 → 43.7 tok/s BF16, 36.8 → 56.7 FP8 | f66f768 |
 | Accept a draft iff the request's sampler picks it | **adopted**: exact for greedy and sampled (greedy match under T=1 had been a bug) | a30aa25 |
 | True rejection sampling against the draft distribution | **rejected** (analysis): breaks token-exactness; zero gain for argmax MTP; DFlash2 has no `q` | #28 |
