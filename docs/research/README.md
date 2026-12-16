@@ -75,6 +75,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Tile-union tensor-core QSA attention, 16-row logical tile | **adopted**: 506 → 160 ms per 4096-row call; R=16 beats R=8 (9.45 vs 14.8 ms/layer) | ed8961e, 0e31e63; old: `kernels/tenyak_qsa_tc.cu` |
 | TC attention: each warp packs the entries its tokens selected | **adopted**: 11.0 → 9.45 ms per layer per 8192-row chunk | 0e31e63; old: `kernels/tenyak_qsa_tc.cu` |
 | FMA attention: half as many warps per block as D/32 | **adopted**: 254 ms per 2048-token chunk vs 404 (8 warps) and 309 (2 warps) at D=256 | e79af84; old: `kernels/tenyak_qsa.cu` |
+| Vision tower attention on bf16 tensor cores | **adopted**: 33.2 → 9.8 ms attention at 640×480 (55.4 → 31.9 ms per image); the FMA kernel stays as `visioncheck`'s comparison | ec55e63; old: `crates/tenyak-cuda/src/vision.rs` |
 | Tensor-core indexer scoring | **adopted**: 8.08 → 0.82 ms/layer at 8192 rows | c47f5c5; old: `kernels/tenyak_qsa.cu` |
 | Indexer workspace slab-streaming | **rejected**: row-batched scores (R rows at a time) plus tile maxima shrink the workspace to 0.51 GiB with no re-scoring | #33 |
 | Exact bucket-bound pruning in the indexer (tile-max: U = k-th largest 8-group max, keep tiles with max ≥ U) | **adopted**, bit-identical: 512k prefill 155.6 → 128.6 s (last 16,384-row chunk 6714 → 4723 ms; single samples); 1M indexer workspace 16.02 → 0.51 GiB | #33 |
