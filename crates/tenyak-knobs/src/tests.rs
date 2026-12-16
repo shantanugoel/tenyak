@@ -407,7 +407,7 @@ fn config_renders_every_row_once() {
         ("TENYAK_LT_TUNE", true),
         ("TENYAK_CODED", true),
         ("TENYAK_LOAD_TRACE", false),
-        ("TENYAK_GDN_CHUNK2", false),
+        ("TENYAK_SPEC_MTP_K", false),
         ("TENYAK_SPEC_K", false),
     ] {
         let k = find(name).unwrap_or_else(|| panic!("{name} is registered"));
@@ -488,9 +488,9 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("expired at 0.10.0"), "{err}");
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
-    // 52 after #108 moved the 29 deprecated alias rows to 0.11.0; #106 lowers it
-    // again and must restate this bound
-    assert!(due.len() >= 50, "only {} rows due", due.len());
+    // 41 after #107 removed its seven local rows and moved the four engine
+    // selectors to the 0.11.0 aliases; #106 lowers it again and must restate it
+    assert_eq!(due.len(), 41, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -499,26 +499,26 @@ fn engine_version_is_the_authority() {
     }
     // every removal / migration row does
     for name in ["TENYAK_QSA_SCORE_GPB", "TENYAK_DFLASH_FP8", "TENYAK_LOOKUP",
-                 "TENYAK_QSA_SELECT", "TENYAK_MROPE"] {
+                 "TENYAK_MROPE"] {
         assert!(due.iter().any(|k| k.name == name), "{name} must expire at 0.10.0");
     }
-    // #108: the 29 deprecated alias rows are not due at 0.10.0 and all are at 0.11.0
+    // #108 + #107: the 33 deprecated alias rows are not due at 0.10.0 and all are at 0.11.0
     let aliases: Vec<&str> = KEYS
         .iter()
         .filter_map(|k| k.alias.map(|a| a.env))
         .filter(|env| *env != keys::VALUE_ALIAS_ENV)
         .collect();
-    assert_eq!(aliases.len(), 29, "{aliases:?}");
+    assert_eq!(aliases.len(), 33, "{aliases:?}");
     let mut sorted = aliases.clone();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(sorted.len(), 29, "the 29 deprecated names are distinct");
+    assert_eq!(sorted.len(), 33, "the 33 deprecated names are distinct");
     for name in &aliases {
         assert!(!due.iter().any(|k| k.name == *name), "{name} must not expire at 0.10.0");
         assert!(expired((0, 11, 0)).iter().any(|k| k.name == *name), "{name} must expire at 0.11.0");
         assert!(find(name).is_some_and(|k| k.expires == keys::ALIAS_EXPIRY), "{name} must carry ALIAS_EXPIRY");
     }
-    assert_eq!(expired((0, 11, 0)).len(), expired((0, 10, 0)).len() + 29);
+    assert_eq!(expired((0, 11, 0)).len(), expired((0, 10, 0)).len() + 33);
     // only the alias rows are dated after 0.10.0
     for k in KNOBS {
         if let Some(t) = k.expires.tuple() {
@@ -666,8 +666,6 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_NGRAM_DIRECT", "0"),
         ("TENYAK_SKINNY_MAX_M", "016"),   // the row-knob grammar reads 016 as 16
         ("TENYAK_LT_TUNE", "1"),          // `e[0] == '0'` is off, and on is the default
-        ("TENYAK_GDN_INV", "1"),
-        ("TENYAK_GDN_CHUNK2", "1"),
         ("TENYAK_QSA_TC_COMPACT", "1"),
         ("TENYAK_LT_TUNE", "abc"),        // not starting with `0`: still on
     ] {
@@ -685,7 +683,6 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_MROPE", "0"),
         ("TENYAK_NGRAM_DIRECT", "TRUE"),
         ("TENYAK_LT_TUNE", "01"),         // a leading zero is off, whatever it parses to
-        ("TENYAK_GDN_INV", "01"),
         ("TENYAK_QSA_TC_COMPACT", "0"),
         ("TENYAK_SKINNY_MAX_M", "+16"),   // `ty_row_knob_parse` refuses it: not the default
     ] {
@@ -909,6 +906,26 @@ fn ns_grammar() {
     assert!(ns::parse(Ns::Check, b"qsa-selfcheck=2147483648").is_err());
     assert!(ns::parse(Ns::Check, b"qsa-exactcheck-min-pos=2147483647").is_ok());
     assert!(ns::parse(Ns::Check, b"qsa-exactcheck-min-pos=99999999999").is_err());
+    // the #107 ZeroOr shape: 0, or an integer in min..=max, no leading zero
+    assert!(ns::parse(Ns::Check, b"moed-max-t=0").is_ok());
+    assert!(ns::parse(Ns::Check, b"moed-max-t=16").is_ok());
+    assert!(ns::parse(Ns::Check, b"moed-max-t=2147483647").is_ok());
+    for bad in ["moed-max-t=1", "moed-max-t=15", "moed-max-t=016", "moed-max-t=2147483648"] {
+        assert!(ns::parse(Ns::Check, bad.as_bytes()).is_err(), "{bad}");
+    }
+    let err = ns::parse(Ns::Check, b"moed-max-t=7").unwrap_err();
+    assert_eq!(err[0], "TENYAK_CHECK: moed-max-t needs 0 or an integer >= 16, without a leading zero");
+    // the two #107 keys with their own shapes
+    assert!(ns::parse(Ns::Check, b"qsa-select=auto").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-select=legacy").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-select=force").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-select=bsearch").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-select").is_err());
+    assert!(ns::parse(Ns::Check, b"qsa-select=tc").is_err());
+    assert!(ns::parse(Ns::Check, b"qsa-score-ws-mib=1").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-score-ws-mib=0").is_err());
+    assert!(ns::parse(Ns::Check, b"graph-max-t=0").is_ok());
+    assert!(ns::parse(Ns::Check, b"graph-max-t=abc").is_err());
     // a call budget needs its value: a bare entry would read as atoi("") = 0
     assert!(ns::parse(Ns::Check, b"qsa-selfcheck").is_err());
     assert!(ns::parse(Ns::Check, b"qsa-selfcheck=2").is_ok());
@@ -1043,6 +1060,11 @@ fn every_alias_matches_its_key() {
         Case { old: "TENYAK_QSA_IDX", old_value: "/tmp/f", ns_var: CHK, entry: "qsa-idx=/tmp/f", ns: Ns::Check, key: "qsa-idx", old_reads: Some("/tmp/f"), new_reads: Some("/tmp/f") },
         Case { old: "TENYAK_QSA_IDX_DIR", old_value: "/tmp/d", ns_var: CHK, entry: "qsa-idx-dir=/tmp/d", ns: Ns::Check, key: "qsa-idx-dir", old_reads: Some("/tmp/d"), new_reads: Some("/tmp/d") },
         Case { old: "TENYAK_ROUTER_DIR", old_value: "/tmp/r", ns_var: CHK, entry: "router-dir=/tmp/r", ns: Ns::Check, key: "router-dir", old_reads: Some("/tmp/r"), new_reads: Some("/tmp/r") },
+        // the four #107 engine selectors: one TENYAK_CHECK key each, deprecated alias until 0.11.0
+        Case { old: "TENYAK_GRAPH_MAX_T", old_value: "0", ns_var: CHK, entry: "graph-max-t=0", ns: Ns::Check, key: "graph-max-t", old_reads: Some("0"), new_reads: Some("0") },
+        Case { old: "TENYAK_INKLING_MOED_MAX_T", old_value: "16", ns_var: CHK, entry: "moed-max-t=16", ns: Ns::Check, key: "moed-max-t", old_reads: Some("16"), new_reads: Some("16") },
+        Case { old: "TENYAK_QSA_SELECT", old_value: "legacy", ns_var: CHK, entry: "qsa-select=legacy", ns: Ns::Check, key: "qsa-select", old_reads: Some("legacy"), new_reads: Some("legacy") },
+        Case { old: "TENYAK_QSA_SCORE_WS_MIB", old_value: "1", ns_var: CHK, entry: "qsa-score-ws-mib=1", ns: Ns::Check, key: "qsa-score-ws-mib", old_reads: Some("1"), new_reads: Some("1") },
         // the two TENYAK_CODED value aliases
         Case { old: "TENYAK_CODED", old_value: "force", ns_var: CHK, entry: "coded-force", ns: Ns::Check, key: "coded-force", old_reads: Some(""), new_reads: Some("") },
         Case { old: "TENYAK_CODED", old_value: "zero-trailer", ns_var: CHK, entry: "coded-zero-trailer", ns: Ns::Check, key: "coded-zero-trailer", old_reads: Some(""), new_reads: Some("") },
@@ -1072,6 +1094,10 @@ fn every_alias_matches_its_key() {
         });
         assert!(covered, "no case for {} <- {}", k.key, alias.env);
     }
+    // the legacy INKLING alias keeps its raw read even where the key would refuse it
+    let legacy7 = ns_resolve(&[("TENYAK_INKLING_MOED_MAX_T", "7")]);
+    assert!(legacy7.errors().is_empty(), "{:?}", legacy7.errors());
+    assert_eq!(legacy7.value(Ns::Check, "moed-max-t"), Some("7"));
     // the cap-only list reads the same through both spellings
     let old = ns_resolve(&[("TENYAK_CAP_ONLY", "a, b")]);
     let new = ns_resolve(&[(DBG, "cap-only=a+b")]);
@@ -1145,14 +1171,14 @@ fn deprecation_warnings_never_print_values() {
         }
         items.push((alias.env.to_string(), SENTINEL.to_string()));
     }
-    assert_eq!(items.len(), 29);
+    assert_eq!(items.len(), 33);
     // the one value alias: its own literal, never the caller's text
     items.push(("TENYAK_CODED".to_string(), "force".to_string()));
     let refs: Vec<(&str, &str)> = items.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let obs = classify(&pairs(&refs));
     let lines = obs.warning_lines();
     let deprecated: Vec<&String> = lines.iter().filter(|l| l.contains("is deprecated and goes in 0.11.0")).collect();
-    assert_eq!(deprecated.len(), 30, "{lines:?}");
+    assert_eq!(deprecated.len(), 34, "{lines:?}");
     for line in &deprecated {
         assert!(!line.contains(SENTINEL), "{line}");
     }

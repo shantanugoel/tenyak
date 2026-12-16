@@ -188,6 +188,13 @@ fn value_cell(k: &Key) -> String {
                 format!("integer {min}..={max}")
             }
         }
+        Value::ZeroOr { min, max } => {
+            if max >= i32::MAX as i64 {
+                format!("0, or integer >= {min}")
+            } else {
+                format!("0, or integer {min}..={max}")
+            }
+        }
         Value::Mask => "mask (`0x..` or decimal)".to_string(),
         Value::Path => "path".to_string(),
         Value::Names => "`a+b`".to_string(),

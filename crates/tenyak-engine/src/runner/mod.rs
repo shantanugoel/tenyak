@@ -87,7 +87,7 @@ pub struct GraphStats {
     /// Graphable but not cached: a first sighting, capture deferred (weights warming / not
     /// resident / coded copy not settled), or a key whose capture failed.  Ran eagerly.
     pub misses_eager: u64,
-    /// Not graphable (more rows than `TENYAK_GRAPH_MAX_T`, images, trace / capture / GPU-profile
+    /// Not graphable (more rows than `TENYAK_CHECK=graph-max-t`, images, trace / capture / GPU-profile
     /// modes, truncated layers, injection).  Ran eagerly.
     pub eager_steps_ungraphable: u64,
     /// Whole-cache flushes at the 64-graph limit, and the graphs they dropped.

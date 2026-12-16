@@ -6,7 +6,7 @@
 #include <cuda_runtime.h>
 
 namespace ty_skinny {
-// The tiling's K split for an (n, k) GEMM, given the TENYAK_SKINNY_BIG_N threshold: how many slices of K
+// The tiling's K split for an (n, k) GEMM, given the `big_n` threshold: how many slices of K
 // a block's warps sum in slice order.  launch_m (tenyak_skinny.cuh) and the coded GEMM's dispatcher
 // (tenyak_skinny.cu) both use it, so a coded matrix is only served when it was packed for the split the
 // raw kernel would use.

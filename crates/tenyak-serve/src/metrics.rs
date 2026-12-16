@@ -364,7 +364,7 @@ impl Metrics {
         header(
             &mut out,
             "tenyak:graph_steps_total",
-            "Target-model device passes by how they ran: hit (a cached CUDA graph replayed), capture (captured, then replayed), capture_failed (capture failed, ran eagerly), eager_miss (graphable but not cached: first sighting, capture deferred while weights warm or the coded copy packs, or a key whose capture failed), ungraphable (more rows than TENYAK_GRAPH_MAX_T, images, trace/profile modes).",
+            "Target-model device passes by how they ran: hit (a cached CUDA graph replayed), capture (captured, then replayed), capture_failed (capture failed, ran eagerly), eager_miss (graphable but not cached: first sighting, capture deferred while weights warm or the coded copy packs, or a key whose capture failed), ungraphable (more rows than TENYAK_CHECK=graph-max-t, images, trace/profile modes).",
             "counter",
         );
         for (name, a) in [

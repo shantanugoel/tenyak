@@ -163,7 +163,7 @@ pub struct InklingInfo {
     /// The store carries `mtp.fuse_weight` (DSpark can actually load).
     pub has_fuse: bool,
     pub vision: Option<Inkling2VisionConfig>,
-    /// Resolved `TENYAK_INKLING_MOED_MAX_T` (default 16; 0 = tensor-core path).
+    /// Resolved `TENYAK_CHECK=moed-max-t` (default 16; 0 = tensor-core path).
     pub moed_max_t: usize,
     /// Physical-layer derived copies (one table per physical layer), pure
     /// metadata from the store index.

@@ -106,6 +106,18 @@ int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw, const 
                  const void *b, const float *A_log, const float *dt_bias, const int *slot,
                  float *state, void *out, void *workspace, size_t workspace_bytes, int T, int Hk,
                  int Hv, int Dk, int Dv, int chunk_size, void *stream);
+/* Checked dispatcher behind ty_gdn_chunk: `inv` and `chunk2` are 0/1, -1 = the production default
+ * (both on).  Invalid options return -4 before any launch.  `ran` (optional, host stack) receives
+ * TY_GDN_RAN_* after a successful launch only: INV = the prepass inverse, CHUNK = the plain
+ * k_gdn_chunk launch, CHUNK2 = a templated k_gdn_chunk2 launch (a fallback never sets CHUNK2). */
+#define TY_GDN_RAN_INV 1
+#define TY_GDN_RAN_CHUNK 2
+#define TY_GDN_RAN_CHUNK2 4
+int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
+                      const void *b, const float *A_log, const float *dt_bias, const int *slot,
+                      float *state, void *out, void *workspace, size_t workspace_bytes, int T,
+                      int Hk, int Hv, int Dk, int Dv, int chunk_size, int inv, int chunk2,
+                      int *ran, void *stream);
 int ty_gdn_recurrent_snap(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
                           const void *b, const float *A_log, const float *dt_bias, const int *slot,
                           float *state, void *out, float *snap, long long snap_stride,
@@ -320,6 +332,19 @@ int ty_moe_experts_ex(const void *x, const void *weights_bf16, const int *indice
                       const void *gate_up_proj, const void *down_proj, void *out, void *workspace,
                       size_t workspace_bytes, int T, int E, int K, int H, int I,
                       const void *sh_out, const void *sh_gate_logit, void *dbg_experts, void *stream);
+/* Checked dispatcher behind ty_moe_experts / ty_moe_experts_ex (BF16 routed experts): `pipe` is
+ * 0/1, -1 = production default (on); `pipe_min_t` is >= 0, -1 = default (256).  Invalid options
+ * return -4 before any launch.  `ran` (optional, host stack) receives TY_MOE_RAN_* after a
+ * successful launch only: BM16/BM64 grouped or the BM128 pipelined kernel.  FP8 stays always
+ * pipelined (ty_moe_experts_fp8). */
+#define TY_MOE_RAN_BM16 1
+#define TY_MOE_RAN_BM64 2
+#define TY_MOE_RAN_BM128_PIPE 4
+int ty_moe_experts_ex_opts(const void *x, const void *weights_bf16, const int *indices,
+                           const void *gate_up_proj, const void *down_proj, void *out,
+                           void *workspace, size_t workspace_bytes, int T, int E, int K, int H,
+                           int I, const void *sh_out, const void *sh_gate_logit, void *dbg_experts,
+                           int pipe, int pipe_min_t, int *ran, void *stream);
 int ty_moe_decode_ok(int T, int K, int H, int I, int Is);
 size_t ty_moe_decode_workspace_bytes(int T, int K, int I, int Is);
 int ty_moe_decode(const void *x, const int *idx, const void *wts, const void *Wgu, const void *Wd,
@@ -417,6 +442,30 @@ int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out
                      void *k_cache, void *v_cache, const int *slot, const int *pos, int *kv_len,
                      void *out, int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                      void *workspace, size_t workspace_bytes, void *stream);
+/* Checked dispatchers behind ty_qsa_attention_gated_kv / ty_qsa_attention.  `mode`: -1 = the
+ * production default (TC-eligible), 0 = TC-eligible, 1 = FMA, 2 = BF16 legacy; `combine`: -1 =
+ * default (two-pass), 0 = two-pass, 1 = online.  Invalid options return -4 before any launch.
+ * `ran` (optional, host stack) receives TY_QSA_RAN_* after a successful launch only; TC is
+ * recorded only from ty_qsa_attention_tc_kv's `ran`. */
+#define TY_QSA_RAN_TC 1
+#define TY_QSA_RAN_LEGACY 2
+#define TY_QSA_RAN_FMA_SINGLE 4
+#define TY_QSA_RAN_FMA_SPLIT 8
+#define TY_QSA_RAN_COMB_ONLINE 16
+#define TY_QSA_RAN_COMB_TWOPASS 32
+int ty_qsa_attention_gated_kv_opts(const void *q, const void *k, const void *v,
+                                   const int *out_idx, void *k_cache, void *v_cache,
+                                   const int *slot, const int *pos, int *kv_len, void *out,
+                                   int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                                   const void *gate, int gate_ld, int kv_fmt,
+                                   long long slot_bytes, void *workspace,
+                                   size_t workspace_bytes, int mode, int combine, int *ran,
+                                   void *stream);
+int ty_qsa_attention_opts(const void *q, const void *k, const void *v, const int *out_idx,
+                          void *k_cache, void *v_cache, const int *slot, const int *pos,
+                          int *kv_len, void *out, int T, int S, int max_len, int Hq, int Hkv,
+                          int D, int W, void *workspace, size_t workspace_bytes, int mode,
+                          int combine, int *ran, void *stream);
 
 /* Test entry: one scoring launch over a finished pool, scorer picked by `mode` (no environment):
  * 0 = the legacy k_qsa_score with the production chunking, 1 = the decode scorer k_qsa_score_dec with
@@ -518,14 +567,29 @@ int ty_graph_destroy(void *exec);
 int ty_skinny_gemm_fp8(const void *x, const void *w, float scale, void *y, int m, int n, int k,
                        void *stream);
 int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k, void *stream);
+/* Checked dispatchers behind the raw skinny GEMMs, the coded GEMM and ty_skinny_ks: `big_n` is
+ * the K-split threshold, -1 = the production default (3072), otherwise a positive integer;
+ * invalid options return -2 before any launch.  `ran` (optional, host stack) receives
+ * TY_SKINNY_RAN_* after a successful launch only (a decline sets no bit). */
+#define TY_SKINNY_RAN_KS1 1
+#define TY_SKINNY_RAN_KS2 2
+#define TY_SKINNY_RAN_KS4 4
+int ty_skinny_gemm_fp8_opts(const void *x, const void *w, float scale, void *y, int m, int n,
+                            int k, int big_n, int *ran, void *stream);
+int ty_skinny_gemm_opts(const void *x, const void *w, void *y, int m, int n, int k, int big_n,
+                        int *ran, void *stream);
 /* Same contract as ty_skinny_gemm with W in the lossless 12-bit coded layout (tenyak_coded_fmt.h);
  * the result is bit-identical to ty_skinny_gemm on the raw weights. `base`: the matrix's exponent
  * window start (0..120); `ks`/`nblk`: the K split and blocks per (row, slice) it was packed with.
  * Returns 1 when the caller must use the raw weights instead (m, k, ks, alignment, env). */
 int ty_skinny_gemm_coded(const void *x, const void *cw, const void *rawtab, int base, int ks,
                          int nblk, void *y, int m, int n, int k, void *stream);
-/* the K split (1, 2 or 4) ty_skinny_gemm uses for an (n, k) GEMM under the current environment */
+int ty_skinny_gemm_coded_opts(const void *x, const void *cw, const void *rawtab, int base, int ks,
+                              int nblk, void *y, int m, int n, int k, int big_n, int *ran,
+                              void *stream);
+/* the K split (1, 2 or 4) ty_skinny_gemm uses for an (n, k) GEMM at the given threshold */
 int ty_skinny_ks(int n, int k);
+int ty_skinny_ks_opts(int n, int k, int big_n);
 /* Strict parse of a row-count knob (TENYAK_SKINNY_MAX_M, TENYAK_MOE_DECODE_MAX_T,
  * TENYAK_HC_SMALL_MAX_T): NULL -> dflt; ASCII digits only, at most INT_MAX -> the value; anything
  * else ("", "abc", "-1", "+16", " 16", "16 ", overflow) -> -1. */

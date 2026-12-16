@@ -228,6 +228,14 @@ pub fn parse_in(keys: &'static [Key], ns: Ns, raw: &[u8]) -> Result<Vec<Entry>, 
                     continue;
                 }
             }
+            (Value::ZeroOr { min, max }, Some(v)) => {
+                if is_plain_int(v).is_some_and(|n| n == 0 || (n >= min && n <= max)) {
+                    Some(v)
+                } else {
+                    bad(&mut errors);
+                    continue;
+                }
+            }
             (Value::Mask, Some(v)) => {
                 if is_mask(v) {
                     Some(v)

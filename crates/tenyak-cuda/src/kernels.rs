@@ -22,6 +22,29 @@ extern "C" {
         k: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_skinny_gemm_opts(
+        x: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        big_n: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_skinny_gemm_fp8_opts(
+        x: *const c_void,
+        w: *const c_void,
+        scale: f32,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        big_n: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     // ---- row-count knobs (#85), kernels/tenyak_skinny.cu ---------------
     fn ty_row_knob_parse(s: *const c_char, dflt: c_int) -> c_int;
     fn ty_skinny_max_m() -> c_int;
@@ -47,6 +70,30 @@ extern "C" {
         dk: c_int,
         dv: c_int,
         chunk_size: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_gdn_chunk_opts(
+        q_raw: *const c_void,
+        k_raw: *const c_void,
+        v_raw: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        slot: *const c_int,
+        state: *mut f32,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        hk: c_int,
+        hv: c_int,
+        dk: c_int,
+        dv: c_int,
+        chunk_size: c_int,
+        inv: c_int,
+        chunk2: c_int,
+        ran: *mut c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_gdn_recurrent_snap(
@@ -273,6 +320,60 @@ extern "C" {
         workspace_bytes: usize,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_qsa_attention_gated_kv_opts(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        gate: *const c_void,
+        gate_ld: c_int,
+        kv_fmt: c_int,
+        slot_bytes: i64,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        mode: c_int,
+        combine: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_attention_opts(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        mode: c_int,
+        combine: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
 
     // ---- MoE -----------------------------------------------------------
     fn ty_moe_route(
@@ -320,6 +421,28 @@ extern "C" {
         sh_out: *const c_void,
         sh_gate_logit: *const c_void,
         dbg_experts: *mut c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_moe_experts_ex_opts(
+        x: *const c_void,
+        weights_bf16: *const c_void,
+        indices: *const c_int,
+        gate_up_proj: *const c_void,
+        down_proj: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        e: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        sh_out: *const c_void,
+        sh_gate_logit: *const c_void,
+        dbg_experts: *mut c_void,
+        pipe: c_int,
+        pipe_min_t: c_int,
+        ran: *mut c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_moe_decode_fp8(
@@ -532,6 +655,37 @@ pub fn gdn_chunk_workspace_bytes_ex(t: usize, hv: usize, chunk_size: usize) -> u
     unsafe { ty_gdn_chunk_workspace_bytes_ex(t as c_int, hv as c_int, chunk_size as c_int) }
 }
 
+/// The GDN chunk-path options: `None` is the production default (-1 on the C ABI), on
+/// for both fields. `inv = Some(false)` is the in-loop forward substitution (the reference
+/// path); `chunk2 = Some(false)` is the unpipelined chunk kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdnOpts {
+    pub inv: Option<bool>,
+    pub chunk2: Option<bool>,
+}
+
+/// What a successful `gdn_chunk_with_opts` call actually launched (never a request).
+pub const GDN_RAN_INV: i32 = 1;
+pub const GDN_RAN_CHUNK: i32 = 2;
+pub const GDN_RAN_CHUNK2: i32 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdnRan {
+    pub inv: bool,
+    pub chunk: bool,
+    pub chunk2: bool,
+}
+
+impl GdnRan {
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            inv: bits & GDN_RAN_INV != 0,
+            chunk: bits & GDN_RAN_CHUNK != 0,
+            chunk2: bits & GDN_RAN_CHUNK2 != 0,
+        }
+    }
+}
+
 pub fn gdn_chunk(
     s: &Stream,
     q_raw: *const c_void,
@@ -560,6 +714,49 @@ pub fn gdn_chunk(
             chunk_size as c_int, s.as_ptr(),
         )
     })
+}
+
+/// [`gdn_chunk`] with explicit selector options and the observed path of a successful call.
+pub fn gdn_chunk_with_opts(
+    s: &Stream,
+    q_raw: *const c_void,
+    k_raw: *const c_void,
+    v_raw: *const c_void,
+    a: *const c_void,
+    b: *const c_void,
+    a_log: *const f32,
+    dt_bias: *const f32,
+    slot: *const i32,
+    state: *mut f32,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+    chunk_size: usize,
+    opts: GdnOpts,
+) -> CudaResult<GdnRan> {
+    let opt = |v: Option<bool>| match v {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_gdn_chunk_opts(
+            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, workspace,
+            workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
+            chunk_size as c_int, opt(opts.inv), opt(opts.chunk2), &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(GdnRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 pub fn gdn_recurrent(
@@ -764,6 +961,84 @@ pub fn qsa_attention_workspace_bytes(
     }
 }
 
+/// Which attention implementation [`qsa_attention_with_opts`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QsaAttnMode {
+    /// the tensor-core tile-union kernel when eligible (`T >= 64`), FMA otherwise
+    #[default]
+    Tc,
+    /// the FMA kernel
+    Fma,
+    /// the BF16-only legacy kernel
+    Legacy,
+}
+
+impl QsaAttnMode {
+    fn code(self) -> c_int {
+        match self {
+            QsaAttnMode::Tc => 0,
+            QsaAttnMode::Fma => 1,
+            QsaAttnMode::Legacy => 2,
+        }
+    }
+}
+
+/// Which split-KV combine [`qsa_attention_with_opts`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QsaCombine {
+    /// the two-pass max-then-sum combine
+    #[default]
+    TwoPass,
+    /// the serial online-softmax combine
+    Online,
+}
+
+impl QsaCombine {
+    fn code(self) -> c_int {
+        match self {
+            QsaCombine::TwoPass => 0,
+            QsaCombine::Online => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QsaAttnOpts {
+    pub mode: QsaAttnMode,
+    pub combine: QsaCombine,
+}
+
+/// What a successful `qsa_attention*_with_opts` call actually launched (never a request).
+pub const QSA_RAN_TC: i32 = 1;
+pub const QSA_RAN_LEGACY: i32 = 2;
+pub const QSA_RAN_FMA_SINGLE: i32 = 4;
+pub const QSA_RAN_FMA_SPLIT: i32 = 8;
+pub const QSA_RAN_COMB_ONLINE: i32 = 16;
+pub const QSA_RAN_COMB_TWOPASS: i32 = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QsaRan {
+    pub tc: bool,
+    pub legacy: bool,
+    pub fma_single: bool,
+    pub fma_split: bool,
+    pub comb_online: bool,
+    pub comb_twopass: bool,
+}
+
+impl QsaRan {
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            tc: bits & QSA_RAN_TC != 0,
+            legacy: bits & QSA_RAN_LEGACY != 0,
+            fma_single: bits & QSA_RAN_FMA_SINGLE != 0,
+            fma_split: bits & QSA_RAN_FMA_SPLIT != 0,
+            comb_online: bits & QSA_RAN_COMB_ONLINE != 0,
+            comb_twopass: bits & QSA_RAN_COMB_TWOPASS != 0,
+        }
+    }
+}
+
 /// [`qsa_attention`] over a KV cache of format `dtype` whose per-slot stride is
 /// `slot_bytes` (ignored for bf16, whose stride is `max_len` rows), with optional
 /// output gating (`out *= bf16(sigmoid(gate))`).
@@ -801,6 +1076,52 @@ pub fn qsa_attention_gated_kv(
             s.as_ptr(),
         )
     })
+}
+
+/// [`qsa_attention_gated_kv`] with explicit attention mode and combine options, returning the
+/// path a successful call actually launched.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention_gated_kv_with_opts(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    gate: *const c_void,
+    gate_ld: usize,
+    dtype: KvDtype,
+    slot_bytes: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    opts: QsaAttnOpts,
+) -> CudaResult<QsaRan> {
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_qsa_attention_gated_kv_opts(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            gate, gate_ld as c_int, dtype.code(), slot_bytes as i64, workspace, workspace_bytes,
+            opts.mode.code(), opts.combine.code(), &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(QsaRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 pub fn qsa_norm_heads(
@@ -976,6 +1297,48 @@ pub fn qsa_indexer(
     })
 }
 
+/// [`qsa_attention`] with explicit attention mode and combine options, returning the path a
+/// successful call actually launched.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention_with_opts(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    opts: QsaAttnOpts,
+) -> CudaResult<QsaRan> {
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_qsa_attention_opts(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            workspace, workspace_bytes, opts.mode.code(), opts.combine.code(), &mut ran,
+            s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(QsaRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
+}
+
 pub fn qsa_attention(
     s: &Stream,
     q: *const c_void,
@@ -1030,6 +1393,125 @@ pub fn moe_route(
 
 pub fn moe_workspace_bytes(t: usize, e: usize, k: usize, h: usize, i: usize) -> usize {
     unsafe { ty_moe_workspace_bytes(t as c_int, e as c_int, k as c_int, h as c_int, i as c_int) }
+}
+
+/// The BF16 routed-expert dispatcher options: `None` is the production default (-1 on the
+/// C ABI).  `pipe = Some(false)` disables the pipelined BM128 kernel; `pipe_min_t` is the
+/// smallest T for it (default 256) and must fit an i32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoeOpts {
+    pub pipe: Option<bool>,
+    pub pipe_min_t: Option<u32>,
+}
+
+/// What a successful BF16 `moe_experts*_with_opts` call actually launched (never a request).
+pub const MOE_RAN_BM16: i32 = 1;
+pub const MOE_RAN_BM64: i32 = 2;
+pub const MOE_RAN_BM128_PIPE: i32 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoeRan {
+    pub bm16: bool,
+    pub bm64: bool,
+    pub bm128_pipe: bool,
+}
+
+impl MoeRan {
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            bm16: bits & MOE_RAN_BM16 != 0,
+            bm64: bits & MOE_RAN_BM64 != 0,
+            bm128_pipe: bits & MOE_RAN_BM128_PIPE != 0,
+        }
+    }
+}
+
+fn moe_opt_args(opts: MoeOpts) -> Result<(c_int, c_int), i32> {
+    let pipe = match opts.pipe {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    let pipe_min_t = match opts.pipe_min_t {
+        None => -1,
+        Some(v) if v <= i32::MAX as u32 => v as c_int,
+        Some(_) => return Err(-1),
+    };
+    Ok((pipe, pipe_min_t))
+}
+
+/// [`moe_experts`] with explicit BF16 dispatcher options and the observed path.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    opts: MoeOpts,
+) -> CudaResult<MoeRan> {
+    let (pipe, pipe_min_t) = moe_opt_args(opts)?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_moe_experts_ex_opts(
+            x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace,
+            workspace_bytes, t as c_int, e as c_int, k as c_int, h as c_int, i as c_int,
+            std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), pipe, pipe_min_t,
+            &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(MoeRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
+}
+
+/// [`moe_experts_shared`] with explicit BF16 dispatcher options and the observed path.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_shared_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    sh_out: *const c_void,
+    sh_gate_logit: *const c_void,
+    dbg_experts: *mut c_void,
+    opts: MoeOpts,
+) -> CudaResult<MoeRan> {
+    let (pipe, pipe_min_t) = moe_opt_args(opts)?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_moe_experts_ex_opts(
+            x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace,
+            workspace_bytes, t as c_int, e as c_int, k as c_int, h as c_int, i as c_int,
+            sh_out, sh_gate_logit, dbg_experts, pipe, pipe_min_t, &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(MoeRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 /// [`moe_experts`] with the shared expert folded into its last pass:
@@ -1087,6 +1569,55 @@ pub fn moe_experts(
     })
 }
 
+/// The skinny GEMM's K-split threshold option: `None` is the production default (-1 on the C
+/// ABI, 3072).  A value must be a positive i32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinnyOpts {
+    pub big_n: Option<u32>,
+}
+
+impl SkinnyOpts {
+    /// `-1` for the default, the positive value, or `Err(2)` (the C `-2` invalid-option code).
+    pub(crate) fn big_n_code(self) -> Result<c_int, i32> {
+        match self.big_n {
+            None => Ok(-1),
+            Some(v) if (1..=i32::MAX as u32).contains(&v) => Ok(v as c_int),
+            Some(_) => Err(2),
+        }
+    }
+}
+
+/// The observed K split of a skinny call (never a request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkinnyKs {
+    One,
+    Two,
+    Four,
+}
+
+impl SkinnyKs {
+    pub fn code(self) -> i32 {
+        match self {
+            SkinnyKs::One => 1,
+            SkinnyKs::Two => 2,
+            SkinnyKs::Four => 4,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            1 => Some(SkinnyKs::One),
+            2 => Some(SkinnyKs::Two),
+            4 => Some(SkinnyKs::Four),
+            _ => None,
+        }
+    }
+
+    pub fn from_bits(bits: i32) -> Option<Self> {
+        Self::from_code(bits)
+    }
+}
+
 /// The FP8 twin of [`skinny_gemm`]: E4M3 weights with one fp32 per-tensor
 /// scale (issue #36).  Halves the weight bytes on a bandwidth-bound GEMM.
 pub fn skinny_gemm_fp8(
@@ -1103,6 +1634,61 @@ pub fn skinny_gemm_fp8(
         ty_skinny_gemm_fp8(x, w, scale, y, m as c_int, n as c_int, k as c_int, s.as_ptr())
     };
     if rc == 0 { Ok(()) } else if rc > 0 { Err(-1) } else { Err(-rc) }
+}
+
+/// [`skinny_gemm_fp8`] with an explicit K-split threshold, returning the observed split
+/// (`Ok(None)`: the dispatcher declined the shape and the caller must use another path).
+#[allow(clippy::too_many_arguments)]
+pub fn skinny_gemm_fp8_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    scale: f32,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: SkinnyOpts,
+) -> CudaResult<Option<SkinnyKs>> {
+    let big_n = opts.big_n_code()?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_skinny_gemm_fp8_opts(
+            x, w, scale, y, m as c_int, n as c_int, k as c_int, big_n, &mut ran, s.as_ptr(),
+        )
+    };
+    match rc {
+        0 => Ok(SkinnyKs::from_bits(ran)),
+        1 => Ok(None),
+        neg => Err(-neg),
+    }
+}
+
+/// [`skinny_gemm`] with an explicit K-split threshold, returning the observed split
+/// (`Ok(None)`: the dispatcher declined the shape).
+#[allow(clippy::too_many_arguments)]
+pub fn skinny_gemm_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: SkinnyOpts,
+) -> CudaResult<Option<SkinnyKs>> {
+    let big_n = opts.big_n_code()?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_skinny_gemm_opts(
+            x, w, y, m as c_int, n as c_int, k as c_int, big_n, &mut ran, s.as_ptr(),
+        )
+    };
+    match rc {
+        0 => Ok(SkinnyKs::from_bits(ran)),
+        1 => Ok(None),
+        neg => Err(-neg),
+    }
 }
 
 /// The bf16 skinny GEMM, the reference the FP8 twin is checked against.

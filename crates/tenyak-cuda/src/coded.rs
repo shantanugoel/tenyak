@@ -16,6 +16,7 @@ use std::os::raw::{c_int, c_void};
 use std::time::Instant;
 
 use crate::bufspec::{check_drift, BufAllocError, BufBacking, BufObservation, BufRow, BufTable};
+use crate::kernels::{SkinnyKs, SkinnyOpts};
 use crate::{legacy_sync, memcpy_async, memset_async, DeviceBuf, Event, Lt, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
 
 extern "C" {
@@ -32,7 +33,23 @@ extern "C" {
         k: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_skinny_gemm_coded_opts(
+        x: *const c_void,
+        cw: *const c_void,
+        rawtab: *const c_void,
+        base: c_int,
+        ks: c_int,
+        nblk: c_int,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        big_n: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_skinny_ks(n: c_int, k: c_int) -> c_int;
+    fn ty_skinny_ks_opts(n: c_int, k: c_int, big_n: c_int) -> c_int;
     fn ty_codec_hist(w: *const c_void, count: usize, hist: *mut u64, stream: *mut c_void) -> c_int;
     fn ty_codec_encode(
         w: *const c_void,
@@ -83,10 +100,17 @@ pub const MAX_RAW_BLOCK_PCT: u64 = 1;
 pub const HC_RAW_BLOCK_PCT: u64 = 4;
 const ALIGN: usize = 2 << 20;
 
-/// The K split `ty_skinny_gemm` uses for an (n, k) GEMM under the current environment
-/// (`TENYAK_SKINNY_BIG_N`): the order its partial sums are added in.
+/// The K split `ty_skinny_gemm` uses for an (n, k) GEMM at the production threshold (3072): the
+/// order its partial sums are added in.
 pub fn skinny_ks(n: usize, k: usize) -> i32 {
     unsafe { ty_skinny_ks(n as c_int, k as c_int) }
+}
+
+/// The K split at an explicit threshold option; `None` for an invalid option.
+pub fn skinny_ks_with_opts(n: usize, k: usize, opts: SkinnyOpts) -> Option<SkinnyKs> {
+    let big_n = opts.big_n_code().ok()?;
+    let rc = unsafe { ty_skinny_ks_opts(n as c_int, k as c_int, big_n) };
+    SkinnyKs::from_code(rc)
 }
 
 /// `Some(ks)` when an (n, k) matrix gets a coded copy: `k` a multiple of 8, a K split of 1 or 2
@@ -844,6 +868,32 @@ pub fn skinny_gemm_coded(s: &Stream, x: *const c_void, c: &CodedMat, y: *mut c_v
     }
 }
 
+/// [`skinny_gemm_coded`] with an explicit K-split threshold, returning the observed split
+/// (`Ok(None)`: the dispatcher declined; the caller must use the raw copy).
+pub fn skinny_gemm_coded_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    c: &CodedMat,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    opts: SkinnyOpts,
+) -> Result<Option<SkinnyKs>, i32> {
+    let big_n = opts.big_n_code()?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_skinny_gemm_coded_opts(
+            x, c.cw, c.rawtab, c.base, c.ks, c.nblk, y, m as c_int, n as c_int, c.k as c_int,
+            big_n, &mut ran, s.as_ptr(),
+        )
+    };
+    match rc {
+        0 => Ok(SkinnyKs::from_bits(ran)),
+        1 => Ok(None),
+        neg => Err(-neg),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,10 +941,15 @@ mod tests {
         );
     }
 
-    /// The K split follows `TENYAK_SKINNY_BIG_N`: with it set these shape tests would assert something
-    /// else (or pass vacuously), so a stray value fails them loudly.
+    /// The production default K split: KS1 from n = 3072, KS2 from n = 768 (or k < 1024), KS4 otherwise.
     fn default_split() {
-        assert!(std::env::var_os("TENYAK_SKINNY_BIG_N").is_none(), "run these tests with TENYAK_SKINNY_BIG_N unset");
+        assert_eq!(skinny_ks(3072, 2048), 1);
+        assert_eq!(skinny_ks(4096, 2048), 1);
+        assert_eq!(skinny_ks(3071, 2048), 2);
+        assert_eq!(skinny_ks(2048, 4096), 2);
+        assert_eq!(skinny_ks(768, 4096), 2);
+        assert_eq!(skinny_ks(767, 4096), 4);
+        assert_eq!(skinny_ks(512, 128), 2);
     }
 
     /// (name, rows, K, KS) of the five Inkling matrices #69 would code (`models/inkling-2-mini`): all of them

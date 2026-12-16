@@ -45,10 +45,15 @@ const QsaSelEnv &qsa_sel_env() {
     static bool init = false;
     if (!init) {
         env.mode = QSA_SEL_AUTO;
-        if (const char *e = getenv("TENYAK_QSA_SELECT")) {
-            if (!strcmp(e, "legacy")) env.mode = QSA_SEL_LEGACY;
-            else if (!strcmp(e, "force")) env.mode = QSA_SEL_FORCE;
-            else if (!strcmp(e, "bsearch")) env.mode = QSA_SEL_BSEARCH;
+        char b[32];
+        const char *sel = nullptr;
+        if (ty_ns_get("TENYAK_CHECK", "qsa-select", b, sizeof b)) sel = b;
+        else { const char *e = getenv("TENYAK_QSA_SELECT");  // deprecated alias, goes in 0.11.0 (#107)
+               sel = e; }
+        if (sel) {
+            if (!strcmp(sel, "legacy")) env.mode = QSA_SEL_LEGACY;
+            else if (!strcmp(sel, "force")) env.mode = QSA_SEL_FORCE;
+            else if (!strcmp(sel, "bsearch")) env.mode = QSA_SEL_BSEARCH;
         }
         auto geti = [](const char *name, int d) {
             const char *e = getenv(name);
@@ -57,7 +62,14 @@ const QsaSelEnv &qsa_sel_env() {
         env.mb_min_groups = geti("TENYAK_QSA_MB_MIN_GROUPS", 8192);
         env.mb_slice = geti("TENYAK_QSA_MB_SLICE", 4096);
         env.tm_min_groups = geti("TENYAK_QSA_TM_MIN_GROUPS", 8192);
-        env.score_ws_bytes = (size_t)geti("TENYAK_QSA_SCORE_WS_MIB", 512) << 20;
+        int mib = 512;
+        if (ty_ns_get("TENYAK_CHECK", "qsa-score-ws-mib", b, sizeof b)) {
+            int v = atoi(b);
+            if (v > 0) mib = v;
+        } else {
+            mib = geti("TENYAK_QSA_SCORE_WS_MIB", 512);  // deprecated alias, goes in 0.11.0 (#107)
+        }
+        env.score_ws_bytes = (size_t)mib << 20;
         init = true;
     }
     return env;

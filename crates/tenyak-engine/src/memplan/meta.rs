@@ -85,10 +85,7 @@ pub fn mrope_pool_from_env() -> Option<usize> {
 }
 
 pub fn moed_max_t_from_env() -> usize {
-    std::env::var("TENYAK_INKLING_MOED_MAX_T")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16)
+    crate::runner::inkling2::moed_max_t()
 }
 
 /// The machine snapshot, read from `/proc/meminfo` at the adapter boundary.

@@ -8,11 +8,14 @@
 //! 1. `fp8_dequant` against a host evaluation of `bf16(e4m3(q) * s)`;
 //! 2. `moe_decode_fp8` vs `moe_decode` (T = 1..16, the decode and speculative
 //!    verify sizes): output, routed sum and shared output;
-//! 3. `moe_experts_fp8` vs the bf16 pipelined grouped GEMM
-//!    (`TENYAK_MOE_PIPE_MIN_T=1`) at prefill sizes;
+//! 3. `moe_experts_fp8` vs the bf16 pipelined grouped GEMM (forced `pipe=1`,
+//!    `pipe_min_t=1`) at prefill sizes;
 //! 4. run-to-run determinism of both FP8 paths;
 //! 5. negative controls: one block scale of one routed expert nudged by one
-//!    ulp-ish factor must change the output of each path.
+//!    ulp-ish factor must change the output of each path;
+//! 6. a BF16 default-vs-forced probe at T=17 sized for 17 rows: the default
+//!    cutoff takes the BM16 narrow tile and the forced arm the BM128 pipelined
+//!    kernel, both proven through `MoeRan`.
 //!
 //! Then kernel timings, bf16 against FP8.
 //!
@@ -23,7 +26,7 @@
 use std::os::raw::c_void;
 use std::time::Instant;
 
-use tenyak_cuda::kernels::{self, Fp8Scales};
+use tenyak_cuda::kernels::{self, Fp8Scales, MoeOpts, MoeRan};
 use tenyak_cuda::nvfp4::e4m3_to_f32;
 use tenyak_cuda::testutil::Rng;
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
@@ -54,6 +57,32 @@ impl Report {
             self.fails += 1;
         }
     }
+}
+
+#[derive(Default)]
+struct PathTally {
+    bm16: usize,
+    bm64: usize,
+    bm128_pipe: usize,
+    unexpected: usize,
+}
+
+fn tally(t: &mut PathTally, ran: MoeRan) {
+    let n = ran.bm16 as u8 + ran.bm64 as u8 + ran.bm128_pipe as u8;
+    if n != 1 {
+        t.unexpected += 1;
+    } else if ran.bm16 {
+        t.bm16 += 1;
+    } else if ran.bm64 {
+        t.bm64 += 1;
+    } else {
+        t.bm128_pipe += 1;
+    }
+}
+
+/// The T=17 probe verifier: the narrow default arm must be BM16 and the forced arm BM128.
+fn verify_narrow_pipe(narrow: MoeRan, pipe: MoeRan) -> bool {
+    narrow.bm16 && !narrow.bm64 && !narrow.bm128_pipe && pipe.bm128_pipe && !pipe.bm16 && !pipe.bm64
 }
 
 /// bitwise compare of two bf16 buffers; (equal, mismatches, first index)
@@ -197,13 +226,17 @@ fn main() {
         )
         .unwrap();
     };
-    let grp_bf16 = |t: usize, out: &DeviceBuf, de: *mut c_void| {
-        kernels::moe_experts_shared(
+    let forced = MoeOpts { pipe: Some(true), pipe_min_t: Some(1) };
+    let default = MoeOpts::default();
+    let grp_bf16 = |t: usize, out: &DeviceBuf, de: *mut c_void, opts: MoeOpts| -> MoeRan {
+        kernels::moe_experts_shared_with_opts(
             &s, x.as_ptr(), wts.as_ptr(), idx.as_ptr() as *const i32, d_wgu.as_ptr(), d_wd.as_ptr(),
-            out.as_ptr(), ws.as_ptr(), ws.bytes(), t, e, k, h, i, sh.as_ptr(), gl.as_ptr(), de,
+            out.as_ptr(), ws.as_ptr(), ws.bytes(), t, e, k, h, i, sh.as_ptr(), gl.as_ptr(), de, opts,
         )
-        .unwrap();
+        .unwrap()
     };
+    let mut paths = PathTally::default();
+    let mut arms_ok = true;
     let grp_fp8 = |t: usize, sc: Fp8Scales, out: &DeviceBuf, de: *mut c_void| {
         kernels::moe_experts_fp8(
             &s, x.as_ptr(), wts.as_ptr(), idx.as_ptr() as *const i32, d_qgu.as_ptr(), d_qd.as_ptr(), sc,
@@ -231,9 +264,12 @@ fn main() {
 
     // ---- 3. grouped path
     println!("\n== moe_experts_fp8 vs the bf16 pipelined grouped GEMM (bitwise) ==");
-    std::env::set_var("TENYAK_MOE_PIPE_MIN_T", "1");
     for t in [17usize, 40, 64, 255, 256, 1000, 4096] {
-        grp_bf16(t, &out_a, dbg_a.as_ptr());
+        let ran = grp_bf16(t, &out_a, dbg_a.as_ptr(), forced);
+        tally(&mut paths, ran);
+        if ran != (MoeRan { bm128_pipe: true, ..MoeRan::default() }) {
+            arms_ok = false;
+        }
         grp_fp8(t, sc, &out_b, dbg_b.as_ptr());
         s.sync().unwrap();
         let n = t * h;
@@ -245,7 +281,32 @@ fn main() {
             if o && r { String::new() } else { format!("{on}/{rn} mismatches, first {of:?}") },
         );
     }
-    std::env::remove_var("TENYAK_MOE_PIPE_MIN_T");
+
+    // ---- BF16 default-vs-forced probe at T=17, sized for 17 rows
+    println!("\n== BF16 default vs forced at T=17 (narrow vs pipe) ==");
+    let (x17, sh17, gl17) = (up(&x_all[..17 * h]), up(&sh_all[..17 * h]), up(&gl_all[..17]));
+    let (idx17, wts17) = (up(&idx_all[..17 * k]), up(&wts_all[..17 * k]));
+    let ws17 = DeviceBuf::new(kernels::moe_workspace_bytes(17, e, k, h, i)).unwrap();
+    let (o17_a, o17_b) = (DeviceBuf::new(17 * h * 2).unwrap(), DeviceBuf::new(17 * h * 2).unwrap());
+    let run17 = |out: &DeviceBuf, opts: MoeOpts| -> MoeRan {
+        kernels::moe_experts_shared_with_opts(
+            &s, x17.as_ptr(), wts17.as_ptr(), idx17.as_ptr() as *const i32, d_wgu.as_ptr(),
+            d_wd.as_ptr(), out.as_ptr(), ws17.as_ptr(), ws17.bytes(), 17, e, k, h, i,
+            sh17.as_ptr(), gl17.as_ptr(), null, opts,
+        )
+        .unwrap()
+    };
+    let ran_narrow = run17(&o17_a, default);
+    let ran_pipe = run17(&o17_b, forced);
+    tally(&mut paths, ran_narrow);
+    tally(&mut paths, ran_pipe);
+    let probe_ok = verify_narrow_pipe(ran_narrow, ran_pipe);
+    arms_ok &= probe_ok;
+    rep.check(
+        "T=17 default narrow / forced pipe",
+        probe_ok,
+        format!("default={ran_narrow:?} forced={ran_pipe:?}"),
+    );
 
     // ---- 4. determinism
     println!("\n== determinism ==");
@@ -280,10 +341,12 @@ fn main() {
         ] {
             for (t, grouped) in [(1usize, false), (300, true)] {
                 if grouped {
-                    std::env::set_var("TENYAK_MOE_PIPE_MIN_T", "1");
-                    grp_bf16(t, &out_a, null);
+                    let ran = grp_bf16(t, &out_a, null, forced);
+                    tally(&mut paths, ran);
+                    if ran != (MoeRan { bm128_pipe: true, ..MoeRan::default() }) {
+                        arms_ok = false;
+                    }
                     grp_fp8(t, sc2, &out_b, null);
-                    std::env::remove_var("TENYAK_MOE_PIPE_MIN_T");
                 } else {
                     dec_bf16(t, &out_a, null, null);
                     dec_fp8(t, sc2, &out_b, null, null);
@@ -344,17 +407,43 @@ fn main() {
             );
         }
         for t in [64usize, 512, 4096] {
-            let a = time(&|| grp_bf16(t, &out_a, null));
+            let a = time(&|| {
+                grp_bf16(t, &out_a, null, default);
+            });
             let b = time(&|| grp_fp8(t, sc, &out_b, null));
             println!("  grouped T={t:<4} bf16 {a:7.3}  fp8 {b:7.3}  ({:.2}x)  [bf16 default dispatch]", a / b);
         }
-        std::env::set_var("TENYAK_MOE_PIPE_MIN_T", "1");
         for t in [64usize, 512] {
-            let a = time(&|| grp_bf16(t, &out_a, null));
+            let a = time(&|| {
+                grp_bf16(t, &out_a, null, forced);
+            });
             println!("  grouped T={t:<4} bf16 pipelined {a:7.3}");
         }
-        std::env::remove_var("TENYAK_MOE_PIPE_MIN_T");
     }
+
+    println!(
+        "moe fp8 path tally: bm16={} bm64={} bm128_pipe={} unexpected={}",
+        paths.bm16, paths.bm64, paths.bm128_pipe, paths.unexpected
+    );
+    let narrow = MoeRan { bm16: true, ..MoeRan::default() };
+    let pipe = MoeRan { bm128_pipe: true, ..MoeRan::default() };
+    let zero = MoeRan::default();
+    let verifier_ok = verify_narrow_pipe(narrow, pipe)
+        && !verify_narrow_pipe(narrow, narrow)
+        && !verify_narrow_pipe(pipe, pipe)
+        && !verify_narrow_pipe(zero, zero)
+        && !verify_narrow_pipe(zero, pipe);
+    println!(
+        "verifier controls: same arm twice rejected, zero mask rejected -> {}",
+        if verifier_ok { "ok" } else { "FAILED" }
+    );
+    let tally_ok = paths.unexpected == 0 && paths.bm16 > 0 && paths.bm128_pipe > 0;
+    rep.check(
+        "bf16 dispatcher paths",
+        arms_ok && tally_ok,
+        format!("arms_ok={arms_ok} tally_ok={tally_ok}"),
+    );
+    rep.check("path verifier controls", verifier_ok, String::new());
 
     let _ = bf16_to_f32(0);
     if rep.fails == 0 {

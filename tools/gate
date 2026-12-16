@@ -2002,8 +2002,8 @@ class Gate:
         # (synthetic shapes, escapes, raw blocks, Inf/NaN, k tails, row prefixes), under both K-split regimes
         check("skinnycoded selftest", [f"{T}/skinnycoded", "--selftest"], r"^skinnycoded selftest: PASS",
               detail_re=r"^(\d+ outputs compared, 0 differ, 0 errors.*)$")
-        check("skinnycoded selftest BIG_N=1024", [f"{T}/skinnycoded", "--selftest"], r"^skinnycoded selftest: PASS",
-              env={"TENYAK_SKINNY_BIG_N": "1024"}, detail_re=r"^(\d+ outputs compared, 0 differ, 0 errors.*)$")
+        check("skinnycoded selftest BIG_N=1024", [f"{T}/skinnycoded", "--selftest", "--big-n", "1024"], r"^skinnycoded selftest: PASS",
+              detail_re=r"^(\d+ outputs compared, 0 differ, 0 errors.*)$")
         # its negative control: a packer that zeroes every escape count must make the outputs differ (exit 1);
         # an exit 0 or any other status means the comparison above compares nothing
         # `sanitize` runs the reduced list (a < 1 min sanitizer run that still covers k tails and raw blocks)
@@ -2505,8 +2505,9 @@ class Gate:
         # every B=32..128 decode takes, and nothing above reaches it: SETS is
         # 1x/2x/4x (T <= 4 -> the fused moe_decode), stage_fp8's nllcheck runs at
         # --chunk 2048/1024 (T >= 256 -> the pipelined kernel), and moefp8check's
-        # grouped section forces TENYAK_MOE_PIPE_MIN_T=1 (BM = pipe_bm = 128).
-        # So moecheck at T=32 and T=128 is the only thing that executes it.
+        # grouped section forces pipe on at every T (BM = pipe_bm = 128).
+        # So moecheck at T=32 and T=128 is the only gate row that executes the
+        # narrow BM16 tile (its pipe=0 arm) beside the forced pipelined BM128 arm.
         for t in (32, 128):
             check(f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
                   r"moecheck: PASS", hold=ANY)
@@ -2520,14 +2521,14 @@ class Gate:
         # last chunk has 520 tiles > 512, so the tile-max select prunes) then T = 1 and T = 8 rows
         # (multi-block; 20 + 80 + 10 calls); every call from position 16384 on is compared with the legacy scorer
         # launch and the legacy select, byte for byte on out_idx (exactcheck refuses graph
-        # capture, hence GRAPH_MAX_T=0).  TENYAK_QSA_SCORE_WS_MIB=1 makes the 256-row last chunk
+        # capture, hence graph-max-t=0).  qsa-score-ws-mib=1 makes the 256-row last chunk
         # run in 4 batches.  rowinv's own verdict (T=8 rows == 8 one-row forwards) is held to
         # the same standard: it prints a verdict and exits 1 on a difference, and the row still
         # parses its lines for the QSA counts.
         def qsa_exact():
             name = "qsa select exact (rowinv, 16.6k prefix)"
-            env = {"TENYAK_QSA_SELECT": "force", "TENYAK_GRAPH_MAX_T": "0", "TENYAK_QSA_SCORE_WS_MIB": "1",
-                   "TENYAK_CHECK": "qsa-exactcheck=120,qsa-exactcheck-min-pos=16384"}
+            env = merge_env({"TENYAK_CHECK": "qsa-select=force,graph-max-t=0,qsa-score-ws-mib=1"},
+                            {"TENYAK_CHECK": "qsa-exactcheck=120,qsa-exactcheck-min-pos=16384"})
             rc, out = self.run(name, [f"{T}/rowinv", M, "--prompt", FIX["prompt_16k"], "--cont",
                                       FIX["longdoc_ids"], "--skip", "256", "--t", "8"],
                                env=env, real=True, hold=M)
@@ -2852,7 +2853,7 @@ class Gate:
 
     def inkling_moed(self):
         """The decode expert kernels (`k_moed_*`, the default for T <= 16 rows, #66) against the
-        tensor-core expert GEMM they replaced (`TENYAK_INKLING_MOED_MAX_T=0`).  Three nllcheck runs
+        tensor-core expert GEMM they replaced (`TENYAK_CHECK=moed-max-t=0`).  Three nllcheck runs
         (essay, 6144 positions, the last 512 decoded one token at a time, every decoded position's
         KLD kept): the old path at chunk 2048 is the reference, the old path at chunk 1024 is its own
         noise floor, the default at chunk 2048 is the candidate.  The prefill is the same MMA path in
@@ -2864,7 +2865,7 @@ class Gate:
         kernels' own bar is `inkmoedcheck`; this is the end-to-end one."""
         ref, kref = (os.path.join(self.dir, f) for f in ("ink-nll-moed0-2048.txt", "ink-kld-moed0-2048.txt"))
         tail = ["--decode", "512", "--kld-tail-stride", "1"]
-        old = {"TENYAK_INKLING_MOED_MAX_T": "0"}
+        old = {"TENYAK_CHECK": "moed-max-t=0"}
         rc0, _, _, _ = self.nll_kld_tail(INK_MODEL, 2048, "inkling moed off 2048", ["--save", ref, "--kld-save", kref] + tail,
                                          env=old, hold=None)
         rc1, _, _, tfloor = self.nll_kld_tail(INK_MODEL, 1024, "inkling moed off 1024 (floor)",

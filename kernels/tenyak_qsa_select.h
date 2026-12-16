@@ -20,7 +20,7 @@
 // prepared queries of the tensor-core scorer: [T][4 heads][128] bf16
 #define QSA_QPREP_ROW_BYTES (4 * 128 * 2)
 
-// TENYAK_QSA_SELECT and the size thresholds, read once
+// the check keys qsa-select and qsa-score-ws-mib and the size thresholds, read once
 enum QsaSelectMode { QSA_SEL_AUTO = 0, QSA_SEL_LEGACY = 1, QSA_SEL_FORCE = 2, QSA_SEL_BSEARCH = 3 };
 struct QsaSelEnv {
     int mode;              // QsaSelectMode

@@ -1,10 +1,12 @@
 //! A/B check of the chunked Gated DeltaNet kernel (`kernels/tenyak_gdn.cu`) at
-//! the real model's shapes: the chunk path with the prepass inverse
-//! (`TENYAK_GDN_INV=1`, default) and with the in-loop forward substitution
-//! (`=0`) against the sequential recurrent kernel, plus an fp64 CPU recurrence
-//! for one head of one sequence and a negative control.  Two packed sequences
-//! of lengths that are not multiples of the chunk, with non-zero initial
-//! states, so the segment and state paths are exercised.
+//! the real model's shapes: the chunk path with the prepass inverse (`inv=1`,
+//! default) and with the in-loop forward substitution (`inv=0`) against the
+//! sequential recurrent kernel, the templated chunk2 launch (`chunk2=1`) against
+//! the plain inverse chunk, plus an fp64 CPU recurrence for one head of one
+//! sequence and a negative control.  Two packed sequences of lengths that are
+//! not multiples of the chunk size, with non-zero initial states, so the
+//! segment and state paths are exercised.  Every chunk size 16, 32 and 64 runs
+//! the same matrix of arms; `GdnRan` proves which launch each call took.
 //!
 //! ```text
 //! ./target/release/gdncheck [--t 4096] [--bench 5]
@@ -13,7 +15,8 @@
 use std::os::raw::c_void;
 use std::time::Instant;
 
-use tenyak_cuda::{bf16_to_f32, f32_to_bf16, kernels, DeviceBuf, Stream};
+use tenyak_cuda::kernels::{self, GdnOpts, GdnRan};
+use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
 struct Rng(u64);
 impl Rng {
@@ -52,12 +55,31 @@ fn softplus(x: f64) -> f64 {
     if x > 20.0 { x } else { x.exp().ln_1p() }
 }
 
+#[derive(Clone, Copy)]
+enum Arm {
+    Rec,
+    Chunk(GdnOpts),
+}
+
+#[derive(Default)]
+struct Tally {
+    chunk_inv0: usize,
+    chunk_inv1: usize,
+    chunk2: usize,
+    unexpected: usize,
+}
+
+/// The live A/B verifier: the plain inverse chunk arm must have run the chunk kernel and the
+/// chunk2 arm the templated chunk2 kernel, both with the prepass inverse and bit-equal results.
+fn verify_inv_chunk2(a: GdnRan, b: GdnRan, equal: bool) -> bool {
+    equal && a.inv && a.chunk && !a.chunk2 && b.inv && !b.chunk && b.chunk2
+}
+
 fn main() {
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let t = arg(&args, "--t", 4096);
     let bench = arg(&args, "--bench", 5);
-    let chunk = arg(&args, "--chunk", 64);
     let (hk, hv, dk, dv) = (16usize, 32usize, 128usize, 128usize);
     let nslots = 2usize;
     let split = t / 2 + 13; // rows [0, split) are slot 1, the rest slot 0
@@ -83,30 +105,33 @@ fn main() {
     let wsb = kernels::gdn_chunk_workspace_bytes_ex(t + 64 * nslots, hv, 64);
     let ws = DeviceBuf::new(wsb).unwrap();
 
-    // returns (out, final state, best ms)
-    let run = |mode: &str, bbuf: &DeviceBuf, iters: usize| -> (Vec<f32>, Vec<f32>, f64) {
+    // returns (out, final state, best ms, observed path)
+    let run = |arm: Arm, bbuf: &DeviceBuf, iters: usize, chunk: usize| -> (Vec<f32>, Vec<f32>, f64, GdnRan) {
         let mut best = f64::MAX;
+        let mut seen = GdnRan::default();
         for _ in 0..iters.max(1) {
             st.copy_from_host(&state0).unwrap();
             s.sync().unwrap();
             let t0 = Instant::now();
-            if mode == "rec" {
-                kernels::gdn_recurrent(
-                    &s, qd.as_ptr() as *const c_void, kd.as_ptr() as *const c_void, vd.as_ptr() as *const c_void,
-                    ad.as_ptr() as *const c_void, bbuf.as_ptr() as *const c_void, ald.as_ptr() as *const f32,
-                    dtd.as_ptr() as *const f32, sld.as_ptr() as *const i32, st.as_ptr() as *mut f32, out.as_ptr(),
-                    ws.as_ptr(), wsb, t, hk, hv, dk, dv,
-                )
-                .unwrap();
-            } else {
-                std::env::set_var("TENYAK_GDN_INV", mode);
-                kernels::gdn_chunk(
-                    &s, qd.as_ptr() as *const c_void, kd.as_ptr() as *const c_void, vd.as_ptr() as *const c_void,
-                    ad.as_ptr() as *const c_void, bbuf.as_ptr() as *const c_void, ald.as_ptr() as *const f32,
-                    dtd.as_ptr() as *const f32, sld.as_ptr() as *const i32, st.as_ptr() as *mut f32, out.as_ptr(),
-                    ws.as_ptr(), wsb, t, hk, hv, dk, dv, chunk,
-                )
-                .unwrap();
+            match arm {
+                Arm::Rec => {
+                    kernels::gdn_recurrent(
+                        &s, qd.as_ptr() as *const c_void, kd.as_ptr() as *const c_void, vd.as_ptr() as *const c_void,
+                        ad.as_ptr() as *const c_void, bbuf.as_ptr() as *const c_void, ald.as_ptr() as *const f32,
+                        dtd.as_ptr() as *const f32, sld.as_ptr() as *const i32, st.as_ptr() as *mut f32, out.as_ptr(),
+                        ws.as_ptr(), wsb, t, hk, hv, dk, dv,
+                    )
+                    .unwrap();
+                }
+                Arm::Chunk(opts) => {
+                    seen = kernels::gdn_chunk_with_opts(
+                        &s, qd.as_ptr() as *const c_void, kd.as_ptr() as *const c_void, vd.as_ptr() as *const c_void,
+                        ad.as_ptr() as *const c_void, bbuf.as_ptr() as *const c_void, ald.as_ptr() as *const f32,
+                        dtd.as_ptr() as *const f32, sld.as_ptr() as *const i32, st.as_ptr() as *mut f32, out.as_ptr(),
+                        ws.as_ptr(), wsb, t, hk, hv, dk, dv, chunk, opts,
+                    )
+                    .unwrap();
+                }
             }
             s.sync().unwrap();
             best = best.min(t0.elapsed().as_secs_f64() * 1e3);
@@ -115,31 +140,26 @@ fn main() {
         out.copy_to_host(&mut ob).unwrap();
         let mut sb = vec![0f32; state0.len()];
         st.copy_to_host(&mut sb).unwrap();
-        (ob.into_iter().map(bf16_to_f32).collect(), sb, best)
+        (ob.into_iter().map(bf16_to_f32).collect(), sb, best, seen)
     };
-    let (o_rec, s_rec, ms_rec) = run("rec", &bd, 1);
-    let (o_old, s_old, ms_old) = run("0", &bd, bench);
-    let (o_new, s_new, ms_new) = run("1", &bd, bench);
-    println!("T {t}: recurrent {ms_rec:.2} ms  chunk(forward-subst) {ms_old:.3} ms  chunk(prepass inverse) {ms_new:.3} ms  -> {:.2}x", ms_old / ms_new);
+    let (o_rec, s_rec, ms_rec, _) = run(Arm::Rec, &bd, 1, 64);
 
     let maxdiff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs() as f64).fold(0f64, f64::max);
     let maxabs = |x: &[f32]| x.iter().map(|a| a.abs() as f64).fold(0f64, f64::max);
     let mo = maxabs(&o_rec);
     let ms = maxabs(&s_rec);
-    let (eo_old, eo_new) = (maxdiff(&o_old, &o_rec), maxdiff(&o_new, &o_rec));
-    let (es_old, es_new) = (maxdiff(&s_old, &s_rec), maxdiff(&s_new, &s_rec));
     let ulp = mo * 2f64.powi(-8);
-    println!("vs recurrent: out  old {eo_old:.3e} new {eo_new:.3e} (max|out| {mo:.3e}, bf16 ulp {ulp:.3e})");
-    println!("              state old {es_old:.3e} new {es_new:.3e} (max|state| {ms:.3e})");
 
-    // fp64 recurrence: head `hh`, the slot-1 sequence (rows [0, split))
+    // fp64 recurrence: head `hh`, the slot-1 sequence (rows [0, split)); the
+    // same reference serves every chunk size and arm.
     let hh = 5usize;
     let kh = hh / (hv / hk);
     let mut sref = vec![0f64; dk * dv];
     for i in 0..dk * dv {
         sref[i] = state0[(hv + hh) * dk * dv + i] as f64;
     }
-    let (mut e64_old, mut e64_new, mut e64_rec, mut m64) = (0f64, 0f64, 0f64, 0f64);
+    let mut ref_h = vec![0f64; split * dv];
+    let mut m64 = 0f64;
     for r in 0..split {
         let qr = &q[(r * hk + kh) * dk..(r * hk + kh + 1) * dk];
         let kr = &k[(r * hk + kh) * dk..(r * hk + kh + 1) * dk];
@@ -164,36 +184,113 @@ fn main() {
                 sref[d * dv + e] += ks[d] * delta;
                 o += qs[d] * sref[d * dv + e];
             }
-            let idx = (r * hv + hh) * dv + e;
+            ref_h[r * dv + e] = o;
             m64 = m64.max(o.abs());
-            e64_rec = e64_rec.max((o_rec[idx] as f64 - o).abs());
-            e64_old = e64_old.max((o_old[idx] as f64 - o).abs());
-            e64_new = e64_new.max((o_new[idx] as f64 - o).abs());
         }
     }
-    println!("vs fp64 (head {hh}, {split} rows): recurrent {e64_rec:.3e} old {e64_old:.3e} new {e64_new:.3e} (max|out| {m64:.3e})");
+    println!("vs recurrent: max|out| {mo:.3e}, bf16 ulp {ulp:.3e}, max|state| {ms:.3e}");
 
-    // negative control: one row's beta logit for one head
+    // negative control input: one row's beta logit for one head
     let mut bbad = b.clone();
     let row = split + 100;
     bbad[row * hv + 7] = rb(bbad[row * hv + 7] + 4.0);
     let bbd = up_bf(&bbad);
-    let (o_bad, _, _) = run("1", &bbd, 1);
-    let dneg = (0..dv).map(|e| (o_bad[(row * hv + 7) * dv + e] - o_new[(row * hv + 7) * dv + e]).abs() as f64).fold(0f64, f64::max);
-    let neg = dneg > 4.0 * ulp.max(eo_old);
-    println!("negative control (row {row} head 7 beta shifted): out diff {dneg:.3e} -> {}", if neg { "rejected" } else { "NOT DETECTED" });
 
-    // the pipelined chunk kernel (default) against the unpipelined one with the
-    // same pre-pass inverse: same products in the same order, so bitwise equal
-    std::env::set_var("TENYAK_GDN_CHUNK2", "0");
-    let (o_c1, s_c1, ms_c1) = run("1", &bd, bench);
-    std::env::remove_var("TENYAK_GDN_CHUNK2");
-    let nb_o = o_c1.iter().zip(&o_new).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    let nb_s = s_c1.iter().zip(&s_new).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    println!("unpipelined chunk kernel {ms_c1:.3} ms: {nb_o} out and {nb_s} state values differ bitwise from the default");
-    let bitwise = nb_o == 0 && nb_s == 0;
+    let want_old = GdnRan { inv: false, chunk: true, chunk2: false };
+    let want_plain = GdnRan { inv: true, chunk: true, chunk2: false };
+    let want_c2 = GdnRan { inv: true, chunk: false, chunk2: true };
+    let opts_old = GdnOpts { inv: Some(false), chunk2: Some(false) };
+    let opts_plain = GdnOpts { inv: Some(true), chunk2: Some(false) };
+    let opts_c2 = GdnOpts { inv: Some(true), chunk2: Some(true) };
 
-    let ok = bitwise && eo_new <= 2.0 * eo_old.max(ulp) && es_new <= 2.0 * es_old.max(1e-6 * ms) && e64_new <= 2.0 * e64_old.max(m64 * 2f64.powi(-8)) && neg;
+    let mut tally = Tally::default();
+    let mut arms_ok = true;
+    let mut bitwise_ok = true;
+    let mut bounds_ok = true;
+    let mut neg_ok = true;
+    for c in [16usize, 32, 64] {
+        let (o_old, s_old, ms_old, ran_old) = run(Arm::Chunk(opts_old), &bd, bench, c);
+        let (o_plain, s_plain, ms_plain, ran_plain) = run(Arm::Chunk(opts_plain), &bd, bench, c);
+        let (o_c2, s_c2, ms_c2, ran_c2) = run(Arm::Chunk(opts_c2), &bd, bench, c);
+        let observed_ok = ran_old == want_old && ran_plain == want_plain && ran_c2 == want_c2;
+        arms_ok &= observed_ok;
+        for ran in [ran_old, ran_plain, ran_c2] {
+            if !ran.inv && ran.chunk && !ran.chunk2 {
+                tally.chunk_inv0 += 1;
+            } else if ran.inv && ran.chunk && !ran.chunk2 {
+                tally.chunk_inv1 += 1;
+            } else if ran.inv && !ran.chunk && ran.chunk2 {
+                tally.chunk2 += 1;
+            } else {
+                tally.unexpected += 1;
+            }
+        }
+
+        let (eo_old, eo_new) = (maxdiff(&o_old, &o_rec), maxdiff(&o_plain, &o_rec));
+        let (es_old, es_new) = (maxdiff(&s_old, &s_rec), maxdiff(&s_plain, &s_rec));
+        // the templated chunk2 arm computes the same products in the same order
+        // as the plain inverse chunk arm: output and final state must be bitwise equal
+        let nb_o = o_plain.iter().zip(&o_c2).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let nb_s = s_plain.iter().zip(&s_c2).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let bitwise = nb_o == 0 && nb_s == 0;
+        bitwise_ok &= bitwise;
+        arms_ok &= verify_inv_chunk2(ran_plain, ran_c2, bitwise);
+
+        let (mut e64_old, mut e64_new, mut e64_rec) = (0f64, 0f64, 0f64);
+        for r in 0..split {
+            for e in 0..dv {
+                let idx = (r * hv + hh) * dv + e;
+                let rf = ref_h[r * dv + e];
+                e64_rec = e64_rec.max((o_rec[idx] as f64 - rf).abs());
+                e64_old = e64_old.max((o_old[idx] as f64 - rf).abs());
+                e64_new = e64_new.max((o_plain[idx] as f64 - rf).abs());
+            }
+        }
+        let bounds = eo_new <= 2.0 * eo_old.max(ulp)
+            && es_new <= 2.0 * es_old.max(1e-6 * ms)
+            && e64_new <= 2.0 * e64_old.max(m64 * 2f64.powi(-8));
+        bounds_ok &= bounds;
+
+        // negative control: corrupt one row's beta logit and run the chunk2 arm
+        let (o_bad, _, _, _) = run(Arm::Chunk(opts_c2), &bbd, 1, c);
+        let dneg = (0..dv).map(|e| (o_bad[(row * hv + 7) * dv + e] - o_plain[(row * hv + 7) * dv + e]).abs() as f64).fold(0f64, f64::max);
+        let neg = dneg > 4.0 * ulp.max(eo_old);
+        neg_ok &= neg;
+
+        println!(
+            "C {c}: recurrent {ms_rec:.2} ms  chunk(forward-subst) {ms_old:.3} ms  chunk(prepass inverse) {ms_plain:.3} ms  chunk2(templated) {ms_c2:.3} ms  -> {:.2}x",
+            ms_old / ms_plain
+        );
+        println!(
+            "  arms old={ran_old:?} plain={ran_plain:?} chunk2={ran_c2:?}{}  vs recurrent: out old {eo_old:.3e} new {eo_new:.3e}; state old {es_old:.3e} new {es_new:.3e}; chunk2 vs inverse chunk: {nb_o} out, {nb_s} state bits differ",
+            if observed_ok { "" } else { " (MISMATCH)" }
+        );
+        println!(
+            "  vs fp64 (head {hh}, {split} rows): recurrent {e64_rec:.3e} old {e64_old:.3e} new {e64_new:.3e} (max|out| {m64:.3e}); negative control (row {row} head 7 beta shifted): out diff {dneg:.3e} -> {}",
+            if neg { "rejected" } else { "NOT DETECTED" }
+        );
+    }
+    println!(
+        "gdn path tally: chunk(inv=0)={} chunk(inv=1)={} chunk2(inv=1)={} unexpected={} (3 chunk sizes: 16, 32, 64)",
+        tally.chunk_inv0, tally.chunk_inv1, tally.chunk2, tally.unexpected
+    );
+
+    // the verifier itself must reject a zero mask and the same arm on both sides
+    let chunk_arm = GdnRan { inv: true, chunk: true, chunk2: false };
+    let chunk2_arm = GdnRan { inv: true, chunk: false, chunk2: true };
+    let zero_arm = GdnRan::default();
+    let verifier_ok = verify_inv_chunk2(chunk_arm, chunk2_arm, true)
+        && !verify_inv_chunk2(chunk_arm, chunk_arm, true)
+        && !verify_inv_chunk2(chunk2_arm, chunk2_arm, true)
+        && !verify_inv_chunk2(zero_arm, zero_arm, true)
+        && !verify_inv_chunk2(zero_arm, chunk2_arm, true);
+    println!(
+        "verifier controls: same arm twice rejected, zero mask rejected -> {}",
+        if verifier_ok { "ok" } else { "FAILED" }
+    );
+
+    let ok = arms_ok && bitwise_ok && bounds_ok && neg_ok && verifier_ok && tally.unexpected == 0
+        && tally.chunk_inv0 == 3 && tally.chunk_inv1 == 3 && tally.chunk2 == 3;
     println!("{}", if ok { "gdncheck: PASS" } else { "gdncheck: FAIL" });
     if !ok {
         std::process::exit(1);
