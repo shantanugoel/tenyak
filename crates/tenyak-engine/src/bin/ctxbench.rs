@@ -27,9 +27,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::Value;
+use tenyak_engine::checkkit;
 use tenyak_engine::benchstate::{self, BenchState};
 use tenyak_engine::provenance::{self, PathArg, Run};
-use tenyak_engine::{Engine, GraphStats, Profile, Stage};
+use tenyak_engine::{GraphStats, Profile, Stage};
 use tenyak_model::ModelConfig;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -165,7 +166,8 @@ fn pass_json(p: &Pass, slots: usize) -> Value {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::SLOTS);
     if args.len() < 2 {
         eprintln!(
             "usage: ctxbench <model-dir> [--slots N] [--len N] [--chunk N] [--decode N] [--repeat N] \
@@ -184,7 +186,7 @@ fn main() {
     let capturing = run.is_some();
 
     let model_dir = Path::new(&args[1]);
-    let slots: usize = arg(&args, "--slots").map(|v| v.parse().unwrap()).unwrap_or(1);
+    let slots: usize = checkkit::sizing().slots.unwrap_or(1);
     let len: usize = arg(&args, "--len").map(|v| v.parse().unwrap()).unwrap_or(32768);
     let chunk: usize = arg(&args, "--chunk").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(8);
@@ -198,7 +200,7 @@ fn main() {
     // one batched call carries `slots * chunk` rows; the pool has to hold the
     // context *plus* the decode steps that follow it
     let mut engine =
-        Engine::new(model_dir, slots * chunk, slots, len + decode, slots).expect("engine");
+        checkkit::build(checkkit::options(model_dir, slots * chunk, slots, len + decode, slots)).expect("engine");
     let load = t_load.elapsed();
     let state_gib = gib(engine.state_device_bytes());
     let workspace_gib = gib(engine.ws_device_bytes());

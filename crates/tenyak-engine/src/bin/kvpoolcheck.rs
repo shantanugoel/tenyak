@@ -36,6 +36,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::state::KV_PAD;
@@ -104,15 +105,16 @@ fn take(o: &Rc<RefCell<Out>>) -> Out {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: kvpoolcheck <model-dir>");
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
     let cfg = ModelConfig::from_dir(dir).expect("config");
-    // (TENYAK_KV_DTYPE: the KV rows' format, as the engines below take it)
-    let dtype = tenyak_engine::KvDtype::from_env().expect("TENYAK_KV_DTYPE");
+    // (`--kv-cache-dtype`: the KV rows' format, as the engines below take it)
+    let dtype = checkkit::kv_dtype();
     let row = tenyak_engine::state::Qwen4StatePool::kv_row_bytes_for_model(&cfg, dtype).expect("kv row");
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
@@ -151,7 +153,7 @@ fn main() {
         "KV {}: page {} KiB = {r} KV rows; A {n_a} tokens, B {n_b}, decode {decode}; phase 3: 4 x {p3} tokens, decode {d3}; spec k {}",
         dtype.name(),
         page / 1024,
-        tenyak_engine::scheduler::default_spec_k()
+        checkkit::spec_k()
     );
 
     // ---- dense reference --------------------------------------------------
@@ -190,7 +192,7 @@ fn main() {
         (hashes, n0)
     };
     let logits = SLOTS.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS);
-    let mut dense = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, None).expect("dense engine");
+    let mut dense = checkkit::build(checkkit::options(dir, CHUNK, SLOTS, max_len, logits).kv_pool(None)).expect("dense engine");
     let (ref_direct, n0) = direct(&mut dense, false);
     let mut sched = Scheduler::new(dense, CHUNK, CHUNK).expect("scheduler");
     let (ref_a, ref_b) = run_ab(&mut sched);
@@ -211,7 +213,7 @@ fn main() {
     drop(sched3);
 
     // ---- 1. growth on the engine, and the negative control -----------------
-    let mut eng = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, Some(64 << 30)).expect("pooled engine");
+    let mut eng = checkkit::build(checkkit::options(dir, CHUNK, SLOTS, max_len, logits).kv_pool(Some(64 << 30))).expect("pooled engine");
     let budget = SLOTS * eng.kv_fresh(max_len);
     eng.set_kv_budget(budget).expect("budget");
     let (got, _) = direct(&mut eng, false);
@@ -381,7 +383,7 @@ fn main() {
     // ---- appended block: the per-slot KV floor report matches the engine
     // and the needed budget is exact (issue #136) ---------------------------
     {
-        let feng = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, Some(64 << 30))
+        let feng = checkkit::build(checkkit::options(dir, CHUNK, SLOTS, max_len, logits).kv_pool(Some(64 << 30)))
             .expect("floor report engine");
         let rows = (max_len / 2).max(1);
         match feng.memory_plan().kv_floor_report(rows) {

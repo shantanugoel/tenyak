@@ -6,7 +6,7 @@
 //! tools/gpu ./target/release/logprobcheck models/qwen4-35b-a3b --golden refdata/oracle/real-bf16
 //! tools/gpu ./target/release/logprobcheck models/inkling-2-mini \
 //!     --golden refdata/oracle/inkling2/real-fp32-w4a4 --ink-floor refdata/oracle/inkling2/real-bf16-w4a4
-//! TENYAK_DFLASH=models/dflash2 tools/gpu ./target/release/logprobcheck models/qwen4-35b-a3b --spec-only
+//! tools/gpu ./target/release/logprobcheck models/qwen4-35b-a3b --spec-only --drafter dflash2 --drafter-dir models/dflash2
 //! tools/gpu --exclusive ./target/release/logprobcheck models/qwen4-35b-a3b --bench 2048,8192
 //! ```
 //!
@@ -44,7 +44,7 @@
 //!   `max_tokens 0` returns them with no token.  Control: letting it take the
 //!   hit (`Scheduler::set_prompt_logits_hits`) leaves rows without logprobs.
 //! * **Speculation** (the checkpoint's MTP head, or DFlash2 with
-//!   `TENYAK_DFLASH`): four requests started together — greedy with 20
+//!   `--drafter dflash2`): four requests started together — greedy with 20
 //!   alternatives, sampled with a seed, whole-row sampling with penalties and
 //!   a `logit_bias` (one token banned), greedy with a repetition penalty —
 //!   give bit-identical tokens and logprobs (value, rank, alternatives) with
@@ -60,10 +60,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
+use tenyak_engine::checkkit;
 use tenyak_engine::bf16::{bf16_to_f32, f32_to_bf16};
 use tenyak_engine::golden::Golden;
 use tenyak_engine::prefix::PrefixConfig;
-use tenyak_engine::scheduler::{default_spec_k, RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::scheduler::{RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::Engine;
 use tenyak_serve::generate::{GenEvent, GenerateRequest, ServeHooks};
 use tenyak_serve::logprobs::{LogprobsMode, TokenLogprob};
@@ -220,7 +221,8 @@ impl Checks {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: logprobcheck <model-dir> [--tokenizer DIR] [--golden DIR] [--ink-floor DIR] [--spec-only] [--bench LEN,LEN]");
         std::process::exit(2);
@@ -273,8 +275,8 @@ fn main() {
     }
 
     let t0 = Instant::now();
-    let mut engine = Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, CHUNK.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
-    let _dflash = engine.enable_dflash_from_env().expect("dflash");
+    let mut engine = checkkit::build(checkkit::options(dir, ROW_BUDGET, SLOTS, MAX_LEN, CHUNK.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS))).expect("engine");
+    let _dflash = engine.enable_planned_dflash().expect("dflash");
     let vocab = engine.unpadded_vocab_size();
     let n_layers = engine.common_cfg().num_hidden_layers;
     let mut stop_tokens = vec![engine.eos()];
@@ -667,7 +669,7 @@ fn main() {
 }
 
 /// The speculation block (the checkpoint's drafter, or DFlash2 with
-/// `TENYAK_DFLASH`), used by the normal run and by `--spec-only`: four
+/// `--drafter dflash2`), used by the normal run and by `--spec-only`: four
 /// requests (greedy with alternatives, sampled with a seed, whole-row sampling
 /// with penalties and a `logit_bias`, greedy with a repetition penalty) must
 /// give bit-identical tokens and logprobs with speculation off, on (default k)
@@ -682,9 +684,9 @@ fn run_speculation(cx: &Ctx, mut engine: Engine, c: &mut Checks, spec_only: bool
     if caps.max_k == 0 {
         if spec_only {
             c.check("speculation", false,
-                    "no speculative drafter and no TENYAK_DFLASH: cannot test --spec-only".into());
+                    "no speculative drafter and no `--drafter dflash2`: cannot test --spec-only".into());
         } else {
-            println!("(no speculative drafter and no TENYAK_DFLASH: speculation not checked)");
+            println!("(no speculative drafter and no `--drafter dflash2`: speculation not checked)");
         }
         return engine;
     }
@@ -745,7 +747,7 @@ fn run_speculation(cx: &Ctx, mut engine: Engine, c: &mut Checks, spec_only: bool
             tok.decode(&[banned]), plain[2].tokens.iter().filter(|&&t| t == banned).count(),
             plain[2].tokens.iter().filter(|&&t| t == boosted).count()),
     );
-    let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), default_spec_k().max(1))];
+    let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), checkkit::spec_k().max(1))];
     if caps.needs_post_sync {
         modes.push(("MTP k=3".into(), 3));
     }
@@ -780,7 +782,7 @@ fn run_speculation(cx: &Ctx, mut engine: Engine, c: &mut Checks, spec_only: bool
 fn run_bench(dir: &Path, tok_dir: &Path, tok: Arc<Tokenizer>, lens: &[usize]) {
     let max = lens.iter().copied().max().unwrap_or(2048);
     let row_budget = 2048usize.min(max);
-    let engine = Engine::new(dir, row_budget, 1, max + 256, SPEC_MAX_K + 1).expect("engine");
+    let engine = checkkit::build(checkkit::options(dir, row_budget, 1, max + 256, SPEC_MAX_K + 1)).expect("engine");
     let mut stop_tokens = vec![engine.eos()];
     stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     // the essay in this model's ids (`essay.txt` re-tokenized for a

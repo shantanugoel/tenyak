@@ -272,6 +272,8 @@ pub struct Runtime {
     /// The one pure memory plan this engine was built from and rechecks
     /// (issue #113).
     pub(crate) memory_plan: crate::memplan::MemoryPlan,
+    /// What the engine was built from ([`crate::Engine::spec`]).
+    pub(crate) spec: crate::options::EngineSpec,
 }
 
 impl Drop for Runtime {

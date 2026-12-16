@@ -1285,8 +1285,8 @@ impl ModelStore {
         const SMALL_ALIGN: usize = 4096;
         // Every warmable tensor, head included: the holder is shared and the
         // *client's* environment decides whether it reads the MTP head, so
-        // filtering here would make a holder started with `TENYAK_DFLASH` set
-        // unusable by a client with `TENYAK_MTP=1` (the import hard-errors on a
+        // filtering here would make a holder started for DFlash2
+        // unusable by a client that reads the MTP head (the import hard-errors on a
         // missing tensor).  Holding 1.60 GiB more is the cheap side of that.
         let mut ids: Vec<usize> = self
             .infos

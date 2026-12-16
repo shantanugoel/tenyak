@@ -334,7 +334,7 @@ fn every_binary_scans() {
     assert!(missing_bins.is_empty(), "no knobs::scan() in {missing_bins:?}");
     // the engine's own constructor snapshots too
     let fwd = std::fs::read_to_string(root().join("crates/tenyak-engine/src/forward.rs")).unwrap();
-    assert!(fwd.contains("knobs::scan()"), "Engine::with_kv_drafter_options must snapshot the environment");
+    assert!(fwd.contains("knobs::scan()"), "Engine::build must snapshot the environment");
 }
 
 // ---- the generated files ------------------------------------------------
@@ -403,12 +403,11 @@ fn config_renders_every_row_once() {
     assert!(region.contains("\n## Engine tuning and debugging\n"));
     // representative rows of both numerics verdicts, and the column that carries them
     for (name, want) in [
-        ("TENYAK_KV_DTYPE", true),
+        ("TENYAK_CHECK", true),
         ("TENYAK_LT_TUNE", true),
         ("TENYAK_CODED", true),
         ("TENYAK_LOAD_TRACE", false),
         ("TENYAK_SPEC_MTP_K", false),
-        ("TENYAK_SPEC_K", false),
     ] {
         let k = find(name).unwrap_or_else(|| panic!("{name} is registered"));
         assert_eq!(k.affects_numerics, want, "{name}");
@@ -642,14 +641,14 @@ fn empty_environment_is_the_default_banner() {
 #[test]
 fn explicit_overrides_are_listed_in_name_order() {
     let obs = classify(&pairs(&[
-        ("TENYAK_SPEC_K", "0"),
+        ("TENYAK_SPEC_MTP_K", "0"),
         ("TENYAK_CODED", "0"),
-        ("TENYAK_WARM", "1"),      // the default
-        ("TENYAK_SPEC_K", "0"),    // a duplicate pair: the last one wins
+        ("TENYAK_WARM", "1"),          // the default
+        ("TENYAK_SPEC_MTP_K", "0"),    // a duplicate pair: the last one wins
     ]));
-    assert_eq!(names(&obs), ["TENYAK_CODED", "TENYAK_SPEC_K"]);
-    assert_eq!(obs.banner(), "[knobs] TENYAK_CODED=0 TENYAK_SPEC_K=0");
-    assert_eq!(obs.resolved(), vec![("TENYAK_CODED", "0".to_string()), ("TENYAK_SPEC_K", "0".to_string())]);
+    assert_eq!(names(&obs), ["TENYAK_CODED", "TENYAK_SPEC_MTP_K"]);
+    assert_eq!(obs.banner(), "[knobs] TENYAK_CODED=0 TENYAK_SPEC_MTP_K=0");
+    assert_eq!(obs.resolved(), vec![("TENYAK_CODED", "0".to_string()), ("TENYAK_SPEC_MTP_K", "0".to_string())]);
 }
 
 #[test]
@@ -660,7 +659,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_DECODE_STEPS", "2"),
         ("TENYAK_DECODE_STEPS", "02"),   // an equal number
         ("TENYAK_DF_TAU", "0.30"),        // an equal float
-        ("TENYAK_KV_DTYPE", "auto"),      // an alias of bf16
+        ("TENYAK_CODED", "1"),            // an enum value that reads as the default
         ("TENYAK_LOAD_TRACE", "0"),       // `== "1"` is off, and off is the default
         ("TENYAK_MROPE", "1"),            // `!= "0"` is on, and on is the default
         ("TENYAK_NGRAM_DIRECT", "0"),
@@ -676,9 +675,9 @@ fn defaults_are_compared_by_the_read_rule() {
     for (k, v) in [
         ("TENYAK_WARM", "0"),
         ("TENYAK_DECODE_STEPS", "3"),
-        ("TENYAK_SPEC_K", "2"),           // the MTP head's default, but DFlash2 / DSpark draft their own block
+        ("TENYAK_SPEC_MTP_K", "2"),       // the default at <= 2 streams, but it depends on the stream count
         ("TENYAK_DF_TAU", "0.31"),
-        ("TENYAK_KV_DTYPE", "fp8"),
+        ("TENYAK_CODED", "0"),
         ("TENYAK_LOAD_TRACE", "1"),
         ("TENYAK_MROPE", "0"),
         ("TENYAK_NGRAM_DIRECT", "TRUE"),
@@ -708,15 +707,14 @@ fn presence_and_empty_values() {
     let obs = classify(&pairs(&[("TENYAK_TRACE", "0"), ("TENYAK_SLICE_LOG", ""), ("TENYAK_MAX_LAYERS", "0")]));
     assert_eq!(names(&obs), ["TENYAK_MAX_LAYERS", "TENYAK_SLICE_LOG", "TENYAK_TRACE"]);
     // an empty value is an override, except where the reader filters it out
-    let obs = classify(&pairs(&[("TENYAK_CACHE_DIR", ""), ("TENYAK_DFLASH", ""), ("TENYAK_API_KEY", "")]));
-    assert_eq!(names(&obs), ["TENYAK_DFLASH"]);
+    let obs = classify(&pairs(&[("TENYAK_CACHE_DIR", ""), ("TENYAK_LT_CACHE", ""), ("TENYAK_API_KEY", "")]));
+    assert_eq!(names(&obs), ["TENYAK_LT_CACHE"]);
     assert_eq!(obs.secrets, 0, "an empty API key is ignored by the server");
 }
 
 #[test]
 fn per_model_and_automatic_defaults_are_always_overrides() {
-    for k in ["TENYAK_SPEC_K", "TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K", "TENYAK_MTP", "TENYAK_DFLASH",
-              "TENYAK_MTP_DRAFT_VOCAB"] {
+    for k in ["TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K", "TENYAK_MTP_DRAFT_VOCAB"] {
         let obs = classify(&pairs(&[(k, "1")]));
         assert_eq!(names(&obs), [k], "{k} has no fixed default");
     }
@@ -760,18 +758,18 @@ fn define_and_historical_names_warn_and_build_names_do_not() {
 
 #[test]
 fn values_are_escaped_and_never_lost() {
-    let obs = classify(&pairs(&[("TENYAK_DFLASH", "a b=c\nd\"e\\f\u{1}"), ("TENYAK_CAP_ONLY", "x y")]));
+    let obs = classify(&pairs(&[("TENYAK_LT_CACHE", "a b=c\nd\"e\\f\u{1}"), ("TENYAK_CAP_ONLY", "x y")]));
     let banner = obs.banner();
     assert_eq!(banner.lines().count(), 1, "{banner:?}");
-    assert!(banner.contains("TENYAK_DFLASH=a\\x20b\\x3dc\\x0ad\\x22e\\\\f\\x01"), "{banner}");
+    assert!(banner.contains("TENYAK_LT_CACHE=a\\x20b\\x3dc\\x0ad\\x22e\\\\f\\x01"), "{banner}");
     assert!(banner.contains("TENYAK_CAP_ONLY=x\\x20y"), "{banner}");
 }
 
 #[test]
 fn non_utf8_values_are_listed_not_dropped() {
     let bad = OsString::from_vec(vec![b'0', 0xff, b'x']);
-    let obs = classify(&[(OsString::from("TENYAK_SPEC_K"), bad)]);
-    assert_eq!(names(&obs), ["TENYAK_SPEC_K"]);
+    let obs = classify(&[(OsString::from("TENYAK_SPEC_MTP_K"), bad)]);
+    assert_eq!(names(&obs), ["TENYAK_SPEC_MTP_K"]);
     assert_eq!(obs.overrides[0].display(), "0\\xffx");
 }
 

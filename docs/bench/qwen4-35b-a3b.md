@@ -12,29 +12,25 @@ hardware: [README](README.md).
 | metric | BF16 | FP8 |
 |---|---:|---:|
 | resident weights (+ n-gram table in page cache) | 67.7 GiB (+38.2) | **37.0 GiB** (+19.1) |
-| 1 stream, prose: plain / MTP k=2 / DFlash2 / DFlash2 with FP8 drafter (tok/s) | 38.2 / 49.3 / 52.4 / 48.5 | **45.1 / 66.4 / 73.7 / 67.3** |
+| 1 stream, prose: plain / MTP k=2 / DFlash2 / DFlash2 with FP8 drafter (tok/s) | 38.1 / 49.2 / 52.3 / 48.5 | **44.9 / 66.2 / 73.4 / 67.3** |
 | 1 stream, code: MTP best k / DFlash2 with FP8 drafter (tok/s) | 55.8 (k=3) / 66.2 | **72.3 (k=4) / 90.7** |
-| 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 73.7 / 81.1 / 85.5 | **103.9 / 110.9 / 115.5** |
+| 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 73.7 / 81.0 / 87.6 | **103.2 / 110.8 / 115.4** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
 | plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
-| prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,227 |
-| boot: cold first token / cold fully resident / warm first token (s) | 2.40 / 8.13 / 0.84 | **2.36 / 5.19 / 0.67** |
+| prefill at 8k / 64k (tok/s) | 5,428 / 5,295 | 5,501 / 5,239 |
+| boot: cold first token / cold fully resident / warm first token (s) | 2.42 / 8.20 / 0.84 | **2.38 / 5.21 / 0.67** |
 
-The 1-stream row and the BF16 4-stream cells: the #186 baseline refresh on `M` (`fb0304b`,
-per-metric median of four gate runs on the same engine; runs in [bench/README.md](README.md)).
-The FP8 4-stream cells: the #111 re-record on `8023c3d` (per-metric median of three clean gate runs
-on that head; runs in [bench/README.md](README.md)).
-Prefill and boot rows: gate run `20261212-221803` on `96bff14`. The FP8-drafter, code and 32-stream rows and the
-warm-first-token column were not re-measured (DFlash2 with the FP8 drafter predates #60).
-FP8 64k prefill is the gate's `fp8_prefill_64k_tps` (#91, `ctxbench --chunk 16384`, pass 2), recorded by
-`tools/gate perf --merge-baseline` run `20261213-183939` on `ca7f4a9`.
+The 1- and 4-stream, prefill and cold-boot cells are `bench/baseline.json` as re-recorded for #121 on
+`dd4561a51` (per-metric median of three clean gate runs; runs in [bench/README.md](README.md)). The
+FP8-drafter, code and 32-stream figures, the decode-by-context row and the warm-first-token column were
+not re-measured (DFlash2 with the FP8 drafter predates #60).
 
 Speculative output (MTP, DFlash2) is token-for-token identical to plain
 decoding at 1, 2 and 4 streams (`multibench --cmp`, `tools/gate exact`).
 
 Commands: `multibench --decode 256` (gate prompt sets), `ctxbench --len L
 --chunk 8192|16384 --decode 256 --repeat 2 --wait-resident` (pass 2,
-`TENYAK_SPEC_K=0`), and `tools/coldcache` followed by `ctxbench --len 8
+`--spec-k 0`), and `tools/coldcache` followed by `ctxbench --len 8
 --wait-resident` for boot.
 
 ## Decode
@@ -54,7 +50,7 @@ stays almost flat as context grows.
 (`lm_head`, GDN `in_proj_qkv`/`in_proj_z`/`out_proj`, QSA `q_proj`/`o_proj`, PLE, the MTP head) are
 also kept as a lossless 12-bit coded copy (1,552 B per 1,024 weights, 0.758× the bytes) that the skinny GEMV
 decodes back to the exact BF16 bit patterns: every logit is bit-identical to the BF16 path. One stream, plain
-(`TENYAK_SPEC_K=0`), `ctxbench --slots 1 --len L --chunk L --decode 256 --repeat 2 --wait-resident`, pass 2,
+(`--spec-k 0`), `ctxbench --slots 1 --len L --chunk L --decode 256 --repeat 2 --wait-resident`, pass 2,
 `tools/gpu --exclusive`, `TENYAK_CODED=0` and `1` alternated twice:
 
 | ms/token | FP8, 512 | FP8, 8k | BF16, 512 | BF16, 8k |
@@ -81,7 +77,7 @@ CTXBENCH.log` prints both from the engine's `[coded] ... raw_replaced_bytes= cod
 ### Decode by context: where the time goes
 
 Decode kernels as of `3b3d3a1` (main `f509cae`: G4's multi-block select, G6's coded weights). One stream, plain
-(`TENYAK_SPEC_K=0`), `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`, pass 2 (512k:
+(`--spec-k 0`), `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`, pass 2 (512k:
 `--repeat 1 --warm-first`, a second 2.5-minute prefill was not worth it), `tools/gpu --exclusive`. The floor is
 the weights plus the DRAM context a token must read (`tools/prof/floor.py`: the 2,051 selected KV positions and
 the pooled indexer keys of the 10 QSA layers). Two floors, both at 235 GB/s: the **raw** one charges every dense
@@ -204,7 +200,7 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
 | 7k-token document | 32.0 | 23.6 | 21.3 | 1.50× |
 | **mean of 7** | 31.6 | 23.5 | **18.9** | **1.67×** |
 
-- DFlash2 (`TENYAK_DFLASH=models/dflash2`, 0.74 GiB) drafts up to 7 tokens and
+- DFlash2 (`--drafter dflash2`, 0.74 GiB) drafts up to 7 tokens and
   cuts the draft where its confidence product falls below `TENYAK_DF_TAU` (0.3).
 - Each verify row costs about 7.7 ms, because a distinct token reads distinct
   experts. That is why the draft length adapts.
@@ -310,8 +306,8 @@ least 8 GiB of `MemAvailable` at the minimum; "absolute max" ran but with less, 
 left to count on it.
 
 ```bash
-TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve --model models/qwen4-35b-a3b[-fp8] \
-  --listen 127.0.0.1:8123 --slots 4 --max-len L --prefix-store-dir DIR --prefix-store-gb 128 [--kv-cache-dtype fp8]
+tools/gpu --exclusive ./target/release/tenyak-serve --model models/qwen4-35b-a3b[-fp8] \
+  --drafter-dir models/dflash2 --listen 127.0.0.1:8123 --slots 4 --max-len L --prefix-store-dir DIR --prefix-store-gb 128 [--kv-cache-dtype fp8]
 ```
 
 | checkpoint | KV | `--max-len` | `memplan` planned / headroom (GiB) | min `MemAvailable` (GiB) | result |

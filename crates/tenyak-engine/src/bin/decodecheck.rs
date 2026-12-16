@@ -17,13 +17,15 @@
 
 use std::path::Path;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::golden::{compare, Golden};
 use tenyak_engine::Engine;
 use tenyak_model::Config;
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 3 {
         eprintln!("usage: decodecheck <model-dir> <oracle-dump-dir>");
         std::process::exit(2);
@@ -54,7 +56,7 @@ fn main() {
     let nkv = tc.num_key_value_heads;
     let hd = tc.head_dim();
 
-    let mut engine = Engine::new(model_dir, prefill.len().max(2), 1, 512, 1).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, prefill.len().max(2), 1, 512, 1)).expect("engine");
     engine.set_capture(true);
     let slot = engine.new_sequence().expect("slot");
 

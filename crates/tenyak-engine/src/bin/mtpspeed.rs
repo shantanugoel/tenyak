@@ -25,6 +25,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::Engine;
 use tenyak_model::Config;
 
@@ -102,7 +103,8 @@ fn prefill(
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!(
             "usage: mtpspeed <model-dir> [--len N] [--chunk N] [--decode N] [--k N] [--repeat N] \
@@ -134,13 +136,7 @@ fn main() {
 
     let t_load = Instant::now();
     // the workspace holds one prefill chunk or one speculative step
-    let mut engine = Engine::new(
-        model_dir,
-        chunk.max(kmax + 1),
-        1,
-        len + decode * (kmax + 2),
-        kmax + 1,
-    )
+    let mut engine = checkkit::build(checkkit::options(model_dir, chunk.max(kmax + 1), 1, len + decode * (kmax + 2), kmax + 1))
     .expect("engine");
     println!(
         "engine load: {:?}  (state {:.2} GiB, workspace {:.2} GiB)",

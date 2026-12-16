@@ -40,6 +40,7 @@ use knobs::Ns;
 
 use crate::coded::CodedPhase;
 use crate::memplan::MemoryPlan;
+use crate::options::EngineSpec;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
@@ -73,7 +74,7 @@ fn gdn_chunked(groups: &[Group]) -> bool {
 /// grouped tensor-core GEMM for every row; 1..15 are refused at start-up, and 0 while
 /// speculating (see [`crate::row_window`]).
 fn moe_decode_max_t() -> usize {
-    // a malformed value never gets here in an engine: `with_kv_mtp_options` refused it
+    // a malformed value never gets here in an engine: `EngineOptions::resolve` refused it
     crate::row_window::Knob::MoeDecodeMaxT.value().unwrap_or(crate::ROW_INVARIANT_MAX_T)
 }
 
@@ -104,12 +105,7 @@ fn mrope_trace() -> bool {
     *V.get_or_init(|| knobs::ns::flag(Ns::Debug, "mrope-trace"))
 }
 
-/// The startup attachments the server plans with (issue #113 C5).
-#[derive(Clone, Default)]
-pub struct PlannedStartup {
-    pub vision_max_patches: Option<usize>,
-    pub prefix: Option<crate::prefix::PrefixConfig>,
-}
+pub use crate::options::PlannedStartup;
 
 pub struct Engine {
     pub(crate) rt: Runtime,
@@ -121,179 +117,18 @@ pub struct Engine {
 const PLE_MAPPED_MAX_T: usize = 8;
 
 impl Engine {
-    /// An engine with `slots` sequences of up to `max_len` tokens.  The KV
-    /// cache is allocated for all of them up front, unless
-    /// `TENYAK_KV_CACHE_GB` asks for a pooled one ([`Engine::with_kv_cache`]);
-    /// `TENYAK_KV_DTYPE` sets its format (default bf16).
-    pub fn new(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-    ) -> Result<Self, String> {
-        let kv = crate::kvpool::kv_cache_env()?;
-        Self::with_kv_cache(model_dir, max_tokens, slots, max_len, logits_rows, kv)
-    }
-
-    /// [`Engine::new`] with the KV cache's layout given: `Some(bytes)` pools
-    /// the KV rows and pooled indexer keys of every slot (trunk and MTP head)
-    /// in one budget of that many bytes, backed on demand (see
-    /// [`crate::kvpool`]); `None` allocates `slots x max_len` up front.  With
-    /// a pool, `max_len` is rounded up to whole 2 MiB pages of rows.  The
-    /// KV format comes from `TENYAK_KV_DTYPE` (default bf16).
-    pub fn with_kv_cache(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-    ) -> Result<Self, String> {
-        let kv_dtype = KvDtype::from_env()?;
-        Self::with_kv_options(model_dir, max_tokens, slots, max_len, logits_rows, kv_cache, kv_dtype)
-    }
-
-    /// [`Engine::with_kv_cache`] with the KV rows' format given
-    /// (`--kv-cache-dtype`): bf16, or FP8 / NVFP4 quantised on write and
-    /// dequantised in the attention kernels (`kernels/tenyak_kvq.cuh`).  The
-    /// trunk's and the MTP head's KV rows take it; the pooled indexer keys
-    /// stay bf16.  Inkling-2-Mini takes bf16 or FP8 for its global-attention
-    /// KV only (the SWA rings and the DSpark drafter's KV stay bf16) and
-    /// refuses NVFP4.
-    pub fn with_kv_options(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-    ) -> Result<Self, String> {
-        Self::with_kv_mtp_options(model_dir, max_tokens, slots, max_len, logits_rows, kv_cache, kv_dtype, None)
-    }
-
-    /// [`Engine::with_kv_options`] with the MTP head's presence given:
-    /// `Some(want)` builds it (and promotes its weights) or not;
-    /// `None` leaves it to [`crate::mtp_head_wanted`] (the environment).  A
-    /// server that has already chosen its drafter ([`crate::drafter`]) says
-    /// so here, before the weight store opens.
-    ///
-    /// With `None`, the DFlash2 directory the memory check counts is
-    /// `TENYAK_DFLASH`'s, which is what [`Engine::enable_dflash_from_env`]
-    /// (every bench and check) attaches later; a server passes its own through
-    /// [`Engine::with_kv_drafter_options`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_kv_mtp_options(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: Option<bool>,
-    ) -> Result<Self, String> {
-        let env_dflash = match include_mtp {
-            None => std::env::var_os("TENYAK_DFLASH").map(std::path::PathBuf::from),
-            Some(_) => None,
-        };
-        Self::with_kv_drafter_options(
-            model_dir,
-            max_tokens,
-            slots,
-            max_len,
-            logits_rows,
-            kv_cache,
-            kv_dtype,
-            include_mtp,
-            env_dflash.as_deref(),
-        )
-    }
-
-    /// [`Engine::with_kv_mtp_options`] with the DFlash2 directory the caller
-    /// will attach ([`Engine::enable_dflash`]) once the engine is up, so that
-    /// the startup memory check counts its drafter (Qwen4 only; the drafter is
-    /// not loaded here).
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_kv_drafter_options(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: Option<bool>,
-        dflash_dir: Option<&Path>,
-    ) -> Result<Self, String> {
-        Self::with_planned_attachments(
-            model_dir,
-            max_tokens,
-            slots,
-            max_len,
-            logits_rows,
-            kv_cache,
-            kv_dtype,
-            include_mtp,
-            dflash_dir,
-            PlannedStartup::default(),
-        )
-    }
-
-    /// The server's narrow constructor: the same engine plus the startup
-    /// attachments it will enable (vision patches, prefix cache + disk tier)
-    /// so one [`crate::memplan::MemoryPlan`] can be planned, checked and
-    /// retained before anything is allocated (issue #113 C5).
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_planned_attachments(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: Option<bool>,
-        dflash_dir: Option<&Path>,
-        startup: PlannedStartup,
-    ) -> Result<Self, String> {
+    /// Build the engine a resolved [`EngineSpec`] describes: the one builder.
+    pub fn build(spec: &EngineSpec) -> Result<Self, String> {
         // the startup environment, once per process, before the first load mark
         crate::knobs::scan();
         crate::profile::load_mark("engine: start");
-        let model_cfg = ModelConfig::from_dir(model_dir)?;
+        let o = spec.opts();
+        let (model_dir, max_tokens, slots, max_len, logits_rows) =
+            (o.model_dir.as_path(), o.max_tokens, o.slots, o.max_len, o.logits_rows);
+        let (kv_cache, kv_dtype, include_mtp) = (o.kv_pool, o.kv_dtype, o.drafter.head);
+        let model_cfg = spec.model().clone();
         let common_cfg = model_cfg.common.clone();
-        // before the weights are opened (the runner and the plan check it too)
-        let caps = model_cfg.caps();
-        if !caps.supports_kv(kv_dtype) {
-            return Err(caps.kv_refusal(kv_dtype));
-        }
-        if caps.uses_moed_threshold {
-            crate::runner::inkling2::inkling2_moed_max_t_ok()?;
-        }
-
-        // Before the weights are opened (#85): the row-crossover knobs must not break
-        // `speculative == plain`.  An environment-chosen drafter is `TENYAK_MTP` or `TENYAK_DFLASH`;
-        // a caller that decided (`Some`) has already taken `TENYAK_DFLASH` into account, so
-        // `--drafter off` is not refused for a variable it ignores.
-        let env_dflash = include_mtp.is_none() && std::env::var_os("TENYAK_DFLASH").is_some();
-        let include_mtp = include_mtp.unwrap_or_else(crate::mtp_head_wanted);
-        crate::row_window::start_check(include_mtp || env_dflash)?;
-
-        // Warm knobs resolved before planning, as the plan's staging rows and
-        // staging lifetime depend on them.
-        let warm_mode = std::env::var("TENYAK_WARM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1usize);
-        let warm_threads = std::env::var("TENYAK_WARM_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16usize);
-        let warm_window = std::env::var("TENYAK_WARM_WINDOW")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(24usize);
+        let warm = spec.warm();
 
         let policy = StorePolicy::from_config(&model_cfg, include_mtp);
         let store = Arc::new(ModelStore::open_with_policy(
@@ -325,47 +160,10 @@ impl Engine {
         } else {
             1
         };
-        let drafter_kind = if let Some(d) = dflash_dir {
-            Some(crate::drafter::Kind::Dflash2(d.to_path_buf()))
-        } else if include_mtp {
-            Some(crate::drafter::Kind::Mtp)
-        } else {
-            Some(crate::drafter::Kind::Off)
-        };
-        let req = crate::memplan::meta::PlanRequest {
-            slots,
-            max_len,
-            max_tokens,
-            logits_rows,
-            kv_dtype,
-            kv_pool: kv_cache.map(|v| v as u64),
+        let req = spec.plan_request(
             granularity,
-            granularity_source: if paged {
-                crate::memplan::GranularitySource::Driver
-            } else {
-                crate::memplan::GranularitySource::Dense
-            },
-            drafter: drafter_kind,
-            dflash_dir: dflash_dir.map(|p| p.to_path_buf()),
-            include_mtp,
-            warm_mode: match warm_mode {
-                0 => 0,
-                1 => 1,
-                _ => 2,
-            },
-            warm_threads,
-            vision_patches: startup.vision_max_patches,
-            prefix: startup.prefix.map(|p| crate::memplan::PrefixInfo {
-                checkpoints: p.checkpoints,
-                store_ram_requested: p.store_bytes as u64,
-                disk_dir: p.store_dir.is_some(),
-                disk_budget: p.store_disk_bytes,
-            }),
-            dflash_fp8: crate::memplan::meta::dflash_fp8_from_env(),
-            mrope_pool: crate::memplan::meta::mrope_pool_from_env(),
-            moed_max_t: crate::memplan::meta::moed_max_t_from_env(),
-            ..Default::default()
-        };
+            if paged { crate::memplan::GranularitySource::Driver } else { crate::memplan::GranularitySource::Dense },
+        );
         let inputs = crate::memplan::meta::collect_inputs(&model_cfg, &store, &req)?;
         let snapshot = crate::memplan::meta::collect_snapshot(false, store.is_imported(), paged);
         let mut plan = MemoryPlan::check(&inputs, &snapshot, &crate::memguard::MarginPolicy::DEFAULT)
@@ -377,13 +175,13 @@ impl Engine {
         // init delta in the ledger table
         tenyak_cuda::memledger::mark("cuda_init");
 
-        match warm_mode {
+        match warm.mode {
             0 => {}
             1 => {
-                store.spawn_warmer_with_prefetch(warm_threads, warm_window);
+                store.spawn_warmer_with_prefetch(warm.threads, warm.window);
             }
             _ => {
-                store.spawn_prefaulter(warm_threads);
+                store.spawn_prefaulter(warm.threads);
             }
         }
         store.release_warmer();
@@ -448,9 +246,7 @@ impl Engine {
             graphs: HashMap::new(),
             graph_seen: HashMap::new(),
             graph_failed: HashSet::new(),
-            graph_max_t: knobs::ns::value(Ns::Check, "graph-max-t")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(64),
+            graph_max_t: spec.check().graph_max_t,
             graph_stats: GraphStats::default(),
             logits_stage,
             extra_logits: None,
@@ -481,9 +277,30 @@ impl Engine {
             last_rows: vec![0; slots],
             last_off: vec![0; slots],
             memory_plan: plan,
+            spec: spec.clone(),
         };
 
         Ok(Self { rt, runner })
+    }
+
+    /// What this engine was built from.
+    pub fn spec(&self) -> &EngineSpec {
+        &self.rt.spec
+    }
+
+    /// The draft length a scheduler on this engine starts with.
+    pub fn spec_k(&self) -> usize {
+        crate::options::effective_spec_k(self.spec_k_explicit())
+    }
+
+    /// The draft length the options asked for, if they did.
+    pub fn spec_k_explicit(&self) -> Option<usize> {
+        self.rt.spec.opts().spec_k
+    }
+
+    /// The DFlash2 directory the memory plan counted ([`Engine::enable_planned_dflash`]).
+    pub fn planned_dflash(&self) -> Option<&Path> {
+        self.rt.spec.opts().drafter.dflash.as_deref()
     }
 
     /// The one pure memory plan this engine was built from and rechecks

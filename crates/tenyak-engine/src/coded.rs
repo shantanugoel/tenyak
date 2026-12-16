@@ -351,7 +351,7 @@ impl CodedState {
                     CodedSource::Store(id) => {
                         let i = &infos[id];
                         // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
-                        // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
+                        // `--drafter off`) is never read: it gets no coded copy and is not promoted for one
                         if !store.should_warm(i) || i.dtype != Dtype::BF16 || i.shape.len() != 2 || !i.is_contiguous() {
                             continue;
                         }
@@ -406,7 +406,7 @@ impl CodedState {
         for (id, mtp, kind) in want {
             let i = &infos[id];
             // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
-            // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
+            // `--drafter off`) is never read: it gets no coded copy and is not promoted for one
             if !store.should_warm(i) || i.dtype != Dtype::BF16 || i.shape.len() != 2 || !i.is_contiguous() {
                 continue;
             }

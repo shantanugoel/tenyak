@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::Engine;
 
 const SLOTS: usize = 4;
@@ -80,7 +81,8 @@ fn is_state(name: &str) -> bool {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: batchcheck <model-dir> [--control]");
         std::process::exit(2);
@@ -91,7 +93,7 @@ fn main() {
     // prefill lengths: all different, one of them a single token
     let lens = [5usize, 1, 9, 3];
     let max_tokens = lens.iter().sum::<usize>().max(SLOTS);
-    let mut engine = Engine::new(model_dir, max_tokens, SLOTS, 512, SLOTS).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, max_tokens, SLOTS, 512, SLOTS)).expect("engine");
     let vocab = engine.unpadded_vocab_size();
     let eos = engine.eos() as u64;
     engine.set_capture(true);

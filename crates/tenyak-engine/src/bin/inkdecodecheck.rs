@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use tenyak_engine::checkkit;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::Engine;
 use tenyak_model::{ModelConfig, ModelStore};
@@ -218,7 +219,7 @@ fn run_sequence(
     tokens: &[u32],
     inject: Option<&(PathBuf, &Golden, &Golden, usize)>,
 ) -> Vec<StepRun> {
-    let mut engine = Engine::new(model, prompt.len().max(2), 1, 512, 1).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model, prompt.len().max(2), 1, 512, 1)).expect("engine");
     engine.set_capture(true);
     if let Some((dir, prefill_g, _, n_visits)) = inject {
         write_injection(prefill_g, "", dir, *n_visits);
@@ -240,7 +241,8 @@ fn run_sequence(
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() != 6 {
         eprintln!("usage: inkdecodecheck MODEL FWD_FP32 FWD_BF16 DEC_FP32 DEC_BF16");
         std::process::exit(2);

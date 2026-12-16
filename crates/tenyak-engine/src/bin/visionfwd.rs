@@ -27,10 +27,10 @@
 use std::path::Path;
 
 use tenyak_cuda::Stream;
+use tenyak_engine::checkkit;
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::vision::{Grid, VisionTower};
-use tenyak_engine::Engine;
 use tenyak_model::Config;
 
 fn main() {
@@ -43,7 +43,8 @@ fn main() {
         knobs::ns::with_entry(std::env::var("TENYAK_CHECK").ok().as_deref(), "max-layers", Some("0")),
     );
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 3 {
         eprintln!("usage: visionfwd <model-dir> <golden-dir>");
         std::process::exit(2);
@@ -102,7 +103,7 @@ fn main() {
         grid: grid[0],
     }];
 
-    let mut engine = Engine::new(model_dir, t.max(16), 1, t.max(64), 1).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, t.max(16), 1, t.max(64), 1)).expect("engine");
     engine.enable_vision(1200).expect("enable_vision");
     engine.set_capture(true);
 
@@ -199,7 +200,7 @@ fn main() {
     }
 
     // and with images but no tower at all
-    let mut bare = Engine::new(model_dir, t.max(16), 1, t.max(64), 1).expect("engine");
+    let mut bare = checkkit::build(checkkit::options(model_dir, t.max(16), 1, t.max(64), 1)).expect("engine");
     match bare.forward_with_images(0, &tokens, &images) {
         Ok(_) => {
             println!("forward with images and no tower: ACCEPTED (BAD)");

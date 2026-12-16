@@ -894,14 +894,6 @@ impl KvDtype {
         }
     }
 
-    /// `TENYAK_KV_DTYPE` (benches and checks; default bf16).
-    pub fn from_env() -> Result<Self, String> {
-        match std::env::var("TENYAK_KV_DTYPE") {
-            Err(_) => Ok(KvDtype::Bf16),
-            Ok(v) => Self::parse(&v).map_err(|e| format!("TENYAK_KV_DTYPE: {e}")),
-        }
-    }
-
     /// Bytes of one token's row of the K (or V) cache: `nkv` heads of
     /// `head_dim` values and, quantised, their scales, padded to 16 bytes.
     /// `None` when the kernels do not support the shape.

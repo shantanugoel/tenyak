@@ -20,8 +20,8 @@
 
 use std::path::Path;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::benchprompt::fold_into_vocab;
-use tenyak_engine::Engine;
 use tenyak_model::ModelConfig;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -34,7 +34,8 @@ fn ids(p: &str) -> Vec<u32> {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     let model = Path::new(&args[1]);
     let t: usize = arg(&args, "--t").map(|v| v.parse().unwrap()).unwrap_or(8);
     let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
@@ -54,7 +55,7 @@ fn main() {
         None => prefix.split_off(prefix.len() - t),
     };
     let slots = if control { 3 } else { 2 };
-    let mut e = Engine::new(model, 8192, slots, prefix.len() + t + 16, t).expect("engine");
+    let mut e = checkkit::build(checkkit::options(model, 8192, slots, prefix.len() + t + 16, t)).expect("engine");
     let a = e.new_sequence().unwrap();
     let b = e.new_sequence().unwrap();
     for c in prefix.chunks(8192) {

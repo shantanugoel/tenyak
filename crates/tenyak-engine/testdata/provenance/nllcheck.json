@@ -1,27 +1,56 @@
 {
   "schema_version": 1,
   "tool": "nllcheck",
-  "started_unix_s": 1797289110,
+  "started_unix_s": 1797414301,
   "provenance": {
-    "kernel_id": "3525e6e561c52d0fdcbd76234e5fed95c6e3f849e1986e422f9d914408032daa",
+    "kernel_id": "7959cf847edf3e02c43761343a77b7e8e1a66045c6f75c7f6c3af2d7c682c02e",
     "numerics_epoch": 1,
-    "lt_table_hash": "e679351a246e3d15db0d40a45199f1e85b0e699ce684dab84acf221e20fd8322",
-    "git_sha": "1b7c72258ac76a326bf4f19efc8e6f979202f753",
+    "lt_table_hash": "bec058615ca832ccbcfbb5eebd66b50c2c7c143c0b5ff171e0ff052c1558cbf2",
+    "git_sha": "d18bcb1d68ec610cc7c505f64ed86e83a1057281",
     "dirty": false,
     "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
     "knobs": {},
     "coded": {
       "phase": "ready",
       "matrices": 279,
-      "ready_s": 0.945968084
+      "ready_s": 0.920279332
     },
-    "mem_available_start_gib": 114.11376571655273,
-    "mem_available_min_gib": 39.31758117675781,
+    "mem_available_start_gib": 115.40679550170898,
+    "mem_available_min_gib": 40.008785247802734,
     "gpu_clock_mhz": 2093,
     "mem_clock_mhz": null,
     "cublaslt_version": 130101,
     "kv_dtype": "bf16",
-    "holder_mapped": false
+    "holder_mapped": false,
+    "engine": {
+      "arch": "Qwen4Moe",
+      "max_tokens": 256,
+      "slots": 1,
+      "max_len": 2049,
+      "logits_rows": 256,
+      "kv_dtype": "bf16",
+      "kv_pool": null,
+      "drafter": {
+        "head": true,
+        "dflash2": false
+      },
+      "spec_k": null,
+      "check": {
+        "graph_max_t": 64,
+        "moed_max_t": 16,
+        "qsa_select": null,
+        "qsa_score_ws_mib": null
+      },
+      "warm": {
+        "mode": 1,
+        "threads": 16,
+        "window": 24
+      },
+      "dflash_fp8": false,
+      "mrope_pool": null,
+      "vision_patches": null,
+      "prefix": null
+    }
   },
   "metrics": {
     "positions": 2048,

@@ -12,7 +12,8 @@
 //!                   "coded": {"phase": str, "matrices": int, "ready_s": num|null},
 //!                   "mem_available_start_gib": num|null, "mem_available_min_gib": num|null,
 //!                   "gpu_clock_mhz": int|null, "mem_clock_mhz": int|null,
-//!                   "cublaslt_version": int, "kv_dtype": str, "holder_mapped": bool },
+//!                   "cublaslt_version": int, "kv_dtype": str, "holder_mapped": bool,
+//!                   "engine": { ... } },
 //!   "metrics": { ...per tool... } }
 //! ```
 //!
@@ -56,6 +57,10 @@
 //! * `cublaslt_version` — [`cublaslt_version`], `cublasLtGetVersion()`.
 //! * `kv_dtype` — `Engine::kv_dtype().name()`; `holder_mapped` — a weight holder's arena is
 //!   mapped into this process.
+//! * `engine` — [`crate::EngineSpec::to_provenance_json`]: what the engine was asked to be
+//!   (architecture, sizes, KV format and pool, which drafters, draft length, the engine's
+//!   check values, warm settings and planned start-up attachments).  It never holds a path;
+//!   `model_fingerprint` identifies the model.  Absent from files older than the key.
 //!
 //! **Never serialized:** the knob observation, the banner, the environment, argv, user paths,
 //! logs, prompt or reference text, or per-token data.
@@ -330,6 +335,7 @@ impl Run {
             cublaslt_version: cublaslt_version(),
             kv_dtype: engine.kv_dtype().name(),
             holder_mapped: engine.store().is_imported(),
+            engine: engine.spec().to_provenance_json(),
             metrics,
         };
         let text = match serde_json::to_string_pretty(&build(stamp)) {
@@ -585,6 +591,8 @@ pub struct Stamp {
     pub cublaslt_version: usize,
     pub kv_dtype: &'static str,
     pub holder_mapped: bool,
+    /// [`crate::EngineSpec::to_provenance_json`].
+    pub engine: Value,
     pub metrics: Value,
 }
 
@@ -603,6 +611,7 @@ pub fn build(s: Stamp) -> Value {
     provenance.insert("cublaslt_version".to_string(), Value::from(s.cublaslt_version));
     provenance.insert("kv_dtype".to_string(), Value::String(s.kv_dtype.to_string()));
     provenance.insert("holder_mapped".to_string(), Value::Bool(s.holder_mapped));
+    provenance.insert("engine".to_string(), s.engine);
     serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": s.tool,
@@ -1001,13 +1010,14 @@ mod tests {
             cublaslt_version: 130_100,
             kv_dtype: "bf16",
             holder_mapped: false,
+            engine: serde_json::json!({"arch": "Qwen4Moe"}),
             metrics: serde_json::json!({"passes": []}),
         }
     }
 
     #[test]
     fn build_has_the_schema_keys_and_types() {
-        let v = build(stamp(sample_identity(), vec![("TENYAK_SPEC_K", "0".to_string())]));
+        let v = build(stamp(sample_identity(), vec![("TENYAK_SPEC_MTP_K", "1".to_string())]));
         assert_eq!(v["schema_version"], Value::from(1));
         assert_eq!(v["tool"], Value::from("ctxbench"));
         assert_eq!(v["started_unix_s"], Value::from(1_700_000_000u64));
@@ -1030,6 +1040,7 @@ mod tests {
             "cublaslt_version",
             "kv_dtype",
             "holder_mapped",
+            "engine",
         ];
         want.sort_unstable();
         assert_eq!(keys, want);
@@ -1037,7 +1048,7 @@ mod tests {
         assert_eq!(p["numerics_epoch"], Value::from(3));
         assert_eq!(p["lt_table_hash"], Value::from("bb".repeat(32)));
         assert_eq!(p["model_fingerprint"], Value::from("11".repeat(32)));
-        assert_eq!(p["knobs"], serde_json::json!({"TENYAK_SPEC_K": "0"}));
+        assert_eq!(p["knobs"], serde_json::json!({"TENYAK_SPEC_MTP_K": "1"}));
         assert_eq!(p["coded"], serde_json::json!({"phase": "ready", "matrices": 157, "ready_s": 4.5}));
         assert_eq!(p["mem_available_start_gib"], Value::from(110.5));
         assert_eq!(p["mem_available_min_gib"], Value::from(8.25));
@@ -1046,6 +1057,7 @@ mod tests {
         assert_eq!(p["cublaslt_version"], Value::from(130_100));
         assert_eq!(p["kv_dtype"], Value::from("bf16"));
         assert_eq!(p["holder_mapped"], Value::Bool(false));
+        assert_eq!(p["engine"], serde_json::json!({"arch": "Qwen4Moe"}));
         assert_eq!(v["metrics"], serde_json::json!({"passes": []}));
     }
 
@@ -1069,11 +1081,11 @@ mod tests {
         // `crates/` for `TENYAK_[A-Z0-9_]+` tokens, and this file is part of that tree
         let api_key: OsString = concat!("TENYAK", "_API_KEY").into();
         let unknown: OsString = concat!("TENYAK", "_FOO_TOKEN").into();
-        let spec_k: OsString = concat!("TENYAK", "_SPEC_K").into();
+        let spec_k: OsString = concat!("TENYAK", "_SPEC_MTP_K").into();
         let pairs = vec![
             (api_key, OsString::from("tenyak-key-canary-93")),
             (unknown, OsString::from("tenyak-unknown-canary-93")),
-            (spec_k, OsString::from("0")),
+            (spec_k, OsString::from("1")),
         ];
         let obs = knobs::classify(&pairs);
         assert_eq!(obs.secrets, 1, "the API key is a registered secret");
@@ -1082,7 +1094,42 @@ mod tests {
         for forbidden in ["canary", "API_KEY", "FOO_TOKEN", "redacted"] {
             assert!(!text.contains(forbidden), "{forbidden} is in {text}");
         }
-        assert!(text.contains("\"TENYAK_SPEC_K\":\"0\""), "{text}");
+        assert!(text.contains("\"TENYAK_SPEC_MTP_K\":\"1\""), "{text}");
+    }
+
+    /// Benchmark JSON gets pasted into issues: the engine block of a spec whose model,
+    /// drafter and prefix store all have paths holds none of them.
+    #[test]
+    fn engine_block_holds_no_path() {
+        // an absolute model directory, as a user's would be
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-model-mtp");
+        let spec = crate::EngineOptions::serving(&model, 2, 512, 64)
+            .drafter(crate::DrafterPlan::dflash2_with_head("/home/user/dflash2"))
+            .startup(crate::PlannedStartup {
+                vision_max_patches: None,
+                prefix: Some(crate::prefix::PrefixConfig {
+                    store_dir: Some("/home/user/store".into()),
+                    ..Default::default()
+                }),
+            })
+            .resolve()
+            .expect("spec");
+        let mut s = stamp(sample_identity(), Vec::new());
+        s.engine = spec.to_provenance_json();
+        let v = build(s);
+        assert_eq!(v["provenance"]["engine"]["drafter"], serde_json::json!({"head": true, "dflash2": true}));
+        fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+            match v {
+                Value::String(s) => out.push(s),
+                Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                Value::Object(o) => o.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        strings(&v["provenance"]["engine"], &mut all);
+        assert!(!all.is_empty() && all.iter().all(|s| !s.contains('/')), "{all:?}");
+        assert!(!serde_json::to_string(&v).expect("serialize").contains("/home/"));
     }
 
     /// The stamp must be what Git says now; when Git cannot answer, the stamp must be empty

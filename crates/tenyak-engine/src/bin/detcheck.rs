@@ -14,8 +14,8 @@
 
 use std::path::Path;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::benchprompt::fold_into_vocab;
-use tenyak_engine::Engine;
 use tenyak_model::ModelConfig;
 
 fn arg(args: &[String], name: &str, d: usize) -> usize {
@@ -24,7 +24,8 @@ fn arg(args: &[String], name: &str, d: usize) -> usize {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     let model = Path::new(&args[1]);
     let t = arg(&args, "--t", 301);
     let runs = arg(&args, "--runs", 4);
@@ -37,7 +38,7 @@ fn main() {
     // vocabulary (ids inside it come back unchanged)
     let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
     let toks: Vec<u32> = (0..t).map(|i| fold_into_vocab(((i * 7919 + 13) % 150000) as u32, vocab)).collect();
-    let mut engine = Engine::new(model, t, 2, 512, t).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model, t, 2, 512, t)).expect("engine");
     engine.set_capture(cap);
     let mut base: Option<(Vec<f32>, Vec<(String, Vec<f32>)>, Vec<(String, Vec<i64>)>)> = None;
     let mut bad = 0;

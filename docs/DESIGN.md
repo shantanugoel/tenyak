@@ -233,7 +233,7 @@ rows, run at the start of the next step so it stays off the time to first
 token). Draft 0 reuses the synced row (`lm_head` only); draft i ≥ 1 runs the
 layer on `multi_hidden` and the previous draft. The draft is an argmax over
 the first 65,536 ids, unless the request's recent share of ids past them is
-≥ 5% (one stream) or ≥ 25% (several). Depth: `TENYAK_SPEC_K` (default 2) for
+≥ 5% (one stream) or ≥ 25% (several). Depth: `--spec-k` (default 2) for
 one stream; with several, 2 drafts each at ≤ 2 streams else 1, deeper only
 while the product of the head's softmax maxima is ≥ 0.3, and a planner adds
 verify rows under a cost model up to 16 rows. Off at 16+ sequences.
@@ -409,6 +409,16 @@ decode), hyper-connections, PLE and vision. A model is driven by its runner
 under `crates/tenyak-engine/src/arch/`, on the shared runtime in `runner/`; the
 scheduler does continuous batching with chunked prefill over a fixed number of
 slots.
+
+**One way to build an engine.** `EngineOptions` (what the caller chose: the
+model directory, sizes, KV format and pool, `DrafterPlan`, draft length,
+start-up attachments) resolves against the checkpoint's config and
+`ModelArch::caps` into an `EngineSpec`, which also holds the check and warm-up
+knobs, read from the environment once. Everything that can be refused without
+opening a weight is refused there. `Engine::build` takes only the spec,
+`EngineSpec::plan_request` is the memory plan's request (`memplan` calls it
+too), `--print-options` prints the spec, and the bench `--json` files carry it
+as `engine`, without paths.
 
 ### 5.1 Prefix cache (`crates/tenyak-engine/src/prefix.rs`)
 
@@ -736,9 +746,8 @@ matcher over the committed token.
 
 ### 5.6 Pooled KV cache (`kvpool.rs`, `state.rs`, `scheduler/mod.rs`)
 
-`--kv-cache-gb G` (`Engine::with_kv_cache`; `TENYAK_KV_CACHE_GB` for
-benches and checks) replaces the `slots x max_len` reservation with one
-budget of G GiB for the trunk's QSA KV rows and pooled indexer keys and the
+`--kv-cache-gb G` (`EngineOptions::kv_pool`) replaces the
+`slots x max_len` reservation with one budget of G GiB for the trunk's QSA KV rows and pooled indexer keys and the
 MTP head's, backed as the slots use it.  Without it nothing changes: the
 same `cudaMalloc` layout, allocated up front.
 
@@ -866,15 +875,14 @@ keeps its old guarantee: every admitted request can reach `max_len`.
 
 **Exactness.**  `kvpoolcheck` holds a sequence grown page by page
 bit-identical to the dense layout (control: a live page swapped for a zeroed
-one), and the scheduler checks pass with `TENYAK_KV_CACHE_GB` set. A
+one), and the scheduler checks pass with `--kv-cache-gb`. A
 multi-sequence speculative step runs only below its 16-row cap: at 16+
 sequences it would draft nothing yet snapshot every sequence.
 
 ### 5.7 Quantised KV cache (`tenyak_kvq.cuh`, `state.rs`)
 
-`--kv-cache-dtype fp8 | nvfp4` (`Engine::with_kv_options`;
-`TENYAK_KV_DTYPE` for benches and checks) stores the QSA layers' K and V
-rows quantised; bf16 stays the default and its path is the old code.
+`--kv-cache-dtype fp8 | nvfp4` (`EngineOptions::kv_dtype`) stores the QSA
+layers' K and V rows quantised; bf16 stays the default and its path is the old code.
 
 * **What is quantised.**  The trunk's 10 QSA layers and the MTP head's
   layer (same kernels, same state code).  The indexer's pooled keys stay

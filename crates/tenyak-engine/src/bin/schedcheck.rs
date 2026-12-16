@@ -17,11 +17,12 @@
 //! (every sequence reaches its target length and the batch never exceeds the
 //! budget).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use knobs::Ns;
 use std::sync::{Arc, Mutex};
 
+use tenyak_engine::checkkit;
 use tenyak_engine::kvpool::KvPoolCorrupt;
 use tenyak_engine::prefix::{CopyFault, PrefixConfig, PrefixCorrupt};
 use tenyak_engine::prefixstore::StoreCorrupt;
@@ -147,7 +148,8 @@ fn parse_seed(args: &[String]) -> u64 {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: schedcheck <model-dir> [--spec-only | --invariants [--seed <u64>] | --invariants-smoke]");
         std::process::exit(2);
@@ -201,7 +203,7 @@ fn main() {
 
     // ---- batched through the scheduler --------------------------------
     if !spec_only {
-    let engine = Engine::new(model_dir, row_budget, slots, max_len, slots).expect("engine");
+    let engine = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, slots)).expect("engine");
     let mut sched = Scheduler::new(engine, row_budget, prefill_chunk).expect("scheduler");
     sched.set_dry_run(dry);
     let mut ids = Vec::new();
@@ -253,7 +255,7 @@ fn main() {
         );
     } else {
         for ((p, n), id) in requests.iter().zip(&ids) {
-            let engine = Engine::new(model_dir, row_budget, 1, max_len, 1).expect("engine");
+            let engine = checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, 1)).expect("engine");
             let mut solo = Scheduler::new(engine, row_budget, prefill_chunk).expect("scheduler");
             let sid = solo.submit(p.clone(), *n);
             while !solo.is_idle() {
@@ -295,24 +297,27 @@ fn main() {
     // rows exactly as it computes a 1-row call (the QSA split, the skinny GEMM,
     // the fused small-T MoE, the decode hyper-connection kernels up to
     // `TENYAK_HC_SMALL_MAX_T` = 16; `rowinv` checks it tensor by tensor).  With
-    // `TENYAK_DFLASH` set the same comparison runs for the DFlash2 drafter.
+    // `--drafter dflash2` the same comparison runs for the DFlash2 drafter.
     // The positive control is that speculative steps ran.
     if !dry {
-        let probe = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+        let probe = checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine");
         let caps = probe.drafter_caps();
         let has_head = probe.mtp().is_some();
         drop(probe);
         if caps.max_k == 0 {
-            if tenyak_engine::mtp_head_wanted() {
+            let plan = checkkit::drafter(model_dir);
+            if plan.head {
                 println!("speculative: the checkpoint has no MTP head, skipped");
-            } else {
+            } else if plan.dflash.is_some() {
                 println!(
-                    "speculative: MTP head NOT built (TENYAK_DFLASH is set, so Engine::new skipped it); \
-                     MTP coverage SKIPPED -- set TENYAK_MTP=1 to keep it"
+                    "speculative: MTP head NOT built (DFlash2 is planned without it); \
+                     MTP coverage SKIPPED -- add --mtp-head to keep it"
                 );
+            } else {
+                println!("speculative: no drafter planned (--drafter off), skipped");
             }
         } else if !has_head {
-            let mut eng = Some(Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine"));
+            let mut eng = Some(checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine"));
             let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
                 let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
                 sc.set_speculative(spec as usize);
@@ -360,7 +365,7 @@ fn main() {
             }
         } else {
             // one engine for every run (the real model fits only once)
-            let mut eng = Some(Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine"));
+            let mut eng = Some(checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine"));
             let mut run = |p: &[u32], n: usize, k: usize, sampled: bool| -> (Vec<u32>, (u64, u64)) {
                 let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
                 sc.set_speculative(k);
@@ -410,8 +415,8 @@ fn main() {
         }
     }
     if !dry {
-        if let Ok(dir) = std::env::var("TENYAK_DFLASH") {
-            let mut e = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+        if let Some(dir) = checkkit::drafter(model_dir).dflash {
+            let mut e = checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine");
             e.enable_dflash(Path::new(&dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
             let mut eng = Some(e);
             let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
@@ -464,15 +469,15 @@ fn main() {
     // equal its tokens with it off.  Once every sequence is decoding, a step
     // is one verify carrying all of them, each with the draft rows the
     // planner gave it (up to SPEC_MAX_ROWS in all, the row-invariant range).
-    // Runs for the MTP head, and for DFlash2 when `TENYAK_DFLASH` is set.
+    // Runs for the MTP head, and for DFlash2 when `--drafter dflash2` is given.
     if !dry {
-        let dflash = std::env::var("TENYAK_DFLASH").ok();
-        let mut drafters: Vec<Option<String>> = vec![None];
+        let dflash = checkkit::drafter(model_dir).dflash;
+        let mut drafters: Vec<Option<PathBuf>> = vec![None];
         if dflash.is_some() {
             drafters.push(dflash.clone());
         }
         for drafter in drafters {
-            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            let mut e = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS)).expect("engine");
             let caps = e.drafter_caps();
             if caps.max_k == 0 && drafter.is_none() {
                 println!("multi-sequence speculative: the checkpoint has no MTP head, skipped");
@@ -554,10 +559,10 @@ fn main() {
     // step, and (MTP) the head's rewind that `head_valid` alone requires ran
     // (`SpecTiming::head_rewinds`; with the rewind broken to `lens + acc` the
     // block fails, see impl-notes).  Runs for the MTP head, and for DFlash2
-    // when `TENYAK_DFLASH` is set.
+    // when `--drafter dflash2` is given.
     if !dry {
-        let dflash = std::env::var("TENYAK_DFLASH").ok();
-        let mut drafters: Vec<Option<String>> = vec![None];
+        let dflash = checkkit::drafter(model_dir).dflash;
+        let mut drafters: Vec<Option<PathBuf>> = vec![None];
         if dflash.is_some() {
             drafters.push(dflash.clone());
         }
@@ -571,7 +576,7 @@ fn main() {
         for drafter in drafters {
             // one engine with 16 logits rows: a single-stream lookup verify
             // is clamped to `logits_rows - 1` drafts
-            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            let mut e = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS)).expect("engine");
             let caps = e.drafter_caps();
             if caps.max_k == 0 && drafter.is_none() {
                 println!("prompt lookup: the checkpoint has no MTP head, skipped");
@@ -688,13 +693,13 @@ fn main() {
     // differ from the non-interleaved one in a near tie; that is reported,
     // not failed.)
     if !dry {
-        let dflash = std::env::var("TENYAK_DFLASH").ok();
-        let mut drafters: Vec<Option<String>> = vec![None];
+        let dflash = checkkit::drafter(model_dir).dflash;
+        let mut drafters: Vec<Option<PathBuf>> = vec![None];
         if dflash.is_some() {
             drafters.push(dflash.clone());
         }
         for drafter in drafters {
-            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            let mut e = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS)).expect("engine");
             let caps = e.drafter_caps();
             if caps.max_k == 0 && drafter.is_none() {
                 println!("speculation alongside a prefill: the checkpoint has no MTP head, skipped");
@@ -789,17 +794,17 @@ fn main() {
     }
 
     // ---- error paths ---------------------------------------------------
-    let engine = Engine::new(model_dir, row_budget, slots, max_len, slots).expect("engine");
+    let engine = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, slots)).expect("engine");
     if Scheduler::new(engine, row_budget + 1, prefill_chunk).is_ok() {
         println!("FAIL: row_budget above max_tokens was accepted");
         ok = false;
     }
-    let engine = Engine::new(model_dir, row_budget, slots, max_len, slots).expect("engine");
+    let engine = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, slots)).expect("engine");
     if Scheduler::new(engine, 2, prefill_chunk).is_ok() {
         println!("FAIL: row_budget below the slot count was accepted");
         ok = false;
     }
-    let engine = Engine::new(model_dir, row_budget, slots, max_len, slots).expect("engine");
+    let engine = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, slots)).expect("engine");
     let mut sched = Scheduler::new(engine, row_budget, prefill_chunk).expect("scheduler");
     if sched.submit(vec![1, 2, 3], 4) != 0 {
         println!("FAIL: request ids are not sequential from 0");
@@ -862,7 +867,7 @@ impl Smoke {
 /// `Scheduler::check_invariants` at every quiescent point.  Prints every
 /// violation it finds and a summary line; never decides a pass or a fail.
 fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
-    let mut engine = Engine::with_kv_cache(model_dir, 32, 3, 256, SPEC_MAX_ROWS, Some(64 << 20)).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, 32, 3, 256, SPEC_MAX_ROWS).kv_pool(Some(64 << 20))).expect("engine");
     let unit = engine.kv_fresh(1);
     if unit > 0 {
         // nothing is mapped and no slot is in use, so the budget invariants
@@ -974,7 +979,7 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
     if unit > 0 {
         let max_len = smoke.sc.engine().max_len();
         let rows = (max_len / 2).max(1);
-        let eng = Engine::with_kv_cache(model_dir, 32, 3, max_len, SPEC_MAX_ROWS, Some(64 << 20))
+        let eng = checkkit::build(checkkit::options(model_dir, 32, 3, max_len, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
             .expect("phase5 engine");
         let floor_bytes = eng.kv_fresh(rows);
         let mut fs = Smoke {
@@ -1088,7 +1093,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     // One 2-slot dense engine, reused across 1a/1b/1c.
     let mut sec_fails = fails;
     let p = inv_prompt(1, 12);
-    let mut eng = Engine::new(model_dir, 16, 2, 256, SPEC_MAX_ROWS).expect("section 1 engine");
+    let mut eng = checkkit::build(checkkit::options(model_dir, 16, 2, 256, SPEC_MAX_ROWS)).expect("section 1 engine");
 
     // 1a: a saved `ForkSnap` is held and nothing is live.
     {
@@ -1175,7 +1180,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     let pos = rows_per_page - KV_PAD - 4;
     let max_len = (2 * rows_per_page).max(16384);
     let mut engine =
-        Engine::with_kv_options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("fork-sizing engine");
+        checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("fork-sizing engine");
     let fit = engine.kv_fresh(pos);
     let grown = engine.kv_fresh(pos + SPEC_MAX_K + 1);
     assert!(fit > 0 && grown > fit, "pos={pos} must straddle a KV page boundary (fit={fit}, grown={grown})");
@@ -1275,7 +1280,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
                 break;
             }
             let mut engine =
-                Engine::with_kv_options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("2b engine");
+                checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("2b engine");
             if engine.drafter_caps().max_k == 0 {
                 println!("invariants: lookup at the KV page boundary: the checkpoint has no MTP head, skipped");
                 break;
@@ -1356,7 +1361,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     for (label, fault) in [("3a", ForkFault::SkipRunning), ("3b", ForkFault::None)] {
         let engine = match spare.take() {
             Some(e) => e,
-            None => Engine::new(model_dir, 16, 2, 256, SPEC_MAX_ROWS).expect("section 3 engine"),
+            None => checkkit::build(checkkit::options(model_dir, 16, 2, 256, SPEC_MAX_ROWS)).expect("section 3 engine"),
         };
         let mut sc = Scheduler::new(engine, 16, 8).expect("scheduler");
         sc.set_fork_fault(fault);
@@ -1425,7 +1430,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     let pos4 = rows_per_page - KV_PAD - 4;
     let max_len4 = (2 * rows_per_page).max(16384);
     let mut engine4 =
-        Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("livelock engine");
+        checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("livelock engine");
     let fit4 = engine4.kv_fresh(pos4);
     let grown4 = engine4.kv_fresh(pos4 + SPEC_MAX_K + 1);
     assert!(fit4 > 0 && grown4 > fit4, "pos={pos4} must straddle a KV page boundary (fit={fit4}, grown={grown4})");
@@ -1500,7 +1505,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     // `kv_need(0, pos) == 0`, admission walks past the `need > 0` guard and
     // admits the choice in place past the lowered budget (`unfit == 0`, one
     // token instead of none); with an unmapped `dst` it would wait forever.
-    let mut engine4b = Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
+    let mut engine4b = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16))
         .expect("4b engine");
     let fit4b = engine4b.kv_fresh(pos4);
     assert!(fit4b > 0, "pos={pos4} must need a KV page (fit={fit4b})");
@@ -1595,7 +1600,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     // `kv_room(need, &protect)` protects every slot of the group and can never
     // succeed; only the `[src, dst]` retry (which may evict slot 1, whose rows
     // choice 2 does not need) makes room.
-    let mut engine4c = Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
+    let mut engine4c = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16))
         .expect("4c engine");
     let fit4c = engine4c.kv_fresh(pos4);
     let grown4c = engine4c.kv_fresh(pos4 + SPEC_MAX_K + 1);
@@ -1712,7 +1717,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     // default seed of the randomized driver does not reach it.
     let len5 = rows_per_page - KV_PAD + 1;
     let max_len5 = (2 * rows_per_page).max(16384);
-    let mut engine5 = Engine::with_kv_options(model_dir, 4096, 2, max_len5, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
+    let mut engine5 = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len5, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16))
         .expect("5 engine");
     // `len5 + KV_PAD` is one row past a page boundary, so the prompt needs a
     // second page that the first prefill call cannot have mapped
@@ -1941,7 +1946,7 @@ fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
     let high = OPTIONAL_FLOOR + (64u64 << 20);
     let mut fails = 0usize;
     let mk_sc = || -> Scheduler {
-        let mut eng = Engine::with_kv_cache(model_dir, 32, 3, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+        let mut eng = checkkit::build(checkkit::options(model_dir, 32, 3, 16384, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
             .expect("guard engine");
         if eng.kv_fresh(1) > 0 {
             let unit = eng.kv_fresh(1);
@@ -1955,7 +1960,7 @@ fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
     // preemption; the request crosses a KV page boundary so the soft guard
     // actually runs and must evict an idle slot's cached pages.
     let mut sc = {
-        let mut eng = Engine::with_kv_cache(model_dir, 1024, 3, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+        let mut eng = checkkit::build(checkkit::options(model_dir, 1024, 3, 16384, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
             .expect("guard A engine");
         let unit = eng.kv_fresh(1);
         if unit > 0 {
@@ -2157,7 +2162,7 @@ fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
     // soft level (rows == 0, kv_waiting) and admits once memory recovers.
     {
         let first_change = {
-            let mut eng = Engine::with_kv_cache(model_dir, 1024, 2, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+            let mut eng = checkkit::build(checkkit::options(model_dir, 1024, 2, 16384, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
                 .expect("guard E engine");
             let unit = eng.kv_fresh(1);
             eng.set_kv_budget(unit * 3).expect("guard E budget");
@@ -2240,7 +2245,7 @@ fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
     // F: two live sequences under a live hard shortfall preempt the younger
     // and the older maps (budget fits; live memory is the constraint).
     {
-        let mut eng = Engine::with_kv_cache(model_dir, 1024, 2, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+        let mut eng = checkkit::build(checkkit::options(model_dir, 1024, 2, 16384, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
             .expect("guard F engine");
         let unit = eng.kv_fresh(1);
         eng.set_kv_budget(unit * 6).expect("guard F budget");
@@ -2356,7 +2361,7 @@ fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
     // converted to bytes by refresh_kv_live().
     if let Some(raw) = tenyak_engine::knobs::ns::value(tenyak_engine::knobs::Ns::Check, "kv-mem-available-kib") {
         let expected = raw.parse::<u64>().ok().map(|kib| kib.saturating_mul(1024));
-        let mut eng = Engine::with_kv_cache(model_dir, 32, 3, 16384, SPEC_MAX_ROWS, Some(64 << 20))
+        let mut eng = checkkit::build(checkkit::options(model_dir, 32, 3, 16384, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
             .expect("guard H engine");
         let unit = eng.kv_fresh(1);
         eng.set_kv_budget(unit * 3).expect("guard H budget");
@@ -2376,7 +2381,7 @@ fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
 /// the KvFloorReserved negative control, and the set_kv_floor errors.
 fn run_floor_block(model_dir: &Path, vocab: usize) -> usize {
     let mut fails = 0usize;
-    let mut eng = match Engine::with_kv_cache(model_dir, 32, 3, 256, SPEC_MAX_ROWS, Some(64 << 20)) {
+    let mut eng = match checkkit::build(checkkit::options(model_dir, 32, 3, 256, SPEC_MAX_ROWS).kv_pool(Some(64 << 20))) {
         Ok(e) => e,
         Err(e) => {
             println!("FAIL floor engine: {e}");
@@ -3062,7 +3067,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (
     let long_pos = rows_per_page - KV_PAD + 4;
 
     let mut engine =
-        Engine::with_kv_cache(model_dir, 2048, 3, max_len, SPEC_MAX_ROWS, Some(64 << 20)).expect("negative-control engine");
+        checkkit::build(checkkit::options(model_dir, 2048, 3, max_len, SPEC_MAX_ROWS).kv_pool(Some(64 << 20))).expect("negative-control engine");
     let unit = engine.kv_fresh(1);
     if unit == 0 {
         println!("FAIL negative controls: the KV cache is not pooled");

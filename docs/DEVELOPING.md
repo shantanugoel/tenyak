@@ -305,6 +305,15 @@ tests; a loss without it fails, and the next merged, tested main tree establishe
 new count. The report records the base, source, minimum and observed count outside
 the check table (and in `report.json` as `unit_floor`).
 
+**Engine settings are flags, not environment.** Every bench and check takes
+`--kv-cache-dtype`, `--kv-cache-gb`, `--drafter mtp|off|dflash2` (default `mtp`, the
+checkpoint's own drafter; not the server's `auto`), `--drafter-dir`, `--mtp-head` (keep
+the MTP head beside DFlash2), `--spec-k` and `--print-options` (print the first engine's
+spec as JSON and exit before any weight opens). `--slots` and `--max-len` are taken only
+where the binary's sections are not pinned to a size. A new bench or check calls
+`checkkit::init` and builds through `checkkit` (`crates/tenyak-engine/src/checkkit.rs`);
+`tenyak-serve` and `memplan` have flags of their own.
+
 The checkpoints, fixtures, drafters, prompt sets, KV formats and each preset's
 published floors live in [`bench/models.toml`](../bench/models.toml), which
 `tools/gate` loads with Python 3.11+'s `tomllib`: one `[models.<id>]` per real
@@ -569,14 +578,14 @@ forward would, or a near-tie flips. The window is `ROW_INVARIANT_MAX_T` = 16
 `kernels/tenyak_api.h`); the engine refuses, before it opens any weights, a
 row-crossover knob (`TENYAK_SKINNY_MAX_M`, `TENYAK_MOE_DECODE_MAX_T`,
 `TENYAK_HC_SMALL_MAX_T`) set to 1..15, to 0 while a drafter is configured and
-`TENYAK_SPEC_K` is not 0, or to anything that is not a non-negative integer. A
-plain-decode experiment with one of them at 0 needs `TENYAK_SPEC_K=0`,
-`TENYAK_MTP=0` or `--drafter off`. Check with `rowinv`, then end to end:
+the draft length is not 0, or to anything that is not a non-negative integer. A
+plain-decode experiment with one of them at 0 needs `--spec-k 0` or
+`--drafter off`. Check with `rowinv`, then end to end:
 
 ```bash
 tools/gpu ./target/release/rowinv M --prompt bench/prompts/math.ids --cont bench/prompts/math.sched0 --skip 148 --t 8
-TENYAK_SPEC_K=0 ./target/release/schedbench M --prompt P --len N --decode 256 --save ref.txt
-TENYAK_DFLASH=models/dflash2 ./target/release/schedbench M --prompt P --len N --decode 256 --cmp ref.txt
+./target/release/schedbench M --spec-k 0 --prompt P --len N --decode 256 --save ref.txt
+./target/release/schedbench M --drafter dflash2 --drafter-dir models/dflash2 --prompt P --len N --decode 256 --cmp ref.txt
 ```
 
 ### Changes allowed to round differently
@@ -680,7 +689,7 @@ TENYAK_DEBUG=profile,gpuprof tools/gpu --exclusive \
   ./target/release/ctxbench M --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2
 
 # concurrent requests through the scheduler; --save/--cmp check exactness
-TENYAK_SPEC_K=0 tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --save tmp/multi/plain
+tools/gpu --exclusive ./target/release/multibench M --spec-k 0 --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --save tmp/multi/plain
 tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --cmp tmp/multi/plain
 
 # what a decoding agent feels while a 64k uncached prompt is prefilled beside it (#105)
@@ -689,7 +698,7 @@ tools/gpu --exclusive ./target/release/multibench M --mixed \
   --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --repeat 1
 ```
 
-`ctxbench`, `multibench` and `nllcheck` take `--json PATH`: the run's provenance (commit, dirty state, model fingerprint, resolved knobs, coding state, memory, clocks) plus the metrics it already prints, written next to unchanged stdout. The README headline is rendered from `bench/baseline.json` and `bench/headlines.toml` (whose non-gate rows cite one unique source-line anchor each) by `tools/readme-numbers`; the `cpu` stage checks it with `--check`. The schema and its null rules live in `crates/tenyak-engine/src/provenance.rs`; `dirty` there covers the tracked build inputs only, unlike the gate's whole-tree flag. Read the file only after exit 0, use a fresh path per run, and compare steady passes. `kernel_id`, `numerics_epoch` and `lt_table_hash` are filled (the same values the prefix store's build identity uses; `lt_table_hash` is read at the end of the run). The gate still parses the text; `prefixbench`'s `--json` keeps its own array-of-arms format.
+`ctxbench`, `multibench` and `nllcheck` take `--json PATH`: the run's provenance (commit, dirty state, model fingerprint, resolved knobs, the engine's spec without paths, coding state, memory, clocks) plus the metrics it already prints, written next to unchanged stdout. The README headline is rendered from `bench/baseline.json` and `bench/headlines.toml` (whose non-gate rows cite one unique source-line anchor each) by `tools/readme-numbers`; the `cpu` stage checks it with `--check`. The schema and its null rules live in `crates/tenyak-engine/src/provenance.rs`; `dirty` there covers the tracked build inputs only, unlike the gate's whole-tree flag. Read the file only after exit 0, use a fresh path per run, and compare steady passes. `kernel_id`, `numerics_epoch` and `lt_table_hash` are filled (the same values the prefix store's build identity uses; `lt_table_hash` is read at the end of the run). The gate still parses the text; `prefixbench`'s `--json` keeps its own array-of-arms format.
 
 ```bash
 tools/gpu --exclusive ./target/release/ctxbench M --len 8192 --chunk 2048 --decode 256 --repeat 2 --json tmp/ctx.json
@@ -707,9 +716,10 @@ never share its window), starts a fresh process per arm per repeat in ABBA
 order (`--repeat N` pairs; `--repeat 2 --json` inside each process), and reads
 only the last steady pass of the `--json` file. Provenance must match within an
 arm and across arms except for the declared difference (`--a`/`--b` knobs or
-`--allow-change coded,model_fingerprint,kv_dtype`), every `--expect-a`/
+`--allow-change coded,engine,model_fingerprint,kv_dtype`), every `--expect-a`/
 `--expect-b` commit is checked against the run's `git_sha`, and `dirty` needs
-`--allow-dirty`. It reports `B faster`, `B slower`, `no difference` or
+`--allow-dirty`. Both commits must take the engine flags (#121 or later), and
+the gate builds no older A/B base. It reports `B faster`, `B slower`, `no difference` or
 `inconclusive (noisy)`, with `result.json` and a paste-ready `summary.txt`
 under `--out` (default `tmp/ab/<UTC>/`); `--null` must report `no difference`
 (exit 0) or it exits 4, and "unchanged" may be claimed only on
@@ -718,7 +728,7 @@ under `--out` (default `tmp/ab/<UTC>/`); `--null` must report `no difference`
 ```bash
 H=$(git rev-parse HEAD)
 tools/ab --bench multibench --model qwen_fp8 --set 1x --drafter plain --null --bin target/release --expect-a $H --expect-b $H
-tools/ab --bench multibench --model qwen_fp8 --set 1x --drafter mtp --bin target/release --a 'TENYAK_SPEC_K=0' --b '' --expect-a $H --expect-b $H
+tools/ab --bench multibench --model qwen_fp8 --set 1x --drafter mtp --bin target/release --a 'TENYAK_WARM=0' --b '' --expect-a $H --expect-b $H
 tools/ab --bench multibench --model qwen_fp8 --set 1x --drafter mtp --a-bin target-a/release --b-bin target-b/release --expect-a SHA_A --expect-b SHA_B
 ```
 
@@ -773,7 +783,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `crates/tenyak-serve` | sampler, grammars, logprobs, the HTTP server ([README](../crates/tenyak-serve/README.md)) |
 | `kernels/` | the CUDA kernels |
 | `tools/gate`, `tools/gpu`, `tools/ab`, `tools/readme-numbers` | the merge gate, the GPU lease, the A/B runner (fresh processes, ABBA, provenance/verdicts), and the README headline renderer |
-| `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest and the report's model × check matrix |
+| `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest, the report's model × check matrix and `engine_args` (a drafter entry's settings as flags) |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
 | `tools/maxctx`, `tools/test_maxctx.py` | the max-context verification harness (boot/warm/short/settle/long, memory sampling, ledger parse, calibration) and its unit tests |
 | `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py`, `tools/test_provenance.py`, `tools/test_numerics_epoch.py`, `tools/test_sasscmp.py`, `tools/test_ab.py`, `tools/test_readme_numbers.py` | the quiet window's, the model manifest's, the knob registry's, the bench JSON's, the epoch drift rule's, `sasscmp`'s `KERNEL_ID`, `tools/ab`'s and `tools/readme-numbers`'s tests (the gate's `unit` stage runs them; the last five are imported into `test_quiet.py`) |

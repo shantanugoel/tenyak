@@ -18,8 +18,8 @@
 //! log-probabilities at those same indices.  The captured probability mass is
 //! reported alongside the KLD so the truncation is visible rather than implied.  `--decode N` feeds the last
 //! N positions one token per call (the decode kernels instead of the prefill
-//! ones) and reports them separately too.  `TENYAK_KV_DTYPE` selects the KV
-//! cache format, as for every engine built with `Engine::new`.
+//! ones) and reports them separately too.  `--kv-cache-dtype` selects the KV
+//! cache format (the engine flags of `checkkit`).
 //!
 //! The decoded tail is 4% of a 6144-position run and only 32 of the 768 KLD
 //! samples, so an aggregate hides a decode-kernel error 24-fold.  With
@@ -36,9 +36,9 @@
 use std::path::Path;
 
 use serde_json::Value;
+use tenyak_engine::checkkit;
 use tenyak_engine::benchstate::{self, BenchState};
 use tenyak_engine::provenance::{self, PathArg, Run};
-use tenyak_engine::Engine;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -46,7 +46,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     // `--json PATH` (refused before any model work).  With no model argument the index below
     // panics exactly as it always did, so the flag is only parsed once there is one.
     let path_args: Vec<String> = ["--ids", "--save", "--cmp", "--kld-save", "--kld-cmp"]
@@ -70,7 +71,7 @@ fn main() {
         .must(arg(&args, "--ids").expect("--ids"));
     let chunk: usize = arg(&args, "--chunk").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let n: usize = arg(&args, "--n").map(|v| v.parse().unwrap()).unwrap_or(ids.len() - 1).min(ids.len() - 1);
-    let mut e = Engine::new(model, chunk, 1, n + 1, chunk).expect("engine");
+    let mut e = checkkit::build(checkkit::options(model, chunk, 1, n + 1, chunk)).expect("engine");
     let v = e.unpadded_vocab_size();
     let slot = e.new_sequence().unwrap();
     let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(0).min(n);

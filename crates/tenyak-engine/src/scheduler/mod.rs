@@ -61,7 +61,7 @@
 //!
 //! ## The pooled KV cache
 //!
-//! With [`Engine::with_kv_cache`] (`--kv-cache-gb`) the slots' KV pages come
+//! With a pooled KV cache ([`crate::EngineOptions::kv_pool`], `--kv-cache-gb`) the slots' KV pages come
 //! out of one budget (see [`crate::kvpool`]), so a free slot is not enough to
 //! start a request:
 //!
@@ -122,7 +122,7 @@ pub use fork::{ForkFault, ForkInfo};
 pub use invariants::{SchedulerCorrupt, SchedulerUndo};
 pub use kv_manager::KvCounts;
 pub use lookup::LookupCfg;
-pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, default_spec_k, lookup_supported};
+pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, lookup_supported};
 
 use std::collections::VecDeque;
 
@@ -498,7 +498,8 @@ impl Scheduler {
         })
         .and_then(|mut sc| {
             // a refused row-crossover knob is an error here, not a panic
-            sc.try_set_speculative(default_spec_k())?;
+            let k = sc.engine.spec_k();
+            sc.try_set_speculative(k)?;
             Ok(sc)
         })
     }

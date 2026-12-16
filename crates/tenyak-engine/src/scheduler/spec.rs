@@ -73,18 +73,6 @@ pub const SPEC_MAX_ROWS: usize = crate::ROW_INVARIANT_MAX_T;
 /// `SPEC_MAX_K + 1` logits rows for it.
 pub const SPEC_MAX_K: usize = 7;
 
-/// The default draft length: `TENYAK_SPEC_K` (0 turns speculative decoding
-/// off), else 2 — tuned for the Dec 7 (`1207`) Qwen4-35B-A3B MTP head, where
-/// `k = 2` beats `k = 1` on both prose (+2% BF16, +11% FP8) and code (+12%
-/// BF16, +24% FP8) while multi-sequence steps still use `spec_mtp_multi_k(n)`.
-pub fn default_spec_k() -> usize {
-    std::env::var("TENYAK_SPEC_K")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2)
-        .min(SPEC_MAX_K)
-}
-
 pub(super) fn spec_multi_rows() -> usize {
     static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *R.get_or_init(|| {
@@ -226,11 +214,7 @@ impl Scheduler {
         let new_k = if caps.max_k == 0 || k == 0 {
             0
         } else if !caps.needs_post_sync {
-            if std::env::var("TENYAK_SPEC_K")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .is_some()
-            {
+            if self.engine.spec_k_explicit().is_some() {
                 k.min(caps.max_k)
             } else {
                 caps.max_k
