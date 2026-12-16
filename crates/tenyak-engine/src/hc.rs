@@ -15,15 +15,14 @@
 //! ([`small`]); they read `down` and `up` from the lossless coded copy (#71,
 //! [`crate::coded::CodedState::hc`]) once it is packed, which is the same bits from 0.758x the
 //! bytes.
-//! For `T >= TENYAK_HC_FUSED_MIN_T` (default 512) the whole mix runs as two
+//! For `T >= 512` the whole mix runs as two
 //! fused kernels (`kernels/tenyak_hc.cu`) that never materialise `normed` or
 //! `mix_w`; they take the per-stream inverse RMS of `hidden`, which
-//! [`post`] produces for free while it writes `hidden`.  `TENYAK_HC_FUSED=0`
-//! restores the unfused path (whose `normed` / `mix_w` captures are useful when
-//! bisecting against upstream).
+//! [`post`] produces for free while it writes `hidden`.  Between the two, and for
+//! shapes neither handles, the unfused path runs (its `normed` / `mix_w` captures
+//! are useful when bisecting against upstream).
 
 use std::os::raw::c_void;
-use std::sync::OnceLock;
 
 use tenyak_cuda::coded::CodedMat;
 use tenyak_cuda::{ops, Lt, Stream};
@@ -31,15 +30,13 @@ use tenyak_model::ModelStore;
 
 use crate::weights::HcWeights;
 
+/// Smallest `T` on the fused kernels (218 -> 91 ms per 4096-row call, `docs/research/README.md`,
+/// "Fused hyper-connection prefill").
+const FUSED_MIN_T: usize = 512;
+
 /// Whether a `t`-row call takes the fused kernels.
 pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
-    static CFG: OnceLock<(bool, usize)> = OnceLock::new();
-    let (on, min_t) = *CFG.get_or_init(|| {
-        let on = std::env::var("TENYAK_HC_FUSED").map(|v| v != "0").unwrap_or(true);
-        let min_t = std::env::var("TENYAK_HC_FUSED_MIN_T").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
-        (on, min_t)
-    });
-    on && t >= min_t && ops::hc_fused_ok(h, hc_count, low)
+    t >= FUSED_MIN_T && ops::hc_fused_ok(h, hc_count, low)
 }
 
 /// Whether a `t`-row call takes the decode-sized kernels: `t <=` [`crate::ROW_INVARIANT_MAX_T`]
@@ -154,4 +151,24 @@ pub fn hyper_connection(
             .map_err(|e| format!("hc inject sigmoid: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_three_paths_meet_at_fixed_row_counts() {
+        let paths = |t| (small(t, 1024, 2, 256), fused(t, 1024, 2, 256));
+        assert_eq!(paths(16), (true, false));
+        assert_eq!(paths(17), (false, false), "unfused");
+        assert_eq!(paths(511), (false, false), "unfused");
+        assert_eq!(paths(512), (false, true));
+    }
+
+    #[test]
+    fn a_shape_the_fused_kernels_refuse_stays_unfused_at_any_size() {
+        assert!(!fused(4096, 1032, 2, 256), "h not a multiple of 64");
+        assert!(!fused(4096, 1024, 5, 256), "more than four hyper-connections");
+    }
 }

@@ -602,12 +602,13 @@ is skipped only when it is HEAD's own commit and a remote main merged).  Zero
 resolvable bases are refused.
 
 Judge them at the logits against the noise floor of a known-harmless change,
-a different prefill chunk:
+a different prefill chunk. `PARENT` is a release build of the commit without
+the change (its own checkout and `target/`):
 
 ```bash
-TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 2048 --n 6144 --save ref.txt
-./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 2048 --n 6144 --cmp ref.txt                    # the change
-TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 1024 --n 6144 --cmp ref.txt  # noise floor
+PARENT/target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 2048 --n 6144 --save ref.txt
+./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 2048 --n 6144 --cmp ref.txt               # the change
+PARENT/target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 1024 --n 6144 --cmp ref.txt          # noise floor
 ```
 
 On raw essay text the floor is ~92.4% argmax agreement and mean NLL within
