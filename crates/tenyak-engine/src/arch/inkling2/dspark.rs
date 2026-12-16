@@ -286,6 +286,10 @@ impl DsparkWorkspace {
     }
 }
 
+/// No limit: each request's `draft_cols` decides how much of the vocabulary a draft scores
+/// (65c048a); [`DsparkDrafter::set_draft_vocab_limit`] overrides it.
+const DEFAULT_DRAFT_VOCAB_LIMIT: Option<usize> = None;
+
 /// Inkling-2-Mini DSpark speculative drafter.
 pub struct DsparkDrafter {
     w: DsparkWeights,
@@ -1070,12 +1074,6 @@ impl DsparkDrafter {
         };
         wcur.finish().map_err(|e| e.to_string())?;
 
-        let draft_vocab_limit = std::env::var("TENYAK_DSPARK_VOCAB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .map(|v| v.clamp(1, vocab_unpadded));
-
         Ok(Self {
             w,
             state,
@@ -1093,7 +1091,7 @@ impl DsparkDrafter {
             ntaps,
             vocab_padded,
             vocab_unpadded,
-            draft_vocab_limit,
+            draft_vocab_limit: DEFAULT_DRAFT_VOCAB_LIMIT,
             window: mtp_cfg.sliding_window_size,
             eps: mtp_cfg.rms_norm_eps,
             theta: mtp_cfg.rope_theta as f32,

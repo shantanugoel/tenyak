@@ -480,7 +480,7 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
     // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 7, "{} rows due", due.len());
+    assert_eq!(due.len(), 5, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -668,7 +668,7 @@ fn presence_and_empty_values() {
 
 #[test]
 fn per_model_and_automatic_defaults_are_always_overrides() {
-    for k in ["TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K", "TENYAK_MTP_DRAFT_VOCAB"] {
+    for k in ["TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K"] {
         let obs = classify(&pairs(&[(k, "1")]));
         assert_eq!(names(&obs), [k], "{k} has no fixed default");
     }

@@ -134,7 +134,7 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(sorted(p["secret"]), [SECRET])
         self.assertEqual(p["earliest"]["release"], [0, 10, 0])
         # the Delete, Threshold and temporary rows due at 0.10.0
-        self.assertEqual(p["earliest"]["count"], 7)
+        self.assertEqual(p["earliest"]["count"], 5)
         self.assertTrue(p["earliest"]["name"].startswith("TENYAK_"))
         # the file is a projection, not a second inventory
         raw = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())

@@ -9,10 +9,6 @@ const DRAFT_PREFIX_MAX_SHARE_MULTI: f32 = 0.25;
 /// Weight of one token in the running share (an EMA over ~64 tokens).
 const HI_SHARE_ALPHA: f32 = 1.0 / 64.0;
 
-fn tenyak_engine_draft_env() -> Option<usize> {
-    crate::mtp::draft_vocab_env()
-}
-
 impl Live {
     pub(super) fn note_tokens(&mut self, toks: &[u32], policy: &crate::DraftVocabPolicy) {
         if policy.draft_prefix == 0 {
@@ -34,20 +30,24 @@ impl Live {
     /// The draft vocabulary for this sequence, drafting alone or (`multi`)
     /// together with other sequences.
     pub(super) fn draft_cols(&self, policy: &crate::DraftVocabPolicy, multi: bool) -> usize {
-        let vocab = policy.unpadded_vocab;
-        if policy.draft_prefix == 0 {
-            return tenyak_engine_draft_env().map_or(vocab, |n| n.min(vocab));
-        }
-        let max_share = if multi {
-            DRAFT_PREFIX_MAX_SHARE_MULTI
-        } else {
-            DRAFT_PREFIX_MAX_SHARE
-        };
-        match tenyak_engine_draft_env() {
-            Some(n) => n.min(vocab),
-            None if self.hi_share < max_share => policy.draft_prefix.min(vocab),
-            None => vocab,
-        }
+        draft_vocab_for(policy, self.hi_share, multi)
+    }
+}
+
+/// The token ids a draft considers: the policy's prefix while `hi_share` (the sequence's share of
+/// tokens past it) is below the threshold for drafting alone or (`multi`) with others, else all.
+/// The verify scores the full vocabulary, so this changes only how often a draft is accepted.
+fn draft_vocab_for(policy: &crate::DraftVocabPolicy, hi_share: f32, multi: bool) -> usize {
+    let vocab = policy.unpadded_vocab;
+    let max_share = if multi {
+        DRAFT_PREFIX_MAX_SHARE_MULTI
+    } else {
+        DRAFT_PREFIX_MAX_SHARE
+    };
+    if policy.draft_prefix > 0 && hi_share < max_share {
+        policy.draft_prefix.min(vocab)
+    } else {
+        vocab
     }
 }
 
@@ -626,6 +626,21 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_draft_vocabulary_narrows_below_the_high_token_share() {
+        let p = crate::DraftVocabPolicy { draft_prefix: 65536, special_first: 248044, unpadded_vocab: 248320 };
+        for (multi, cut) in [(false, DRAFT_PREFIX_MAX_SHARE), (true, DRAFT_PREFIX_MAX_SHARE_MULTI)] {
+            assert_eq!(draft_vocab_for(&p, cut - 1e-4, multi), 65536, "multi={multi}");
+            assert_eq!(draft_vocab_for(&p, cut, multi), 248320, "multi={multi}");
+        }
+        let small = crate::DraftVocabPolicy { unpadded_vocab: 1000, ..p };
+        assert_eq!(draft_vocab_for(&small, 0.0, false), 1000);
+        let whole = crate::DraftVocabPolicy { draft_prefix: 0, ..p };
+        for multi in [false, true] {
+            assert_eq!(draft_vocab_for(&whole, 0.0, multi), 248320, "no prefix");
+        }
+    }
 
     fn test_cost(t: usize) -> f64 {
         22.9 + 1.08 * 256.0 * (1.0 - (31.0f64 / 32.0).powi(t as i32))
