@@ -1745,202 +1745,250 @@ impl DsparkDrafter {
         .map_err(e("build_block_embeds"))?;
 
         for layer in &self.w.layers {
-            ops::rmsnorm(
-                stream,
-                self.ws.x.as_ptr(),
-                layer.input_layernorm,
-                self.ws.n.as_ptr(),
-                rows,
-                self.h,
-                self.eps,
-                false,
-            )
-            .map_err(e("input_layernorm"))?;
-
-            self.lt
-                .gemm_bf16_raw(
-                    stream,
-                    self.ws.n.as_ptr(),
-                    layer.qkv_proj.as_ptr(),
-                    self.ws.qkv.as_ptr(),
-                    rows,
-                    qkv_dim,
-                    self.h,
-                )
-                .map_err(e("qkv_proj"))?;
-
-            for (j, &(slot, _, anchor_pos)) in reqs.iter().enumerate() {
-                let qkv_j = unsafe {
-                    (self.ws.qkv.as_ptr() as *mut u8).add(j * b * qkv_dim * 2) as *mut c_void
-                };
-                let att_j = unsafe {
-                    (self.ws.att.as_ptr() as *mut u8).add(j * b * q_dim * 2) as *mut c_void
-                };
-                dk::qk_norm_rope_ex(
-                    stream,
-                    qkv_j,
-                    b,
-                    qkv_dim,
-                    layer.q_norm,
-                    layer.k_norm,
-                    self.nq,
-                    self.nkv,
-                    self.hd,
-                    anchor_pos,
-                    self.theta,
-                    self.eps,
-                )
-                .map_err(e("qk_norm_rope"))?;
-
-                match layer.cache_target {
-                    (true, swa_idx) => {
-                        let ring = self
-                            .state
-                            .swa_ring
-                            .as_ref()
-                            .ok_or("dspark: swa_ring missing")?;
-                        let layer_off = (slot * self.state.num_swa + swa_idx)
-                            * self.state.ring_cap
-                            * 2
-                            * kv_dim
-                            * 2;
-                        let cache_k =
-                            unsafe { (ring.as_ptr() as *const u8).add(layer_off) as *const c_void };
-                        dk::attn_ex(
-                            stream,
-                            qkv_j as *const c_void,
-                            qkv_dim,
-                            cache_k,
-                            std::ptr::null(),
-                            true,
-                            self.state.ring_cap,
-                            anchor_pos,
-                            b,
-                            self.window,
-                            false,
-                            true,
-                            self.nq,
-                            self.nkv,
-                            self.hd,
-                            NSPLIT,
-                            self.ws.ml.as_ptr(),
-                            self.ws.acc.as_ptr(),
-                            att_j,
-                        )
-                        .map_err(e("attn_swa"))?;
-                    }
-                    (false, full_idx) => {
-                        let bank = self
-                            .state
-                            .full_kv
-                            .as_ref()
-                            .ok_or("dspark: full_kv missing")?;
-                        let slot_off = slot * bank.kv_slot_bytes();
-                        let cache_k = unsafe {
-                            (bank.kv_k_layer(full_idx) as *const u8).add(slot_off) as *const c_void
-                        };
-                        let cache_v = unsafe {
-                            (bank.kv_v_layer(full_idx) as *const u8).add(slot_off) as *const c_void
-                        };
-                        dk::attn_ex(
-                            stream,
-                            qkv_j as *const c_void,
-                            qkv_dim,
-                            cache_k,
-                            cache_v,
-                            false,
-                            0,
-                            anchor_pos,
-                            b,
-                            0,
-                            false,
-                            false,
-                            self.nq,
-                            self.nkv,
-                            self.hd,
-                            NSPLIT,
-                            self.ws.ml.as_ptr(),
-                            self.ws.acc.as_ptr(),
-                            att_j,
-                        )
-                        .map_err(e("attn_full"))?;
-                    }
-                }
-            }
-
-            self.lt
-                .gemm_bf16_raw(
-                    stream,
-                    self.ws.att.as_ptr(),
-                    layer.o_proj,
-                    self.ws.n2.as_ptr(),
-                    rows,
-                    self.h,
-                    q_dim,
-                )
-                .map_err(e("o_proj"))?;
-
-            ops::add(
-                stream,
-                self.ws.x.as_ptr(),
-                self.ws.n2.as_ptr(),
-                self.ws.x.as_ptr(),
-                rows * self.h,
-            )
-            .map_err(e("attn_res"))?;
-
-            ops::rmsnorm(
-                stream,
-                self.ws.x.as_ptr(),
-                layer.post_attention_layernorm,
-                self.ws.n.as_ptr(),
-                rows,
-                self.h,
-                self.eps,
-                false,
-            )
-            .map_err(e("post_attn_ln"))?;
-
-            self.lt
-                .gemm_bf16_raw(
-                    stream,
-                    self.ws.n.as_ptr(),
-                    layer.gate_up_proj.as_ptr(),
-                    self.ws.gu.as_ptr(),
-                    rows,
-                    2 * self.inter,
-                    self.h,
-                )
-                .map_err(e("gate_up_proj"))?;
-            dk::dspark_swiglu_concat(
-                stream,
-                self.ws.gu.as_ptr(),
-                self.ws.act.as_ptr(),
-                rows,
-                self.inter,
-            )
-            .map_err(e("swiglu_concat"))?;
-            self.lt
-                .gemm_bf16_raw(
-                    stream,
-                    self.ws.act.as_ptr(),
-                    layer.down_proj,
-                    self.ws.n2.as_ptr(),
-                    rows,
-                    self.h,
-                    self.inter,
-                )
-                .map_err(e("down_proj"))?;
-            ops::add(
-                stream,
-                self.ws.x.as_ptr(),
-                self.ws.n2.as_ptr(),
-                self.ws.x.as_ptr(),
-                rows * self.h,
-            )
-            .map_err(e("mlp_res"))?;
+            self.draft_layer(stream, layer, reqs, rows, b, q_dim, kv_dim, qkv_dim)?;
         }
 
+        let (draft_hidden_ptr, prefix_cols, tail_start, tail_len, base_tail_ptr, f_rnn_batch_ptr) = self.draft_tail_inputs(stream, reqs, rows, bs, k, b, return_logits, draft_cols, unembed_ptr)?;
+        if return_logits && self.ws.step_logits_f32.is_none() {
+            // the lazily allocated per-step logits, as its own one-row request
+            let table = BufTable::from_rows(
+                "dspark step logits",
+                [BufRow::device("step_logits_f32", (self.gamma * self.vocab_unpadded * 4).max(16))],
+            );
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let buf = dbuf(cur.next_device("step_logits_f32", None).map_err(|e| e.to_string())?, "step_logits_f32")?;
+            cur.finish().map_err(|e| e.to_string())?;
+            self.ws.step_logits_f32 = Some(buf);
+        }
+
+        let mut state_a_is_in = true;
+        for s in 0..k {
+            let (state_in_ptr, state_out_ptr) = if s == 0 {
+                (std::ptr::null(), self.ws.rnn_state_a.as_ptr())
+            } else if state_a_is_in {
+                (
+                    self.ws.rnn_state_a.as_ptr() as *const c_void,
+                    self.ws.rnn_state_b.as_ptr(),
+                )
+            } else {
+                (
+                    self.ws.rnn_state_b.as_ptr() as *const c_void,
+                    self.ws.rnn_state_a.as_ptr(),
+                )
+            };
+            if s > 0 {
+                state_a_is_in = !state_a_is_in;
+            }
+
+            self.draft_step(stream, s, state_in_ptr, state_out_ptr, draft_hidden_ptr, f_rnn_batch_ptr, base_tail_ptr, prefix_cols, tail_start, tail_len, bs, k, return_probs, return_logits)?;
+        }
+
+        self.draft_readback(stream, k, bs, return_probs, return_logits, prefix_cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_layer(&self, stream: &Stream, layer: &DsparkLayerWeights, reqs: &[(usize, u32, usize)], rows: usize, b: usize, q_dim: usize, kv_dim: usize, qkv_dim: usize) -> Result<(), String> {
+        let e = |w: &'static str| move |c| format!("dspark draft {w}: cuda {c}");
+        ops::rmsnorm(
+            stream,
+            self.ws.x.as_ptr(),
+            layer.input_layernorm,
+            self.ws.n.as_ptr(),
+            rows,
+            self.h,
+            self.eps,
+            false,
+        )
+        .map_err(e("input_layernorm"))?;
+
+        self.lt
+            .gemm_bf16_raw(
+                stream,
+                self.ws.n.as_ptr(),
+                layer.qkv_proj.as_ptr(),
+                self.ws.qkv.as_ptr(),
+                rows,
+                qkv_dim,
+                self.h,
+            )
+            .map_err(e("qkv_proj"))?;
+
+        for (j, &(slot, _, anchor_pos)) in reqs.iter().enumerate() {
+            let qkv_j = unsafe {
+                (self.ws.qkv.as_ptr() as *mut u8).add(j * b * qkv_dim * 2) as *mut c_void
+            };
+            let att_j = unsafe {
+                (self.ws.att.as_ptr() as *mut u8).add(j * b * q_dim * 2) as *mut c_void
+            };
+            dk::qk_norm_rope_ex(
+                stream,
+                qkv_j,
+                b,
+                qkv_dim,
+                layer.q_norm,
+                layer.k_norm,
+                self.nq,
+                self.nkv,
+                self.hd,
+                anchor_pos,
+                self.theta,
+                self.eps,
+            )
+            .map_err(e("qk_norm_rope"))?;
+
+            match layer.cache_target {
+                (true, swa_idx) => {
+                    let ring = self
+                        .state
+                        .swa_ring
+                        .as_ref()
+                        .ok_or("dspark: swa_ring missing")?;
+                    let layer_off = (slot * self.state.num_swa + swa_idx)
+                        * self.state.ring_cap
+                        * 2
+                        * kv_dim
+                        * 2;
+                    let cache_k =
+                        unsafe { (ring.as_ptr() as *const u8).add(layer_off) as *const c_void };
+                    dk::attn_ex(
+                        stream,
+                        qkv_j as *const c_void,
+                        qkv_dim,
+                        cache_k,
+                        std::ptr::null(),
+                        true,
+                        self.state.ring_cap,
+                        anchor_pos,
+                        b,
+                        self.window,
+                        false,
+                        true,
+                        self.nq,
+                        self.nkv,
+                        self.hd,
+                        NSPLIT,
+                        self.ws.ml.as_ptr(),
+                        self.ws.acc.as_ptr(),
+                        att_j,
+                    )
+                    .map_err(e("attn_swa"))?;
+                }
+                (false, full_idx) => {
+                    let bank = self
+                        .state
+                        .full_kv
+                        .as_ref()
+                        .ok_or("dspark: full_kv missing")?;
+                    let slot_off = slot * bank.kv_slot_bytes();
+                    let cache_k = unsafe {
+                        (bank.kv_k_layer(full_idx) as *const u8).add(slot_off) as *const c_void
+                    };
+                    let cache_v = unsafe {
+                        (bank.kv_v_layer(full_idx) as *const u8).add(slot_off) as *const c_void
+                    };
+                    dk::attn_ex(
+                        stream,
+                        qkv_j as *const c_void,
+                        qkv_dim,
+                        cache_k,
+                        cache_v,
+                        false,
+                        0,
+                        anchor_pos,
+                        b,
+                        0,
+                        false,
+                        false,
+                        self.nq,
+                        self.nkv,
+                        self.hd,
+                        NSPLIT,
+                        self.ws.ml.as_ptr(),
+                        self.ws.acc.as_ptr(),
+                        att_j,
+                    )
+                    .map_err(e("attn_full"))?;
+                }
+            }
+        }
+
+        self.lt
+            .gemm_bf16_raw(
+                stream,
+                self.ws.att.as_ptr(),
+                layer.o_proj,
+                self.ws.n2.as_ptr(),
+                rows,
+                self.h,
+                q_dim,
+            )
+            .map_err(e("o_proj"))?;
+
+        ops::add(
+            stream,
+            self.ws.x.as_ptr(),
+            self.ws.n2.as_ptr(),
+            self.ws.x.as_ptr(),
+            rows * self.h,
+        )
+        .map_err(e("attn_res"))?;
+
+        ops::rmsnorm(
+            stream,
+            self.ws.x.as_ptr(),
+            layer.post_attention_layernorm,
+            self.ws.n.as_ptr(),
+            rows,
+            self.h,
+            self.eps,
+            false,
+        )
+        .map_err(e("post_attn_ln"))?;
+
+        self.lt
+            .gemm_bf16_raw(
+                stream,
+                self.ws.n.as_ptr(),
+                layer.gate_up_proj.as_ptr(),
+                self.ws.gu.as_ptr(),
+                rows,
+                2 * self.inter,
+                self.h,
+            )
+            .map_err(e("gate_up_proj"))?;
+        dk::dspark_swiglu_concat(
+            stream,
+            self.ws.gu.as_ptr(),
+            self.ws.act.as_ptr(),
+            rows,
+            self.inter,
+        )
+        .map_err(e("swiglu_concat"))?;
+        self.lt
+            .gemm_bf16_raw(
+                stream,
+                self.ws.act.as_ptr(),
+                layer.down_proj,
+                self.ws.n2.as_ptr(),
+                rows,
+                self.h,
+                self.inter,
+            )
+            .map_err(e("down_proj"))?;
+        ops::add(
+            stream,
+            self.ws.x.as_ptr(),
+            self.ws.n2.as_ptr(),
+            self.ws.x.as_ptr(),
+            rows * self.h,
+        )
+        .map_err(e("mlp_res"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_tail_inputs(&self, stream: &Stream, reqs: &[(usize, u32, usize)], rows: usize, bs: usize, k: usize, b: usize, return_logits: bool, draft_cols: usize, unembed_ptr: *const c_void) -> Result<(*const c_void, usize, usize, usize, *mut c_void, *const c_void), String> {
+        let e = |w: &'static str| move |c| format!("dspark draft {w}: cuda {c}");
         ops::rmsnorm(
             stream,
             self.ws.x.as_ptr(),
@@ -2040,139 +2088,117 @@ impl DsparkDrafter {
             self.ws.f_rnn_batch.as_ptr() as *const c_void
         };
 
-        if return_logits && self.ws.step_logits_f32.is_none() {
-            // the lazily allocated per-step logits, as its own one-row request
-            let table = BufTable::from_rows(
-                "dspark step logits",
-                [BufRow::device("step_logits_f32", (self.gamma * self.vocab_unpadded * 4).max(16))],
-            );
-            let mut cur = table.cursor().map_err(|e| e.to_string())?;
-            let buf = dbuf(cur.next_device("step_logits_f32", None).map_err(|e| e.to_string())?, "step_logits_f32")?;
-            cur.finish().map_err(|e| e.to_string())?;
-            self.ws.step_logits_f32 = Some(buf);
-        }
+        Ok((draft_hidden_ptr, prefix_cols, tail_start, tail_len, base_tail_ptr, f_rnn_batch_ptr))
+    }
 
-        let mut state_a_is_in = true;
-        for s in 0..k {
-            let (state_in_ptr, state_out_ptr) = if s == 0 {
-                (std::ptr::null(), self.ws.rnn_state_a.as_ptr())
-            } else if state_a_is_in {
-                (
-                    self.ws.rnn_state_a.as_ptr() as *const c_void,
-                    self.ws.rnn_state_b.as_ptr(),
-                )
-            } else {
-                (
-                    self.ws.rnn_state_b.as_ptr() as *const c_void,
-                    self.ws.rnn_state_a.as_ptr(),
-                )
-            };
-            if s > 0 {
-                state_a_is_in = !state_a_is_in;
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn draft_step(&self, stream: &Stream, s: usize, state_in_ptr: *const c_void, state_out_ptr: *mut c_void, draft_hidden_ptr: *const c_void, f_rnn_batch_ptr: *const c_void, base_tail_ptr: *const c_void, prefix_cols: usize, tail_start: usize, tail_len: usize, bs: usize, k: usize, return_probs: bool, return_logits: bool) -> Result<(), String> {
+        let e = |w: &'static str| move |c| format!("dspark draft {w}: cuda {c}");
+        let prev_tok_ptr = if s == 0 {
+            self.ws.anchor_ids.as_ptr() as *const c_int
+        } else {
+            self.ws.prev_tok.as_ptr() as *const c_int
+        };
+        let hidden_s_ptr =
+            unsafe { (draft_hidden_ptr as *const u8).add(s * self.h * 2) as *const c_void };
+        dk::dspark_rnn_inputs(
+            stream,
+            state_in_ptr,
+            prev_tok_ptr,
+            self.w.markov_w1,
+            hidden_s_ptr,
+            f_rnn_batch_ptr,
+            self.ws.rnn_in.as_ptr(),
+            bs,
+            self.rank,
+            self.h,
+            k * self.h,
+        )
+        .map_err(e("rnn_inputs"))?;
 
-            let prev_tok_ptr = if s == 0 {
-                self.ws.anchor_ids.as_ptr() as *const c_int
-            } else {
-                self.ws.prev_tok.as_ptr() as *const c_int
-            };
-            let hidden_s_ptr =
-                unsafe { (draft_hidden_ptr as *const u8).add(s * self.h * 2) as *const c_void };
-            dk::dspark_rnn_inputs(
+        self.lt
+            .linear_bias(
                 stream,
-                state_in_ptr,
-                prev_tok_ptr,
-                self.w.markov_w1,
-                hidden_s_ptr,
-                f_rnn_batch_ptr,
                 self.ws.rnn_in.as_ptr(),
-                bs,
-                self.rank,
-                self.h,
-                k * self.h,
-            )
-            .map_err(e("rnn_inputs"))?;
-
-            self.lt
-                .linear_bias(
-                    stream,
-                    self.ws.rnn_in.as_ptr(),
-                    self.w.rnn_proj_w,
-                    self.w.rnn_proj_b,
-                    self.ws.rnn_proj_out.as_ptr(),
-                    bs,
-                    3 * self.rank,
-                    2 * self.rank + 2 * self.h,
-                )
-                .map_err(e("rnn_proj"))?;
-
-            dk::dspark_rnn_gates(
-                stream,
+                self.w.rnn_proj_w,
+                self.w.rnn_proj_b,
                 self.ws.rnn_proj_out.as_ptr(),
-                state_in_ptr,
-                state_out_ptr,
-                self.ws.latent.as_ptr(),
                 bs,
-                self.rank,
+                3 * self.rank,
+                2 * self.rank + 2 * self.h,
             )
-            .map_err(e("rnn_gates"))?;
+            .map_err(e("rnn_proj"))?;
 
-            let base_s_ptr = unsafe {
-                (self.ws.base_logits.as_ptr() as *const u8).add(s * prefix_cols * 2)
-                    as *const c_void
-            };
-            let base_tail_s_ptr = if tail_len > 0 {
-                unsafe { (base_tail_ptr as *const u8).add(s * tail_len * 2) as *const c_void }
-            } else {
-                std::ptr::null()
-            };
-            let out_prob_s = if return_probs {
-                unsafe { (self.ws.out_probs.as_ptr() as *mut f32).add(s * bs) }
-            } else {
-                std::ptr::null_mut()
-            };
-            let out_logits_s = if return_logits {
-                let buf = self.ws.step_logits_f32.as_ref().expect("allocated above");
-                unsafe { (buf.as_ptr() as *mut f32).add(s * prefix_cols) }
-            } else {
-                std::ptr::null_mut()
-            };
-            dk::dspark_fold_step_argmax_ex(
-                stream,
-                base_s_ptr,
-                false,
-                base_tail_s_ptr,
-                tail_start,
-                tail_len,
-                k * tail_len,
-                self.ws.latent.as_ptr(),
-                self.w.fold_w.as_ptr(),
-                self.w.fold_b.as_ptr(),
-                self.ws.prev_tok.as_ptr() as *mut c_int,
-                out_prob_s,
-                out_logits_s,
-                self.ws.fold_val.as_ptr(),
-                self.ws.fold_idx.as_ptr(),
-                bs,
-                prefix_cols,
-                k * prefix_cols,
-                self.rank,
-                self.softcap,
-            )
-            .map_err(e("fold_step_argmax"))?;
+        dk::dspark_rnn_gates(
+            stream,
+            self.ws.rnn_proj_out.as_ptr(),
+            state_in_ptr,
+            state_out_ptr,
+            self.ws.latent.as_ptr(),
+            bs,
+            self.rank,
+        )
+        .map_err(e("rnn_gates"))?;
 
-            let out_s_ptr =
-                unsafe { (self.ws.out_toks.as_ptr() as *mut u8).add(s * bs * 4) as *mut c_void };
-            memcpy_async(
-                out_s_ptr,
-                self.ws.prev_tok.as_ptr(),
-                bs * 4,
-                MEMCPY_DEVICE_TO_DEVICE,
-                stream,
-            )
-            .map_err(e("copy_out_toks"))?;
-        }
+        let base_s_ptr = unsafe {
+            (self.ws.base_logits.as_ptr() as *const u8).add(s * prefix_cols * 2)
+                as *const c_void
+        };
+        let base_tail_s_ptr = if tail_len > 0 {
+            unsafe { (base_tail_ptr as *const u8).add(s * tail_len * 2) as *const c_void }
+        } else {
+            std::ptr::null()
+        };
+        let out_prob_s = if return_probs {
+            unsafe { (self.ws.out_probs.as_ptr() as *mut f32).add(s * bs) }
+        } else {
+            std::ptr::null_mut()
+        };
+        let out_logits_s = if return_logits {
+            let buf = self.ws.step_logits_f32.as_ref().expect("allocated above");
+            unsafe { (buf.as_ptr() as *mut f32).add(s * prefix_cols) }
+        } else {
+            std::ptr::null_mut()
+        };
+        dk::dspark_fold_step_argmax_ex(
+            stream,
+            base_s_ptr,
+            false,
+            base_tail_s_ptr,
+            tail_start,
+            tail_len,
+            k * tail_len,
+            self.ws.latent.as_ptr(),
+            self.w.fold_w.as_ptr(),
+            self.w.fold_b.as_ptr(),
+            self.ws.prev_tok.as_ptr() as *mut c_int,
+            out_prob_s,
+            out_logits_s,
+            self.ws.fold_val.as_ptr(),
+            self.ws.fold_idx.as_ptr(),
+            bs,
+            prefix_cols,
+            k * prefix_cols,
+            self.rank,
+            self.softcap,
+        )
+        .map_err(e("fold_step_argmax"))?;
 
+        let out_s_ptr =
+            unsafe { (self.ws.out_toks.as_ptr() as *mut u8).add(s * bs * 4) as *mut c_void };
+        memcpy_async(
+            out_s_ptr,
+            self.ws.prev_tok.as_ptr(),
+            bs * 4,
+            MEMCPY_DEVICE_TO_DEVICE,
+            stream,
+        )
+        .map_err(e("copy_out_toks"))?;
+        Ok(())
+    }
+
+    fn draft_readback(&mut self, stream: &Stream, k: usize, bs: usize, return_probs: bool, return_logits: bool, prefix_cols: usize) -> Result<(Vec<Vec<u32>>, Option<Vec<Vec<f32>>>, Option<Vec<f32>>), String> {
+        let e = |w: &'static str| move |c| format!("dspark draft {w}: cuda {c}");
         memcpy_async(
             self.ws.out_tok_stage.host_ptr(),
             self.ws.out_toks.as_ptr(),

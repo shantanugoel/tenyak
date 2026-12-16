@@ -779,176 +779,7 @@ impl Scheduler {
         // A request whose prompt shares a cache point that a running prefill
         // is about to reach waits for it (and then copies the state) rather
         // than prefilling the same tokens alongside it.
-        let mut next = 0usize;
-        let slots = self.engine.slots();
-        let max_len = self.engine.max_len();
-        while self.live.len() < slots && next < self.pending.len() {
-            if next < 4 * slots && self.should_wait(next) {
-                if let Some(p) = self.pending.get_mut(next) {
-                    if !p.waited {
-                        p.waited = true;
-                        if let Some(pc) = self.prefix.as_mut() {
-                            pc.note_wait();
-                        }
-                    }
-                }
-                next += 1;
-                continue;
-            }
-            let Some(p) = self.pending.remove(next) else {
-                break;
-            };
-            if p.tokens.is_empty() {
-                // nothing to prefill: the request is vacuous, drop it
-                report.finished.push(p.id);
-                self.finished.push((p.id, Vec::new()));
-                if let Some(mut h) = p.hooks {
-                    h.on_finish(&[], FinishReason::Length);
-                }
-                continue;
-            }
-            if p.tokens.len() >= max_len {
-                return Err(format!(
-                    "request {}: prompt of {} tokens does not leave room in max_len {max_len}",
-                    p.id,
-                    p.tokens.len(),
-                ));
-            }
-            // The pooled KV cache: admit only a prompt that fits with its
-            // first decode step (otherwise a resumed request would be admitted
-            // only to be preempted again at its next step), making room from
-            // idle slots' cached state (the slots this prompt could resume
-            // from last); otherwise it waits at the head of the queue.
-            if let Some(budget) = self.engine.kv_budget() {
-                if self.engine.kv_fresh(p.tokens.len()) > budget {
-                    // a preempted request that has outgrown the whole budget
-                    self.kv_unfit_pending(p, &mut report);
-                    continue;
-                }
-                let need = self.engine.kv_fresh(p.tokens.len() + SPEC_MAX_K + 1).min(budget);
-                let protect = match self.prefix.as_ref() {
-                    Some(pc) if !self.dry_run && !p.cold => pc.sources(&self.engine, &p.tokens),
-                    _ => Vec::new(),
-                };
-                if !self.kv_room(need, &protect)? && !self.kv_room(need, &[])? {
-                    self.pending.insert(next, p);
-                    break;
-                }
-            }
-            let mut head_synced = self.spec_k > 0 && self.needs_head_sync();
-            let mut tokens = p.tokens;
-            // the whole prompt, before a prefix-cache hit takes its head off
-            let lookup = self.new_lookup(&tokens, p.resume.as_ref().map_or(0, |g| g.len().saturating_sub(1)));
-            let mut fed = Vec::new();
-            let mut calls = Vec::new();
-            let mut cuts: Vec<(usize, Option<CachePoint>)> = p.splits.iter().map(|&c| (c, None)).collect();
-            let via_cache = self.prefix.is_some() && !self.dry_run;
-            let (slot, cached) = match self.prefix.as_mut().filter(|_| via_cache) {
-                Some(pc) => {
-                    let hit = !p.cold && (!p.prompt_logits || self.prompt_logits_hits);
-                    let a = pc.admit(&mut self.engine, p.id, &tokens, hit, p.cold)?;
-                    if pc.logging() {
-                        eprintln!("{}", PrefixCache::describe(&a, p.id));
-                    }
-                    if a.source.is_some() {
-                        head_synced &= a.head;
-                    }
-                    let first_image = tokens.iter().position(|&t| self.engine.is_vision_placeholder(t)).unwrap_or(tokens.len());
-                    cuts.extend(pc.cache_points(&tokens, a.cached, first_image, &p.cache_points).into_iter().map(|(c, k)| (c, Some(k))));
-                    // a placeholder in the prompt ends every match (`resume_limit`),
-                    // so nothing past it can be hit: no reply snapshot is owed
-                    // (a text-only prompt can hold a literal `<|image_pad|>` id)
-                    if first_image < tokens.len() {
-                        pc.reply_stop(a.slot);
-                    }
-                    let (slot, r) = (a.slot, a.cached);
-                    if pc.recording() {
-                        calls = a.splits.clone();
-                        self.admissions.push((p.id, a));
-                    }
-                    fed = tokens[..r].to_vec();
-                    tokens.drain(..r);
-                    (slot, r)
-                }
-                None => (self.engine.new_sequence()?, 0),
-            };
-            self.slot_taken(slot, None);
-            if self.engine.kv_budget().is_some() {
-                // keep only the pages this prompt needs; the rest of it is
-                // reserved (`kv_reserved`) and backed call by call, each
-                // call mapping the next one's pages while it runs
-                let end = cached + tokens.len();
-                if let Err(e) = self.engine.kv_release(slot, Some(end)) {
-                    // the slot was claimed and bound: give both back
-                    if let Some(pc) = self.prefix.as_mut().filter(|_| via_cache) {
-                        pc.forget(slot);
-                    }
-                    self.engine.free_sequence(slot);
-                    return Err(e);
-                }
-                self.engine.set_kv_ahead(slot, end);
-            }
-            cuts.retain(|&(c, _)| c > cached && c < cached + tokens.len() + 1);
-            cuts.sort_by_key(|c| c.0);
-            cuts.dedup_by_key(|c| c.0);
-            let mut hooks = p.hooks;
-            if p.resume.is_none() {
-                if let Some(h) = hooks.as_mut() {
-                    h.on_admit(cached);
-                }
-            }
-            let pooled = self.engine.kv_budget().is_some();
-            let resumed = p.resume.as_ref().is_some_and(|g| !g.is_empty());
-            let has_images = !p.runs.is_empty();
-            let generated = p.resume.unwrap_or_default();
-            let (prompt, cache_points) = if pooled {
-                let n = cached + tokens.len() + 1 - generated.len().max(1);
-                let mut full = fed.clone();
-                full.extend_from_slice(&tokens);
-                full.truncate(n);
-                (full, p.cache_points)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            self.live.push(Live {
-                id: p.id,
-                slot,
-                prompt_len: cached + tokens.len(),
-                remaining: tokens,
-                remaining_off: 0,
-                generated,
-                max_new_tokens: p.max_new_tokens,
-                finished: false,
-                finish: None,
-                hooks,
-                images: p.images.into(),
-                runs: p.runs,
-                head_synced,
-                hi_share: 0.0,
-                via_cache,
-                fed,
-                cuts,
-                calls,
-                prompt_logits: p.prompt_logits,
-                cached,
-                prompt,
-                cache_points,
-                has_images,
-                resumed,
-                lookup,
-            });
-            let policy = self.engine.draft_vocab_policy();
-            if let Some(l) = self.live.last_mut() {
-                if cached > 0 {
-                    let prompt = std::mem::take(&mut l.fed);
-                    l.note_tokens(&prompt, &policy);
-                    l.fed = prompt;
-                }
-                let prompt = std::mem::take(&mut l.remaining);
-                l.note_tokens(&prompt, &policy);
-                l.remaining = prompt;
-            }
-        }
+        self.admit_queued(&mut report)?;
 
         // ---- speculative step: one sequence, decoding, nothing queued -----
         if self.spec_k > 0 && !self.dry_run && self.pending.is_empty() && self.live.len() == 1 && self.can_spec(0) {
@@ -1159,6 +990,180 @@ impl Scheduler {
 
         self.reap(&mut report);
         Ok(report)
+    }
+
+    fn admit_queued(&mut self, report: &mut StepReport) -> Result<(), String> {
+        let mut next = 0usize;
+        let slots = self.engine.slots();
+        let max_len = self.engine.max_len();
+        while self.live.len() < slots && next < self.pending.len() {
+            if next < 4 * slots && self.should_wait(next) {
+                if let Some(p) = self.pending.get_mut(next) {
+                    if !p.waited {
+                        p.waited = true;
+                        if let Some(pc) = self.prefix.as_mut() {
+                            pc.note_wait();
+                        }
+                    }
+                }
+                next += 1;
+                continue;
+            }
+            let Some(p) = self.pending.remove(next) else {
+                break;
+            };
+            if p.tokens.is_empty() {
+                // nothing to prefill: the request is vacuous, drop it
+                report.finished.push(p.id);
+                self.finished.push((p.id, Vec::new()));
+                if let Some(mut h) = p.hooks {
+                    h.on_finish(&[], FinishReason::Length);
+                }
+                continue;
+            }
+            if p.tokens.len() >= max_len {
+                return Err(format!(
+                    "request {}: prompt of {} tokens does not leave room in max_len {max_len}",
+                    p.id,
+                    p.tokens.len(),
+                ));
+            }
+            // The pooled KV cache: admit only a prompt that fits with its
+            // first decode step (otherwise a resumed request would be admitted
+            // only to be preempted again at its next step), making room from
+            // idle slots' cached state (the slots this prompt could resume
+            // from last); otherwise it waits at the head of the queue.
+            if let Some(budget) = self.engine.kv_budget() {
+                if self.engine.kv_fresh(p.tokens.len()) > budget {
+                    // a preempted request that has outgrown the whole budget
+                    self.kv_unfit_pending(p, report);
+                    continue;
+                }
+                let need = self.engine.kv_fresh(p.tokens.len() + SPEC_MAX_K + 1).min(budget);
+                let protect = match self.prefix.as_ref() {
+                    Some(pc) if !self.dry_run && !p.cold => pc.sources(&self.engine, &p.tokens),
+                    _ => Vec::new(),
+                };
+                if !self.kv_room(need, &protect)? && !self.kv_room(need, &[])? {
+                    self.pending.insert(next, p);
+                    break;
+                }
+            }
+            let mut head_synced = self.spec_k > 0 && self.needs_head_sync();
+            let mut tokens = p.tokens;
+            // the whole prompt, before a prefix-cache hit takes its head off
+            let lookup = self.new_lookup(&tokens, p.resume.as_ref().map_or(0, |g| g.len().saturating_sub(1)));
+            let mut fed = Vec::new();
+            let mut calls = Vec::new();
+            let mut cuts: Vec<(usize, Option<CachePoint>)> = p.splits.iter().map(|&c| (c, None)).collect();
+            let via_cache = self.prefix.is_some() && !self.dry_run;
+            let (slot, cached) = match self.prefix.as_mut().filter(|_| via_cache) {
+                Some(pc) => {
+                    let hit = !p.cold && (!p.prompt_logits || self.prompt_logits_hits);
+                    let a = pc.admit(&mut self.engine, p.id, &tokens, hit, p.cold)?;
+                    if pc.logging() {
+                        eprintln!("{}", PrefixCache::describe(&a, p.id));
+                    }
+                    if a.source.is_some() {
+                        head_synced &= a.head;
+                    }
+                    let first_image = tokens.iter().position(|&t| self.engine.is_vision_placeholder(t)).unwrap_or(tokens.len());
+                    cuts.extend(pc.cache_points(&tokens, a.cached, first_image, &p.cache_points).into_iter().map(|(c, k)| (c, Some(k))));
+                    // a placeholder in the prompt ends every match (`resume_limit`),
+                    // so nothing past it can be hit: no reply snapshot is owed
+                    // (a text-only prompt can hold a literal `<|image_pad|>` id)
+                    if first_image < tokens.len() {
+                        pc.reply_stop(a.slot);
+                    }
+                    let (slot, r) = (a.slot, a.cached);
+                    if pc.recording() {
+                        calls = a.splits.clone();
+                        self.admissions.push((p.id, a));
+                    }
+                    fed = tokens[..r].to_vec();
+                    tokens.drain(..r);
+                    (slot, r)
+                }
+                None => (self.engine.new_sequence()?, 0),
+            };
+            self.slot_taken(slot, None);
+            if self.engine.kv_budget().is_some() {
+                // keep only the pages this prompt needs; the rest of it is
+                // reserved (`kv_reserved`) and backed call by call, each
+                // call mapping the next one's pages while it runs
+                let end = cached + tokens.len();
+                if let Err(e) = self.engine.kv_release(slot, Some(end)) {
+                    // the slot was claimed and bound: give both back
+                    if let Some(pc) = self.prefix.as_mut().filter(|_| via_cache) {
+                        pc.forget(slot);
+                    }
+                    self.engine.free_sequence(slot);
+                    return Err(e);
+                }
+                self.engine.set_kv_ahead(slot, end);
+            }
+            cuts.retain(|&(c, _)| c > cached && c < cached + tokens.len() + 1);
+            cuts.sort_by_key(|c| c.0);
+            cuts.dedup_by_key(|c| c.0);
+            let mut hooks = p.hooks;
+            if p.resume.is_none() {
+                if let Some(h) = hooks.as_mut() {
+                    h.on_admit(cached);
+                }
+            }
+            let pooled = self.engine.kv_budget().is_some();
+            let resumed = p.resume.as_ref().is_some_and(|g| !g.is_empty());
+            let has_images = !p.runs.is_empty();
+            let generated = p.resume.unwrap_or_default();
+            let (prompt, cache_points) = if pooled {
+                let n = cached + tokens.len() + 1 - generated.len().max(1);
+                let mut full = fed.clone();
+                full.extend_from_slice(&tokens);
+                full.truncate(n);
+                (full, p.cache_points)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            self.live.push(Live {
+                id: p.id,
+                slot,
+                prompt_len: cached + tokens.len(),
+                remaining: tokens,
+                remaining_off: 0,
+                generated,
+                max_new_tokens: p.max_new_tokens,
+                finished: false,
+                finish: None,
+                hooks,
+                images: p.images.into(),
+                runs: p.runs,
+                head_synced,
+                hi_share: 0.0,
+                via_cache,
+                fed,
+                cuts,
+                calls,
+                prompt_logits: p.prompt_logits,
+                cached,
+                prompt,
+                cache_points,
+                has_images,
+                resumed,
+                lookup,
+            });
+            let policy = self.engine.draft_vocab_policy();
+            if let Some(l) = self.live.last_mut() {
+                if cached > 0 {
+                    let prompt = std::mem::take(&mut l.fed);
+                    l.note_tokens(&prompt, &policy);
+                    l.fed = prompt;
+                }
+                let prompt = std::mem::take(&mut l.remaining);
+                l.note_tokens(&prompt, &policy);
+                l.remaining = prompt;
+            }
+        }
+        Ok(())
     }
 
     /// Before the forwards of `calls` (each: the tokens and the plan), queue
