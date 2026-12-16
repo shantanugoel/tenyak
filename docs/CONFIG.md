@@ -206,7 +206,6 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 
 | variable | type | default | effect | scope / class | owner | expires | numerics |
 |---|---|---|---|---|---|---|---|
-| `TENYAK_DFLASH_BLOCK` | integer (2..=8) | 8 | DFlash2 block length (drafts up to block − 1), 2..8; a value outside 2..=8, or above the engine's logits rows, is refused at start-up | engine / threshold | engine/qwen4 | 0.10.0 ([#109](https://github.com/shantanugoel/tenyak/issues/109)) | no |
 | `TENYAK_DF_TAU` | float (0..1) | 0.3 | verify a DFlash2 draft while its confidence product stays ≥ this; 0 verifies the whole block | engine / swept | engine/scheduler | stable | no |
 | `TENYAK_DSPARK_TAU` | float (0..1) | 0.25 | the same cut-off for Inkling-2-Mini's DSpark drafter | engine / swept | engine/scheduler | stable | no |
 | `TENYAK_LOOKUP_K` | integer (1..15 (clamped)) | 15 | longest lookup draft (1..15; a draft wider than 7 needs the page of KV it would write: with `--kv-cache-gb` it is trimmed to 7 otherwise) | engine / threshold | engine/scheduler | 0.10.0 ([#109](https://github.com/shantanugoel/tenyak/issues/109)) | no |

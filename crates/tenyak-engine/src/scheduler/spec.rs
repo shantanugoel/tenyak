@@ -34,6 +34,21 @@ impl Live {
     }
 }
 
+/// The draft length of a step: 0 when the drafter or the request drafts nothing.  A drafter with
+/// no per-step sync (DFlash2) drafts its whole block (`max_k`) unless a step limit was given
+/// explicitly (`--spec-k`); the MTP head drafts `k`, if the engine keeps a logits row beyond it.
+fn draft_len(k: usize, max_k: usize, needs_post_sync: bool, explicit: bool, logits_rows: usize) -> usize {
+    if max_k == 0 || k == 0 {
+        0
+    } else if !needs_post_sync {
+        if explicit { k.min(max_k) } else { max_k }
+    } else if logits_rows > k {
+        k.min(max_k)
+    } else {
+        0
+    }
+}
+
 /// The token ids a draft considers: the policy's prefix while `hi_share` (the sequence's share of
 /// tokens past it) is below the threshold for drafting alone or (`multi`) with others, else all.
 /// The verify scores the full vocabulary, so this changes only how often a draft is accepted.
@@ -214,20 +229,8 @@ impl Scheduler {
     /// errors; no draft length is refused today.
     pub fn try_set_speculative(&mut self, k: usize) -> Result<(), String> {
         let caps = self.engine.drafter_caps();
-        let new_k = if caps.max_k == 0 || k == 0 {
-            0
-        } else if !caps.needs_post_sync {
-            if self.engine.spec_k_explicit().is_some() {
-                k.min(caps.max_k)
-            } else {
-                caps.max_k
-            }
-        } else if self.engine.logits_rows() > k {
-            k.min(caps.max_k)
-        } else {
-            0
-        };
-        self.spec_k = new_k;
+        let explicit = self.engine.spec_k_explicit().is_some();
+        self.spec_k = draft_len(k, caps.max_k, caps.needs_post_sync, explicit, self.engine.logits_rows());
         Ok(())
     }
 
@@ -626,6 +629,25 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_dflash_block_needs_its_logits_rows() {
+        let e = crate::dflash::default_dflash_block(7).unwrap_err();
+        assert!(e.contains('8') && e.contains('7'), "{e}");
+        assert_eq!(crate::dflash::default_dflash_block(8), Ok(crate::dflash::MAX_BLOCK));
+    }
+
+    #[test]
+    fn an_explicit_step_limit_shortens_a_block_drafter_s_drafts() {
+        let block = crate::dflash::MAX_BLOCK - 1;
+        assert_eq!(draft_len(3, block, false, true, 16), 3);
+        assert_eq!(draft_len(3, block, false, false, 16), block, "not explicit");
+        assert_eq!(draft_len(20, block, false, true, 16), block);
+        assert_eq!(draft_len(0, block, false, true, 16), 0);
+        // the MTP head needs a logits row beyond its draft
+        assert_eq!(draft_len(3, 7, true, true, 4), 3);
+        assert_eq!(draft_len(3, 7, true, true, 3), 0);
+    }
 
     #[test]
     fn the_draft_vocabulary_narrows_below_the_high_token_share() {
