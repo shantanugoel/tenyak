@@ -4,6 +4,7 @@
 pub mod arch;
 pub mod benchprompt;
 pub mod benchstate;
+pub mod checkkit;
 pub mod coded;
 pub mod drafter;
 pub(crate) mod fingerprint;
