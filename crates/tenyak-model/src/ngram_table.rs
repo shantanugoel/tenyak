@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::safetensors::Dtype;
 use crate::store::{page_size, ModelStore, Shard, TensorInfo};
@@ -118,28 +118,13 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
     (b.wrapping_add(round) >> 16) as u16
 }
 
-/// How many threads a batched n-gram gather may use (`TENYAK_NGRAM_THREADS`, default 8).
-pub fn ngram_gather_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| {
-        std::env::var("TENYAK_NGRAM_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(8)
-    })
-}
+/// Most threads of a batched n-gram gather or readahead: eight, with `MADV_RANDOM` and `WILLNEED`
+/// (7106c9d).
+const NGRAM_THREADS: usize = 8;
 
-fn ngram_min_rows_per_thread() -> usize {
-    static MIN_ROWS: OnceLock<usize> = OnceLock::new();
-    *MIN_ROWS.get_or_init(|| {
-        std::env::var("TENYAK_NGRAM_MIN_ROWS_PER_THREAD")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64)
-            .max(1)
-    })
-}
+/// A gather thread takes at least this many rows; rows / 8 lost 2.5 % on a warm table
+/// (`docs/research/README.md`, "Wider gather fan-out").
+const NGRAM_MIN_ROWS_PER_THREAD: usize = 64;
 
 /// Mark every n-gram tensor's pages `MADV_RANDOM` so the kernel stops reading
 /// a readahead window around each random row gather.
@@ -214,8 +199,7 @@ pub(crate) fn gather_rows(store: &ModelStore, rows: &[u32], dst: &mut [u8]) -> R
         }
     }
 
-    let per_thread = ngram_min_rows_per_thread();
-    let threads = ngram_gather_threads().min(rows.len() / per_thread).max(1);
+    let threads = NGRAM_THREADS.min(rows.len() / NGRAM_MIN_ROWS_PER_THREAD).max(1);
     if threads <= 1 {
         for (i, &r) in rows.iter().enumerate() {
             gather_row(store, r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
@@ -294,7 +278,7 @@ pub(crate) fn advise_rows(store: &ModelStore, rows: &[u32]) {
     if ranges.is_empty() {
         return;
     }
-    let threads = ngram_gather_threads().min(ranges.len() / 256).max(1);
+    let threads = NGRAM_THREADS.min(ranges.len() / 256).max(1);
     std::thread::scope(|scope| {
         for chunk in ranges.chunks(ranges.len().div_ceil(threads)) {
             scope.spawn(move || {

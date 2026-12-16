@@ -297,16 +297,6 @@ pub(crate) fn cap_wanted(name: &str) -> bool {
     }
 }
 
-pub(crate) fn logits_threads() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("TENYAK_LOGITS_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1)
-    })
-}
-
 impl Runtime {
     /// Start a profile, or `None` when `TENYAK_DEBUG=profile` is not set.
     pub(crate) fn profile_from_env() -> Option<Arc<Profile>> {
@@ -418,30 +408,10 @@ impl Runtime {
             return Err(format!("{label}: cuda {rc}"));
         }
 
+        // converted on this thread: fanning the loop out was within noise (98199dc, #35)
         let mut out = vec![0f32; need];
-        let threads = logits_threads().min(need / 65536).max(1);
-        if threads <= 1 {
-            for (o, b) in out.iter_mut().zip(bits.iter()) {
-                *o = tenyak_cuda::bf16_to_f32(*b);
-            }
-        } else {
-            let per = need.div_ceil(threads);
-            std::thread::scope(|scope| {
-                let mut rest_out = &mut out[..];
-                let mut rest_bits = &bits[..];
-                while !rest_out.is_empty() {
-                    let n = per.min(rest_out.len());
-                    let (o_head, o_tail) = rest_out.split_at_mut(n);
-                    let (b_head, b_tail) = rest_bits.split_at(n);
-                    rest_out = o_tail;
-                    rest_bits = b_tail;
-                    scope.spawn(move || {
-                        for (o, b) in o_head.iter_mut().zip(b_head.iter()) {
-                            *o = tenyak_cuda::bf16_to_f32(*b);
-                        }
-                    });
-                }
-            });
+        for (o, b) in out.iter_mut().zip(bits.iter()) {
+            *o = tenyak_cuda::bf16_to_f32(*b);
         }
         Ok(out)
     }
