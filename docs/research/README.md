@@ -30,7 +30,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | QSA flash-decoding attention + query-tiled indexer scoring | **adopted**: decode at 64k 76.7 → 50.8 ms; attention 37×, indexer 3.3× faster | e79af84, cd25381 |
 | Narrow (16-row) MoE decode tile instead of BM=64 | **adopted**: MoE 15.4 → 13.96 ms/token | 4f5b04e |
 | Fused small-T MoE GEMV, shared expert folded in | **adopted**: 15 → 4 launches/layer, 39.2 → 36.3 ms at 8k | caa918c |
-| Narrow MoE tile up to T=255 | **adopted**: +1.4% at 32 streams, bit-identical (the first +7.5% was a profiler artefact) | `TENYAK_MOE_NARROW_MAX_T` |
+| Narrow MoE tile up to T=255 | **adopted**: +1.4% at 32 streams, bit-identical (the first +7.5% was a profiler artefact) | old: `kernels/tenyak_moe.cu` |
 | Skinny GEMM for small M (grid under-fill) | **adopted**: dense projections 17.3 → 16.3 ms | 244b653 |
 | CUDA graph replay for decode | **adopted**: kernel gap 2.2 → 0.9 µs (an analysis had predicted ~0) | bc48edc |
 | Programmatic dependent launch | **adopted**: 33.90 → 32.97 ms at 8k; small kernels now hide under GEMV prefetch | b7e7e0d, 4d2db4b |
