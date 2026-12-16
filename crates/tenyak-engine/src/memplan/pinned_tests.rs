@@ -319,17 +319,17 @@ fn choice_label(p: &MemoryPlan, stat: bool) -> &'static str {
 // Fixed byte expectations from the approved inventory (revision1.csv plus the
 // named corrections in the plan, not read at test time).
 const PUBLISHED: &[(&str, &str, usize, &str, u64, &str, &str, bool)] = &[
-    ("Q", "bf16", 327680, "dflash2", 110563480248u64 + BOOT_DELTA, "D", "H", true),
-    ("Q", "bf16", 393216, "dflash2", 116124076728 + BOOT_DELTA, "R", "R", true),
-    ("Q", "bf16", 524288, "dflash2", 127283020472 + BOOT_DELTA, "R", "refuse", false),
-    ("Q", "fp8", 524288, "dflash2", 106479272632 + BOOT_DELTA, "H", "H", true),
-    ("Q", "fp8", 655360, "dflash2", 112408968376 + BOOT_DELTA, "R", "H", true),
-    ("Q", "fp8", 720896, "dflash2", 115378535096 + BOOT_DELTA, "R", "R", true),
-    ("Q", "fp8", 786432, "dflash2", 118338664632 + BOOT_DELTA, "R", "R", true),
-    ("Q", "fp8", 1048576, "dflash2", 130235806904 + BOOT_DELTA, "R", "refuse", false),
-    ("F", "bf16", 720896, "dflash2", 111779297976 + BOOT_DELTA, "D", "H", true),
-    ("F", "bf16", 786432, "dflash2", 117339895992 + BOOT_DELTA, "R", "R", true),
-    ("F", "fp8", 1048576, "dflash2", 98031416504 + BOOT_DELTA, "H", "H", true),
+    ("Q", "bf16", 327680, "dflash2", 110425951416u64 + BOOT_DELTA, "D", "H", true),
+    ("Q", "bf16", 393216, "dflash2", 115986547896 + BOOT_DELTA, "R", "R", true),
+    ("Q", "bf16", 524288, "dflash2", 127145491640 + BOOT_DELTA, "R", "refuse", false),
+    ("Q", "fp8", 524288, "dflash2", 106341743800 + BOOT_DELTA, "H", "H", true),
+    ("Q", "fp8", 655360, "dflash2", 112271439544 + BOOT_DELTA, "R", "H", true),
+    ("Q", "fp8", 720896, "dflash2", 115241006264 + BOOT_DELTA, "R", "R", true),
+    ("Q", "fp8", 786432, "dflash2", 118201135800 + BOOT_DELTA, "R", "R", true),
+    ("Q", "fp8", 1048576, "dflash2", 130098278072 + BOOT_DELTA, "R", "refuse", false),
+    ("F", "bf16", 720896, "dflash2", 111641769144 + BOOT_DELTA, "D", "H", true),
+    ("F", "bf16", 786432, "dflash2", 117202367160 + BOOT_DELTA, "R", "R", true),
+    ("F", "fp8", 1048576, "dflash2", 97893887672 + BOOT_DELTA, "H", "H", true),
     ("I", "bf16", 393216, "dspark", 92692686708 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
     ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
     ("I", "bf16", 589824, "dspark", 121683715956 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
@@ -416,10 +416,10 @@ fn published_rows_pin_verdicts_thresholds_and_choices_at_115_gib() {
 #[test]
 fn six_recommended_maxima_boot_at_110_gib() {
     let maxima = [
-        ("Q", "bf16", 327680, "dflash2", 110563480248u64 + BOOT_DELTA),
-        ("Q", "fp8", 589824, "dflash2", 111_107_686_072u64),
-        ("F", "bf16", 720896, "dflash2", 111779297976 + BOOT_DELTA),
-        ("F", "fp8", 1048576, "dflash2", 98031416504 + BOOT_DELTA),
+        ("Q", "bf16", 327680, "dflash2", 110425951416u64 + BOOT_DELTA),
+        ("Q", "fp8", 589824, "dflash2", 110_970_157_240u64),
+        ("F", "bf16", 720896, "dflash2", 111641769144 + BOOT_DELTA),
+        ("F", "fp8", 1048576, "dflash2", 97893887672 + BOOT_DELTA),
         ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA),
         ("I", "fp8", 917504, "dspark", 111751604084 - INKLING_ATTN_COPY + BOOT_DELTA),
     ];
@@ -471,9 +471,9 @@ fn recommended_dflash2_presets_boot_time_admission_keeps_dense_and_hc_at_115() {
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
     let m = p.minima();
     let fmt = |b: u64| format!("{:.4}", b as f64 / GIB as f64);
-    assert_eq!(fmt(m.boot), "106.2515");
-    assert_eq!(fmt(m.dense.unwrap()), "116.5114");
-    assert_eq!(fmt(m.hc.unwrap()), "118.1701");
+    assert_eq!(fmt(m.boot), "106.1234");
+    assert_eq!(fmt(m.dense.unwrap()), "116.3834");
+    assert_eq!(fmt(m.hc.unwrap()), "118.0420");
     assert_eq!(p.layout.lazy_extra_bytes, 531_808_256);
     // Inkling fp8 1M with vision and disk under the 3.5625 GiB reserve after
     // #133 removed one attention copy: needs 115.0035 GiB free, so it refuses
@@ -526,10 +526,10 @@ fn mtp_at_recommended_lengths_and_published_640k_at_115_pins_dense_vs_raw() {
 fn f_bf16_768k_mtp_all_variants_refuse_at_115() {
     // (prefix, vision, ring) -> exact new threshold bytes
     let on = [
-        (true, false, false, (123_589_640_984u64 + BOOT_DELTA)),
-        (true, true, false, (123_759_514_392 + BOOT_DELTA)),
-        (true, false, true, (123_858_076_440 + BOOT_DELTA)),
-        (true, true, true, (124_027_949_848 + BOOT_DELTA)),
+        (true, false, false, (123_452_112_152u64 + BOOT_DELTA)),
+        (true, true, false, (123_621_985_560 + BOOT_DELTA)),
+        (true, false, true, (123_720_547_608 + BOOT_DELTA)),
+        (true, true, true, (123_890_421_016 + BOOT_DELTA)),
     ];
     for (prefix, vision, disk, expected_new) in on {
         let mut b = builder_for("F", "bf16", 786432, "mtp");
@@ -551,7 +551,7 @@ fn f_bf16_768k_mtp_all_variants_refuse_at_115() {
     b.disk = false;
     let inputs = b.build();
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
-    assert_eq!(p.required_min_available, 122_556_539_672 + BOOT_DELTA);
+    assert_eq!(p.required_min_available, 122_419_010_840 + BOOT_DELTA);
     assert!(p.required_min_available > 115 * GIB);
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_err());
 }
@@ -561,10 +561,10 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
     // Qwen BF16 checkpoint, fp8 KV, 768k MTP: every prefix attachment variant
     // that was admitted at 115 GiB under 2 GiB now refuses under 3.5625 GiB.
     let q_cases = [
-        (true, false, false, 122_272_957_208u64 + BOOT_DELTA),
-        (true, true, false, 122_442_830_616 + BOOT_DELTA),
-        (true, false, true, 122_541_392_664 + BOOT_DELTA),
-        (true, true, true, 122_711_266_072 + BOOT_DELTA),
+        (true, false, false, 122_135_428_376u64 + BOOT_DELTA),
+        (true, true, false, 122_305_301_784 + BOOT_DELTA),
+        (true, false, true, 122_403_863_832 + BOOT_DELTA),
+        (true, true, true, 122_573_737_240 + BOOT_DELTA),
     ];
     for (prefix, vision, disk, expected_new) in q_cases {
         let mut b = builder_for("Q", "fp8", 786432, "mtp");
@@ -585,7 +585,7 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
     b.disk = false;
     let inputs = b.build();
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
-    assert_eq!(p.required_min_available, 121_239_855_896u64 + BOOT_DELTA);
+    assert_eq!(p.required_min_available, 121_102_327_064u64 + BOOT_DELTA);
     assert!(p.required_min_available < 115 * GIB);
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
 
@@ -637,12 +637,12 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
 #[test]
 fn one_slot_1m_rope_growth_overlap_is_reconciled() {
     let cases = [
-        ("Q", "bf16", (102_388_814_432u64 + BOOT_DELTA)),
-        ("Q", "fp8", (91_986_940_512 + BOOT_DELTA)),
-        ("Q", "nvfp4", (87_289_320_032 + BOOT_DELTA)),
-        ("F", "bf16", (70_184_424_032 + BOOT_DELTA)),
-        ("F", "fp8", (59_782_550_112 + BOOT_DELTA)),
-        ("F", "nvfp4", (55_084_929_632 + BOOT_DELTA)),
+        ("Q", "bf16", (102_253_768_928u64 + BOOT_DELTA)),
+        ("Q", "fp8", (91_851_895_008 + BOOT_DELTA)),
+        ("Q", "nvfp4", (87_154_274_528 + BOOT_DELTA)),
+        ("F", "bf16", (70_049_378_528 + BOOT_DELTA)),
+        ("F", "fp8", (59_647_504_608 + BOOT_DELTA)),
+        ("F", "nvfp4", (54_949_884_128 + BOOT_DELTA)),
     ];
     for (model, dtype, expected_new) in cases {
         let mut b = builder_for(model, dtype, 1048576, "off");
@@ -661,12 +661,12 @@ fn one_slot_1m_rope_growth_overlap_is_reconciled() {
 fn pooled_32x128k_and_one_checkpoint_presets_pin_thresholds() {
     // (model, dtype, drafter, prefix, vision, disk, ram, expected new threshold)
     let rows = [
-        ("Q", "fp8", "off", false, false, false, 0u64, (89_848_100_488u64 + BOOT_DELTA)),
-        ("Q", "bf16", "mtp", true, true, false, 0, (102_674_992_136 + BOOT_DELTA)),
-        ("F", "bf16", "mtp", true, true, false, 0, (69_665_491_976 + BOOT_DELTA)),
-        ("Q", "bf16", "dflash2", true, true, false, 1 << 30, (103_402_224_136 + BOOT_DELTA)),
-        ("F", "bf16", "dflash2", true, true, false, 1 << 30, (71_197_833_736 + BOOT_DELTA)),
-        ("Q", "bf16", "dflash2", true, true, true, 1 << 30, (103_670_659_592 + BOOT_DELTA)),
+        ("Q", "fp8", "off", false, false, false, 0u64, (89_687_393_928u64 + BOOT_DELTA)),
+        ("Q", "bf16", "mtp", true, true, false, 0, (102_514_285_576 + BOOT_DELTA)),
+        ("F", "bf16", "mtp", true, true, false, 0, (69_504_785_416 + BOOT_DELTA)),
+        ("Q", "bf16", "dflash2", true, true, false, 1 << 30, (103_241_517_576 + BOOT_DELTA)),
+        ("F", "bf16", "dflash2", true, true, false, 1 << 30, (71_037_127_176 + BOOT_DELTA)),
+        ("Q", "bf16", "dflash2", true, true, true, 1 << 30, (103_509_953_032 + BOOT_DELTA)),
     ];
     for (model, dtype, drafter, prefix, vision, disk, ram, expected_new) in rows {
         let mut b = builder_for(model, dtype, 131072, drafter);
@@ -684,8 +684,8 @@ fn pooled_32x128k_and_one_checkpoint_presets_pin_thresholds() {
     // README --prefix-checkpoints 1 rows: derived from the no-ring DFlash2
     // entries by replacing 128 snapshot segments with 32.
     for (model, expected_new, expected_pool) in [
-        ("Q", (96_167_590_408u64 + BOOT_DELTA), 2_411_544_576u64),
-        ("F", (63_963_200_008 + BOOT_DELTA), 2_411_544_576),
+        ("Q", (96_006_883_848u64 + BOOT_DELTA), 2_411_544_576u64),
+        ("F", (63_802_493_448 + BOOT_DELTA), 2_411_544_576),
     ] {
         let mut b = builder_for(model, "bf16", 131072, "dflash2");
         b.slots = 32;
@@ -1114,7 +1114,7 @@ fn old_new_boundaries_at_equality_and_one_byte_including_newly_admitted() {
     b.disk = false;
     let inputs = b.build();
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
-    let new = 114_722_957_080u64 + BOOT_DELTA;
+    let new = 114_585_428_248u64 + BOOT_DELTA;
     let old = 115_616_454_824u64;
     assert_eq!(p.required_min_available, new);
     assert!(new > old, "the 3.5625 GiB reserve closes the former newly admitted interval");
@@ -1130,7 +1130,7 @@ fn old_new_boundaries_at_equality_and_one_byte_including_newly_admitted() {
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
     let new = p.required_min_available;
     let old = 123_450_037_416u64;
-    assert_eq!(new, (123_589_640_984u64 + BOOT_DELTA));
+    assert_eq!(new, (123_452_112_152u64 + BOOT_DELTA));
     assert!(new > old, "positive diff closes [old, new)");
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(old)).is_err());
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new - 1)).is_err());

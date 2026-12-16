@@ -56,7 +56,7 @@ use crate::workspace::Qwen4Workspace;
 
 /// Longest DeltaNet segment that still takes the recurrent kernel.
 ///
-/// The chunked kernel pads to C=64 tokens, so above this the padding is a
+/// The chunked kernel pads to whole chunks ([`GDN_CHUNK_ROWS`]), so above this the padding is a
 /// smaller fraction of the work and the chunked path's parallelism wins.  An MTP
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
 /// It is [`crate::ROW_INVARIANT_MAX_T`]: every verify must take the recurrent

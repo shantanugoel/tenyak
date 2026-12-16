@@ -75,13 +75,13 @@ keep dense and to keep HC (`T + U + floor`; the startup forecast `S − (T + U)`
 check and the pack-time re-check decide the effective choice), plus one line per automatic downgrade. Those printed
 minima include the calibrated reserve `U`; the pack-time live check still tests `MemAvailable` directly, so actual
 runs can vary around `U`. The plan-level keep-dense minima at
-U = 3.5625 GiB are **114.79 GiB** for BF16/bf16 320k, **116.51 GiB** for BF16/fp8 640k and **115.93 GiB** for
+U = 3.5625 GiB are **114.66 GiB** for BF16/bf16 320k, **116.38 GiB** for BF16/fp8 640k and **115.80 GiB** for
 FP8/bf16 704k; the measured live start `MemAvailable` needed to keep dense coding is **115.5–117.0 GiB** for
 BF16/fp8 640k and **113.7–115.0 GiB** for BF16/bf16 320k (the measured ranges from the #113 runs; the dated #114
 rows in the model docs record the new long-run starts 115.66 / 115.74 / 115.81 GiB and minima). Boot runs record the startup residual
 `R_boot = draw − allocated slab − required_peak` (the `effective_peak` residual is informational), check the
 measured minimum and OOM count, and check coding. The recommended Qwen4 DFlash2 row (Qwen4 BF16, fp8 KV, 576k,
-vision and disk on) boots from 103.48 GiB and its plan-level dense/HC minima are ~113.74/~115.40 GiB; its newest
+vision and disk on) boots from 103.35 GiB and its plan-level dense/HC minima are ~113.61/~115.27 GiB; its newest
 long-run minimum `MemAvailable` is 9.18 GiB. The 640k config remains published and still boots, but it may run
 without coded weights below about 117 GiB free. FP8/bf16 704k: Stays recommended. Starts near 116 GiB free have run
 both with and without coded weights; without them decode is about 15% slower. The historical tables below
@@ -101,10 +101,10 @@ floor; the other three presets fit on paper from the same table:
 
 | preset | per-slot floor (128k, GiB) | `--kv-cache-gb` (needed, 4 decimals) | boot / keep dense / keep HC (plan-level, GiB) |
 |---|---:|---:|---|
-| Qwen BF16, bf16 KV | 2.637 | 28.5547 | 107.60 / 117.86 / 119.52 |
-| Qwen BF16, fp8 KV | 1.426 | 15.2344 | 94.28 / 104.54 / 106.20 |
-| Qwen FP8, bf16 KV | 2.637 | 28.5547 | 77.61 / 87.87 / 89.53 |
-| Qwen FP8, fp8 KV | 1.426 | 15.2344 | 64.29 / 74.55 / 76.21 |
+| Qwen BF16, bf16 KV | 2.637 | 28.5547 | 107.47 / 117.73 / 119.39 |
+| Qwen BF16, fp8 KV | 1.426 | 15.2344 | 94.15 / 104.41 / 106.07 |
+| Qwen FP8, bf16 KV | 2.637 | 28.5547 | 77.48 / 87.74 / 89.40 |
+| Qwen FP8, fp8 KV | 1.426 | 15.2344 | 64.16 / 74.42 / 76.08 |
 | Inkling, bf16 KV | 4.535 | 49.6055 | 82.61 / n/a / n/a |
 | Inkling, fp8 KV | 2.598 | 28.2930 | 61.30 / n/a / n/a |
 

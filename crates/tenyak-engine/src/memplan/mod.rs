@@ -10,6 +10,7 @@
 use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_model::TextConfig;
 
+use crate::forward::GDN_CHUNK_ROWS;
 use crate::state::Qwen4StatePlan;
 
 pub mod layout;
@@ -50,14 +51,15 @@ pub fn forward_workspaces(
         tc.hidden_size,
         tc.moe_intermediate_size,
     ) as u64;
+    // one spare chunk per slot: chunks restart at every sequence's segment of a call
     let gdn_rows = slots
-        .checked_mul(64)
+        .checked_mul(GDN_CHUNK_ROWS)
         .and_then(|v| max_tokens.checked_add(v))
         .ok_or("gdn workspace rows overflow usize")?;
     let gdn = tenyak_cuda::kernels::gdn_chunk_workspace_bytes_ex(
         gdn_rows,
         tc.linear_num_value_heads,
-        64,
+        GDN_CHUNK_ROWS,
     ) as u64;
     let qsa_idx = tenyak_cuda::kernels::qsa_indexer_workspace_bytes(max_tokens, slots, max_groups) as u64;
     let budget_rows = tc
@@ -167,6 +169,27 @@ pub fn kv_counted_for(state: &Qwen4StatePlan, mtp: bool, kv_budget: u64) -> Resu
 mod tests {
     use super::*;
     use crate::testcfg::real;
+
+    #[test]
+    fn the_gdn_workspace_is_sized_in_chunks_of_the_launched_size() {
+        let tc = real();
+        assert_eq!(tc.linear_num_value_heads, 32);
+        let gdn = |tokens, slots| forward_workspaces(&tc, tokens, slots, 1).map(|w| w.1);
+        // header 16 * ceil((1 + 3 rows) / 4) plus 303,104 bytes per chunk of 32 rows,
+        // rows = tokens + 32 slots
+        for (tokens, one, four) in [
+            (31, 606_976, 1_517_440),
+            (32, 606_992, 1_517_456),
+            (33, 910_096, 1_820_560),
+            (63, 910_464, 1_820_928),
+            (64, 910_480, 1_820_944),
+            (65, 1_213_584, 2_124_048),
+        ] {
+            assert_eq!((gdn(tokens, 1), gdn(tokens, 4)), (Ok(one), Ok(four)), "tokens={tokens}");
+        }
+        assert_eq!(gdn(16384, 4), Ok(156_599_824), "the real preset");
+        assert!(gdn(16, usize::MAX).unwrap_err().contains("gdn workspace rows"), "overflow");
+    }
     use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation, BufRow, BufSpec};
     use tenyak_cuda::kernels::KvDtype;
     use tenyak_cuda::bufspec::BufSpecError;
