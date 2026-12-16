@@ -186,13 +186,10 @@ fn wait_resident_with(
     }
 }
 
-/// The steady-state barrier, run right before a pass that is to be timed: release the expert
-/// warmer (idempotent; it matters only before the first forward), wait until every weight is
-/// resident and the warmer is gone, `Engine::wait_coded`, then require the state to be settled
-/// (guards against a `wait_coded` that returns early).  `Ok(seconds waited)`, or the reason
-/// this process cannot reach a steady state; the caller prefixes its name and pass.
-pub fn steady_barrier(e: &mut Engine) -> Result<f64, String> {
-    let t = Instant::now();
+/// Release the expert warmer (idempotent; it matters only before the first forward) and wait
+/// until every weight is resident and the warmer is gone.  The first half of
+/// [`steady_barrier`]; it never packs the coded copy.
+pub fn wait_resident(e: &Engine) -> Result<(), String> {
     let store = Arc::clone(e.store());
     store.release_expert_warmer();
     wait_resident_with(
@@ -200,7 +197,16 @@ pub fn steady_barrier(e: &mut Engine) -> Result<f64, String> {
         STALL,
         CAP,
         Duration::from_millis(20),
-    )?;
+    )
+}
+
+/// The steady-state barrier, run right before a pass that is to be timed: [`wait_resident`],
+/// `Engine::wait_coded`, then require the state to be settled (guards against a `wait_coded`
+/// that returns early).  `Ok(seconds waited)`, or the reason this process cannot reach a
+/// steady state; the caller prefixes its name and pass.
+pub fn steady_barrier(e: &mut Engine) -> Result<f64, String> {
+    let t = Instant::now();
+    wait_resident(e)?;
     e.wait_coded()?;
     if let Some(why) = BenchState::read(e).unsettled() {
         return Err(format!("not settled after wait_coded: {why}"));
