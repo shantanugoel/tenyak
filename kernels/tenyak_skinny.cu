@@ -20,20 +20,13 @@ static_assert(TY_ROW_INVARIANT_MAX_T <= 16, "the skinny kernels are instantiated
 namespace {
 
 constexpr int SKINNY_BIG_N_DEFAULT = 3072;
+// Warps per block on the large-n tiling; the coded kernel's layout has only this one (41234fa).
+constexpr int SKINNY_BIG_W = 4;
 
 // -1 is the production default; a positive integer is the threshold; anything else is invalid.
 static int skinny_resolve_big_n(int big_n) {
     if (big_n == -1) return SKINNY_BIG_N_DEFAULT;
     return big_n >= 1 ? big_n : -1;
-}
-
-static int skinny_big_w() {
-    static int big_w = -1;
-    if (big_w < 0) {
-        const char *e = getenv("TENYAK_SKINNY_BIG_W");
-        big_w = e ? atoi(e) : 4;
-    }
-    return big_w;
 }
 
 static int skinny_ks_ran_bit(int ks) {
@@ -53,26 +46,25 @@ int dispatch_skinny(const void *x, const void *w, float scale, void *y, int m, i
         if ((((uintptr_t)x) & 15) || (((uintptr_t)w) & 7)) return 1;
     }
     cudaStream_t s = (cudaStream_t)stream;
-    const int big_w = skinny_big_w();
     const int ks = ty_skinny::skinny_ks_for(n, k, big_n);
     cudaError_t e;
     switch (m) {
-        case 1: e = ty_skinny::launch_m<IsFp8, 1>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 2: e = ty_skinny::launch_m<IsFp8, 2>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 3: e = ty_skinny::launch_m<IsFp8, 3>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 4: e = ty_skinny::launch_m<IsFp8, 4>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 5: e = ty_skinny::launch_m<IsFp8, 5>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 6: e = ty_skinny::launch_m<IsFp8, 6>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 7: e = ty_skinny::launch_m<IsFp8, 7>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 8: e = ty_skinny::launch_m<IsFp8, 8>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 9: e = ty_skinny::launch_m<IsFp8, 9>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 10: e = ty_skinny::launch_m<IsFp8, 10>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 11: e = ty_skinny::launch_m<IsFp8, 11>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 12: e = ty_skinny::launch_m<IsFp8, 12>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 13: e = ty_skinny::launch_m<IsFp8, 13>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 14: e = ty_skinny::launch_m<IsFp8, 14>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        case 15: e = ty_skinny::launch_m<IsFp8, 15>(x, w, scale, y, n, k, s, big_n, big_w); break;
-        default: e = ty_skinny::launch_m<IsFp8, 16>(x, w, scale, y, n, k, s, big_n, big_w); break;
+        case 1: e = ty_skinny::launch_m<IsFp8, 1>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 2: e = ty_skinny::launch_m<IsFp8, 2>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 3: e = ty_skinny::launch_m<IsFp8, 3>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 4: e = ty_skinny::launch_m<IsFp8, 4>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 5: e = ty_skinny::launch_m<IsFp8, 5>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 6: e = ty_skinny::launch_m<IsFp8, 6>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 7: e = ty_skinny::launch_m<IsFp8, 7>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 8: e = ty_skinny::launch_m<IsFp8, 8>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 9: e = ty_skinny::launch_m<IsFp8, 9>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 10: e = ty_skinny::launch_m<IsFp8, 10>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 11: e = ty_skinny::launch_m<IsFp8, 11>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 12: e = ty_skinny::launch_m<IsFp8, 12>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 13: e = ty_skinny::launch_m<IsFp8, 13>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 14: e = ty_skinny::launch_m<IsFp8, 14>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        case 15: e = ty_skinny::launch_m<IsFp8, 15>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
+        default: e = ty_skinny::launch_m<IsFp8, 16>(x, w, scale, y, n, k, s, big_n, SKINNY_BIG_W); break;
     }
     if (e != cudaSuccess) return -(int)e;
     if (ran) *ran = skinny_ks_ran_bit(ks);
@@ -116,8 +108,7 @@ extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int 
 // streams the raw copy) unless every one of these holds: m in
 // 1..TY_ROW_INVARIANT_MAX_T and <= the K split's measured limit; k a multiple of 8;
 // `ks` is the split the raw kernel uses for (n, k) at the requested big_n and is 1 or 2;
-// `nblk` matches (k, ks); TENYAK_SKINNY_BIG_W is the default 4 (the coded kernel
-// has one tiling); pointers are 16-byte aligned.
+// `nblk` matches (k, ks); pointers are 16-byte aligned.
 extern "C" int ty_skinny_gemm_coded_opts(const void *x, const void *cw, const void *rawtab,
                                          int base, int ks, int nblk, void *y, int m, int n,
                                          int k, int big_n_opt, int *ran, void *stream) {
@@ -129,7 +120,6 @@ extern "C" int ty_skinny_gemm_coded_opts(const void *x, const void *cw, const vo
         ks != skinny_ks_for(n, k, big_n))
         return 1;
     if (base < 0 || base > 120) return 1;
-    if (skinny_big_w() != 4) return 1;
     const int chunks = k >> 3, per = (chunks + ks - 1) / ks;
     if (nblk != (per + ty_coded::BLK_CHUNKS - 1) / ty_coded::BLK_CHUNKS) return 1;
     if ((((uintptr_t)x) | ((uintptr_t)cw) | ((uintptr_t)rawtab)) & 15) return 1;

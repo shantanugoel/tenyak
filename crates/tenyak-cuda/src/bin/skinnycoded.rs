@@ -263,7 +263,6 @@ fn selftest_case(
     if let Some(v) = view {
         calls.push((vn, view_raw, v));
     }
-    let big_w_ok = std::env::var("TENYAK_SKINNY_BIG_W").map(|v| v == "4").unwrap_or(true);
     for &(n_call, raw, cm) in &calls {
         if coded::skinny_ks_with_opts(n_call, c.k, opts) != Some(ks) {
             return Err(format!("{}: n={n_call}: its split differs from the packed KS {}", c.name, ks_code));
@@ -281,7 +280,7 @@ fn selftest_case(
             let served = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &cm, y1.as_ptr(), m, n_call, opts)
                 .map_err(|e| format!("coded gemm: cuda {e}"))?;
             s.sync().map_err(|e| format!("sync: cuda {e}"))?;
-            let want_served = m <= if ks == SkinnyKs::One { 16 } else { 8 } && big_w_ok;
+            let want_served = m <= if ks == SkinnyKs::One { 16 } else { 8 };
             if served.is_some() != want_served {
                 return Err(format!("{}: M={m} n={n_call}: dispatcher served={served:?}, expected {want_served}", c.name));
             }
@@ -464,11 +463,10 @@ fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
     let mut counts = KsCounts::default();
     let t0 = Instant::now();
     println!(
-        "skinnycoded selftest{}{}: big_n={} TENYAK_SKINNY_BIG_W={}",
+        "skinnycoded selftest{}{}: big_n={}",
         if small { " (small)" } else { "" },
         if zero_trailer { " [negative control: every trailer count zeroed]" } else { "" },
-        opts.big_n.map_or_else(|| "default(3072)".to_string(), |v| v.to_string()),
-        std::env::var("TENYAK_SKINNY_BIG_W").unwrap_or_else(|_| "default".into())
+        opts.big_n.map_or_else(|| "default(3072)".to_string(), |v| v.to_string())
     );
     for (i, c) in cases.iter().enumerate() {
         match selftest_case(&s, c, ms, zero_trailer, 1000 + i as u64, opts, &mut counts) {
