@@ -514,11 +514,10 @@ impl Config {
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
         let p = dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let c: Self = serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
-        if let Some(q) = &c.quantization_config {
-            q.validate().map_err(|e| format!("{}: {e}", p.display()))?;
-        }
-        Ok(c)
+        let root: serde_json::Value =
+            serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        checkpoint_quant(dir, &root, ModelArch::Qwen4Moe)?;
+        serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))
     }
 
     /// A short name for the weight format, for logs and `/v1/models`.
@@ -564,6 +563,8 @@ pub enum PrefixStoreAux {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelCaps {
     pub name: &'static str,
+    /// The `quant_method`s this architecture loads, besides unquantised weights.
+    pub quant_methods: &'static [&'static str],
     pub prompt_lookup: bool,
     pub coded_weights: bool,
     pub qsa_indexer: bool,
@@ -610,6 +611,7 @@ impl ModelArch {
         match self {
             ModelArch::Qwen4Moe => ModelCaps {
                 name: "Qwen4",
+                quant_methods: &["fp8"],
                 prompt_lookup: true,
                 coded_weights: true,
                 qsa_indexer: true,
@@ -623,6 +625,7 @@ impl ModelArch {
             },
             ModelArch::Inkling2Loop => ModelCaps {
                 name: "Inkling2",
+                quant_methods: &["inkling2"],
                 prompt_lookup: false,
                 coded_weights: false,
                 qsa_indexer: false,
@@ -1035,10 +1038,10 @@ pub struct Inkling2QuantConfig {
 }
 
 impl Inkling2QuantConfig {
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    /// Parse the document of the `hf_quant_config.json` at `path`.
+    pub fn from_value(v: serde_json::Value, path: &Path) -> Result<Self, String> {
         let cfg: Self =
-            serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::from_value(v).map_err(|e| format!("{}: {e}", path.display()))?;
         cfg.validate().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(cfg)
     }
@@ -1369,6 +1372,110 @@ fn detect_arch(root: &serde_json::Value, text: &serde_json::Value) -> Result<Mod
     Err(format!("unsupported or missing model_type: {mt:?}"))
 }
 
+/// The checkpoint's quantisation: the one place it is decided.
+///
+/// The method is declared by `hf_quant_config.json` (its `quant_method`, or
+/// ModelOpt's `quantization.quant_algo`) or else by `config.json`'s
+/// `quantization_config`; beside the file, the latter may only be ModelOpt's
+/// pointer to it.  `arch`'s [`ModelCaps::quant_methods`] must list the method,
+/// and each is described in one of the two files.
+fn checkpoint_quant(
+    dir: &Path,
+    root: &serde_json::Value,
+    arch: ModelArch,
+) -> Result<QuantScheme, String> {
+    const HF: &str = "hf_quant_config.json";
+    const CONFIG: &str = "config.json quantization_config";
+
+    let config_path = dir.join("config.json");
+    let in_config = match root.get("quantization_config").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let text = |key: &str| v.get(key).and_then(|m| m.as_str());
+            let method = text("quant_method").ok_or_else(|| {
+                format!(
+                    "{}: quantization_config has no string quant_method",
+                    config_path.display()
+                )
+            })?;
+            let named = match text("quant_algo") {
+                Some(algo) if method == "modelopt" => format!("{method} {algo}"),
+                _ => method.to_string(),
+            };
+            Some((v, method, named))
+        }
+    };
+
+    let hf_path = dir.join(HF);
+    let in_hf = if hf_path.exists() {
+        let s = std::fs::read_to_string(&hf_path)
+            .map_err(|e| format!("{}: {e}", hf_path.display()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&s).map_err(|e| format!("{}: {e}", hf_path.display()))?;
+        let method = match v.get("quant_method").and_then(|m| m.as_str()) {
+            Some(method) => method.to_string(),
+            None => v
+                .get("quantization")
+                .and_then(|q| q.get("quant_algo"))
+                .and_then(|a| a.as_str())
+                .map(|algo| format!("modelopt {algo}"))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: neither quant_method nor quantization.quant_algo",
+                        hf_path.display()
+                    )
+                })?,
+        };
+        Some((v, method))
+    } else {
+        None
+    };
+
+    let (value, method, source) = match (in_hf, in_config) {
+        (None, None) => return Ok(QuantScheme::None),
+        (None, Some((v, _, named))) => (v.clone(), named, CONFIG),
+        (Some((v, method)), None) => (v, method, HF),
+        (Some((v, method)), Some((_, "modelopt", _))) => (v, method, HF),
+        (Some((_, method)), Some((_, _, named))) => {
+            return Err(format!(
+                "{}: {HF} declares {method} but {CONFIG} declares {named} \
+                 (beside the file it may only be the modelopt pointer)",
+                dir.display()
+            ))
+        }
+    };
+
+    let caps = arch.caps();
+    if !caps.quant_methods.contains(&method.as_str()) {
+        return Err(format!(
+            "{}: {} does not load {method} weights (declared in {source}); it loads {} or \
+             unquantised weights",
+            dir.display(),
+            caps.name,
+            caps.quant_methods.join(", ")
+        ));
+    }
+
+    match (method.as_str(), source) {
+        ("fp8", CONFIG) => {
+            let qc: QuantConfig = serde_json::from_value(value)
+                .map_err(|e| format!("{}: quantization_config: {e}", config_path.display()))?;
+            qc.validate().map_err(|e| format!("{}: {e}", config_path.display()))?;
+            Ok(QuantScheme::Fp8Block128)
+        }
+        ("inkling2", HF) => Ok(QuantScheme::Inkling2Mixed(Inkling2QuantConfig::from_value(
+            value, &hf_path,
+        )?)),
+        _ => {
+            let expected = if source == HF { CONFIG } else { HF };
+            Err(format!(
+                "{}: {method} weights are declared in {source}; they must be declared in {expected}",
+                dir.display()
+            ))
+        }
+    }
+}
+
 impl ModelConfig {
     /// Load a checkpoint config directory, supporting both nested `text_config`
     /// and flat text-only `config.json`, plus auto-loading `hf_quant_config.json`.
@@ -1475,17 +1582,7 @@ impl ModelConfig {
             _ => None,
         };
 
-        let hf_quant_path = dir.join("hf_quant_config.json");
-        let quant = if hf_quant_path.exists() {
-            QuantScheme::Inkling2Mixed(Inkling2QuantConfig::from_file(&hf_quant_path)?)
-        } else if let Some(qv) = root.get("quantization_config").filter(|v| !v.is_null()) {
-            let qc: QuantConfig = serde_json::from_value(qv.clone())
-                .map_err(|e| format!("{}: quantization_config: {e}", p.display()))?;
-            qc.validate().map_err(|e| format!("{}: {e}", p.display()))?;
-            QuantScheme::Fp8Block128
-        } else {
-            QuantScheme::None
-        };
+        let quant = checkpoint_quant(dir, &root, model_arch)?;
 
         let image_token_id = root.get("image_token_id").and_then(|v| v.as_u64()).or_else(|| {
             if matches!(vision, Some(VisionArchConfig::Inkling2(_))) {
@@ -1919,11 +2016,103 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert!(ModelConfig::from_dir(&stub_tmp.0).is_err());
+        let e = ModelConfig::from_dir(&stub_tmp.0).unwrap_err();
+        assert!(e.contains("Inkling2 does not load modelopt NVFP4"), "{e}");
+    }
+
+    fn quant_fixture(case: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/quant").join(case)
+    }
+
+    #[test]
+    fn quant_scheme_fixtures() {
+        let load = |case: &str| ModelConfig::from_dir(&quant_fixture(case));
+        assert_eq!(load("qwen4-bf16").unwrap().quant, QuantScheme::None);
+        assert_eq!(load("qwen4-fp8").unwrap().quant, QuantScheme::Fp8Block128);
+        match load("inkling2-mixed").unwrap().quant {
+            QuantScheme::Inkling2Mixed(q) => assert_eq!(q.model.parameter_groups.len(), 5),
+            other => panic!("inkling2-mixed: {other:?}"),
+        }
+        let refused: &[(&str, &[&str])] = &[
+            ("qwen4-modelopt-nvfp4", &["modelopt NVFP4", "Qwen4 does not load"]),
+            ("unknown-modelopt-nvfp4", &["unsupported or missing model_type"]),
+            ("qwen4-inkling2-mixed", &["Qwen4 does not load inkling2"]),
+        ];
+        for (case, wants) in refused {
+            let e = load(case).unwrap_err();
+            for want in *wants {
+                assert!(e.contains(want), "{case}: {want:?} not in {e:?}");
+            }
+        }
+        // the Qwen4-only loader goes through the same rule
+        let e = Config::load(&quant_fixture("qwen4-inkling2-mixed")).unwrap_err();
+        assert!(e.contains("Qwen4 does not load inkling2"), "{e}");
+        assert!(Config::load(&quant_fixture("qwen4-fp8")).is_ok());
+    }
+
+    #[test]
+    fn refused_quant_declarations() {
+        let qwen = std::fs::read_to_string(quant_fixture("qwen4-bf16").join("config.json")).unwrap();
+        let ink =
+            std::fs::read_to_string(quant_fixture("inkling2-mixed").join("config.json")).unwrap();
+        let ink_hf = std::fs::read_to_string(
+            quant_fixture("inkling2-mixed").join("hf_quant_config.json"),
+        )
+        .unwrap();
+        let fp8 = r#"{"quant_method":"fp8","weight_block_size":[128,128]}"#;
+        // `base`, its quantization_config set to `qc` (removed for "")
+        let with = |base: &str, qc: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
+            let o = v.as_object_mut().unwrap();
+            o.remove("quantization_config");
+            if !qc.is_empty() {
+                o.insert("quantization_config".into(), serde_json::from_str(qc).unwrap());
+            }
+            v.to_string()
+        };
+        // Some(config.json), Some(hf_quant_config.json), what the refusal says
+        let cases: &[(String, Option<&str>, &str)] = &[
+            (with(&ink, fp8), None, "Inkling2 does not load fp8"),
+            (with(&ink, fp8), Some(&ink_hf), "declares inkling2 but"),
+            (with(&ink, ""), Some("{}"), "hf_quant_config.json: neither"),
+            (with(&qwen, r#"{"quant_method":"awq"}"#), None, "does not load awq"),
+            (with(&qwen, r#"{"bits":4}"#), None, "no string quant_method"),
+            (with(&qwen, "{}"), None, "no string quant_method"),
+            (with(&qwen, r#""fp8""#), None, "no string quant_method"),
+            // each method is described in one of the two files
+            (with(&qwen, ""), Some(fp8), "fp8 weights are declared in hf_quant_config.json"),
+            (
+                with(&ink, r#"{"quant_method":"inkling2"}"#),
+                None,
+                "inkling2 weights are declared in config.json",
+            ),
+        ];
+        for (config, hf, want) in cases {
+            let d = TempDir::new("quant-refused");
+            std::fs::write(d.0.join("config.json"), config).unwrap();
+            if let Some(hf) = hf {
+                std::fs::write(d.0.join("hf_quant_config.json"), hf).unwrap();
+            }
+            let e = ModelConfig::from_dir(&d.0).unwrap_err();
+            assert!(e.contains(want), "{want:?} not in {e:?}");
+        }
+        // a missing quant_method is the same refusal from the Qwen4-only loader
+        let d = TempDir::new("quant-refused-qwen");
+        std::fs::write(d.0.join("config.json"), with(&qwen, r#"{"bits":4}"#)).unwrap();
+        let e = Config::load(&d.0).unwrap_err();
+        assert!(e.contains("no string quant_method"), "{e}");
+
+        // Inkling's mixed config without the modelopt pointer beside it loads
+        let d = TempDir::new("quant-no-stub");
+        std::fs::write(d.0.join("config.json"), with(&ink, "")).unwrap();
+        std::fs::write(d.0.join("hf_quant_config.json"), &ink_hf).unwrap();
+        let cfg = ModelConfig::from_dir(&d.0).expect("inkling2 without the stub");
+        assert!(matches!(cfg.quant, QuantScheme::Inkling2Mixed(_)));
     }
 
     fn assert_qwen4_caps(c: ModelCaps) {
         assert_eq!(c.name, "Qwen4");
+        assert_eq!(c.quant_methods, &["fp8"]);
         assert!(c.prompt_lookup);
         assert!(c.coded_weights);
         assert!(c.qsa_indexer);
@@ -1944,6 +2133,7 @@ mod tests {
 
     fn assert_inkling2_caps(c: ModelCaps) {
         assert_eq!(c.name, "Inkling2");
+        assert_eq!(c.quant_methods, &["inkling2"]);
         assert!(!c.prompt_lookup, "Inkling lookup stays disabled until #134");
         assert!(!c.coded_weights);
         assert!(!c.qsa_indexer);
