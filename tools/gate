@@ -116,9 +116,10 @@ Stages
            under fp8 KV; the real-checkpoint correctness rows (issue #96):
            forwardcheck against the fp32/bf16 oracles, prefixcheck, forkcheck,
            visioncheck, logprobcheck, rowinv T=8 and 16 across the SWA window,
-           detcheck T=1, 20 and 400 with --runs 2, and structcheck (grammar-
+           detcheck T=1, 20 and 400 with --runs 2, structcheck (grammar-
            constrained requests under DSpark == plain; a thinking-off request comes
-           back with no reasoning, issue #97), and the real-checkpoint GPU tests
+           back with no reasoning, issue #97), graphcheck (permutation replay and
+           cross-boundary key reuse), and the real-checkpoint GPU tests
            (cargo test --test gpu_inkling2_real: DSpark and the vision tower against
            their oracles)
            A metric outside its tolerance is re-measured A/B against the base
@@ -1001,6 +1002,13 @@ def need_lines(*ls, end):
 
 PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows", r"SkipRecurrent \(reply\)",
                    r"WrongSnapshot \(reply\)", "lru", r"SkipStoreState \(store\)", r"SkipKvRows \(store\)"]
+# graphcheck prints the group-boundary result for the model's own architecture:
+# Qwen4 splits the graph key at 16->17 rows in a group and at four->two groups,
+# Inkling2 reuses one key across both.
+GRAPH_BOUNDARY = {
+    "qwen4": r"new key at 16->17 rows and 4->2 groups, as expected",
+    "inkling2": r"one key across both, as expected",
+}
 # A row that silently skipped a section would otherwise still print its verdict, so each
 # pattern pins the lines that prove the section ran -- and, for schedcheck's prompt lookup,
 # the line that states it is not applicable (the scheduler drafts from prompt lookup on
@@ -1032,8 +1040,11 @@ INK_REQUIRE = {
         end=r"forkcheck: PASS$"),
     "kvpoolcheck": need_lines(rf"PASS control: a remapped zeroed page is caught: {L}$",
                               rf"PASS budget: all four end as unconstrained{L}$", end=r"kvpoolcheck: all passed$"),
-    "graphcheck": need_lines(rf"negative control: {L}-> detected$", rf"graph counters: {L}: consistent$",
-                             end=r"graphcheck: PASS$"),
+    "graphcheck": lambda arch: need_lines(
+        rf"negative control: {L}-> detected$", rf"graph counters: {L}: consistent$",
+        rf"permutation replay: [1-9]\d* traces, [1-9]\d* calls bit-identical to eager$",
+        rf"group boundary \({arch}\): {GRAPH_BOUNDARY[arch]}$",
+        end=r"graphcheck: PASS$"),
     "rowinv": lambda t: need_lines(rf"T={t}: [1-9]\d* captures compared$", rf"T={t}: first differing capture: none$",
                                    rf"negative control: {L}-> detected$", end=r"rowinv: PASS$"),
     "detcheck": need_lines(rf"negative control: {L}-> detected$", end=r"detcheck: DETERMINISTIC$"),
@@ -2142,8 +2153,15 @@ class Gate:
         I, GI = TINY_INKLING, TINY_INKLING_TABLE["goldens"]
 
         def ink(name, key, argv, env=None, **kw):
-            check(name, argv, INK_REQUIRE[key] if key != "rowinv" else INK_REQUIRE[key](kw.pop("t")),
-                  env=env, detail_re=INK_DETAIL[key])
+            # graphcheck's pattern is per architecture: Inkling rows use the
+            # default, Qwen rows (e.g. #167's tiny Qwen MTP row) pass arch="qwen4".
+            if key == "graphcheck":
+                pattern = INK_REQUIRE[key](kw.pop("arch", "inkling2"))
+            elif key == "rowinv":
+                pattern = INK_REQUIRE[key](kw.pop("t"))
+            else:
+                pattern = INK_REQUIRE[key]
+            check(name, argv, pattern, env=env, detail_re=INK_DETAIL[key])
 
         ink("forwardcheck tiny Inkling", "forwardcheck",
             [f"{T}/forwardcheck", I, GI["fp32"], GI["bf16"],
@@ -2190,7 +2208,7 @@ class Gate:
               ["python3", "tools/serve_e2e.py", "--smoke", "--model", I,
                "--tokenizer", TINY_INKLING_TABLE["tokenizer"], "--server", f"{T}/tenyak-serve"],
               SERVE_SMOKE_PATTERN, detail_re=r"^(serve_e2e smoke: PASS)$")
-        check("graphcheck tiny", [f"{T}/graphcheck", mtp], INK_REQUIRE["graphcheck"],
+        check("graphcheck tiny", [f"{T}/graphcheck", mtp], INK_REQUIRE["graphcheck"]("qwen4"),
               detail_re=INK_DETAIL["graphcheck"])
         for t in (8, 16):
             check(f"rowinv tiny T={t}",
@@ -2500,7 +2518,8 @@ class Gate:
         # holder would skip (all weights resident from the start).  They run first.
         check("forwardcheck", [f"{T}/forwardcheck", M, OQ["forward"]], r"^\d+ checks, all passed", hold=None)
         check("mtpcheck", [f"{T}/mtpcheck", M, OQ["mtp"]], r"^\d+ checks, all passed", hold=None)
-        check("graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", hold=None)
+        check("graphcheck", [f"{T}/graphcheck", M], INK_REQUIRE["graphcheck"]("qwen4"), hold=None,
+              detail_re=INK_DETAIL["graphcheck"])
         # The narrow MoE tile (TY_BM_NARROW_MAX_T, default 255) is the path
         # every B=32..128 decode takes, and nothing above reaches it: SETS is
         # 1x/2x/4x (T <= 4 -> the fused moe_decode), stage_fp8's nllcheck runs at
@@ -2569,7 +2588,8 @@ class Gate:
         # Note this is *not* the full shipped configuration: graphcheck never calls
         # enable_dflash_from_env(), so the drafter is off here too.  What it covers
         # is the head-off all_resident() path, which is the bug class.
-        check("graphcheck head off", [f"{T}/graphcheck", M], r"graphcheck: PASS", env=DFLASH_ENV, hold=None)
+        check("graphcheck head off", [f"{T}/graphcheck", M], INK_REQUIRE["graphcheck"]("qwen4"),
+              env=DFLASH_ENV, hold=None, detail_re=INK_DETAIL["graphcheck"])
         check("kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed",
               detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         check("visioncheck", [f"{T}/visioncheck", M, OQ["vision"], "--fp32", OQ["vision_fp32"],
@@ -2751,6 +2771,9 @@ class Gate:
         self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
         self.expect("inkling", "structcheck DSpark", [f"{T}/structcheck", INK_MODEL],
                     INK_REAL["structcheck"], real=True, hold=None, detail_re=INK_REAL_DETAIL["structcheck"])
+        self.expect("inkling", "graphcheck Inkling", [f"{T}/graphcheck", INK_MODEL],
+                    INK_REQUIRE["graphcheck"]("inkling2"), real=True, hold=None,
+                    detail_re=INK_DETAIL["graphcheck"])
         self.inkling_correct()
         self.inkling_kv_fp8()
         self.inkling_moed()

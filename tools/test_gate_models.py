@@ -108,6 +108,7 @@ EXPECTED_ROWS = [
     ("inkling", "plain 1x vs reference"),
     ("inkling", "dspark 1x == plain"),
     ("inkling", "structcheck DSpark"),
+    ("inkling", "graphcheck Inkling"),
     ("inkling", "forwardcheck Inkling"),
     ("inkling", "prefixcheck Inkling"),
     ("inkling", "forkcheck Inkling"),
@@ -325,6 +326,9 @@ EXPECTED_CALLS = [
      [], True, None, 3600),
     ("structcheck DSpark",
      ["./target/release/structcheck", "models/inkling-2-mini"],
+     [], True, None, 3600),
+    ("graphcheck Inkling",
+     ["./target/release/graphcheck", "models/inkling-2-mini"],
      [], True, None, 3600),
     ("forwardcheck Inkling",
      ["./target/release/forwardcheck", "models/inkling-2-mini", "refdata/oracle/inkling2/real-fp32-w4a4", "refdata/oracle/inkling2/real-bf16-w4a4", "<run>/run/forwardcheck-inject-real-inkling"],
@@ -1572,6 +1576,31 @@ class GateModelsTest(unittest.TestCase):
             g.stage_perf()
         return [(s, n) for s, n, _, _ in g.checks], calls, measured
 
+    def test_graphcheck_requirement_is_per_architecture(self):
+        """Each architecture's graphcheck pattern accepts its own group-boundary
+        line and rejects the other's; output missing the boundary line fails."""
+        mod = gate_module()
+        pat = mod.INK_REQUIRE["graphcheck"]
+
+        def canned(arch, boundary):
+            lines = [
+                "negative control: call 4: 1 differ -> detected",
+                "graph counters: eager hit 0, capture 0, capture_failed 0, eager_miss 12, ungraphable 0 (12 passes); flushes 0 (evicted 0), invalidated 0; graphed (1) hit 0, capture 3, capture_failed 0, eager_miss 0, ungraphable 2 (5 passes); flushes 0 (evicted 0), invalidated 0; graphed (2) hit 33, capture 0, capture_failed 0, eager_miss 0, ungraphable 2 (35 passes); flushes 0 (evicted 0), invalidated 0: consistent",
+                "permutation replay: 11 traces, 90 calls bit-identical to eager",
+            ]
+            if boundary is not None:
+                lines.append(f"group boundary ({arch}): {boundary}")
+            lines.append("graphcheck: PASS")
+            return "\n".join(lines) + "\n"
+
+        qwen = canned("qwen4", "new key at 16->17 rows and 4->2 groups, as expected")
+        inkling = canned("inkling2", "one key across both, as expected")
+        for arch, own, other in (("qwen4", qwen, inkling), ("inkling2", inkling, qwen)):
+            with self.subTest(arch=arch):
+                self.assertIsNotNone(re.search(pat(arch), own, re.M))
+                self.assertIsNone(re.search(pat(arch), other, re.M))
+                self.assertIsNone(re.search(pat(arch), canned(arch, None), re.M))
+
     def test_real_model_recipes_are_unchanged(self):
         """The real-model stages' rows, order, argv, env overrides, holder and timeout
         are exactly what main ran (frozen at c1846ce), and every (stage, check) the
@@ -2560,9 +2589,13 @@ class GateModelsTest(unittest.TestCase):
         # the lint: no `.*` outside the helpers' own lookahead prefixes
         for table in ("INK_REAL", "INK_REQUIRE"):
             for key, val in getattr(mod, table).items():
-                pat = val(8) if callable(val) else val
-                stripped = pat.replace("(?=.*^", "").replace("(?!.*^", "")
-                self.assertNotIn(".*", stripped, f"{table}[{key!r}] contains `.*`")
+                if callable(val):
+                    pats = ([val("qwen4"), val("inkling2")] if key == "graphcheck" else [val(8)])
+                else:
+                    pats = [val]
+                for pat in pats:
+                    stripped = pat.replace("(?=.*^", "").replace("(?!.*^", "")
+                    self.assertNotIn(".*", stripped, f"{table}[{key!r}] contains `.*`")
 
     def test_inkling_real_matrix(self):
         """The #96 matrix families: all evidence passes, one missing leaves the

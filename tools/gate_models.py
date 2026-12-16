@@ -886,6 +886,8 @@ def matrix_rows(catalog):
             ev["inkling"] = [_c("inkling", "structcheck DSpark")]
         elif rid in INK_REAL_ROWS:
             ev["inkling"] = [_c("inkling", n) for n in INK_REAL_ROWS[rid]]
+        if rid == "real.graph":
+            ev["inkling"] = [_c("inkling", "graphcheck Inkling")]
         add(rid, label, scoped(key="model", ev=ev))
     # an oracle cargo target is its own row: it does not stand in for visioncheck
     add("real.gpu_oracles", "real · GPU oracle tests (cargo)",

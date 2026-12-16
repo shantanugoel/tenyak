@@ -62,6 +62,12 @@ use crate::workspace::Workspace;
 /// kernel (`replay_multi` requires it).
 const GDN_RECURRENT_MAX_ROWS: usize = crate::ROW_INVARIANT_MAX_T;
 
+/// Whether any group's segment needs the chunked DeltaNet path. Shared by the
+/// graph key and the real branch/snapshot guard so they cannot drift apart.
+fn gdn_chunked(groups: &[Group]) -> bool {
+    groups.iter().any(|g| g.len > GDN_RECURRENT_MAX_ROWS)
+}
+
 /// Largest row count that takes the fused small-T MoE path (`moe_decode`):
 /// `TENYAK_MOE_DECODE_MAX_T`, default 16 = [`crate::ROW_INVARIANT_MAX_T`].  0 takes the
 /// grouped tensor-core GEMM for every row; 1..15 are refused at start-up, and 0 while
@@ -1464,7 +1470,8 @@ impl Qwen4Runner {
         // ---- device pass: eager, or captured once and replayed ----------
         let key = GraphKey {
             t,
-            lens: groups.iter().map(|g| g.len).collect(),
+            ngroups: groups.len(),
+            gdn_chunked: gdn_chunked(&groups),
             nrows,
             rec: rt.recording,
             mrope: self.ws.mrope.get(),
@@ -2003,20 +2010,20 @@ impl Qwen4Runner {
         let dt_bias = unsafe { (params as *const f32).add(hv) };
         let slot_ptr = self.ws.slots.as_ptr() as *const i32;
 
-        let max_seg = groups.iter().map(|g| g.len).max().unwrap_or(0);
+        let chunked = gdn_chunked(groups);
         let snap: *mut f32 = if rt.recording {
             let snap_buf = rt
                 .snap_buf
                 .as_ref()
                 .ok_or("a recording forward must be short sequences with a snapshot each")?;
-            if max_seg > GDN_RECURRENT_MAX_ROWS || groups.len() * rt.snap_seg > snap_buf.bytes() {
+            if chunked || groups.len() * rt.snap_seg > snap_buf.bytes() {
                 return Err("a recording forward must be short sequences with a snapshot each".into());
             }
             unsafe { snap_buf.as_ptr().add(gi * self.state.gdn_state_bytes()) as *mut f32 }
         } else {
             std::ptr::null_mut()
         };
-        if max_seg <= GDN_RECURRENT_MAX_ROWS {
+        if !chunked {
             kernels::gdn_recurrent_snap(
                 s,
                 self.ws.gdn_q.as_ptr() as *const c_void,
