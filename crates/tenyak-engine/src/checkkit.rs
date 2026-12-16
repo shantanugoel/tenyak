@@ -18,7 +18,7 @@
 //! [`build`] and the accessors.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use tenyak_cuda::kernels::KvDtype;
@@ -73,6 +73,57 @@ static FLAGS: OnceLock<Flags> = OnceLock::new();
 fn exit_usage(why: String) -> ! {
     eprintln!("{why}");
     std::process::exit(2);
+}
+
+/// What the environment alone says, while the variables are still read.
+struct Env {
+    kv_dtype: KvDtype,
+    kv_pool: Option<usize>,
+    drafter: DrafterPlan,
+}
+
+fn env_spec_k(env: &[(OsString, OsString)]) -> Option<usize> {
+    let v = env.iter().find(|(n, _)| n == "TENYAK_SPEC_K")?.1.to_str()?;
+    v.parse::<usize>().ok().map(|k| k.min(SPEC_MAX_K))
+}
+
+fn from_env(env: &[(OsString, OsString)]) -> Result<Env, String> {
+    let get = |name: &str| env.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_os_str());
+    let text = |name: &str| get(name).and_then(|v| v.to_str());
+    let kv_pool = match text("TENYAK_KV_CACHE_GB") {
+        None => None,
+        Some(v) => {
+            let gb: f64 = v.trim().parse().map_err(|_| format!("TENYAK_KV_CACHE_GB: not a number: {v:?}"))?;
+            crate::kvpool::gib_bytes(gb)
+        }
+    };
+    let kv_dtype = match text("TENYAK_KV_DTYPE") {
+        None => KvDtype::Bf16,
+        Some(v) => KvDtype::parse(v).map_err(|e| format!("TENYAK_KV_DTYPE: {e}"))?,
+    };
+    let dflash = get("TENYAK_DFLASH").map(PathBuf::from);
+    let head = match text("TENYAK_MTP") {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => text("TENYAK_DFLASH").is_none(),
+    };
+    let why = if get("TENYAK_MTP").or(get("TENYAK_DFLASH")).is_some() { "environment" } else { "default" };
+    Ok(Env { kv_dtype, kv_pool, drafter: DrafterPlan { head, dflash, why: why.into() } })
+}
+
+fn spec_k_or(flag: Option<usize>, env: &[(OsString, OsString)]) -> Result<Option<usize>, String> {
+    if let Some(k) = flag {
+        if env.iter().any(|(n, _)| n == "TENYAK_SPEC_K") && env_spec_k(env) != Some(k) {
+            return Err("--spec-k disagrees with TENYAK_SPEC_K in the environment: set one of them".into());
+        }
+    }
+    Ok(flag.or_else(|| env_spec_k(env)))
+}
+
+/// The draft length of a binary with flags of its own (`tenyak-serve`, `memplan`): the flag,
+/// else `TENYAK_SPEC_K`, and an error when both are set and differ.
+pub fn spec_k_or_env(flag: Option<usize>) -> Result<Option<usize>, String> {
+    spec_k_or(flag, &std::env::vars_os().collect::<Vec<_>>())
 }
 
 /// Parse and remove the engine flags from `args`.  Exits 2 on a repeated or malformed flag, a
@@ -176,7 +227,7 @@ fn parse(args: &mut Vec<String>, accept: Accept, env: &[(OsString, OsString)]) -
 
     // What the environment alone would build: an unset flag means that, and a flag that says
     // something else than a set variable is an error rather than a precedence.
-    let legacy = EngineOptions::from_legacy(env, Path::new(""), 0, 0, 0, 0, None, None, None, None)?;
+    let legacy = from_env(env)?;
     let set = |name: &str| env.iter().any(|(n, _)| n == name);
     let agree = |same: bool, flag: &str, var: &str| {
         if same {
@@ -191,9 +242,7 @@ fn parse(args: &mut Vec<String>, accept: Accept, env: &[(OsString, OsString)]) -
     if let (Some(p), true) = (kv_pool, set("TENYAK_KV_CACHE_GB")) {
         agree(p == legacy.kv_pool, "--kv-cache-gb", "TENYAK_KV_CACHE_GB")?;
     }
-    if let (Some(k), true) = (spec_k, set("TENYAK_SPEC_K")) {
-        agree(Some(k) == legacy.spec_k, "--spec-k", "TENYAK_SPEC_K")?;
-    }
+    let spec_k = spec_k_or(spec_k, env)?;
     let env_drafter = (set("TENYAK_DFLASH") || set("TENYAK_MTP")).then(|| legacy.drafter.clone());
     let flagged = drafter.as_deref().map(|d| match (d, drafter_dir) {
         ("mtp", _) => Drafter::Plan(DrafterPlan::head()),
@@ -214,7 +263,7 @@ fn parse(args: &mut Vec<String>, accept: Accept, env: &[(OsString, OsString)]) -
         kv_dtype: kv_dtype.unwrap_or(legacy.kv_dtype),
         kv_pool: kv_pool.unwrap_or(legacy.kv_pool),
         drafter,
-        spec_k: spec_k.or(legacy.spec_k),
+        spec_k,
         sizing,
         print_options: print_options.is_some(),
         env_drafter,
@@ -357,6 +406,46 @@ mod tests {
         assert!(run("--slots 0", Accept::SLOTS, &[]).is_err());
         let (f, rest) = run("--slots 3 --max-len 9 x", Accept::SIZING, &[]).unwrap();
         assert_eq!((f.sizing, rest), (Sizing { slots: Some(3), max_len: Some(9) }, vec!["x".to_string()]));
+    }
+
+    #[test]
+    fn environment_drafter_table() {
+        // TENYAK_MTP x TENYAK_DFLASH, as the removed constructors decided it
+        for mtp in [None, Some("0"), Some("1"), Some("true"), Some("junk")] {
+            for dflash in [None, Some("d")] {
+                let pairs: Vec<_> = [("TENYAK_MTP", mtp), ("TENYAK_DFLASH", dflash)]
+                    .into_iter()
+                    .filter_map(|(k, v)| v.map(|v| (k, v)))
+                    .collect();
+                let got = from_env(&env(&pairs)).unwrap().drafter;
+                // unset or junk TENYAK_MTP: the head is on unless a DFlash2 directory is set
+                let head = match mtp {
+                    Some("0") => false,
+                    Some("1") | Some("true") => true,
+                    _ => dflash.is_none(),
+                };
+                assert_eq!((got.head, got.dflash), (head, dflash.map(PathBuf::from)), "{mtp:?} {dflash:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn environment_sizes_and_formats() {
+        let get = |p: &[(&str, &str)]| from_env(&env(p)).unwrap();
+        let o = get(&[]);
+        assert_eq!((o.kv_dtype, o.kv_pool), (KvDtype::Bf16, None));
+        let o = get(&[("TENYAK_KV_DTYPE", "e4m3"), ("TENYAK_KV_CACHE_GB", "2"), ("TENYAK_SPEC_K", "0")]);
+        assert_eq!((o.kv_dtype, o.kv_pool), (KvDtype::Fp8, Some(2 << 30)));
+        // above the longest draft the variable is clamped, garbage is the default
+        let k = |v: &str| env_spec_k(&env(&[("TENYAK_SPEC_K", v)]));
+        assert_eq!((k("0"), k("99"), k("x")), (Some(0), Some(SPEC_MAX_K), None));
+        assert_eq!(get(&[("TENYAK_KV_CACHE_GB", "0")]).kv_pool, None);
+        let bad = |k: &str, v: &str| from_env(&env(&[(k, v)])).err().expect("refused");
+        assert!(bad("TENYAK_KV_CACHE_GB", "lots").starts_with("TENYAK_KV_CACHE_GB"));
+        assert!(bad("TENYAK_KV_DTYPE", "int4").starts_with("TENYAK_KV_DTYPE"));
+        assert_eq!(spec_k_or(Some(3), &env(&[])), Ok(Some(3)));
+        assert_eq!(spec_k_or(None, &env(&[("TENYAK_SPEC_K", "1")])), Ok(Some(1)));
+        assert!(spec_k_or(Some(3), &env(&[("TENYAK_SPEC_K", "x")])).is_err());
     }
 
     /// The transition: a variable alone is today's behaviour, a flag that repeats it is fine and

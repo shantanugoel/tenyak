@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tenyak_engine::{Engine, KvDtype};
+use tenyak_engine::{DrafterPlan, Engine, EngineOptions, KvDtype};
 
 /// The two `#[test]`s run on threads of one process and share one GPU.
 static GPU: Mutex<()> = Mutex::new(());
@@ -29,7 +29,7 @@ static GPU: Mutex<()> = Mutex::new(());
 struct Case {
     name: &'static str,
     model: &'static str,
-    /// `include_mtp`: builds the MTP head (Qwen4) or DSpark (Inkling) when the checkpoint has one.
+    /// The drafter head: builds the MTP head (Qwen4) or DSpark (Inkling) when the checkpoint has one.
     mtp: bool,
     kv: KvDtype,
     /// Pooled KV budget in bytes (`None`: the dense per-slot rows).
@@ -49,7 +49,11 @@ fn run(cases: &[Case]) {
         let dir = model_dir(c.model);
         // a missing fixture fails: a skipped golden pins nothing
         assert!(dir.join("config.json").exists(), "missing fixture {}", dir.display());
-        let eng = Engine::with_kv_mtp_options(&dir, 32, 2, 256, 16, c.pool, c.kv, Some(c.mtp))
+        let opts = EngineOptions::new(&dir, 32, 2, 256, 16)
+            .kv_pool(c.pool)
+            .kv_dtype(c.kv)
+            .drafter(DrafterPlan { head: c.mtp, ..DrafterPlan::head() });
+        let eng = opts.resolve().and_then(|s| Engine::build(&s))
             .unwrap_or_else(|e| panic!("{}: {e}", c.name));
         let got: String = eng.prefix_fingerprint().iter().map(|b| format!("{b:02x}")).collect();
         drop(eng);

@@ -51,7 +51,7 @@ pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
 /// unfused path rounds differently, and a verify through it can flip a
 /// near-tie that plain decoding would not.
 pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
-    // a malformed value never gets here in an engine: `with_kv_mtp_options` refused it
+    // a malformed value never gets here in an engine: `EngineOptions::resolve` refused it
     let max_t = crate::row_window::Knob::HcSmallMaxT.value().unwrap_or(crate::ROW_INVARIANT_MAX_T);
     t <= max_t && ops::hc_small_ok(t, h, hc_count, low)
 }

@@ -736,7 +736,7 @@ matcher over the committed token.
 
 ### 5.6 Pooled KV cache (`kvpool.rs`, `state.rs`, `scheduler/mod.rs`)
 
-`--kv-cache-gb G` (`Engine::with_kv_cache`; `TENYAK_KV_CACHE_GB` for
+`--kv-cache-gb G` (`EngineOptions::kv_pool`; `TENYAK_KV_CACHE_GB` for
 benches and checks) replaces the `slots x max_len` reservation with one
 budget of G GiB for the trunk's QSA KV rows and pooled indexer keys and the
 MTP head's, backed as the slots use it.  Without it nothing changes: the
@@ -872,7 +872,7 @@ sequences it would draft nothing yet snapshot every sequence.
 
 ### 5.7 Quantised KV cache (`tenyak_kvq.cuh`, `state.rs`)
 
-`--kv-cache-dtype fp8 | nvfp4` (`Engine::with_kv_options`;
+`--kv-cache-dtype fp8 | nvfp4` (`EngineOptions::kv_dtype`;
 `TENYAK_KV_DTYPE` for benches and checks) stores the QSA layers' K and V
 rows quantised; bf16 stays the default and its path is the old code.
 

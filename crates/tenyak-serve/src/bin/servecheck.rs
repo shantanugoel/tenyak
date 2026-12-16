@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use tenyak_engine::checkkit;
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, Scheduler};
 use tenyak_engine::Engine;
@@ -90,12 +91,13 @@ fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
 }
 
 fn engine(dir: &Path) -> Engine {
-    Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS).expect("engine")
+    checkkit::build(checkkit::options(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS)).expect("engine")
 }
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: servecheck <model-dir>");
         std::process::exit(2);

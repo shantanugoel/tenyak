@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! tools/gpu ./target/release/structcheck models/qwen4-35b-a3b                          # MTP
-//! TENYAK_DFLASH=models/dflash2 tools/gpu ./target/release/structcheck models/qwen4-35b-a3b   # DFlash2
+//! tools/gpu ./target/release/structcheck models/qwen4-35b-a3b --drafter dflash2 --drafter-dir models/dflash2   # DFlash2
 //! ```
 //!
 //! Four chat requests with grammars go through the scheduler with the
@@ -35,8 +35,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use tenyak_engine::scheduler::{default_spec_k, FinishReason, RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
-use tenyak_engine::Engine;
+use tenyak_engine::checkkit;
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_serve::generate::{GenEvent, GenerateRequest, ServeHooks};
 use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use tenyak_serve::sampler::SamplingParams;
@@ -132,7 +132,8 @@ fn chat(tok: &Tokenizer, text: &str, tools: Option<&[Value]>, thinking: bool) ->
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: structcheck <model-dir>");
         std::process::exit(2);
@@ -141,13 +142,13 @@ fn main() {
     let tok = Arc::new(Tokenizer::load(dir).expect("tokenizer"));
 
     let t0 = Instant::now();
-    let mut engine = Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS))
+    let mut engine = checkkit::build(checkkit::options(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)))
         .expect("engine");
-    let _dflash = engine.enable_dflash_from_env().expect("dflash");
+    let _dflash = engine.enable_planned_dflash().expect("dflash");
     let caps = engine.drafter_caps();
     let drafter = caps.name;
     if caps.max_k == 0 {
-        println!("structcheck: the checkpoint has no speculative drafter and TENYAK_DFLASH is not set; nothing to check");
+        println!("structcheck: the checkpoint has no speculative drafter and `--drafter dflash2` was not given; nothing to check");
         std::process::exit(1);
     }
     let vocab = engine.unpadded_vocab_size();
@@ -349,7 +350,7 @@ fn main() {
         );
     }
 
-    let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), default_spec_k().max(1))];
+    let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), checkkit::spec_k().max(1))];
     if caps.needs_post_sync {
         modes.push(("MTP k=3".into(), 3));
     }

@@ -5,8 +5,7 @@
 //! measures the engine the server runs.  The one memory plan is asked for through
 //! [`EngineSpec::plan_request`].
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use tenyak_cuda::kernels::KvDtype;
@@ -72,15 +71,21 @@ impl DrafterPlan {
     }
 }
 
+impl DrafterPlan {
+    /// The `drafter:` start-up line ([`crate::drafter::Resolved::describe`]).
+    pub fn describe(&self, active: &str, block: Option<usize>) -> String {
+        let kind = self.kind();
+        crate::drafter::Resolved { kind, include_mtp: self.head, why: self.why.clone() }.describe(active, block)
+    }
+}
+
 impl From<crate::drafter::Resolved> for DrafterPlan {
     fn from(r: crate::drafter::Resolved) -> Self {
         let dflash = match &r.kind {
             crate::drafter::Kind::Dflash2(d) => Some(d.clone()),
             _ => None,
         };
-        // every branch of `drafter::resolve` decides the head
-        let head = r.include_mtp.unwrap_or(dflash.is_none() && r.kind != crate::drafter::Kind::Off);
-        Self { head, dflash, why: r.why }
+        Self { head: r.include_mtp, dflash, why: r.why }
     }
 }
 
@@ -148,63 +153,6 @@ impl EngineOptions {
     pub fn startup(mut self, startup: PlannedStartup) -> Self {
         self.startup = startup;
         self
-    }
-
-    /// The options the removed constructors built from the environment, with the environment
-    /// given.  `kv_pool` / `kv_dtype` of `None` were theirs to read from the environment, as was
-    /// the drafter when `include_mtp` is `None`.
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_legacy(
-        env: &[(OsString, OsString)],
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_pool: Option<Option<usize>>,
-        kv_dtype: Option<KvDtype>,
-        include_mtp: Option<bool>,
-        dflash_dir: Option<&Path>,
-    ) -> Result<Self, String> {
-        let get = |name: &str| env.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_os_str());
-        let text = |name: &str| get(name).and_then(|v| v.to_str());
-        let kv_pool = match kv_pool {
-            Some(v) => v,
-            None => match text("TENYAK_KV_CACHE_GB") {
-                None => None,
-                Some(v) => {
-                    let gb: f64 = v.trim().parse().map_err(|_| format!("TENYAK_KV_CACHE_GB: not a number: {v:?}"))?;
-                    crate::kvpool::gib_bytes(gb)
-                }
-            },
-        };
-        let kv_dtype = match kv_dtype {
-            Some(d) => d,
-            None => match text("TENYAK_KV_DTYPE") {
-                None => KvDtype::Bf16,
-                Some(v) => KvDtype::parse(v).map_err(|e| format!("TENYAK_KV_DTYPE: {e}"))?,
-            },
-        };
-        let drafter = match include_mtp {
-            Some(head) => DrafterPlan { head, dflash: dflash_dir.map(Path::to_path_buf), why: "caller".into() },
-            None => {
-                let env_dflash = get("TENYAK_DFLASH").map(PathBuf::from);
-                let head = match text("TENYAK_MTP") {
-                    Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-                    Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-                    _ => text("TENYAK_DFLASH").is_none(),
-                };
-                let why = if get("TENYAK_MTP").or(get("TENYAK_DFLASH")).is_some() { "environment" } else { "default" };
-                DrafterPlan { head, dflash: dflash_dir.map(Path::to_path_buf).or(env_dflash), why: why.into() }
-            }
-        };
-        let spec_k = text("TENYAK_SPEC_K").and_then(|v| v.parse::<usize>().ok()).map(|k| k.min(SPEC_MAX_K));
-        Ok(Self::new(model_dir, max_tokens, slots, max_len, logits_rows)
-            .kv_pool(kv_pool)
-            .kv_dtype(kv_dtype)
-            .drafter(drafter)
-            .spec_k(spec_k))
     }
 
     /// The only pre-load read of the config and of process-wide inputs.  Everything that can be
@@ -434,68 +382,7 @@ mod tests {
     use crate::memplan::GranularitySource;
 
     fn oracle(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle").join(name)
-    }
-
-    fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
-        pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
-    }
-
-    fn legacy(pairs: &[(&str, &str)], mtp: Option<bool>) -> EngineOptions {
-        EngineOptions::from_legacy(&env(pairs), Path::new("m"), 64, 2, 512, 16, None, None, mtp, None).unwrap()
-    }
-
-    #[test]
-    fn legacy_drafter_table() {
-        // TENYAK_MTP x TENYAK_DFLASH x include_mtp, as the removed constructors decided it
-        for (mtp, default_head) in [(None, true), (Some("0"), false), (Some("1"), true), (Some("true"), true), (Some("junk"), true)] {
-            for dflash in [None, Some("d")] {
-                let mut pairs = Vec::new();
-                if let Some(v) = mtp {
-                    pairs.push(("TENYAK_MTP", v));
-                }
-                if let Some(v) = dflash {
-                    pairs.push(("TENYAK_DFLASH", v));
-                }
-                let got = legacy(&pairs, None).drafter;
-                // unset or junk TENYAK_MTP: the head is on unless a DFlash2 directory is set
-                let head = match mtp {
-                    Some("0") => false,
-                    Some("1") | Some("true") => true,
-                    _ => default_head && dflash.is_none(),
-                };
-                assert_eq!((got.head, got.dflash), (head, dflash.map(PathBuf::from)), "{mtp:?} {dflash:?}");
-                for want in [true, false] {
-                    // a caller that decided ignores both variables
-                    let got = legacy(&pairs, Some(want)).drafter;
-                    assert_eq!((got.head, got.dflash), (want, None), "{mtp:?} {dflash:?} {want}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_sizes_and_formats() {
-        let o = legacy(&[], None);
-        assert_eq!((o.kv_dtype, o.kv_pool, o.spec_k), (KvDtype::Bf16, None, None));
-        let o = legacy(&[("TENYAK_KV_DTYPE", "e4m3"), ("TENYAK_KV_CACHE_GB", "2"), ("TENYAK_SPEC_K", "0")], None);
-        assert_eq!((o.kv_dtype, o.kv_pool, o.spec_k), (KvDtype::Fp8, Some(2 << 30), Some(0)));
-        // above the longest draft the variable is clamped, garbage is the default
-        assert_eq!(legacy(&[("TENYAK_SPEC_K", "99")], None).spec_k, Some(SPEC_MAX_K));
-        assert_eq!(legacy(&[("TENYAK_SPEC_K", "x")], None).spec_k, None);
-        assert_eq!(legacy(&[("TENYAK_KV_CACHE_GB", "0")], None).kv_pool, None);
-        let bad = |k: &str, v: &str| {
-            EngineOptions::from_legacy(&env(&[(k, v)]), Path::new("m"), 1, 1, 1, 1, None, None, None, None).unwrap_err()
-        };
-        assert!(bad("TENYAK_KV_CACHE_GB", "lots").starts_with("TENYAK_KV_CACHE_GB"));
-        assert!(bad("TENYAK_KV_DTYPE", "int4").starts_with("TENYAK_KV_DTYPE"));
-        // explicit values win over the environment
-        let o = EngineOptions::from_legacy(
-            &env(&[("TENYAK_KV_DTYPE", "int4"), ("TENYAK_KV_CACHE_GB", "lots")]),
-            Path::new("m"), 1, 1, 1, 1, Some(Some(7)), Some(KvDtype::Nvfp4), None, None,
-        )
-        .unwrap();
-        assert_eq!((o.kv_pool, o.kv_dtype), (Some(7), KvDtype::Nvfp4));
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle").join(name)
     }
 
     #[test]
@@ -522,7 +409,7 @@ mod tests {
             (DrafterPlan::off(), Kind::Off, false),
             (DrafterPlan::dflash2("d"), Kind::Dflash2("d".into()), false),
             (DrafterPlan::dflash2_with_head("d"), Kind::Dflash2("d".into()), true),
-            (DrafterPlan::from(crate::drafter::Resolved { kind: Kind::Dflash2("d".into()), include_mtp: Some(false), why: "w".into() }), Kind::Dflash2("d".into()), false),
+            (DrafterPlan::from(crate::drafter::Resolved { kind: Kind::Dflash2("d".into()), include_mtp: false, why: "w".into() }), Kind::Dflash2("d".into()), false),
         ];
         for (plan, kind, include_mtp) in shapes {
             let dflash = plan.dflash.clone();

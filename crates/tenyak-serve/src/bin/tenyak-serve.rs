@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tenyak_engine::imageproc_inkling2::ImageProcessor as ArchImageProcessor;
+use tenyak_engine::prefix::PrefixConfig;
+use tenyak_engine::scheduler::SPEC_MAX_K;
+use tenyak_engine::{EngineOptions, PlannedStartup};
 use tenyak_model::{ModelArch, ModelConfig};
 use tenyak_serve::api::{parse_effort, Api, ChatDefaults, ModelDefaults};
 use tenyak_serve::http::{Cors, Server};
@@ -79,6 +82,8 @@ struct Args {
     responses_store: usize,
     drafter: tenyak_engine::drafter::DrafterChoice,
     drafter_dir: Option<PathBuf>,
+    spec_k: Option<usize>,
+    print_options: bool,
 }
 
 fn usage() -> ! {
@@ -195,12 +200,21 @@ fn usage() -> ! {
  speculative decoding
   --drafter D               auto (default), dflash2, mtp or off.  auto runs the
                             DFlash2 drafter when its checkpoint is there
-                            (--drafter-dir, TENYAK_DFLASH, or a `dflash2`
-                            directory in or next to --model), else the model's
-                            MTP head; dflash2 insists on it; off turns
-                            speculation off.  Greedy output is the same either way
+                            (--drafter-dir, or a `dflash2` directory in or
+                            next to --model), else the model's MTP head;
+                            dflash2 insists on it; off turns speculation off.
+                            Greedy output is the same either way
   --drafter-dir DIR         the DFlash2 checkpoint (implies --drafter dflash2
                             unless --drafter says otherwise)
+  --spec-k N                tokens drafted per step, 0..=7.  Default: 2 for
+                            the MTP head, the block length for DFlash2 and
+                            DSpark.  0 turns speculation off and keeps the
+                            drafter loaded
+
+ diagnostics
+  --print-options           print the resolved engine options as JSON and exit
+                            before the tokenizer or any weight is loaded (the
+                            JSON's shape may change)
 
  sampling defaults: a request's own values win, then these flags, then
  the checkpoint's generation_config.json
@@ -281,6 +295,8 @@ fn parse() -> Args {
         prefix_store_prune: false,
         drafter: Default::default(),
         drafter_dir: None,
+        spec_k: None,
+        print_options: false,
     };
     fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
         v.parse().unwrap_or_else(|_| {
@@ -354,6 +370,15 @@ fn parse() -> Args {
                 })
             }
             "--drafter-dir" => a.drafter_dir = Some(PathBuf::from(value(&mut i))),
+            "--spec-k" => {
+                let k: usize = num(flag, value(&mut i));
+                if k > SPEC_MAX_K {
+                    eprintln!("--spec-k: 0..={SPEC_MAX_K}, got {k}");
+                    usage();
+                }
+                a.spec_k = Some(k);
+            }
+            "--print-options" => a.print_options = true,
             "--no-remote-media" => a.no_remote_media = true,
             "--allowed-local-media-path" => a.local_media = Some(PathBuf::from(value(&mut i))),
             "--media-max-mb" => a.media_max_mb = num(flag, value(&mut i)),
@@ -483,6 +508,66 @@ fn main() {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
     });
+    let drafter = tenyak_engine::drafter::resolve(
+        &a.model,
+        &model_cfg,
+        a.drafter,
+        a.drafter_dir.as_deref(),
+        std::env::var("TENYAK_DFLASH").ok().as_deref(),
+        std::env::var("TENYAK_MTP").ok().as_deref(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("--drafter: {e}");
+        std::process::exit(1);
+    });
+
+    let spec_k = tenyak_engine::checkkit::spec_k_or_env(a.spec_k).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    // the one memory plan (issue #113) includes every start-up attachment
+    let store_disk_bytes = match (a.prefix_cache && a.prefix_store_dir.is_some(), a.prefix_store_gb) {
+        (false, _) => 0,
+        (true, None) => tenyak_engine::prefixdisk::DEFAULT_DISK_BYTES,
+        (true, Some(gb)) => match tenyak_engine::kvpool::gib_bytes(gb) {
+            Some(b) => b as u64,
+            None => {
+                eprintln!("--prefix-store-gb must be a positive finite number (got {gb})");
+                std::process::exit(1);
+            }
+        },
+    };
+    let prefix = a.prefix_cache.then(|| PrefixConfig {
+        checkpoints: a.prefix_checkpoints,
+        min_split: a.prefix_min_split,
+        min_spacing: a.prefix_min_spacing,
+        reply_every: a.prefix_reply_every,
+        store_bytes: a.prefix_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes).unwrap_or(0),
+        store_dir: a.prefix_store_dir.clone(),
+        store_disk_bytes,
+        store_ttl_secs: a.prefix_store_ttl,
+        trust_build: a.prefix_store_trust_build,
+        prune: a.prefix_store_prune,
+        ..PrefixConfig::default()
+    });
+    let spec = EngineOptions::serving(&a.model, a.slots, a.max_len, a.row_budget)
+        .kv_dtype(a.kv_dtype)
+        .kv_pool(a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes))
+        .drafter(drafter.into())
+        .spec_k(spec_k)
+        .startup(PlannedStartup {
+            vision_max_patches: a.vision.unwrap_or(model_cfg.vision.is_some()).then_some(a.vision_max_patches),
+            prefix,
+        })
+        .resolve()
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+    if a.print_options {
+        println!("{}", serde_json::to_string_pretty(&spec.to_json()).expect("options JSON"));
+        return;
+    }
     // A client resends the whole conversation each turn: keep the ids of the
     // segments already encoded.
     let tok_cache_mb = std::env::var("TENYAK_TOKCACHE_MB")
@@ -498,60 +583,14 @@ fn main() {
             .with_segment_cache(tok_cache_mb.saturating_mul(1 << 20)),
     );
 
-    let drafter = tenyak_engine::drafter::resolve(
-        &a.model,
-        &model_cfg,
-        a.drafter,
-        a.drafter_dir.as_deref(),
-        std::env::var("TENYAK_DFLASH").ok().as_deref(),
-        std::env::var("TENYAK_MTP").ok().as_deref(),
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("--drafter: {e}");
-        std::process::exit(1);
-    });
-
     let t0 = std::time::Instant::now();
     let handle = worker::spawn(
         EngineConfig {
-            model_dir: a.model.clone(),
-            row_budget: a.row_budget,
-            slots: a.slots,
-            max_len: a.max_len,
+            spec,
             prefill_chunk: a.prefill_chunk,
-            kv_cache: a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes),
             kv_slot_floor: a.kv_slot_floor,
-            kv_dtype: a.kv_dtype,
-            vision_max_patches: a
-                .vision
-                .unwrap_or(model_cfg.vision.is_some())
-                .then_some(a.vision_max_patches),
-            prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
-            prefix_min_split: a.prefix_min_split,
-            prefix_min_spacing: a.prefix_min_spacing,
-            prefix_reply_every: a.prefix_reply_every,
-            prefix_store: if a.prefix_cache { a.prefix_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes) } else { None },
-            prefix_store_dir: if a.prefix_cache { a.prefix_store_dir.clone() } else { None },
-            prefix_store_disk_bytes: if a.prefix_cache && a.prefix_store_dir.is_some() {
-                match a.prefix_store_gb {
-                    Some(gb) => match tenyak_engine::kvpool::gib_bytes(gb) {
-                        Some(b) => b as u64,
-                        None => {
-                            eprintln!("--prefix-store-gb must be a positive finite number (got {gb})");
-                            std::process::exit(1);
-                        }
-                    },
-                    None => tenyak_engine::prefixdisk::DEFAULT_DISK_BYTES,
-                }
-            } else {
-                0
-            },
-            prefix_store_ttl_secs: a.prefix_store_ttl,
-            prefix_store_trust_build: a.prefix_store_trust_build,
-            prefix_store_prune: a.prefix_store_prune,
             max_queue: a.max_queue,
             request_timeout: a.request_timeout.map(std::time::Duration::from_secs_f64),
-            drafter,
         },
         tok.clone(),
     )

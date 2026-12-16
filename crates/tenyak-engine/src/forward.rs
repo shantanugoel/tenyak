@@ -40,7 +40,7 @@ use knobs::Ns;
 
 use crate::coded::CodedPhase;
 use crate::memplan::MemoryPlan;
-use crate::options::{EngineOptions, EngineSpec};
+use crate::options::EngineSpec;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
@@ -74,7 +74,7 @@ fn gdn_chunked(groups: &[Group]) -> bool {
 /// grouped tensor-core GEMM for every row; 1..15 are refused at start-up, and 0 while
 /// speculating (see [`crate::row_window`]).
 fn moe_decode_max_t() -> usize {
-    // a malformed value never gets here in an engine: `with_kv_mtp_options` refused it
+    // a malformed value never gets here in an engine: `EngineOptions::resolve` refused it
     crate::row_window::Knob::MoeDecodeMaxT.value().unwrap_or(crate::ROW_INVARIANT_MAX_T)
 }
 
@@ -117,144 +117,6 @@ pub struct Engine {
 const PLE_MAPPED_MAX_T: usize = 8;
 
 impl Engine {
-    /// An engine with `slots` sequences of up to `max_len` tokens.  The KV
-    /// cache is allocated for all of them up front, unless
-    /// `TENYAK_KV_CACHE_GB` asks for a pooled one ([`Engine::with_kv_cache`]);
-    /// `TENYAK_KV_DTYPE` sets its format (default bf16).
-    pub fn new(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-    ) -> Result<Self, String> {
-        Self::legacy(model_dir, max_tokens, slots, max_len, logits_rows, None, None, None, None, Default::default())
-    }
-
-    /// [`Engine::new`] with the KV cache's layout given: `Some(bytes)` pools
-    /// the KV rows and pooled indexer keys of every slot (trunk and MTP head)
-    /// in one budget of that many bytes, backed on demand (see
-    /// [`crate::kvpool`]); `None` allocates `slots x max_len` up front.  With
-    /// a pool, `max_len` is rounded up to whole 2 MiB pages of rows.  The
-    /// KV format comes from `TENYAK_KV_DTYPE` (default bf16).
-    pub fn with_kv_cache(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-    ) -> Result<Self, String> {
-        Self::legacy(model_dir, max_tokens, slots, max_len, logits_rows, Some(kv_cache), None, None, None, Default::default())
-    }
-
-    /// [`Engine::with_kv_cache`] with the KV rows' format given
-    /// (`--kv-cache-dtype`): bf16, or FP8 / NVFP4 quantised on write and
-    /// dequantised in the attention kernels (`kernels/tenyak_kvq.cuh`).  The
-    /// trunk's and the MTP head's KV rows take it; the pooled indexer keys
-    /// stay bf16.  Inkling-2-Mini takes bf16 or FP8 for its global-attention
-    /// KV only (the SWA rings and the DSpark drafter's KV stay bf16) and
-    /// refuses NVFP4.
-    pub fn with_kv_options(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-    ) -> Result<Self, String> {
-        Self::legacy(model_dir, max_tokens, slots, max_len, logits_rows, Some(kv_cache), Some(kv_dtype), None, None, Default::default())
-    }
-
-    /// [`Engine::with_kv_options`] with the MTP head's presence given:
-    /// `Some(want)` builds it (and promotes its weights) or not;
-    /// `None` leaves it, and the DFlash2 directory the memory check counts, to
-    /// the environment.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_kv_mtp_options(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: Option<bool>,
-    ) -> Result<Self, String> {
-        Self::legacy(model_dir, max_tokens, slots, max_len, logits_rows, Some(kv_cache), Some(kv_dtype), include_mtp, None, Default::default())
-    }
-
-    /// [`Engine::with_kv_mtp_options`] with the DFlash2 directory the caller
-    /// will attach ([`Engine::enable_dflash`]) once the engine is up, so that
-    /// the startup memory check counts its drafter (Qwen4 only; the drafter is
-    /// not loaded here).
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_kv_drafter_options(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: Option<bool>,
-        dflash_dir: Option<&Path>,
-    ) -> Result<Self, String> {
-        Self::with_planned_attachments(
-            model_dir,
-            max_tokens,
-            slots,
-            max_len,
-            logits_rows,
-            kv_cache,
-            kv_dtype,
-            include_mtp,
-            dflash_dir,
-            PlannedStartup::default(),
-        )
-    }
-
-    /// The same engine plus the startup attachments it will enable (vision
-    /// patches, prefix cache + disk tier) so one [`crate::memplan::MemoryPlan`]
-    /// can be planned, checked and retained before anything is allocated
-    /// (issue #113 C5).
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_planned_attachments(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: Option<bool>,
-        dflash_dir: Option<&Path>,
-        startup: PlannedStartup,
-    ) -> Result<Self, String> {
-        Self::legacy(model_dir, max_tokens, slots, max_len, logits_rows, Some(kv_cache), Some(kv_dtype), include_mtp, dflash_dir, startup)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn legacy(
-        model_dir: &Path,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<Option<usize>>,
-        kv_dtype: Option<KvDtype>,
-        include_mtp: Option<bool>,
-        dflash_dir: Option<&Path>,
-        startup: PlannedStartup,
-    ) -> Result<Self, String> {
-        let env: Vec<_> = std::env::vars_os().collect();
-        let opts = EngineOptions::from_legacy(
-            &env, model_dir, max_tokens, slots, max_len, logits_rows, kv_cache, kv_dtype, include_mtp, dflash_dir,
-        )?;
-        Self::build(&opts.startup(startup).resolve()?)
-    }
-
     /// Build the engine a resolved [`EngineSpec`] describes: the one builder.
     pub fn build(spec: &EngineSpec) -> Result<Self, String> {
         // the startup environment, once per process, before the first load mark

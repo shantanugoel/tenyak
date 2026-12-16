@@ -334,7 +334,7 @@ fn every_binary_scans() {
     assert!(missing_bins.is_empty(), "no knobs::scan() in {missing_bins:?}");
     // the engine's own constructor snapshots too
     let fwd = std::fs::read_to_string(root().join("crates/tenyak-engine/src/forward.rs")).unwrap();
-    assert!(fwd.contains("knobs::scan()"), "Engine::with_kv_drafter_options must snapshot the environment");
+    assert!(fwd.contains("knobs::scan()"), "Engine::build must snapshot the environment");
 }
 
 // ---- the generated files ------------------------------------------------

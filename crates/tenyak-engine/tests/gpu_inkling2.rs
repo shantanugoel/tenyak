@@ -6,8 +6,12 @@
 mod common;
 
 use common::{repo_root, require, verify_dspark_case, GPU_TEST_LOCK};
-use tenyak_engine::{Engine, KvDtype};
+use tenyak_engine::{Engine, EngineOptions, KvDtype};
 use tenyak_model::ModelArch;
+
+fn build(model_dir: &std::path::Path, kv_pool: Option<usize>, dtype: KvDtype) -> Result<Engine, String> {
+    Engine::build(&EngineOptions::new(model_dir, 128, 3, 1200, 16).kv_pool(kv_pool).kv_dtype(dtype).resolve()?)
+}
 
 #[test]
 fn gpu_dspark_matches_oracle_tiny() {
@@ -24,7 +28,7 @@ fn gpu_tiny_inkling2_decode_wraparound_logscale_prefix_graph() {
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let model_dir = repo_root().join("tools/oracle/tiny-inkling2");
     require(&model_dir);
-    let mut engine = Engine::new(&model_dir, 128, 3, 1200, 16).expect("tiny engine");
+    let mut engine = build(&model_dir, None, KvDtype::Bf16).expect("tiny engine");
     assert_eq!(engine.arch(), ModelArch::Inkling2Loop);
     let v = engine.unpadded_vocab_size();
     assert_eq!(v, 320);
@@ -130,7 +134,7 @@ fn gpu_tiny_inkling2_fp8_kv() {
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let model_dir = repo_root().join("tools/oracle/tiny-inkling2");
     require(&model_dir);
-    let err = match Engine::with_kv_options(&model_dir, 128, 3, 1200, 16, None, KvDtype::Nvfp4) {
+    let err = match build(&model_dir, None, KvDtype::Nvfp4) {
         Ok(_) => panic!("nvfp4 KV must be refused for Inkling2"),
         Err(e) => e,
     };
@@ -140,7 +144,7 @@ fn gpu_tiny_inkling2_fp8_kv() {
     // prefill 1100 tokens in chunks of 100 (ring wraparound), decode 10, fork, decode once more
     // on both: (last decode logits, the fork's logits, graphs captured)
     let drive = |kv_cache: Option<usize>, dtype: KvDtype| -> (Vec<f32>, Vec<f32>, usize) {
-        let mut engine = Engine::with_kv_options(&model_dir, 128, 3, 1200, 16, kv_cache, dtype)
+        let mut engine = build(&model_dir, kv_cache, dtype)
             .unwrap_or_else(|e| panic!("tiny engine ({}): {e}", dtype.name()));
         let slot = engine.new_sequence().expect("slot");
         for chunk in ids[..1100].chunks(100) {

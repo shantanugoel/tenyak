@@ -9,15 +9,13 @@
 //! HTTP threads only tokenise, hand a request over and read events back.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tenyak_engine::prefix::PrefixConfig;
-use tenyak_engine::{Engine, Scheduler};
+use tenyak_engine::{Engine, EngineSpec, Scheduler};
 use tenyak_tokenizer::Tokenizer;
 
 use crate::generate::{EndedBy, Finish, GenEvent, GenerateRequest, ServeHooks, ServerEnd};
@@ -63,47 +61,12 @@ impl std::fmt::Display for SubmitError {
 /// How to build the engine.  The engine thread does the building.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    pub model_dir: PathBuf,
-    /// Rows one step may feed (the engine's `max_tokens`).
-    pub row_budget: usize,
-    pub slots: usize,
-    pub max_len: usize,
+    /// The model, sizes, KV format, drafter and start-up attachments (vision
+    /// tower, prefix cache); [`tenyak_engine::EngineOptions::serving`].
+    pub spec: EngineSpec,
     pub prefill_chunk: usize,
-    /// `--kv-cache-gb`: one KV budget of this many bytes shared by the slots,
-    /// backed on demand; `None`: `slots x max_len` allocated up front.
-    pub kv_cache: Option<usize>,
-    /// `--kv-cache-dtype`: the format of the KV rows (trunk and MTP head).
-    pub kv_dtype: tenyak_engine::KvDtype,
     /// `--kv-slot-floor`: per-slot KV floor rows on a pooled cache.
     pub kv_slot_floor: Option<usize>,
-    /// Build the vision tower, for this many patches at most.
-    pub vision_max_patches: Option<usize>,
-    /// The prefix cache with this many snapshots per slot; `None`: off.
-    pub prefix_checkpoints: Option<usize>,
-    /// Message boundaries become cache points this far past the previous
-    /// one, and (between the first and the last) this far apart; see
-    /// `tenyak_engine::prefix::PrefixConfig`.
-    pub prefix_min_split: usize,
-    pub prefix_min_spacing: usize,
-    /// `--prefix-reply-every`: a decoding request's live end is snapshotted
-    /// every this many committed tokens (0: never); see
-    /// `tenyak_engine::prefix::PrefixConfig::reply_every`.
-    pub prefix_reply_every: usize,
-    /// `--prefix-cache-gb`: the prefix store's RAM arena bytes (cached
-    /// prefixes kept beyond the slots); `None`: no RAM arena.
-    pub prefix_store: Option<usize>,
-    /// `--prefix-store-dir`: directory for the O_DIRECT disk spill tier.
-    pub prefix_store_dir: Option<PathBuf>,
-    /// `--prefix-store-gb`: byte budget for the disk spill tier.
-    pub prefix_store_disk_bytes: u64,
-    /// `--prefix-store-ttl`: entry TTL in seconds (0 disables expiry).
-    pub prefix_store_ttl_secs: u64,
-    /// `--prefix-store-trust-build` (development only): restore disk entries
-    /// from another kernel build or numerics epoch; see
-    /// `tenyak_engine::prefix::PrefixConfig::trust_build`.
-    pub prefix_store_trust_build: bool,
-    /// `--prefix-store-prune`: delete this model's stale disk entries.
-    pub prefix_store_prune: bool,
     /// At most this many requests wait for a slot; more are refused
     /// (`SubmitError::QueueFull`).  `None`: no bound.
     pub max_queue: Option<usize>,
@@ -111,8 +74,6 @@ pub struct EngineConfig {
     /// (prefill plus decode, excluding queue wait) is cancelled and ends with
     /// `Finish::Timeout`.
     pub request_timeout: Option<Duration>,
-    /// The speculative drafter ([`tenyak_engine::drafter::resolve`]).
-    pub drafter: tenyak_engine::drafter::Resolved,
 }
 
 /// What the engine thread reports back once it is up.
@@ -365,7 +326,7 @@ impl Drop for WorkerHandle {
 pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, String> {
     let (cmd_tx, cmd_rx) = channel::<Command>();
     let (ready_tx, ready_rx) = channel::<Result<EngineInfo, String>>();
-    let stats = Arc::new(WorkerStats::new(cfg.max_len));
+    let stats = Arc::new(WorkerStats::new(cfg.spec.opts().max_len));
     let stats_bg = stats.clone();
     let thread = std::thread::Builder::new()
         .name("tenyak-engine".into())
@@ -404,62 +365,25 @@ pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, Str
 }
 
 fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
-    use tenyak_engine::drafter::Kind;
-    // Before any weights open (#85): a row-crossover knob that breaks `speculative == plain` is
-    // refused when a drafter is chosen.  The engine's own check cannot see a DFlash2 drafter here
-    // (it is built with `include_mtp: Some(false)` and enabled below).
-    tenyak_engine::row_window::start_check(cfg.drafter.kind != Kind::Off, tenyak_engine::scheduler::default_spec_k())?;
-    let logits_rows = cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
-    // Resolve the prefix config and vision patches up front so the one
-    // memory plan (issue #113) includes every startup attachment.
-    let prefix_cfg = cfg.prefix_checkpoints.map(|n| PrefixConfig {
-        checkpoints: n,
-        min_split: cfg.prefix_min_split,
-        min_spacing: cfg.prefix_min_spacing,
-        reply_every: cfg.prefix_reply_every,
-        store_bytes: cfg.prefix_store.unwrap_or(0),
-        store_dir: cfg.prefix_store_dir.clone(),
-        store_disk_bytes: cfg.prefix_store_disk_bytes,
-        store_ttl_secs: cfg.prefix_store_ttl_secs,
-        trust_build: cfg.prefix_store_trust_build,
-        prune: cfg.prefix_store_prune,
-        ..PrefixConfig::default()
-    });
-    let mut engine = Engine::with_planned_attachments(
-        &cfg.model_dir,
-        cfg.row_budget,
-        cfg.slots,
-        cfg.max_len,
-        logits_rows,
-        cfg.kv_cache,
-        cfg.kv_dtype,
-        cfg.drafter.include_mtp,
-        match &cfg.drafter.kind {
-            Kind::Dflash2(dir) => Some(dir.as_path()),
-            _ => None,
-        },
-        tenyak_engine::forward::PlannedStartup {
-            vision_max_patches: cfg.vision_max_patches,
-            prefix: prefix_cfg.clone(),
-        },
-    )?;
-    if let Some(patches) = cfg.vision_max_patches {
+    let opts = cfg.spec.opts();
+    let startup = &opts.startup;
+    let mut engine = Engine::build(&cfg.spec)?;
+    if let Some(patches) = startup.vision_max_patches {
         engine.enable_vision(patches)?;
     }
     let mut block = None;
-    if let Kind::Dflash2(dir) = &cfg.drafter.kind {
-        let b = tenyak_engine::dflash::dflash_block_from_env(engine.logits_rows())?;
-        engine.enable_dflash(dir, b)?;
-        block = Some(b);
+    if engine.planned_dflash().is_some() {
+        block = Some(tenyak_engine::dflash::dflash_block_from_env(engine.logits_rows())?);
+        engine.enable_planned_dflash()?;
     }
-    eprintln!("[tenyak] {}", cfg.drafter.describe(engine.drafter_caps().name, block));
+    eprintln!("[tenyak] {}", opts.drafter.describe(engine.drafter_caps().name, block));
     let mut info = EngineInfo {
         vocab: engine.unpadded_vocab_size(),
         eos: engine.eos(),
         max_len: engine.max_len(),
         slots: engine.slots(),
         has_vision: engine.has_vision(),
-        prefix_checkpoints: cfg.prefix_checkpoints,
+        prefix_checkpoints: startup.prefix.as_ref().map(|p| p.checkpoints),
         prefix_snapshot_bytes: 0,
         prefix_pool_bytes: 0,
         prefix_store_bytes: 0,
@@ -471,7 +395,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         state_bytes: engine.state_device_bytes(),
         kv_slot_max_bytes: engine.kv_fresh(engine.max_len()),
     };
-    let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
+    let mut sched = Scheduler::new(engine, opts.max_tokens, cfg.prefill_chunk)?;
     if let Some(rows) = cfg.kv_slot_floor {
         sched.set_kv_floor(rows)?;
         let plan = sched.engine().memory_plan();
@@ -480,10 +404,10 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
             Err(e) => return Err(format!("--kv-slot-floor: {e}")),
         }
     }
-    if cfg.drafter.kind == Kind::Off {
+    if !opts.drafter.any() {
         sched.set_speculative(0);
     }
-    if let Some(mut pc_cfg) = prefix_cfg {
+    if let Some(mut pc_cfg) = startup.prefix.clone() {
         // the plan's effective RAM choice (auto-off to 0 keeps snapshots and disk)
         pc_cfg.store_bytes = sched.engine().memory_plan().effective().ram_store_bytes as usize;
         sched.enable_prefix_cache(pc_cfg)?;

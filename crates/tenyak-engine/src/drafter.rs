@@ -66,10 +66,9 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub kind: Kind,
-    /// Whether to build the MTP head and promote its weights; `None`: the
-    /// engine's own default (`mtp_head_wanted`, from the environment).  Must
-    /// be known before the engine opens its weight store.
-    pub include_mtp: Option<bool>,
+    /// Whether to build the MTP head and promote its weights.  Must be known
+    /// before the engine opens its weight store.
+    pub include_mtp: bool,
     /// Why, for the startup line.
     pub why: String,
 }
@@ -146,25 +145,23 @@ pub fn resolve(
         if asked && choice != DrafterChoice::Off {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
-        // `include_mtp` is explicit: `None` would leave it to `TENYAK_MTP`
-        // (the engine's default), and `--drafter off` would still load DSpark.
         return Ok(match choice {
-            DrafterChoice::Off => Resolved { kind: Kind::Off, include_mtp: Some(false), why: "--drafter off".into() },
-            DrafterChoice::Mtp => Resolved { kind: Kind::Mtp, include_mtp: Some(true), why: "--drafter mtp".into() },
+            DrafterChoice::Off => Resolved { kind: Kind::Off, include_mtp: false, why: "--drafter off".into() },
+            DrafterChoice::Mtp => Resolved { kind: Kind::Mtp, include_mtp: true, why: "--drafter mtp".into() },
             _ => match env_flag(env_mtp) {
-                Some(false) => Resolved { kind: Kind::Off, include_mtp: Some(false), why: "TENYAK_MTP=0".into() },
-                _ => Resolved { kind: Kind::Mtp, include_mtp: Some(true), why: "the checkpoint's own drafter".into() },
+                Some(false) => Resolved { kind: Kind::Off, include_mtp: false, why: "TENYAK_MTP=0".into() },
+                _ => Resolved { kind: Kind::Mtp, include_mtp: true, why: "the checkpoint's own drafter".into() },
             },
         });
     }
     // The engine drops the MTP head when it enables DFlash2, so none is built.
-    let dflash = |dir: PathBuf, why: String| Resolved { kind: Kind::Dflash2(dir), include_mtp: Some(false), why };
+    let dflash = |dir: PathBuf, why: String| Resolved { kind: Kind::Dflash2(dir), include_mtp: false, why };
     match choice {
         DrafterChoice::Off => {
-            Ok(Resolved { kind: Kind::Off, include_mtp: Some(false), why: "--drafter off".into() })
+            Ok(Resolved { kind: Kind::Off, include_mtp: false, why: "--drafter off".into() })
         }
         DrafterChoice::Mtp => {
-            Ok(Resolved { kind: Kind::Mtp, include_mtp: Some(true), why: "--drafter mtp".into() })
+            Ok(Resolved { kind: Kind::Mtp, include_mtp: true, why: "--drafter mtp".into() })
         }
         DrafterChoice::Dflash2 => {
             if let Some(d) = dir_flag {
@@ -196,10 +193,10 @@ pub fn resolve(
             Ok(match env_flag(env_mtp) {
                 Some(false) => Resolved {
                     kind: Kind::Off,
-                    include_mtp: Some(false),
+                    include_mtp: false,
                     why: "TENYAK_MTP=0 and no DFlash2 checkpoint".into(),
                 },
-                _ => Resolved { kind: Kind::Mtp, include_mtp: Some(true), why },
+                _ => Resolved { kind: Kind::Mtp, include_mtp: true, why },
             })
         }
     }
@@ -265,7 +262,7 @@ mod tests {
 
         // nothing next to the model: auto falls back to the head
         let r = resolve(DrafterChoice::Auto, None, None, None).unwrap();
-        assert_eq!((r.kind.clone(), r.include_mtp), (Kind::Mtp, Some(true)));
+        assert_eq!((r.kind.clone(), r.include_mtp), (Kind::Mtp, true));
         assert!(r.why.contains("no DFlash2 checkpoint"), "{}", r.why);
         // an explicit dflash2 with nothing to load is an error
         assert!(resolve(DrafterChoice::Dflash2, None, None, None).unwrap_err().contains("--drafter-dir"));
@@ -280,7 +277,7 @@ mod tests {
         fake_dflash(&root.join("dflash2"), vocab);
         let r = resolve(DrafterChoice::Auto, None, None, None).unwrap();
         assert_eq!(r.kind, Kind::Dflash2(root.join("dflash2")));
-        assert_eq!(r.include_mtp, Some(false));
+        assert!(!r.include_mtp);
         fake_dflash(&m.join("dflash2"), vocab);
         assert_eq!(resolve(DrafterChoice::Auto, None, None, None).unwrap().kind, Kind::Dflash2(m.join("dflash2")));
 
@@ -298,33 +295,33 @@ mod tests {
         // explicit choices ignore what is next to the model
         fake_dflash(&root.join("dflash2"), vocab);
         let r = resolve(DrafterChoice::Mtp, None, None, None).unwrap();
-        assert_eq!((r.kind, r.include_mtp), (Kind::Mtp, Some(true)));
+        assert_eq!((r.kind, r.include_mtp), (Kind::Mtp, true));
         let r = resolve(DrafterChoice::Off, None, None, None).unwrap();
-        assert_eq!((r.kind, r.include_mtp), (Kind::Off, Some(false)));
+        assert_eq!((r.kind, r.include_mtp), (Kind::Off, false));
         let r = resolve(DrafterChoice::Dflash2, Some(&other), None, None).unwrap();
-        assert_eq!((r.kind, r.include_mtp), (Kind::Dflash2(other.clone()), Some(false)));
+        assert_eq!((r.kind, r.include_mtp), (Kind::Dflash2(other.clone()), false));
 
         // TENYAK_MTP only matters to auto
         let r = resolve(DrafterChoice::Auto, None, None, None).unwrap();
-        assert_eq!(r.include_mtp, Some(false), "no head beside a found DFlash2 ...");
+        assert!(!r.include_mtp, "no head beside a found DFlash2 ...");
         let r = resolve(DrafterChoice::Auto, None, None, Some("1")).unwrap();
-        assert_eq!(r.include_mtp, Some(false), "... and TENYAK_MTP=1 does not bring it back: the engine would drop it");
+        assert!(!r.include_mtp, "... and TENYAK_MTP=1 does not bring it back: the engine would drop it");
         let r = resolve(DrafterChoice::Auto, Some(&other), None, Some("1")).unwrap();
         assert_eq!(
             (r.kind, r.include_mtp),
-            (Kind::Dflash2(other.clone()), Some(false)),
+            (Kind::Dflash2(other.clone()), false),
             "--drafter-dir implies DFlash2 even under TENYAK_MTP=1"
         );
         let r = resolve(DrafterChoice::Dflash2, None, None, Some("1")).unwrap();
-        assert_eq!(r.include_mtp, Some(false), "--drafter dflash2 beats TENYAK_MTP=1");
+        assert!(!r.include_mtp, "--drafter dflash2 beats TENYAK_MTP=1");
         let r = resolve(DrafterChoice::Mtp, Some(&other), None, None).unwrap();
-        assert_eq!((r.kind, r.include_mtp), (Kind::Mtp, Some(true)), "--drafter mtp beats --drafter-dir");
+        assert_eq!((r.kind, r.include_mtp), (Kind::Mtp, true), "--drafter mtp beats --drafter-dir");
         let r = resolve(DrafterChoice::Mtp, None, None, Some("0")).unwrap();
-        assert_eq!(r.include_mtp, Some(true), "--drafter mtp beats TENYAK_MTP=0");
+        assert!(r.include_mtp, "--drafter mtp beats TENYAK_MTP=0");
         std::fs::remove_dir_all(root.join("dflash2")).unwrap();
         std::fs::remove_dir_all(m.join("dflash2")).unwrap();
         let r = resolve(DrafterChoice::Auto, None, None, Some("0")).unwrap();
-        assert_eq!((r.kind, r.include_mtp), (Kind::Off, Some(false)));
+        assert_eq!((r.kind, r.include_mtp), (Kind::Off, false));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -337,20 +334,20 @@ mod tests {
         let cfg = ModelConfig::from_dir(&m).unwrap();
         let r = |c, flag: Option<&Path>, env: Option<&str>, mtp: Option<&str>| resolve(&m, &cfg, c, flag, env, mtp);
         let own = |r: Resolved| (r.kind, r.include_mtp);
-        assert_eq!(own(r(DrafterChoice::Auto, None, None, None).unwrap()), (Kind::Mtp, Some(true)));
-        assert_eq!(own(r(DrafterChoice::Auto, None, None, Some("1")).unwrap()), (Kind::Mtp, Some(true)));
-        assert_eq!(own(r(DrafterChoice::Auto, None, None, Some("0")).unwrap()), (Kind::Off, Some(false)));
-        assert_eq!(own(r(DrafterChoice::Mtp, None, None, Some("0")).unwrap()), (Kind::Mtp, Some(true)), "--drafter mtp beats TENYAK_MTP=0");
-        assert_eq!(own(r(DrafterChoice::Off, None, None, Some("1")).unwrap()), (Kind::Off, Some(false)), "--drafter off beats TENYAK_MTP=1");
+        assert_eq!(own(r(DrafterChoice::Auto, None, None, None).unwrap()), (Kind::Mtp, true));
+        assert_eq!(own(r(DrafterChoice::Auto, None, None, Some("1")).unwrap()), (Kind::Mtp, true));
+        assert_eq!(own(r(DrafterChoice::Auto, None, None, Some("0")).unwrap()), (Kind::Off, false));
+        assert_eq!(own(r(DrafterChoice::Mtp, None, None, Some("0")).unwrap()), (Kind::Mtp, true), "--drafter mtp beats TENYAK_MTP=0");
+        assert_eq!(own(r(DrafterChoice::Off, None, None, Some("1")).unwrap()), (Kind::Off, false), "--drafter off beats TENYAK_MTP=1");
         assert!(r(DrafterChoice::Dflash2, None, None, None).is_err());
         assert!(r(DrafterChoice::Auto, Some(Path::new("/x")), None, None).is_err());
     }
 
     #[test]
     fn startup_line() {
-        let r = Resolved { kind: Kind::Dflash2("models/dflash2".into()), include_mtp: Some(false), why: "found next to the model".into() };
+        let r = Resolved { kind: Kind::Dflash2("models/dflash2".into()), include_mtp: false, why: "found next to the model".into() };
         assert_eq!(r.describe("dflash2", Some(8)), "drafter: dflash2 (models/dflash2, block 8; found next to the model)");
-        let r = Resolved { kind: Kind::Mtp, include_mtp: Some(true), why: "--drafter mtp".into() };
+        let r = Resolved { kind: Kind::Mtp, include_mtp: true, why: "--drafter mtp".into() };
         assert_eq!(r.describe("mtp", None), "drafter: mtp (--drafter mtp)");
     }
 }

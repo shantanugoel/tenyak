@@ -15,12 +15,11 @@
 use std::path::Path;
 
 use tenyak_engine::memguard::MarginPolicy;
-use tenyak_engine::memplan::meta::{collect_snapshot, open_and_collect, PlanRequest};
-use tenyak_engine::memplan::model::{
-    format_gib, MemoryPlan, MemorySnapshot, PrefixInfo,
-};
+use tenyak_engine::memplan::meta::{collect_snapshot, open_and_collect};
+use tenyak_engine::memplan::model::{format_gib, MemoryPlan, MemorySnapshot};
 use tenyak_engine::memplan::PLAN_VMM_GRANULARITY;
-use tenyak_engine::KvDtype;
+use tenyak_engine::prefix::PrefixConfig;
+use tenyak_engine::{EngineOptions, KvDtype, PlannedStartup};
 use tenyak_model::{ArchConfig, ModelConfig};
 
 fn usage() -> ! {
@@ -210,7 +209,6 @@ fn main() {
         eprintln!("memplan: --drafter: {e}");
         std::process::exit(2);
     });
-    let mtp_wanted = resolved.include_mtp.unwrap_or_else(tenyak_engine::mtp_head_wanted);
     let active = match &resolved.kind {
         tenyak_engine::drafter::Kind::Dflash2(_) => "dflash2",
         tenyak_engine::drafter::Kind::Off => "none",
@@ -277,7 +275,7 @@ fn main() {
         paged = true;
     }
     let ram_requested = if prefix_cache {
-        tenyak_engine::kvpool::gib_bytes(prefix_ram_gb).map(|b| b as u64).unwrap_or(0)
+        tenyak_engine::kvpool::gib_bytes(prefix_ram_gb).unwrap_or(0)
     } else {
         0
     };
@@ -296,45 +294,38 @@ fn main() {
         0
     };
     let vision_on = vision_flag.unwrap_or(model_cfg.vision.is_some());
-    let logits_rows = slots
-        .max(tenyak_engine::scheduler::SPEC_MAX_K + 1)
-        .max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
-    let req = PlanRequest {
-        slots,
-        max_len,
-        max_tokens,
-        logits_rows,
-        kv_dtype: dtype,
-        kv_pool: kv_pool.map(|v| v as u64),
-        granularity: if paged { PLAN_VMM_GRANULARITY as u64 } else { 1 },
-        granularity_source: if paged {
-            tenyak_engine::memplan::GranularitySource::Assumed
-        } else {
-            tenyak_engine::memplan::GranularitySource::Dense
-        },
-        drafter: Some(resolved.kind.clone()),
-        dflash_dir: match &resolved.kind {
-            tenyak_engine::drafter::Kind::Dflash2(d) => Some(d.clone()),
-            _ => None,
-        },
-        include_mtp: mtp_wanted,
-        warm_mode: std::env::var("TENYAK_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize) as u8,
-        warm_threads: std::env::var("TENYAK_WARM_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize),
-        vision_patches: vision_on.then_some(vision_patches),
-        prefix: prefix_cache.then_some(PrefixInfo {
-            checkpoints,
-            store_ram_requested: ram_requested,
-            disk_dir: store_dir.is_some(),
-            disk_budget,
-        }),
-        dflash_fp8: tenyak_engine::memplan::meta::dflash_fp8_from_env(),
-        mrope_pool: tenyak_engine::memplan::meta::mrope_pool_from_env(),
-        moed_max_t: tenyak_engine::memplan::meta::moed_max_t_from_env(),
-        assumptions: vec![
-            "cold CLI plan: no tenyak-hold credit (weights counted as not resident)".into(),
-        ],
-        ..Default::default()
+    // the server's sizing and the engine's own refusals, from the one place
+    let spec_k = tenyak_engine::checkkit::spec_k_or_env(None).unwrap_or_else(|e| {
+        eprintln!("memplan: {e}");
+        std::process::exit(2);
+    });
+    let spec = EngineOptions::serving(model_dir, slots, max_len, max_tokens)
+        .kv_dtype(dtype)
+        .kv_pool(kv_pool)
+        .drafter(resolved.into())
+        .spec_k(spec_k)
+        .startup(PlannedStartup {
+            vision_max_patches: vision_on.then_some(vision_patches),
+            prefix: prefix_cache.then(|| PrefixConfig {
+                checkpoints,
+                store_bytes: ram_requested,
+                store_dir,
+                store_disk_bytes: disk_budget,
+                ..PrefixConfig::default()
+            }),
+        })
+        .resolve()
+        .unwrap_or_else(|e| {
+            eprintln!("memplan: {e}");
+            std::process::exit(1);
+        });
+    let (granularity, source) = if paged {
+        (PLAN_VMM_GRANULARITY as u64, tenyak_engine::memplan::GranularitySource::Assumed)
+    } else {
+        (1, tenyak_engine::memplan::GranularitySource::Dense)
     };
+    let mut req = spec.plan_request(granularity, source);
+    req.assumptions = vec!["cold CLI plan: no tenyak-hold credit (weights counted as not resident)".into()];
 
     let (_store, mut inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
         Ok(v) => v,

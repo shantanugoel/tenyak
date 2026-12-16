@@ -61,16 +61,6 @@ pub use weights::Qwen4Weights;
 pub use arch::inkling2::{dspark, imageproc_inkling2, vision_inkling2};
 pub use arch::qwen4::{dflash, mtp};
 
-/// Whether the MTP head should be built and its weights promoted from the
-/// environment (`TENYAK_MTP` overrides; otherwise off when `TENYAK_DFLASH` is set).
-pub fn mtp_head_wanted() -> bool {
-    match std::env::var("TENYAK_MTP") {
-        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-        _ => std::env::var("TENYAK_DFLASH").is_err(),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod testcfg;
 

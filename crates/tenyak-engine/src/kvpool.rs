@@ -67,18 +67,6 @@ enum KvPoolUndoInner {
     SeqLenAt(usize, usize),
 }
 
-/// `TENYAK_KV_CACHE_GB`: the pooled KV cache's budget for an engine built with
-/// [`Engine::new`] (benches and checks); `None` when unset or 0.
-pub fn kv_cache_env() -> Result<Option<usize>, String> {
-    match std::env::var("TENYAK_KV_CACHE_GB") {
-        Err(_) => Ok(None),
-        Ok(v) => {
-            let gb: f64 = v.trim().parse().map_err(|_| format!("TENYAK_KV_CACHE_GB: not a number: {v:?}"))?;
-            Ok(gib_bytes(gb))
-        }
-    }
-}
-
 /// `gb` GiB in bytes; `None` for 0 (the dense layout).
 pub fn gib_bytes(gb: f64) -> Option<usize> {
     (gb > 0.0 && gb.is_finite()).then_some((gb * (1u64 << 30) as f64) as usize)
