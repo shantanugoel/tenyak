@@ -115,25 +115,25 @@ cold = "inkling_ttft_cold"
 [nongate.max_context_qwen_fp8_bf16]
 value = "704k"
 display = "704k"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) |" }
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) | 103.4 / 18.3" }
 measured = "96bff14"
 
 [nongate.max_context_qwen_fp8_fp8]
 value = "1M"
 display = "1M"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) |" }
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | 90.6 / 31.1" }
 measured = "96bff14"
 
 [nongate.max_context_qwen_bf16_bf16]
 value = "320k"
 display = "320k"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) |" }
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5" }
 measured = "96bff14"
 
 [nongate.max_context_qwen_bf16_fp8]
 value = "576k"
 display = "576k"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) |" }
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | 99.9 / 21.8" }
 measured = "96bff14"
 
 [nongate.max_context_inkling_bf16]
@@ -149,40 +149,40 @@ source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 896k (917,50
 measured = "96bff14"
 
 [nongate.headroom_qwen_fp8_bf16]
-value = "9.73"
-display = "9.7"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) | 103.4 / 18.3 | **9.73**" }
-measured = "96bff14"
+value = "8.24"
+display = "8.2"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) | 501ee7e | 115.78 | **8.24**" }
+measured = "501ee7e"
 
 [nongate.headroom_qwen_fp8_fp8]
-value = "22.82"
-display = "22.8"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | 90.6 / 31.1 | **22.82**" }
-measured = "96bff14"
+value = "20.39"
+display = "20.4"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | 501ee7e | 115.60 | **20.39**" }
+measured = "501ee7e"
 
 [nongate.headroom_qwen_bf16_bf16]
-value = "11.14"
-display = "11.1"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5 | **11.14**" }
-measured = "96bff14"
+value = "8.99"
+display = "9.0"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | 67ac5db | 115.74 | **8.99**" }
+measured = "67ac5db"
 
 [nongate.headroom_qwen_bf16_fp8]
-value = "9.86"
-display = "9.86"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | 99.9 / 21.8 | **9.86**" }
-measured = "96bff14"
+value = "9.18"
+display = "9.18"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | 67ac5db | 115.81 | **9.18**" }
+measured = "67ac5db"
 
 [nongate.headroom_inkling_bf16]
-value = "12.94"
-display = "12.9"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94**" }
-measured = "96bff14"
+value = "11.56"
+display = "11.6"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | 501ee7e | 115.66 | **11.56**" }
+measured = "501ee7e"
 
 [nongate.headroom_inkling_fp8]
-value = "12.93"
-display = "12.9"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93**" }
-measured = "96bff14"
+value = "11.90"
+display = "11.9"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 896k (917,504) | 501ee7e | 115.55 | **11.90**" }
+measured = "501ee7e"
 
 [nongate.qwen_ttft_fp8_cached]
 value = "0.21"

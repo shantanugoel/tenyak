@@ -360,7 +360,7 @@ pub static KNOBS: &[Knob] = &[
         "largest M on the skinny (one-weight-stream) GEMM; `0` = cuBLASLt for every dense GEMM. 1..15, and 0 while speculating, are refused at start-up (they break speculative == plain), as is a value that is not a non-negative integer",
         values = "0, or >= 16", affects_numerics = true, tracking = "#109"),
     knob!("TENYAK_SKIP_MEMGUARD", Switch, "off", ONLY_1, Config, Engine, EngineMem, STABLE,
-        "skip the live startup check that refuses a configuration (Qwen4 or Inkling) whose itemised required peak plus the calibrated 3.4375 GiB (3520 MiB, #114) startup allowance does not fit `MemAvailable`, and the live comparisons for a prefix cache's mandatory snapshots/ring and optional choices; structural validation and total/warmer constraints still apply",
+        "skip the live startup check that refuses a configuration (Qwen4 or Inkling) whose itemised required peak plus the calibrated 3.5625 GiB (3648 MiB, #114) startup allowance does not fit `MemAvailable`, and the live comparisons for a prefix cache's mandatory snapshots/ring and optional choices; structural validation and total/warmer constraints still apply",
         values = "1"),
     knob!("TENYAK_SLICED", Switch, "on", UNLESS_0, Config, Engine, ModelStore, STABLE,
         "`0` promotes stacked expert tensors whole instead of per expert (needs staged promotion and the CUDA virtual memory API)",

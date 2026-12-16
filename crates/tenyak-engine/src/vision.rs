@@ -757,6 +757,7 @@ impl VisionTower {
         cfg: &VisionConfig,
         max_patches: usize,
     ) -> Result<Self, String> {
+        let _scope = tenyak_cuda::memledger::scope("vision workspace");
         let lt = Rc::new(Lt::new(64).ok_or("vision cuBLASLt init failed")?);
         Self::new_with_lt(store, cfg, max_patches, lt)
     }

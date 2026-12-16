@@ -372,6 +372,10 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         // The plan's downgrade lines are startup log lines; emit them once.
         plan.log_pending_auto_offs();
+        // first CUDA mark (driver-free baseline) after the plan check, before
+        // warmers or any allocation; process_start -> cuda_init is the context
+        // init delta in the ledger table
+        tenyak_cuda::memledger::mark("cuda_init");
 
         match warm_mode {
             0 => {}

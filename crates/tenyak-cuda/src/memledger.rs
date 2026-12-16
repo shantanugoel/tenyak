@@ -55,18 +55,6 @@ enum Backing {
     External,
 }
 
-impl Backing {
-    fn name(self) -> &'static str {
-        match self {
-            Backing::Device => "device",
-            Backing::Pinned => "pinned",
-            Backing::Map => "map",
-            Backing::Lt => "lt",
-            Backing::External => "external",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Record {
     ptr: usize,
@@ -352,7 +340,7 @@ fn snap_now() -> Snap {
                 "Cached:" => s.cached = b,
                 "Shmem:" => s.shmem = b,
                 "AnonPages:" => s.anon_pages = b,
-                "Slab:" => s.slab = b,
+                "SUnreclaim:" => s.slab = b,
                 "PageTables:" => s.page_tables = b,
                 "Unevictable:" => s.unevictable = b,
                 "Mlocked:" => s.mlocked = b,
@@ -377,8 +365,10 @@ fn snap_now() -> Snap {
     s
 }
 
-/// Snapshot memory state at a named stage (first call for a name wins).
-pub fn mark(name: &'static str) {
+/// Host-only snapshot at a named stage: `/proc` only, no CUDA call, so it is
+/// safe before `signals::block_termination()` and before `MemoryPlan` checks.
+/// First call for a name wins.
+pub fn mark_host(name: &'static str) {
     if !enabled() {
         return;
     }
@@ -387,7 +377,25 @@ pub fn mark(name: &'static str) {
         return;
     }
     let snap = snap_now();
+    let seq = l.seq;
+    l.marks.push(Mark { name, seq, snap, driver_free: None });
+}
+
+/// Snapshot memory state at a named stage (first call for a name wins).  The
+/// CUDA query runs before the `/proc` snapshot so both describe the same
+/// post-context state; the first CUDA mark (`cuda_init`) is the driver-free
+/// baseline, and `process_start -> cuda_init` is reported as the CUDA context
+/// init host delta.
+pub fn mark(name: &'static str) {
+    if !enabled() {
+        return;
+    }
+    let mut l = lock();
+    if l.marks.iter().any(|m| m.name == name) {
+        return;
+    }
     let info = crate::mem_info().ok();
+    let snap = snap_now();
     let seq = l.seq;
     l.marks.push(Mark {
         name,
@@ -397,22 +405,27 @@ pub fn mark(name: &'static str) {
     });
 }
 
-/// The component table at `stage`.  `plan_rows` is the plan's Steady rows by
-/// owner under the effective choices.
-pub fn print_table(stage: &str, plan_rows: &[(&'static str, u64)]) {
-    let _ = stage;
-    if !enabled() {
-        return;
-    }
-    let l = lock();
-    let now = snap_now();
-    let now_info = crate::mem_info().ok();
-    let base = l
-        .marks
-        .iter()
-        .find(|m| m.name == "process_start")
-        .or_else(|| l.marks.first());
-    let Some(base) = base else { return };
+fn mark_of<'a>(marks: &'a [Mark], name: &str) -> Option<&'a Mark> {
+    marks.iter().find(|m| m.name == name)
+}
+
+/// Build the runtime ledger table rows `(component, bytes, source)` for
+/// `stage`.  Pure over the ledger state and a supplied "now" snapshot, so the
+/// attribution arithmetic is unit-tested without procfs or CUDA.
+fn build_rows(
+    records: &[Record],
+    marks: &[Mark],
+    plan_rows: &[(&'static str, u64)],
+    now: Snap,
+    driver_free_now: Option<usize>,
+) -> Vec<(String, i64, &'static str)> {
+    let Some(start) = mark_of(marks, "process_start").or_else(|| marks.first()) else {
+        return Vec::new();
+    };
+    let driver_base = mark_of(marks, "cuda_init")
+        .filter(|m| m.driver_free.is_some())
+        .or_else(|| marks.iter().find(|m| m.driver_free.is_some()))
+        .unwrap_or(start);
 
     let mut plan_by: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut plan_total = 0u64;
@@ -423,74 +436,197 @@ pub fn print_table(stage: &str, plan_rows: &[(&'static str, u64)]) {
     let mut req_by: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut driver_by: BTreeMap<&'static str, i64> = BTreeMap::new();
     let mut tracked_since_base = 0i64;
-    for r in &l.records {
+    for r in records {
         if r.live && r.backing != Backing::External {
             *req_by.entry(r.owner).or_default() += r.requested as u64;
         }
-        if r.seq >= base.seq {
+        if r.seq >= driver_base.seq {
             *driver_by.entry(r.owner).or_default() += r.driver_delta;
             tracked_since_base += r.driver_delta;
         }
     }
     let requested_total: u64 = req_by.values().sum();
-    let driver_used_mark = match (base.driver_free, now_info) {
-        (Some(f0), Some((f1, _))) => f0 as i64 - f1 as i64,
+    let context_init = if !std::ptr::eq(driver_base, start) {
+        start.snap.mem_available as i64 - driver_base.snap.mem_available as i64
+    } else {
+        0
+    };
+    let driver_used = match (driver_base.driver_free, driver_free_now) {
+        (Some(f0), Some(f1)) => f0 as i64 - f1 as i64,
         _ => 0,
     };
+    let tracked_used = -tracked_since_base;
+    let untracked_driver = driver_used - tracked_used;
     // The GB10 spike (issue #114) showed `cudaMemGetInfo` free and
     // MemAvailable move together on this unified-memory box, and that
     // `cudaMallocHost` pages move the driver free value while RssAnon stays
-    // put.  So the raw mark delta already carries the host/kernel/page-cache
-    // moves; subtract them here to leave the genuine untracked driver growth
-    // (context, lazy module images, graph instantiation).
-    let host_anon = now.rss_anon as i64 - base.snap.rss_anon as i64;
-    let page_cache = (now.cached as i64 - base.snap.cached as i64)
-        - (now.shmem as i64 - base.snap.shmem as i64);
-    let kernel_mem = (now.slab as i64 - base.snap.slab as i64)
-        + (now.page_tables as i64 - base.snap.page_tables as i64);
-    let raw_untracked = driver_used_mark - (-tracked_since_base);
-    let untracked_driver = raw_untracked - host_anon - kernel_mem + page_cache;
-    let draw = base.snap.mem_available as i64 - now.mem_available as i64;
+    // put, so pinned pages are already attributed through their requested and
+    // driver rows and must not be subtracted from RssAnon again.  Host anon is
+    // the process RSS growth; page cache and kernel memory are `/proc` deltas
+    // from the same start mark.  Kernel memory is unreclaimable slab plus page
+    // tables: reclaimable slab is counted in MemAvailable, so using `Slab:`
+    // would double-count the draw.
+    let host_anon = now.rss_anon as i64 - start.snap.rss_anon as i64;
+    let page_cache = (now.cached as i64 - start.snap.cached as i64)
+        - (now.shmem as i64 - start.snap.shmem as i64);
+    let kernel_mem = (now.slab as i64 - start.snap.slab as i64)
+        + (now.page_tables as i64 - start.snap.page_tables as i64);
+    let draw = start.snap.mem_available as i64 - now.mem_available as i64;
     let mut slack_by: BTreeMap<&'static str, i64> = BTreeMap::new();
-    for (owner, delta) in &driver_by {
-        let used = -delta;
-        let req = *req_by.get(owner).unwrap_or(&0) as i64;
+    for owner in plan_by.keys().chain(req_by.keys()).chain(driver_by.keys()) {
+        let used = -driver_by.get(owner).copied().unwrap_or(0);
+        let req = req_by.get(owner).copied().unwrap_or(0) as i64;
         slack_by.insert(owner, used - req);
     }
     let slack_total: i64 = slack_by.values().sum();
     let gap = draw - plan_total as i64;
     // MemAvailable gains what the page cache gained, so the page-cache delta
     // enters with a minus sign when explaining the draw.
-    let draw_est = requested_total as i64 + slack_total + untracked_driver
-        + host_anon + kernel_mem - page_cache;
+    let draw_est = context_init
+        + requested_total as i64
+        + slack_total
+        + untracked_driver
+        + host_anon
+        + kernel_mem
+        - page_cache;
     let unattributed = draw - draw_est;
 
-    eprintln!("[memledger] component=plan_total bytes={plan_total} source=plan");
+    let mut out: Vec<(String, i64, &'static str)> = Vec::new();
+    out.push(("plan_total".into(), plan_total as i64, "plan"));
     for (owner, bytes) in &plan_by {
-        eprintln!("[memledger] component=plan/{owner} bytes={bytes} source=plan");
+        out.push((format!("plan/{owner}"), *bytes as i64, "plan"));
     }
     for (owner, bytes) in &req_by {
-        eprintln!("[memledger] component=requested/{owner} bytes={bytes} source=ledger");
+        out.push((format!("requested/{owner}"), *bytes as i64, "ledger"));
     }
     let mut owners: Vec<&'static str> = plan_by.keys().chain(req_by.keys()).copied().collect();
     owners.sort_unstable();
     owners.dedup();
     for owner in owners {
-        let p = *plan_by.get(owner).unwrap_or(&0) as i64;
-        let r = *req_by.get(owner).unwrap_or(&0) as i64;
-        eprintln!(
-            "[memledger] component=plan_minus_requested/{owner} bytes={} source=derived",
-            p - r
-        );
+        let p = plan_by.get(owner).copied().unwrap_or(0) as i64;
+        let r = req_by.get(owner).copied().unwrap_or(0) as i64;
+        out.push((format!("plan_minus_requested/{owner}"), p - r, "derived"));
     }
     for (owner, bytes) in &slack_by {
-        eprintln!("[memledger] component=slack/{owner} bytes={bytes} source=driver");
+        out.push((format!("slack/{owner}"), *bytes, "driver"));
     }
-    eprintln!("[memledger] component=untracked_driver bytes={untracked_driver} source=marks");
-    eprintln!("[memledger] component=host_anon bytes={host_anon} source=host");
-    eprintln!("[memledger] component=page_cache bytes={page_cache} source=host");
-    eprintln!("[memledger] component=kernel_mem bytes={kernel_mem} source=kernel");
-    eprintln!("[memledger] component=gap bytes={gap} source=derived");
-    eprintln!("[memledger] component=unattributed bytes={unattributed} source=derived");
-    let _ = Backing::Device.name();
+    out.push(("cuda_context_init".into(), context_init, "marks"));
+    out.push(("untracked_driver".into(), untracked_driver, "marks"));
+    out.push(("host_anon".into(), host_anon, "host"));
+    out.push(("page_cache".into(), page_cache, "host"));
+    out.push(("kernel_mem".into(), kernel_mem, "kernel"));
+    out.push(("gap".into(), gap, "derived"));
+    out.push(("unattributed".into(), unattributed, "derived"));
+    out
+}
+
+/// Format one table row as the harness-parsed `[memledger]` line.
+fn format_row(stage: &str, component: &str, bytes: i64, source: &str) -> String {
+    format!("[memledger] stage={stage} component={component} bytes={bytes} source={source}")
+}
+
+/// The component table at `stage`.  `plan_rows` is the plan's Steady rows by
+/// owner under the effective choices.
+pub fn print_table(stage: &str, plan_rows: &[(&'static str, u64)]) {
+    if !enabled() {
+        return;
+    }
+    let l = lock();
+    let now = snap_now();
+    let now_info = crate::mem_info().ok();
+    let rows = build_rows(&l.records, &l.marks, plan_rows, now, now_info.map(|(f, _)| f));
+    for (component, bytes, source) in rows {
+        eprintln!("{}", format_row(stage, &component, bytes, source));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(avail: u64, rss_anon: u64, cached: u64, shmem: u64, slab: u64, pt: u64) -> Snap {
+        Snap {
+            mem_available: avail,
+            rss_anon,
+            cached,
+            shmem,
+            slab,
+            page_tables: pt,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn table_attribution_does_not_cancel_and_tags_stage() {
+        let marks = vec![
+            Mark { name: "process_start", seq: 0, snap: snap(1000, 100, 200, 10, 20, 5), driver_free: None },
+            Mark { name: "cuda_init", seq: 0, snap: snap(900, 100, 200, 10, 20, 5), driver_free: Some(800) },
+        ];
+        let records = vec![
+            Record {
+                ptr: 1,
+                requested: 200,
+                driver_delta: -220,
+                backing: Backing::Device,
+                owner: "qwen4 state",
+                seq: 1,
+                live: true,
+            },
+            Record {
+                ptr: 2,
+                requested: 50,
+                driver_delta: -60,
+                backing: Backing::Map,
+                owner: "prefix cache",
+                seq: 2,
+                live: true,
+            },
+        ];
+        let now = snap(600, 130, 210, 10, 25, 7);
+        let rows = build_rows(&records, &marks, &[("qwen4 state", 200)], now, Some(520));
+        let get = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+        assert_eq!(get("cuda_context_init"), Some(100));
+        assert_eq!(get("untracked_driver"), Some(0));
+        assert_eq!(get("host_anon"), Some(30));
+        assert_eq!(get("page_cache"), Some(10));
+        assert_eq!(get("kernel_mem"), Some(7));
+        assert_eq!(get("gap"), Some(200));
+        // draw = 400; est = 100 + 250 + 30 + 30 + 0 + 7 - 10 = 407
+        assert_eq!(get("unattributed"), Some(-7));
+        // changing a host component must move unattributed, not vanish into untracked_driver
+        let mut now2 = now;
+        now2.rss_anon += 50;
+        let rows2 = build_rows(&records, &marks, &[("qwen4 state", 200)], now2, Some(520));
+        let get2 = |name: &str| rows2.iter().find(|r| r.0 == name).map(|r| r.1);
+        assert_eq!(get2("untracked_driver"), Some(0));
+        assert_eq!(get2("host_anon"), Some(80));
+        assert_eq!(get2("unattributed"), Some(-57));
+        // stage is on every formatted line and negative bytes survive
+        let line = format_row("steady", "unattributed", -7, "derived");
+        assert_eq!(line, "[memledger] stage=steady component=unattributed bytes=-7 source=derived");
+    }
+
+    #[test]
+    fn pinned_pages_are_not_counted_as_host_anon_twice() {
+        let marks = vec![
+            Mark { name: "process_start", seq: 0, snap: snap(1000, 100, 0, 0, 0, 0), driver_free: None },
+            Mark { name: "cuda_init", seq: 0, snap: snap(1000, 100, 0, 0, 0, 0), driver_free: Some(1000) },
+        ];
+        let records = vec![Record {
+            ptr: 3,
+            requested: 64,
+            driver_delta: -64,
+            backing: Backing::Pinned,
+            owner: "logits staging",
+            seq: 1,
+            live: true,
+        }];
+        let now = snap(936, 100, 0, 0, 0, 0);
+        let rows = build_rows(&records, &marks, &[("logits staging", 64)], now, Some(936));
+        let get = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+        assert_eq!(get("host_anon"), Some(0));
+        assert_eq!(get("requested/logits staging"), Some(64));
+        assert_eq!(get("slack/logits staging"), Some(0));
+        assert_eq!(get("unattributed"), Some(0));
+    }
 }

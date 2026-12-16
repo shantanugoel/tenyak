@@ -278,20 +278,15 @@ pub fn steady_owner_rows(plan: &MemoryPlan) -> Vec<(&'static str, u64)> {
         *by.entry(row.owner).or_default() += bytes;
     }
     // The coded slab lives in the Warm phase's ledger rows but stays resident
-    // at Steady; include the effective choice's slab + scratch (dense or both).
+    // at Steady; the packer's scratch is dropped by `finish()` and not counted.
     if eff.dense_coded {
-        let (want_slab, want_pack) = if eff.hc_coded && plan.layout.both_slab_bytes > 0 {
-            (plan.layout.both_slab_bytes, plan.layout.both_pack_bytes)
+        let want_slab = if eff.hc_coded && plan.layout.both_slab_bytes > 0 {
+            plan.layout.both_slab_bytes
         } else {
-            (plan.layout.dense_slab_bytes, plan.layout.dense_pack_bytes)
+            plan.layout.dense_slab_bytes
         };
-        let scratch_bytes = want_pack.saturating_sub(want_slab);
-        let mut slab_added = false;
         for row in plan.rows.iter().filter(|r| r.owner == "coded packer") {
-            if row.name == "slab" && row.bytes == want_slab && !slab_added {
-                slab_added = true;
-                *by.entry("coded packer").or_default() += row.charge().unwrap_or(0);
-            } else if slab_added && row.name == "scratch" && row.bytes == scratch_bytes {
+            if row.name == "slab" && row.bytes == want_slab {
                 *by.entry("coded packer").or_default() += row.charge().unwrap_or(0);
                 break;
             }

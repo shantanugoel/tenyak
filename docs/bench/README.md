@@ -68,31 +68,31 @@ the prompt tokens and the time.
 
 The KV cache is allocated up front, so the minimum is reached while the weights warm (Qwen4) or at the long prefill
 (Inkling) and does not depend much on how full the slot is. The memory plan is one itemised plan for both models
-(`memplan::MemoryPlan`, [DESIGN.md](../DESIGN.md#3-memory-plan)). Its calibrated startup allowance is **3.4375 GiB
-(3520 MiB = 3,690,987,520 B)** (`STARTUP_UNMODELED`, #114 decisions D2): one constant for both models from `U =
+(`memplan::MemoryPlan`, [DESIGN.md](../DESIGN.md#3-memory-plan)). Its calibrated startup allowance is **3.5625 GiB
+(3648 MiB = 3,825,205,248 B)** (`STARTUP_UNMODELED`, #114 decisions D2 and "U stop"): one constant for both models from `U =
 max(3.25 GiB, ceil_64MiB(max R_boot over the counted runs) + 256 MiB)`. `tools/maxctx calibrate DIR...` counts a run
 when it started at >= 115.5 GiB `MemAvailable`, is from #113 fix round 1 or later, completed (or ended only by
 losing dense), and its pack was not empty; the counted runs and `R_boot` are the calibration table in issue #114's
-implementation notes (largest counted `R_boot` 3,414,553,416 B, giving 3.4375 GiB; a value above 3.5590 GiB would be
-a stop rule). Optional features (the dense/HC coded copy and the prefix store RAM) are held to an **8 GiB floor** of
+implementation notes (largest counted `R_boot` 3,540,713,800 B, giving 3.5625 GiB; a value above 3.75 GiB is a stop
+rule, and U is never lowered). The runtime ledger is diagnostic only and never feeds `U`; its remaining unattributed
+gap on long runs (0.75–1.8 GiB) is tracked in #208. Optional features (the dense/HC coded copy and the prefix store RAM) are held to an **8 GiB floor** of
 live `MemAvailable` (HC to 9 GiB, its 1 GiB live drift). Qwen BF16/fp8 768k with MTP, and bare Qwen FP8/bf16 768k
-with MTP, refuse at 115 GiB under this reserve. Inkling fp8 1M with the disk tier, vision, or both **passes the
-startup check** from about 114.54 / 114.63 / 114.88 GiB free; it never completed a run and is not recommended — use
-896k. `memplan` and the server startup log print the minimum `MemAvailable` to boot, the **plan-level** figures to
+with MTP, refuse at 115 GiB under this reserve. Inkling fp8 1M: **Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k.** `memplan` and the server startup log print the minimum `MemAvailable` to boot, the **plan-level** figures to
 keep dense and to keep HC (`T + U + floor`; the startup forecast `S − (T + U)` with `S` the snapshot's starting
 `MemAvailable`, or `total − HOST_BASELINE` without a live sample, is informational and not a veto — the startup live
-check and the pack-time re-check decide the effective choice), plus one line per automatic downgrade. Those are not
-live safety floors: the pack-time live check also sees the unmodeled draw. The plan-level keep-dense minima at
-U = 3.4375 GiB are **114.67 GiB** for BF16/bf16 320k, **116.39 GiB** for BF16/fp8 640k and **115.80 GiB** for
+check and the pack-time re-check decide the effective choice), plus one line per automatic downgrade. Those printed
+minima include the calibrated reserve `U`; the pack-time live check still tests `MemAvailable` directly, so actual
+runs can vary around `U`. The plan-level keep-dense minima at
+U = 3.5625 GiB are **114.79 GiB** for BF16/bf16 320k, **116.51 GiB** for BF16/fp8 640k and **115.93 GiB** for
 FP8/bf16 704k; the measured live start `MemAvailable` needed to keep dense coding is **115.5–117.0 GiB** for
-BF16/fp8 640k, **115.1–115.9 GiB** for FP8/bf16 704k and **113.7–115.0 GiB** for BF16/bf16 320k (the measured
-ranges from the #113 runs; the #114 re-verification harness rows are pending). Boot runs record the startup residual
+BF16/fp8 640k and **113.7–115.0 GiB** for BF16/bf16 320k (the measured ranges from the #113 runs; the dated #114
+rows in the model docs record the new long-run starts 115.66 / 115.74 / 115.81 GiB and minima). Boot runs record the startup residual
 `R_boot = draw − allocated slab − required_peak` (the `effective_peak` residual is informational), check the
 measured minimum and OOM count, and check coding. The recommended Qwen4 DFlash2 row (Qwen4 BF16, fp8 KV, 576k,
-vision and disk on) boots from 103.35 GiB and its plan-level dense/HC minima are ~113.61/~115.27 GiB; its newest
-long-run minimum `MemAvailable` is 9.86 GiB. The 640k config remains published and still boots, but it may run
-without coded weights below about 117 GiB free; FP8/bf16 704k stays recommended, and full speed needs about
-116 GiB free. The historical tables below
+vision and disk on) boots from 103.48 GiB and its plan-level dense/HC minima are ~113.74/~115.40 GiB; its newest
+long-run minimum `MemAvailable` is 9.18 GiB. The 640k config remains published and still boots, but it may run
+without coded weights below about 117 GiB free. FP8/bf16 704k: Stays recommended. Starts near 116 GiB free have run
+both with and without coded weights; without them decode is about 15% slower. The historical tables below
 predate #112/#113; their old `memplan` columns
 overstated the real minimum by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and
 buffers the old plan left out), and are kept as dated observations, not as current guarantees. Both models plan

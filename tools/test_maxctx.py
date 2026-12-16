@@ -195,6 +195,23 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(maxctx.slab_at_minimum(9.49, slab, poll_s=0.2), 0)
         self.assertEqual(maxctx.slab_at_minimum(10.0, None), 0)
 
+    def test_ledger_parsing_stage_and_signed_bytes(self):
+        lines = [
+            (1.0, "[memledger] stage=steady component=slack/qwen4 state bytes=-496640 source=driver"),
+            (1.1, "[memledger] stage=steady component=plan_total bytes=1234 source=plan"),
+            (1.2, "[memledger] stage=shutdown component=unattributed bytes=-7 source=derived"),
+            (1.3, "[memledger] component=old bytes=1 source=plan"),
+        ]
+        rows = maxctx.parse_ledger(lines)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["stage"], "steady")
+        self.assertEqual(rows[0]["component"], "slack/qwen4 state")
+        self.assertEqual(rows[0]["bytes"], -496640)
+        self.assertEqual(rows[0]["source"], "driver")
+        self.assertEqual(rows[1]["bytes"], 1234)
+        self.assertEqual(rows[2]["stage"], "shutdown")
+        self.assertEqual(rows[2]["bytes"], -7)
+
     def test_coding_parsing(self):
         q = maxctx.parse_coding([(1.0, "[coded] 12/20 matrices coded (hc 3/4), slab 1.0 GiB")], True)
         self.assertEqual(q["coding"], "dense+hc")
@@ -388,6 +405,7 @@ class TestCalibrate(unittest.TestCase):
         big = int(3.5 * GIB)
         want = maxctx.ceil_64mib(big) + 256 * MIB
         self.assertEqual(maxctx.derive_reserve([big]), want)
+        self.assertEqual(maxctx.derive_reserve([3_540_713_800]), 3_825_205_248)
 
     def test_calibrate_cli_reads_dirs(self):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="maxctx-cal-"))

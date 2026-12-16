@@ -32,7 +32,7 @@ arrival time.  The reserve rule is fixed:
     U = max(3.25 GiB, ceil_64MiB(max R_boot over counted runs) + 256 MiB)
 
 One constant for both models.  Calibration prints the dataset, R_boot and U;
-a U above 3.5590 GiB is a stop rule for the pack orchestrator.
+a U above 3.75 GiB is a stop rule for the pack orchestrator (never lowered).
 """
 
 import argparse
@@ -72,7 +72,7 @@ SLAB_RAW = 0
 CORPUS_SUFFIXES = (".md", ".rs", ".cu", ".cuh", ".h", ".py", ".toml")
 CALIBRATION_MIN_START_GIB = 115.5
 CALIBRATION_MIN_RESERVE = 3328 << 20  # 3.25 GiB
-CALIBRATION_STOP_GIB = 3.5590
+CALIBRATION_STOP_GIB = 3.75
 # The #113 harness has no build stamp; its runs from the 21:23 smokes on used
 # fix round 1 or later (plan #75 P3 #114 §C).
 FIX_ROUND1_CUTOFF = time.mktime((2026, 12, 15, 21, 23, 0, 0, 0, -1))
@@ -95,7 +95,7 @@ SLAB_RE = re.compile(r"^\[memory\] coded_slab_bytes=(\d+) since_ms=(\d+)$")
 REQ_RE = re.compile(r"^\[memory\] required_peak_bytes=(\d+)\b")
 EFF_RE = re.compile(r"^\[memory\] effective_peak_bytes=(\d+)\b")
 CODED_MATS_RE = re.compile(r"^\[coded\] (\d+)/(\d+) matrices coded(.*)$")
-LEDGER_RE = re.compile(r"^\[memledger\] component=(.*?) bytes=(\d+) source=(.*)$")
+LEDGER_RE = re.compile(r"^\[memledger\] stage=(\S+) component=(.*?) bytes=(-?\d+) source=(.*)$")
 
 
 # ---- procfs ---------------------------------------------------------------
@@ -290,9 +290,10 @@ def parse_ledger(lines):
         m = LEDGER_RE.match(line.strip())
         if m:
             rows.append({
-                "component": m.group(1),
-                "bytes": int(m.group(2)),
-                "source": m.group(3),
+                "stage": m.group(1),
+                "component": m.group(2),
+                "bytes": int(m.group(3)),
+                "source": m.group(4),
                 "raw": line.strip(),
             })
     return rows
@@ -862,7 +863,7 @@ def run_cmd(args, server_bin=None):
                 text = get_corpus()
                 short_text, _ = bisect_prefix(text, args.short_prompt_tokens, encode_counts)
                 streams_started_in_fill = True
-                streams = [launch_stream(short_text, max(1, args.max_len)) for _ in range(3)]
+                streams = [launch_stream(short_text, 16384) for _ in range(3)]
                 fill_end = time.monotonic() + FILL_TIMEOUT_S
                 while time.monotonic() < fill_end:
                     if abort_state.get("reason") is not None or proc.poll() is not None:

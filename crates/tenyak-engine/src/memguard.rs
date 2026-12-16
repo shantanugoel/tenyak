@@ -7,31 +7,31 @@
 //! they are about to allocate arithmetically and check it here first
 //! (issue #55).
 
-/// The calibrated startup allowance above the itemised required peak (3.4375
-/// GiB = 3520 MiB = 3,690,987,520 B; issue #114, decisions.md D2).
+/// The calibrated startup allowance above the itemised required peak (3.5625
+/// GiB = 3648 MiB = 3,825,205,248 B; issue #114, decisions.md D2 and "U stop").
 ///
 /// Rule (fixed before the data): `U = max(3.25 GiB, ceil_64MiB(max R_boot over
 /// the counted runs) + 256 MiB)`, one constant for both models.  A run counts
 /// when it starts at >= 115.5 GiB `MemAvailable`, is from #113 fix round 1 or
 /// later, completed (or only lost dense coding), and its pack was not empty.
-/// The largest counted `R_boot` is 3,414,553,416 B (3.1801 GiB; the raw Qwen
-/// BF16/fp8 640k boot from a 116.12 GiB start, #113 fix round 1): ceil to
-/// 64 MiB gives 3.1875 GiB, plus 256 MiB gives **3.4375 GiB**.  Evidence:
+/// The largest counted `R_boot` is 3,540,713,800 B (3.2975 GiB; Qwen BF16/fp8
+/// 576k long, start 115.81 GiB, build `67ac5db`): ceil to 64 MiB gives
+/// 3.3125 GiB, plus 256 MiB gives **3.5625 GiB**.  Evidence:
 /// `tools/maxctx calibrate` over the counted run directories (table in
 /// `tmp/plan75/pack-P3/impl-notes.md`, method in `docs/bench/README.md`); a
-/// reserve above 3.5590 GiB would be a stop rule (it refuses the published
-/// Inkling fp8 1M vision+disk row again).
+/// reserve above 3.75 GiB would be a stop rule, and U is never lowered.
 ///
 /// Under this reserve the Qwen BF16/fp8 768k MTP rows and the bare Qwen
 /// FP8/bf16 768k MTP rows need more than 115 GiB free and refuse there; the
-/// Inkling fp8 1M variants with the disk tier, vision, or both pass the startup
-/// check from about 114.54 / 114.63 / 114.88 GiB free after #133 (never
-/// completed a run, not recommended; use 896k), and the README's recommended
+/// Inkling fp8 1M variants with the disk tier and with vision pass the startup
+/// check from about 114.66 / 114.75 GiB free after #133, while vision + disk
+/// needs 115.01 GiB and is refused at 115.00 (never completed a run; expect
+/// under 3 GiB free; not recommended; use 896k).  The README's recommended
 /// contexts still boot at 110 GiB.  Known limit: it is calibrated for startup
 /// and does not guarantee unlimited request-time growth; a later live check
 /// still drops optional coding on the 8/9 GiB floors.  Every production
 /// comparison and display uses this one constant.
-pub const STARTUP_UNMODELED: u64 = 3520u64 << 20;
+pub const STARTUP_UNMODELED: u64 = 3648u64 << 20;
 
 /// The optional-feature floor: MemAvailable kept free with a selected optional
 /// feature (dense coding, the prefix RAM store) resident.
@@ -41,8 +41,8 @@ pub const OPTIONAL_FLOOR: u64 = 8u64 << 30;
 /// coded part is resident: HC is held to 9 GiB, not 8.
 pub const HC_DRIFT: u64 = 1u64 << 30;
 
-/// The median of `total - start MemAvailable` over the calibration's counted
-/// runs (issue #114 decisions.md D3; 5.6836 GiB = 6,101,463,040 B): the host's
+/// The median of `total - start MemAvailable` over the #113 calibration run
+/// data (issue #114 decisions.md D3; 5.6836 GiB = 6,101,463,040 B): the host's
 /// own baseline memory use when no live MemAvailable sample is available.
 /// That is the starting free memory a static forecast uses:
 /// `S = total - HOST_BASELINE`.
@@ -247,8 +247,8 @@ mod tests {
     #[test]
     fn startup_policy_boundary() {
         let p = MarginPolicy::DEFAULT;
-        assert_eq!(p.startup_unmodeled, 3520u64 << 20);
-        assert_eq!(p.startup_unmodeled, 3_690_987_520);
+        assert_eq!(p.startup_unmodeled, 3648u64 << 20);
+        assert_eq!(p.startup_unmodeled, 3_825_205_248);
         assert_eq!(p.late_margin, 512 << 20);
         assert_eq!(p.optional_floor, 8u64 << 30);
         assert_eq!(p.hc_floor(), 9u64 << 30);

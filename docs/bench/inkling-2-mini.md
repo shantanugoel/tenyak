@@ -231,7 +231,7 @@ and MTP (DSpark) on. Times are TTFT.
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
 | 4 × 393,216, fp8 | 25.4 GiB + 6.0 GiB drafter | `memplan`: 57.7 GiB planned (bf16 81.0), 64.0 GiB headroom against the device total |
 | 4 × 512k, fp8 | 33.7 GiB + 8.0 GiB drafter | `memplan`: 68.0 GiB planned (bf16 99.0) |
-| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device; under the calibrated 3.4375 GiB startup reserve (#114) the disk, vision or both variants pass the startup check from about 114.54 / 114.63 / 114.88 GiB `MemAvailable` free, never completed a run, not recommended; use 896k |
+| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device; under the calibrated 3.5625 GiB startup reserve (#114): Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k |
 
 With fp8 KV a token costs 16.5 + 4.0 KiB (global KV + the drafter's bf16 KV)
 instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` prints
@@ -241,17 +241,26 @@ whole page (at most 32 MiB per slot), so small contexts save a little less.
 `memplan` plans Inkling arithmetically and allocates nothing, GPU-free like Qwen4 (no CUDA, no holder import).
 It counts the DSpark drafter's state (one full-attention layer, 4 KiB/token), its workspace and derived copies,
 the vision tower, the workspace, the prefix-cache snapshot pool and rollback, and applies the same one plan as
-Qwen4: the calibrated 3.4375 GiB (3520 MiB = 3,690,987,520 B, #114) startup allowance above the required peak,
-and an 8 GiB optional floor (HC 9 GiB where applicable). The plan-level dense/HC figures printed by `memplan` are not live
-safety floors: the pack-time live check also sees the unmodeled draw (measured Qwen4 live start needs and the
-published refusal list are in [README.md](README.md#verified-maximum-context)). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
+Qwen4: the calibrated 3.5625 GiB (3648 MiB = 3,825,205,248 B, #114) startup allowance above the required peak,
+and an 8 GiB optional floor (HC 9 GiB where applicable). Those printed minima include the calibrated reserve `U`; the
+pack-time live check still tests `MemAvailable` directly, so actual runs can vary around `U` (measured Qwen4 live start
+needs and the published refusal list are in [README.md](README.md#verified-maximum-context)). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
 promoting weights. A configuration that does not fit fails at startup with its itemised rows instead of being
 OOM-killed (`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the drafter's 8 GiB and
-the snapshot pool. With the itemised plan and the calibrated 3.4375 GiB reserve the bare and prefix-only fp8 1M variants fit at
-115 GiB; the disk, vision and vision+disk variants **pass the startup check** from about 114.54 / 114.63 / 114.88 GiB
-free, never completed a run, not recommended; use 896k.
+the snapshot pool. With the itemised plan and the calibrated 3.5625 GiB reserve the bare and prefix-only fp8 1M variants fit at
+115 GiB; for the attached variants: **Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k.**
 
 ### Verified maximum context (4 slots)
+
+### #114 re-verification (2026-12-16)
+
+New `tools/maxctx` long runs at the recommended contexts (1 × long prompt plus three short streams, with `--ledger`);
+the table below is the 2026-12-13 historical record.
+
+| KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | long prompt / s |
+|---|---:|---|---:|---:|---:|---|---:|
+| bf16 | 512k (524,288) | 501ee7e | 115.66 | **11.56** / long | 2,847,910,028 | n/a | 367,141 / 386 |
+| fp8 | 896k (917,504) | 501ee7e | 115.55 | **11.90** / long | 2,643,007,628 | n/a | 646,291 / 973 |
 
 Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`.
 Method: [`README.md`](README.md#verified-maximum-context). "Recommended" keeps at least 8 GiB of `MemAvailable` at the
@@ -269,8 +278,8 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-min
 | bf16 | 576k | 108.0 / 13.7 | 5.94 | aborted by the 6 GiB watchdog while booting |
 | fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
 | fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
-| fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s (startup check passes from about 109.57 GiB since #133; not re-run) |
-| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (historical; under the calibrated 3.4375 GiB reserve the disk, vision or both variants pass the startup check from about 114.54 / 114.63 / 114.88 GiB free, never completed a run, not recommended; use 896k) |
+| fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s (startup check passes from about 109.88 GiB since #133; not re-run) |
+| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (historical; under the calibrated 3.5625 GiB reserve: Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k) |
 
 Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
