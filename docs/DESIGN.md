@@ -385,6 +385,8 @@ and the memory/RSS breakdown.
   on its key's second sighting, once the weights are resident (and, on Qwen4, the
   coded copy has settled), and the cache holds 64 graphs and is flushed whole when
   full (`tenyak:graph_*` in `crates/tenyak-serve/README.md` measures this policy).
+  One driver, `Runtime::graph_pass` (`runner/graph.rs`), does this for every model:
+  a runner supplies its key, its exclusions and `capture_ready`.
   The graph key is `(t, ngroups, gdn_chunked, nrows, rec, mrope)`: per-group
   lengths reach kernels as device data, so batches with the same row count, group
   count and DeltaNet branch reuse one graph.
