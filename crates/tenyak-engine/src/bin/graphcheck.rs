@@ -19,6 +19,12 @@
 //! Negative control: the eager run repeated with one decode token changed
 //! must differ, so the comparison is not vacuous.
 //!
+//! The coded-gating arm (#115), first: while the coded copy of the decode weights is being
+//! packed (Qwen4, `TENYAK_CODED` on, real checkpoints) no pass is captured, although the
+//! graph key has been seen before; once it is packed the next pass is.  It prints `n/a` for
+//! a model or mode with no asynchronous pack and fails `VACUOUS` when the pack ends before a
+//! repeated key was observed.
+//!
 //! It also checks the graph-cache counters (`Engine::graph_stats`): every run
 //! makes the same calls, each counted once, and the graph count moves by
 //! exactly what they say.
@@ -31,6 +37,7 @@ use std::path::Path;
 
 use tenyak_engine::checkkit;
 use tenyak_engine::benchprompt::fold_into_vocab;
+use tenyak_engine::coded::{coded_mode, CodedMode, CodedPhase};
 use tenyak_engine::{benchstate, Engine, GraphStats};
 use tenyak_model::{ModelArch, ModelConfig};
 
@@ -99,6 +106,87 @@ fn first_diff(x: &[Vec<f32>], y: &[Vec<f32>]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+// ------------------------------------------------------------ coded gating
+
+/// Single-token decode calls the arm makes at most while the pack is in flight.
+const ARM_MAX: usize = 256;
+
+/// One forward and its graph-counter delta; no capture and no replay may happen.
+fn uncaptured(e: &mut Engine, slot: usize, tokens: &[u32], call: &str) -> Result<GraphStats, String> {
+    let before = e.graph_stats();
+    e.forward(slot, tokens).map_err(|err| format!("{call}: {err}"))?;
+    let d = e.graph_stats().since(&before);
+    if d.captures != 0 || d.hits != 0 || d.capture_failures != 0 {
+        return Err(format!("{call}: captured while the coded copy is unsettled: {d}"));
+    }
+    Ok(d)
+}
+
+fn coded_gating_arm(e: &mut Engine, slot: usize, prompt: &[u32]) -> Result<String, String> {
+    // call 1: the prefill; its advance() starts the pack
+    uncaptured(e, slot, &prompt[..32.min(prompt.len())], "call 1 (prefill)")?;
+    let mut calls = 0;
+    // a T=1 key is new on the first call: only from the second on could it be captured
+    let mut repeated = false;
+    while calls < ARM_MAX && e.coded_phase() == CodedPhase::Packing {
+        calls += 1;
+        let d = uncaptured(e, slot, &[prompt[0]], &format!("decode call {calls}"))?;
+        repeated |= calls >= 2 && d.misses_eager == 1;
+    }
+    if !repeated {
+        return Err(format!("VACUOUS (pack finished in {calls} calls)"));
+    }
+    e.wait_coded()?;
+    let phase = e.coded_phase();
+    if phase != CodedPhase::Ready {
+        return Err(format!("phase {phase:?} after wait_coded, expected Ready"));
+    }
+    let before = e.graph_stats();
+    e.forward(slot, &[prompt[0]]).map_err(|err| format!("call after the pack: {err}"))?;
+    let d = e.graph_stats().since(&before);
+    if d.captures != 1 {
+        return Err(format!("call after the pack was not captured: {d}"));
+    }
+    Ok(format!("{calls} decode calls while packing, none captured; captured once packed"))
+}
+
+/// Runs before the warm forward, while the coded copy is still pending; `set_graph_max_t(0)`
+/// later drops the graph it captured.
+fn coded_gating(e: &mut Engine, prompt: &[u32]) -> bool {
+    let phase = e.coded_phase();
+    let na = match (phase, coded_mode()) {
+        (CodedPhase::Absent, _) => Some("no coded copy for this model"),
+        (_, CodedMode::Force | CodedMode::ZeroTrailer) => Some("the test mode packs synchronously"),
+        (CodedPhase::Off, _) => Some("coding is off"),
+        _ => None,
+    };
+    if let Some(why) = na {
+        println!("coded gating: n/a ({why})");
+        return true;
+    }
+    let result = (|| -> Result<String, String> {
+        if phase != CodedPhase::Pending {
+            return Err(format!("phase {phase:?} before the first forward, expected Pending"));
+        }
+        // residency first, while no forward has run: the pack then starts after call 1
+        benchstate::wait_resident(e)?;
+        let slot = e.new_sequence()?;
+        let r = coded_gating_arm(e, slot, prompt);
+        e.free_sequence(slot);
+        r
+    })();
+    match result {
+        Ok(detail) => {
+            println!("coded gating: PASS ({detail})");
+            true
+        }
+        Err(why) => {
+            println!("coded gating: FAIL ({why})");
+            false
+        }
+    }
 }
 
 // ------------------------------------------------------------ permutation proof
@@ -376,8 +464,10 @@ fn main() {
         longest = longest.max(longest_slot(groups));
     }
     let max_tokens = plen.max(64);
-    let max_len = (plen + 5 * steps + 16).max(longest + 16);
+    let max_len = (plen + 5 * steps + 16).max(longest + 16).max(32 + ARM_MAX + 16);
     let mut e = checkkit::build(checkkit::options(model, max_tokens, SLOTS, max_len, 64)).expect("engine");
+
+    let coded_ok = coded_gating(&mut e, &prompt);
 
     // Warm once, free every slot and wait for the steady state before measuring.
     {
@@ -433,7 +523,7 @@ fn main() {
         "graph counters: eager {de}; graphed (1) {d1}; graphed (2) {d2}: {}",
         if counts_ok { "consistent" } else { "INCONSISTENT" }
     );
-    let mut ok = det.is_none() && g1.is_none() && g2.is_none() && neg.map(|(i, _)| i == 4).unwrap_or(false) && ngraphs >= 3 && counts_ok;
+    let mut ok = coded_ok && det.is_none() && g1.is_none() && g2.is_none() && neg.map(|(i, _)| i == 4).unwrap_or(false) && ngraphs >= 3 && counts_ok;
 
     // ---- permutation replay + group-boundary proof -----------------------
     let arch = match e.arch() {

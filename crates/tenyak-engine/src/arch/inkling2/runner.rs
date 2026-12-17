@@ -20,7 +20,7 @@ use tenyak_model::{
 
 use crate::dspark::DsparkDrafter;
 use crate::forward::Engine;
-use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
+use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, PassRun, Runtime, EXTRA_LOGITS_ROWS};
 use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered};
 use crate::vision_inkling2::Inkling2VisionTower;
 
@@ -2313,6 +2313,12 @@ impl Inkling2Runner {
         Ok(())
     }
 
+    /// Whether a graph captured now would keep the launches later calls make.  #69: false
+    /// while the coded copy is unsettled.
+    fn capture_ready(&self) -> bool {
+        true
+    }
+
     pub(crate) fn forward_impl_inner(
         &mut self,
         rt: &mut Runtime,
@@ -2477,60 +2483,15 @@ impl Inkling2Runner {
             rec: rt.recording,
             mrope: false,
         };
-        let graphable = images.is_empty()
-            && rt.graph_max_t > 0
-            && t <= rt.graph_max_t
-            && !rt.capture
-            && !rt.trace
-            && !rt.gpuprof
+        let model_graphable = images.is_empty()
             && self.max_visits >= self.visits.len()
             && self.inject_router_dir.is_none();
-        let mut done = false;
-        if graphable {
-            if let Some(g) = rt.graphs.get(&key) {
-                g.launch(&rt.stream)
-                    .map_err(|e| format!("graph launch: {e}"))?;
-                done = true;
-                rt.graph_stats.hits += 1;
-            } else if !rt.graph_failed.contains(&key)
-                && rt.graph_seen.get(&key).copied().unwrap_or(0) >= 1
-                && !rt.store.warming()
-                && rt.store.all_resident()
-            {
-                rt.stream
-                    .begin_capture()
-                    .map_err(|e| format!("graph begin: {e}"))?;
-                let r = self.device_pass(rt, t, nrows, &img_positions);
-                match (r, rt.stream.end_capture()) {
-                    (Ok(_), Ok(g)) => {
-                        rt.graph_make_room();
-                        g.launch(&rt.stream)
-                            .map_err(|e| format!("graph launch: {e}"))?;
-                        rt.graphs.insert(key.clone(), g);
-                        done = true;
-                        rt.graph_stats.captures += 1;
-                    }
-                    (r, g) => {
-                        eprintln!(
-                            "[tenyak] inkling2 graph capture for T={t} failed ({}), running eagerly",
-                            match (&r, &g) {
-                                (Err(e), _) => e.clone(),
-                                (_, Err(e)) => format!("cuda {e}"),
-                                _ => String::new(),
-                            }
-                        );
-                        rt.graph_failed.insert(key.clone());
-                        rt.graph_stats.capture_failures += 1;
-                    }
-                }
-            } else {
-                *rt.graph_seen.entry(key.clone()).or_insert(0) += 1;
-                rt.graph_stats.misses_eager += 1;
-            }
-        } else {
-            rt.graph_stats.eager_steps_ungraphable += 1;
-        }
-        if !done && self.device_pass(rt, t, nrows, &img_positions)? {
+        let capture_ready = self.capture_ready();
+        let run = rt.graph_pass("inkling2", key, model_graphable, capture_ready, |rt| {
+            self.device_pass(rt, t, nrows, &img_positions)
+        })?;
+        let done = run == PassRun::Replayed;
+        if run == (PassRun::Eager { stopped: true }) {
             return Ok(Vec::new());
         }
         if self.state.paged && !done {

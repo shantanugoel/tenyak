@@ -44,7 +44,7 @@ use crate::options::EngineSpec;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
-    GraphKey, GraphStats, Inkling2Runner, MropeSpan, Qwen4Runner, Runtime,
+    GraphKey, GraphStats, Inkling2Runner, MropeSpan, PassRun, Qwen4Runner, Runtime,
 };
 pub use crate::runner::{
     DraftVocabPolicy, Group, ImageInput, ModelRunner, SlotReset, EXTRA_LOGITS_ROWS,
@@ -1284,60 +1284,19 @@ impl Qwen4Runner {
             rec: rt.recording,
             mrope: self.ws.mrope.get(),
         };
-        let graphable = rt.graph_max_t > 0
-            && t <= rt.graph_max_t
-            && images.is_empty()
-            && !rt.capture
-            && !rt.trace
-            && !rt.gpuprof
+        let model_graphable = images.is_empty()
             && self.max_layers >= self.w.layers.len()
             && self.inject_qsa_dir.is_none()
             && self.inject_qsa_file.is_none()
             && self.inject_router_dir.is_none()
             && !moe_zero_force();
-        let mut done = false;
-        if graphable {
-            if let Some(g) = rt.graphs.get(&key) {
-                g.launch(&rt.stream).map_err(|e| format!("graph launch: {e}"))?;
-                done = true;
-                rt.graph_stats.hits += 1;
-            } else if !rt.graph_failed.contains(&key)
-                && rt.graph_seen.get(&key).copied().unwrap_or(0) >= 1
-                && !rt.store.warming()
-                && rt.store.all_resident()
-                && self.coded.settled()
-            {
-                rt.stream.begin_capture().map_err(|e| format!("graph begin: {e}"))?;
-                let r = self.device_pass(rt, tokens, images, &groups, t, nrows);
-                match (r, rt.stream.end_capture()) {
-                    (Ok(_), Ok(g)) => {
-                        rt.graph_make_room();
-                        g.launch(&rt.stream).map_err(|e| format!("graph launch: {e}"))?;
-                        rt.graphs.insert(key.clone(), g);
-                        done = true;
-                        rt.graph_stats.captures += 1;
-                    }
-                    (r, g) => {
-                        eprintln!(
-                            "[tenyak] graph capture for T={t} failed ({}), running it eagerly",
-                            match (&r, &g) {
-                                (Err(e), _) => e.clone(),
-                                (_, Err(e)) => format!("cuda {e}"),
-                                _ => String::new(),
-                            }
-                        );
-                        rt.graph_failed.insert(key.clone());
-                        rt.graph_stats.capture_failures += 1;
-                    }
-                }
-            } else {
-                *rt.graph_seen.entry(key.clone()).or_insert(0) += 1;
-                rt.graph_stats.misses_eager += 1;
-            }
-        } else {
-            rt.graph_stats.eager_steps_ungraphable += 1;
-        }
-        if !done && self.device_pass(rt, tokens, images, &groups, t, nrows)? {
+        // no capture before the coded copy has settled: a graph keeps the launches it saw
+        let capture_ready = self.coded.settled();
+        let run = rt.graph_pass("qwen4", key, model_graphable, capture_ready, |rt| {
+            self.device_pass(rt, tokens, images, &groups, t, nrows)
+        })?;
+        let done = run == PassRun::Replayed;
+        if run == (PassRun::Eager { stopped: true }) {
             // stopped early (TENYAK_CHECK=max-layers): the weights it did read still get their coded copy, so a
             // truncated check (decodecheck on 3 layers) exercises the coded kernels too
             rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
