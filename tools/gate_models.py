@@ -50,6 +50,8 @@ EXTERNAL = ("models/", "refdata/")
 SECRET_RE = re.compile(r"API_KEY|TOKEN|SECRET", re.I)
 PREFIX_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*_$")
 SET_RE = re.compile(r"^([1-9]\d*)x$")
+# `[ab_prompt_sets]`: a label ending in a letter, then the stream count (never a `[prompt_sets]` name)
+AB_SET_RE = re.compile(r"^[a-z][a-z0-9]*[a-z]([1-9]\d*)x$")
 # a plain-vs-reference row only proves identity when the gate compared the tokens
 REF_PROOF = ("identical tokens",)
 
@@ -57,8 +59,8 @@ PASS, FAIL, NOT_RUN, NA = "PASS", "FAIL", "not run", "not applicable"
 PERF_PASS = ("ok", "ok (A/B)", "ok (improved, unconfirmed)")
 PERF_FAIL = ("FAIL", "REGRESSION", "IMPROVED (A/B)")
 
-_TOP = {"version", "model_order", "perf_order", "prompt_sets", "fixtures", "drafters", "tiny", "oracles",
-        "models", "presets", "mixed"}
+_TOP = {"version", "model_order", "perf_order", "prompt_sets", "ab_prompt_sets", "fixtures", "drafters", "tiny",
+        "oracles", "models", "presets", "mixed"}
 _MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
                "stages", "exact_stage", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows",
                "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
@@ -234,6 +236,8 @@ def _validate(raw):
         for i, p in enumerate(files):
             _relpath(p, f"prompt_sets.{name}[{i}]")
 
+    ab_sets = _ab_prompt_sets(raw.get("ab_prompt_sets", {}))
+
     fixtures = _table(raw.get("fixtures"), "fixtures")
     for k, v in fixtures.items():
         _relpath(v, f"fixtures.{k}")
@@ -298,6 +302,7 @@ def _validate(raw):
             _err(f"models.{mid}", f"is not in model_order {order}")
     catalog = {"version": VERSION, "model_order": list(order), "perf_order": list(perf_order),
                "prompt_sets": {k: list(v) for k, v in prompt_sets.items()},
+               "ab_prompt_sets": ab_sets,
                "fixtures": dict(fixtures), "drafters": {k: dict(v) for k, v in drafters.items()},
                "tiny": {k: {**v, "not_applicable": dict(v.get("not_applicable", {}))} for k, v in tiny.items()},
                "oracles": {k: dict(v) for k, v in oracles.items()},
@@ -341,6 +346,26 @@ def _validate(raw):
                 _err(f"models.{mid}", f"metric {k} is already owned by {seen[k]}")
             seen[k] = mid
     return catalog
+
+
+def _ab_prompt_sets(sets):
+    """The optional `[ab_prompt_sets]` table, `tools/ab`'s own sets (never the gate's)."""
+    _table(sets, "ab_prompt_sets")
+    out = {}
+    for name, files in sets.items():
+        key = f"ab_prompt_sets.{name}"
+        m = AB_SET_RE.match(name)
+        if not m:
+            _err(key, "a set name is a lower-case label ending in a letter, then its stream count and 'x' (agent4x)")
+        files = _strlist(files, key)
+        if len(files) != int(m.group(1)):
+            _err(key, f"is named for {m.group(1)} streams but lists {len(files)} prompt files")
+        for i, p in enumerate(files):
+            _relpath(p, f"{key}[{i}]")
+            if not p.endswith(".ids"):
+                _err(f"{key}[{i}]", f"must be a .ids file (its .json source sits beside it), not {p!r}")
+        out[name] = list(files)
+    return out
 
 
 def _mixed(m):
@@ -655,6 +680,8 @@ def required_paths(catalog):
             out.append(d["path"])
     for files in catalog["prompt_sets"].values():
         out += files
+    for files in catalog.get("ab_prompt_sets", {}).values():
+        out += files + [p.removesuffix(".ids") + ".json" for p in files]
     mx = catalog.get("mixed")
     if mx:
         out += list(mx["agents"]) + [mx["long"]]

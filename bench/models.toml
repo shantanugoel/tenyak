@@ -24,6 +24,15 @@ perf_order = ["qwen_bf16", "inkling", "qwen_fp8"]
 2x = ["bench/prompts/write.ids", "bench/prompts/code.ids"]
 1x = ["bench/prompts/write.ids"]
 
+# prompt sets for `tools/ab` only, for any model (the gate never runs them): the
+# name is a label, then the stream count.  Every .ids has its .json source beside
+# it, which Inkling re-tokenizes.
+[ab_prompt_sets]
+agent1x = ["bench/prompts/agent-edit-rs.ids"]
+agent4x = ["bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-edit.ids", "bench/prompts/agent-diff.ids", "bench/prompts/agent-write.ids"]
+ctx8k1x = ["bench/prompts/ctx8k-a.ids"]
+ctx8k4x = ["bench/prompts/ctx8k-a.ids", "bench/prompts/ctx8k-b.ids", "bench/prompts/ctx8k-c.ids", "bench/prompts/ctx8k-d.ids"]
+
 # files and directories the recipes share outside a model table
 [fixtures]
 chat_dir = "bench/prompts"

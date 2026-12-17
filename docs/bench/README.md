@@ -180,6 +180,12 @@ file back*, wrapped in control tokens (`</think>`, `<tool_call>`,
 come from this repo (`bench/prompts/agent/src/`), `bench/prompts/agent/mk.py`
 writes the `.json`, `bench/prompts/agent/ids.sh` tokenizes them.
 
+`bench/prompts/ctx8k-{a,b,c,d}.json` (+ `.ids`, 7.6k–8.5k tokens on both
+tokenizers) are the same form with a long `read_file` result and a request to
+explain it section by section, for long-context A/Bs whose output is prose that
+doesn't loop. `tools/ab` runs them as the `ctx8k1x`/`ctx8k4x` sets
+(`[ab_prompt_sets]` in `bench/models.toml`, which also has `agent1x`/`agent4x`).
+
 | prompt | tokens | what the model emits (plain greedy, BF16, `--decode 1024`) | used for |
 |---|---:|---|---|
 | `agent-plan` | 849 | a one-line thought, `</think>`, `read_file` call, `<|im_end|>` (38 tokens) | control slice |

@@ -714,7 +714,8 @@ through `tools/gpu --exclusive --needs-gib ...` when started without one, so
 never share its window), starts a fresh process per arm per repeat in ABBA
 order (`--repeat N` pairs; `--repeat 2 --json` inside each process), and reads
 only the last steady pass of the `--json` file. Provenance must match within an
-arm and across arms except for the declared difference (`--a`/`--b` knobs or
+arm and across arms except for the declared difference (`--a`/`--b` knobs,
+`--a-drafter`/`--b-drafter` on one binary with `--allow-change engine`, or
 `--allow-change coded,engine,model_fingerprint,kv_dtype`), every `--expect-a`/
 `--expect-b` commit is checked against the run's `git_sha`, and `dirty` needs
 `--allow-dirty`. Both commits must take the engine flags (#121 or later), and
@@ -722,7 +723,10 @@ the gate builds no older A/B base. It reports `B faster`, `B slower`, `no differ
 `inconclusive (noisy)`, with `result.json` and a paste-ready `summary.txt`
 under `--out` (default `tmp/ab/<UTC>/`); `--null` must report `no difference`
 (exit 0) or it exits 4, and "unchanged" may be claimed only on
-`no difference`. Run `--null` first on a new machine state:
+`no difference`. `--set` names one of the model's prompt sets or one of
+`[ab_prompt_sets]` in `bench/models.toml`; `--kv-cache-dtype` and `--budget`
+(multibench's row budget, default: the prompts' length) go to both arms. Run
+`--null` first on a new machine state:
 
 ```bash
 H=$(git rev-parse HEAD)

@@ -1,0 +1,322 @@
+# tenyak-serve
+
+Sampler, generate loop and an HTTP server for `tenyak-engine` that speaks
+OpenAI's chat completions, completions and Responses APIs and Anthropic's
+Messages API.
+
+```text
+crates/tenyak-serve
+├── src/sampler.rs    one logits row in, one token id out
+├── src/logprobs.rs   log-softmax, rank and top-k of a row; token text and offsets
+├── src/images.rs     the seam an image processor drops into
+├── src/video.rs      ffprobe/ffmpeg decoding + the checkpoint's video processor
+├── src/media.rs      where media bytes come from (data URL, http(s), local file)
+├── src/proc.rs       subprocess deadlines
+├── src/stop.rs       incremental detokenisation + stop detection
+├── src/generate.rs   one request's state, as scheduler hooks
+├── src/worker.rs     the thread that owns the Scheduler
+├── src/metrics.rs    what GET /metrics exports (Prometheus text)
+├── src/signals.rs    SIGTERM/SIGINT via sigwait, for the graceful shutdown
+├── src/http.rs       a hand-rolled HTTP/1.1 server (and CORS)
+├── src/api/mod.rs          the API type: request parsing, validation, response shapes
+├── src/api/chat.rs         /v1/chat/completions, and the chat path the other two share
+├── src/api/completions.rs  /v1/completions
+├── src/api/sse.rs          SSE framing and stream lifecycle, shared by every streaming endpoint
+├── src/api/anthropic.rs    /v1/messages: Anthropic's shapes, translated to chat
+├── src/api/responses.rs    /v1/responses: OpenAI's Responses shapes, translated to chat
+└── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck,
+                      logprobcheck
+```
+
+## Build
+
+```bash
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+export TENYAK_KERNEL_DIR=$PWD/kernels
+export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_qsa_tc.cu,tenyak_hc.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
+cargo build --release -p tenyak-serve
+cargo test  --release -p tenyak-serve
+```
+
+## Run
+
+```bash
+./target/release/tenyak-serve --model models/qwen4-35b-a3b --listen 127.0.0.1:8080
+```
+
+| flag | default | meaning |
+|---|---|---|
+| `--model DIR` | required | checkpoint (weights + `config.json`) |
+| `--tokenizer DIR` | `--model` | tokenizer files |
+| `--listen ADDR` | `127.0.0.1:8080` | |
+| `--model-id NAME` | the directory name | what `/v1/models` reports |
+| `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` and `/metrics` stay open |
+| `--slots N` | 4 | concurrent sequences |
+| `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot; 10.9 KiB with `--kv-cache-dtype fp8`, 6.6 KiB with `nvfp4`) |
+| `--kv-cache-gb G` | off | one KV-cache budget of G GiB shared by the slots and backed on demand, instead of `slots × max-len` reserved up front (see "Pooled KV cache") |
+| `--kv-slot-floor N` | off | with `--kv-cache-gb`: give every slot a floor of N rows (`0 < N < max-len`, computed as the bytes one fresh slot maps at N rows) inside the shared budget; admission reserves the other slots' floors and idle slots below their floor are kept (see "Pooled KV cache") |
+| `--kv-cache-dtype T` | `bf16` | `bf16`, `fp8` or `nvfp4` (experimental): store the attention KV cache quantised (see "Quantised KV cache") |
+| `--drafter D` | `auto` | the speculative drafter: `auto` (the DFlash2 drafter when its checkpoint is next to the model, else the MTP head), `dflash2`, `mtp` or `off`; the startup log says which runs and why (see `docs/CONFIG.md`, "Speculative decoding") |
+| `--drafter-dir DIR` | found | the DFlash2 checkpoint (`<model>/dflash2` or `<model>/../dflash2` when omitted); implies `--drafter dflash2` unless `--drafter` says otherwise |
+| `--spec-k N` | the drafter's own | draft length, 0..=7: the MTP head drafts 2, DFlash2 and DSpark their block; `0` turns speculation off |
+| `--print-options` | | print the engine's spec as JSON and exit before any weight opens |
+| `--row-budget N` | 16384 | rows one scheduler step may feed |
+| `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
+| `--default-max-tokens N` | the rest of the context | when a request does not say |
+| `--max-max-tokens N` | none | above this a request is refused, not clamped |
+| `--max-conns N` | 64 | concurrent connections |
+| `--max-queue N` | none | at most N requests wait for a slot; more get 429 with `Retry-After: 1` (see "Queue, timeouts, shutdown") |
+| `--request-timeout S` | none | end a request S seconds after slot admission (prefill + decode, excluding queue wait): a stream gets an error event, a non-streamed request a 504 |
+| `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, running requests get up to S seconds to finish before they are cancelled |
+| `--cors-origin ORIGIN` | none | allow browser calls from `scheme://host[:port]`, or `*`; repeatable or comma-separated |
+| `--responses-store N` | 64 | `/v1/responses` keeps the last N responses in memory for `previous_response_id`; 0 keeps none |
+| `--no-prefix-cache` | | prefill every prompt from scratch (see "Prefix cache") |
+| `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), each the slot's 256-aligned state (~61.6 MiB on Qwen4, ~176.8 MiB on Inkling, +10.3 MiB with DFlash2); the pool is charged separately even with `--kv-cache-gb`, so one checkpoint on 32 slots is 32 × the aligned segment instead of 128 ×; 0 keeps only each slot's live end |
+| `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
+| `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
+| `--prefix-reply-every N` | 64 | a request that is still generating snapshots its live end every N committed tokens (two kept per slot), so a next turn sent before the reply is done resumes near its end instead of at the previous prompt's end; 0 = off |
+| `--prefix-cache-gb G` | off | a prefix store RAM arena of G GiB (whole 2 MiB blocks), allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store"). It is optional: below the 8 GiB free floor the memory plan drops the whole request to 0 (never an intermediate size) with one `[memory] prefix RAM requested=... effective=0 reason=...` line, keeping snapshots and the disk tier; an explicit positive sub-block request is refused |
+| `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, allocates a **4 × 64 MiB pinned staging ring** in RAM (4 × 4 MiB when the disk budget is below 512 MiB; `--prefix-cache-gb 0` is disk-only), and survives restarts of the same build (model/KV/drafter fingerprint **and** its numerics identity; see "Prefix store") |
+| `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` (disk capacity is not RAM) |
+| `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
+| `--prefix-store-trust-build` | off | development only: restore disk entries written by another kernel build or numerics epoch, and tag what this process writes so no normal run ever restores it; outputs can differ from a cold run. Needs `--prefix-store-dir` |
+| `--prefix-store-prune` | | remove this model's disk entries from other builds, which are otherwise kept outside the budget; needs `--prefix-store-dir` and the directory to itself (refused while another tenyak process has it open) |
+| `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
+| `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
+| `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
+| `--no-vision` / `--vision` | on when the checkpoint has a tower | build the vision tower |
+| `--vision-max-patches N` | 4096 | patches the tower allocates for; a larger image or frame pair is scaled down to fit |
+| `--no-video` | | refuse video parts even with the tower built |
+| `--video-fps X`, `--video-max-frames N`, `--video-frame-tokens N` | 2, 768, 768 | frame sampling and the per-frame-pair token cap |
+| `--no-remote-media` | | do not fetch `http(s)` media URLs |
+| `--allowed-local-media-path DIR` | none | serve `file://` URLs and absolute paths under `DIR` |
+| `--media-max-mb N` | 1024 | largest media file accepted |
+| `--logprobs-mode M` | `raw` | `raw` or `processed`: which distribution sampled-token logprobs describe (see "Logprobs") |
+
+The engine is built **on its own thread**, so the process comes up only once the
+weights are mapped; the first token also pays the cold weight stream.
+
+### Endpoints
+
+* `GET /health` — `{status, model, max_queue, active_requests,
+  running_requests, waiting_requests, waiting_choices, steps, rows, failed_requests,
+  kv_cache: {pooled, dtype, budget_bytes, used_bytes, running_bytes, preemptions,
+  evictions, unfit}, prefix_cache: {enabled, hits, misses, cached_tokens,
+  prompt_tokens, copies, copied_tokens, waits, store: {enabled, budget_bytes,
+  used_bytes, entries, points, hits, hit_tokens, saves, evictions, superseded,
+  skipped, disk: {enabled, budget_bytes, used_bytes, entries, points, writes,
+  hits, hit_tokens, evictions, expired, corrupt, skipped}}}}` (`store`: the
+  prefix store, `--prefix-cache-gb` / `--prefix-store-dir`; its hits and
+  tokens are included in `hits` / `cached_tokens`, and `disk` tracks the
+  `O_DIRECT` spill tier) (`kv_cache` counts only with
+  `--kv-cache-gb`: bytes backed, of which by running requests;
+  `unfit`: requests ended `length` because the budget cannot hold them) (`active` = running + waiting; `waiting_choices`:
+  choices of `n > 1` requests waiting for a slot, not in `waiting_requests`;
+  `copies`: hits whose
+  state was copied from another slot, included in `hits`; `waits`: requests
+  that waited for a running prefill to reach a cache point they share).
+  `status` is `ok` (200), or `draining` with a 503 once a shutdown has begun
+* `GET /metrics` — Prometheus text format, vLLM's metric names (see "Timings
+  and metrics")
+* `GET /v1/models`
+* `POST /v1/chat/completions` — streaming (SSE) and non-streaming; image and
+  video content parts (`image_url` / `video_url`, or HF's `image` / `video`)
+  as base64 data URLs, `http(s)` URLs (fetched with `curl`) or allowed local
+  files
+* `POST /v1/completions` — a string prompt, an array of token ids, or a list
+  of either (one choice per prompt, `index` in order; not with `stream`)
+* `POST /tokenize`, `POST /detokenize` (also under `/v1/`) — vLLM's shapes
+  (see "Tokenize")
+* `POST /v1/messages`, `POST /v1/messages/count_tokens` — Anthropic's
+  Messages API; `POST /v1/responses` — OpenAI's Responses API, stateless
+  plus `previous_response_id` (see "Anthropic Messages and OpenAI Responses")
+
+Honoured: `temperature`, `top_p`, `top_k` (`-1` or `0` = off), `min_p`,
+`max_tokens` / `max_completion_tokens`, `min_tokens`, `stop` (string or
+array; matched on the text, so it can fire inside a token, and the response
+ends where it starts, streamed or not), `stop_token_ids`, `include_stop_str_in_output`, `seed`,
+`presence_penalty`, `frequency_penalty`, `repetition_penalty` (or
+`repeat_penalty`), `stream`, `stream_options.include_usage`, `tools`,
+`tool_choice` (`none`, `auto`, `required`, a named function),
+`parallel_tool_calls`, `response_format` (`text`, `json_object`,
+`json_schema`; see "Structured outputs"), `logprobs`, `top_logprobs`,
+`prompt_logprobs`, `echo`, `logit_bias` (see "Logprobs"), `n` (see
+"Several choices"), `model`.  Filters apply in vLLM's order: penalties, temperature, then
+`min_p` and `top_k`, then `top_p` over what is left.
+
+Thinking: `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none`,
+`minimal`, `medium` map to the nearest), `enable_thinking` and
+`preserve_thinking`, either at the top level or in `chat_template_kwargs`
+(which wins), or as `reasoning: {"effort": ...}`.  With thinking on the
+response carries `reasoning_content`; with it off, everything is `content`.
+Tool calls come back as `tool_calls` with `finish_reason: "tool_calls"`; a
+stream holds back the text from `< tool_call>` on and sends the parsed calls as
+one delta at the end.
+
+Video: `mm_processor_kwargs: {"fps": X}` or `{"num_frames": N}`, or the same
+keys on the content part.  Frames are decoded with `ffmpeg`, sampled and resized
+exactly as transformers' `Qwen3VLVideoProcessor` does (with qwen-vl-utils'
+per-frame pixel cap), and each frame pair goes into the prompt as
+`<t seconds>< |vision_start|>…< |vision_end|>`, as the checkpoint's processor
+writes it.  `videoproccheck` holds this to the checkpoint's own output, bit
+for bit.
+
+`usage` (and the streamed usage chunk with `stream_options.include_usage`)
+carries `prompt_tokens_details.cached_tokens`: the prompt tokens the prefix
+cache reused.  Every response also carries llama.cpp's `timings` (below).
+
+Refused with a 400 rather than silently ignored, because they change the
+output: `n` outside 1..16, `best_of` other than `n`, more than 20 logprobs, `top_logprobs` without `logprobs:
+true`, a `logit_bias` id outside the vocabulary or bias outside [-100, 100],
+`max_tokens: 0` without `echo` or `prompt_logprobs`, a
+`response_format` type other than `text` / `json_object` / `json_schema`, a
+schema the grammar compiler cannot handle, `suffix`, `ignore_eos:
+true`, `mm_processor_kwargs.do_sample_frames: false`, a `max_tokens` above
+`--max-max-tokens`, and a prompt that fills `--max-len` or leaves fewer than
+64 tokens of room for an over-budget `max_tokens` (`context_length_exceeded`;
+when at least 64 tokens remain, `max_tokens` is clamped to the remaining room
+and finishes with `finish_reason: "length"`).  Their no-op values are accepted.
+
+### Anthropic Messages and OpenAI Responses
+
+Both are translated into a chat completions request and go through the same
+path (`Api::submit_chat`): the chat template (and its prefix-cache
+boundaries), the sampler, the grammar and the tool-call parser.  Only the
+request and response shapes are new.  `--api-key` is accepted as
+`x-api-key` or `Authorization: Bearer`; any `model` name is accepted (the
+response reports `--model-id`).  `--max-queue`, `--request-timeout`, the
+graceful shutdown, CORS, `/metrics` and `timings` apply as on the chat
+endpoint, each answering in its API's own shape (below).
+
+**`/v1/messages`** (and `/v1/messages/count_tokens`, which answers
+`{"input_tokens": N}` for the prompt the same fields would build):
+
+| Anthropic | mapped to |
+|---|---|
+| `system` (string or text blocks, joined with a blank line) | a system message |
+| a `system` turn inside `messages` (Claude Code sends these) | a system message in place |
+| `text`, `image` blocks (`base64` or `url` source) | text and `image_url` parts |
+| assistant `thinking` blocks / `tool_use` blocks | the turn's reasoning / tool calls (`input` as arguments) |
+| `tool_result` blocks (string, or text and image blocks) | tool messages, in order, before the rest of that user turn |
+| `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | the same; the chat endpoint's extensions (`min_p`, `seed`, `min_tokens`, the penalties, `logit_bias`) are accepted too |
+| `thinking: {"type": "disabled"}` | effort `off` |
+| `thinking: {"type": "enabled", "budget_tokens": B}` | effort `low` (B < 4096), `high` (B < 16384), else `xhigh`; the budget itself is not a cap (`max_tokens` is) |
+| `thinking: {"type": "adaptive"}` | thinking on at the server's level |
+| `output_config.effort` (`low`, `medium`, `high`, `max`) | effort `low`, `high`, `high`, `xhigh` (wins over the budget) |
+| no `thinking` | the server's default: **the model thinks** (Anthropic's API would not); send `disabled` to turn it off |
+| custom tools (`name`, `description`, `input_schema`, `strict`) | function tools |
+| a tool with `defer_loading: true`; a `tool_reference` block (tool search's result) | left out of the tool list; the deferred tool's definition as text in that turn |
+| `tool_choice` `auto` / `any` / `tool` / `none`, `disable_parallel_tool_use` | `auto` / `required` / a named function / `none`, `parallel_tool_calls: false` (`any` and `tool` are enforced by the grammar) |
+| `output_config.format` / `output_format` `json_schema` | `response_format` `json_schema` (enforced) |
+
+The response is a `message` with `thinking` (signature `""`), `text` and
+`tool_use` (`id` `toolu_…`) blocks; `stop_reason` is `end_turn`,
+`max_tokens`, `stop_sequence` (with `stop_sequence` naming the string) or
+`tool_use`.  `usage.input_tokens` excludes what the prefix cache reused,
+which is `cache_read_input_tokens` (Anthropic's split; their sum is the
+prompt); `cache_creation_input_tokens` is 0.  Streamed: `message_start`
+(usage as known then), `ping`, per block `content_block_start`,
+`content_block_delta` (`text_delta`, `thinking_delta`, then a
+`signature_delta` with `""` before a thinking block closes; a tool call is one
+`input_json_delta` with the whole arguments, sent when the call has been
+parsed at the end), `content_block_stop`, then `message_delta` (stop reason,
+final `usage`, `timings`) and `message_stop`.  A `ping` follows every 10 s of
+silence (a long prefill).  Errors are `{"type": "error", "error": {"type",
+"message"}}` with the type from the status (`invalid_request_error`,
+`authentication_error`, `not_found_error`, `rate_limit_error` for the 429,
+`overloaded_error` for a 503, `timeout_error` for the 504, `api_error`);
+mid-stream, a timeout, a failure or a shutdown past the grace ends the stream
+with an `error` event (`timeout_error`, `api_error`, `overloaded_error`)
+instead of `message_stop`.  Refused (400): server and Anthropic-defined tools
+(`web_search_…`, `bash_…`, …), `document` and other block types, a final
+assistant message (prefill), `mcp_servers`.  Ignored: `metadata`,
+`cache_control`, `service_tier`, `container`, `context_management`,
+`thinking.display`, the signatures sent back.
+
+**`/v1/responses`**:
+
+| Responses | mapped to |
+|---|---|
+| `input` string, or `message` items (`input_text`, `output_text`, `input_image` by URL / data URL) | messages |
+| `reasoning` items (`content` `reasoning_text`, else `summary` text) | the next assistant turn's reasoning |
+| `function_call` / `function_call_output` items | the assistant turn's tool calls / tool messages |
+| `instructions` | a system message (not carried over by `previous_response_id`, as OpenAI documents) |
+| function tools (`strict` only when given), `namespace` groups of them (the model sees `namespace.name`; calls come back with `name` and `namespace` split, as OpenAI writes them), `tool_choice` (`auto`, `none`, `required`, `{"type": "function", "name"}`), `parallel_tool_calls` | the chat endpoint's, enforced the same way |
+| `reasoning.effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) | effort `off`, `low`, `low`, `high`, `high`, `xhigh` |
+| `text.format` (`text`, `json_object`, `json_schema`) | `response_format` (enforced) |
+| `max_output_tokens`, `temperature`, `top_p` | the same, plus the chat endpoint's extensions (`top_k`, `min_p`, `seed`, `min_tokens`, the penalties, `logit_bias`, `stop`) |
+| `previous_response_id` | the stored conversation first: the last `--responses-store` responses (default 64; `store: false` keeps one out) are kept in memory as the messages that led to them plus their own turn; an unknown id (or one from before a restart) is a 400 |
+
+The output items are `reasoning` (the reasoning as its `reasoning_text`
+content, and also as its summary when `reasoning.summary` is set: the model
+writes no separate summary; `encrypted_content` is null), `message`
+(`output_text`) and `function_call` (`call_id` `call_…`).  `status` is
+`completed`, or `incomplete` with `incomplete_details.reason:
+"max_output_tokens"`.  `usage.input_tokens` includes the cached tokens
+(`input_tokens_details.cached_tokens`, OpenAI's split);
+`output_tokens_details.reasoning_tokens` counts the reasoning block.
+Streamed (each event with `sequence_number`): `response.created`,
+`response.in_progress`, per item `response.output_item.added`, then for a
+message `response.content_part.added`, `response.output_text.delta`…,
+`response.output_text.done`, `response.content_part.done`; for reasoning
+the same with `response.reasoning_text.*` (or `response.reasoning_summary_part.*`
+and `response.reasoning_summary_text.*` with a summary asked for); for a call
+`response.function_call_arguments.delta` (the whole arguments) and `.done`;
+then `response.output_item.done`, and `response.completed` (or
+`response.incomplete`) with the whole response.  A timeout, a failure or a
+shutdown past the grace ends it with `response.failed` (`error.code`
+`server_error`, the reason in `message`).  An SSE comment keeps a silent
+stream alive every 10 s.  Errors use OpenAI's shape.  Hosted tools
+(`web_search*`, `file_search`, `code_interpreter`, `image_generation`,
+`computer_use*`, `mcp`, `local_shell`, `tool_search`) are left out: no tool
+runs here, so the model is not shown them (Codex sends `web_search`).
+Refused (400): `custom` and unknown tool types, `input_file` and `file_id`
+images, `item_reference`, `background`, `conversation`, `prompt`
+templates.  Ignored: `include`, `metadata` (echoed), `truncation`, `user`,
+`service_tier`, `prompt_cache_key`, `top_logprobs`.
+
+`tools/sdk_e2e.py` (real checkpoint; `tools/gpu tools/sdk_e2e.py`) drives
+both through the official `anthropic` and `openai` Python SDKs, installed
+into `tmp/sdk-venv` on first use: text, two images (base64 and URL), thinking
+on and off, tools (a call, its result, the answer; forced with `any` /
+`required` / a named tool), each streamed (through the SDKs' own event
+accumulators) and not, plus `count_tokens`, stop sequences, `responses.parse`
+with a pydantic model and `previous_response_id`.  Last run: 41 checks pass
+(anthropic 2.17.0, openai 3.65.0).
+
+Coding agents, checked by hand (a function renamed across two files in a scratch git
+repository): Claude Code 2.1.336 with
+`ANTHROPIC_BASE_URL=http://host:port ANTHROPIC_AUTH_TOKEN=<key> claude -p … --model
+tenyak` made the edits in 9 turns (40 s), and Codex CLI 0.173 with a
+`model_providers.<name>` entry (`base_url = "http://host:port/v1"`,
+`wire_api = "responses"`, `env_key`) made them, ran the test and reported it
+passing (2 min).  Both send large prompts (Claude Code about 19k tokens of
+tools and system prompt, Codex about 49k) and ask for `max_tokens` 32000: give
+the server `--max-len` 131072 or so.
+
+### Tokenize
+
+`POST /tokenize` counts what a generation request would feed the engine:
+
+* `{"prompt": "text"}` — the tokens `/v1/completions` makes of that text
+  (control tokens written in the text stay text, as there).
+* `{"messages": [...]}` — the tokens `/v1/chat/completions` makes of that
+  conversation, with the same template options: `tools`, `tool_choice`
+  (`none` hides the tools), `reasoning_effort`, `enable_thinking`,
+  `preserve_thinking`, `chat_template_kwargs`, `reasoning`, and image and
+  video parts (fetched, processed and expanded into their placeholder runs,
+  so an image costs here what it costs there; `mm_processor_kwargs` too).
+  Plus vLLM's `add_generation_prompt` (default `true`; `false` drops the
+  assistant prompt). `continue_final_message` and a custom `chat_template`
+  are refused (400), as the chat endpoint has neither.
+* `add_special_tokens` is accepted and changes nothing: this tokenizer adds
+  no BOS or EOS. `return_token_strs: true` adds `token_strs`, each token's
+  text (`bytes:\xNN` for one that is not UTF-8 on its own).
+
+The answer is `{"count", "max_model_len", "tokens", "token_strs"}`
+(`token_strs` is `null` unless asked for).  `POST /detokenize` takes
+`{"tokens": [ids]}` and answers `{"prompt": text}`, control tokens written
+out; an id outside the vocabulary is a 400.  Both need the API key when one
+is set.  (vLLM checks its key only under `/v1`, `/v2` and a few other
+prefixes, so its `/tokenize` is open; here only `/health` and `/metrics` are
+open, since a tokenize request can make the server fetch and decode media.)

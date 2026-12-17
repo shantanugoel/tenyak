@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the agent-turn chat prompts in bench/prompts/ (std-lib only).
 
-    python3 bench/prompts/agent/mk.py            # writes bench/prompts/agent-*.json
+    python3 bench/prompts/agent/mk.py            # writes bench/prompts/{agent,ctx8k}-*.json
     ./target/release/tenyak-tokenize chat --model-dir models/qwen4-35b-a3b \
         --chat bench/prompts/agent-edit.json --ids-only | tr ' ' '\\n' > bench/prompts/agent-edit.ids
     # (bench/prompts/agent/ids.sh does that for every prompt)
@@ -10,7 +10,11 @@ Each prompt is the history of a coding agent just before its next assistant
 turn: a system prompt, a tool list, an earlier read_file call with its result
 (files from this repo, in src/) and the user's request.  What the model emits
 next is a tool call that quotes the file (the copy prompts), a plan (agent-plan),
-prose (agent-final) or new code (agent-fresh).  See docs/bench/README.md.
+prose (agent-final) or new code (agent-fresh).  The ctx8k-{a..d} prompts are
+the long-context set: one read_file result of about 8k tokens (frozen copies of
+repo docs in src/ctx-*.txt, with chat control tokens broken up) and a request
+for a prose walk through it, so the output is neither a raw-text continuation
+nor a repetition of the file.  See docs/bench/README.md.
 """
 import json
 import pathlib
@@ -76,8 +80,12 @@ def src(name):
     return (SRC / name).read_text()
 
 
+def dump_as(fname, req):
+    (OUT / f"{fname}.json").write_text(json.dumps(req, indent=1) + "\n")
+
+
 def dump(name, req):
-    (OUT / f"agent-{name}.json").write_text(json.dumps(req, indent=1) + "\n")
+    dump_as(f"agent-{name}", req)
 
 
 FLOOR = src("floor.py")
@@ -193,3 +201,15 @@ dump("fresh", {"messages": [
      "Add `KeyedLimiter`, which keeps one bucket per key (LRU-evicted past `max_keys`) and exposes "
      "`try_acquire(key, n=1)`. Write it with write_file."},
 ], "tools": [READ, LIST, GREP, REPLACE, WRITE, PATCH, TESTS, SHELL, CREATE, DELETE], "reasoning_effort": "low"})
+
+# --- ctx8k-{a..d}: about 8k tokens of one document, then prose about it ------
+for name, path, frozen in (("a", "docs/DESIGN.md", "ctx-design.md.txt"),
+                           ("b", "docs/DEVELOPING.md", "ctx-developing.md.txt"),
+                           ("c", "crates/tenyak-serve/README.md", "ctx-serve.md.txt"),
+                           ("d", "docs/bench/qwen4-35b-a3b.md", "ctx-bench.md.txt")):
+    dump_as(f"ctx8k-{name}", {"messages": [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": f"Read {path} and explain what this file covers, section by section."},
+        thought("I should read the file first.", ("read_file", {"path": path})),
+        {"role": "tool", "content": src(frozen)},
+    ], "tools": [READ, LIST, GREP], "reasoning_effort": "high"})
