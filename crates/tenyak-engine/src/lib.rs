@@ -32,6 +32,7 @@ pub mod rope;
 pub mod row_window;
 pub mod runner;
 pub mod scheduler;
+pub(crate) mod slots;
 pub mod spec;
 pub mod state;
 pub(crate) mod util;

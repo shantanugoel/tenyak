@@ -43,6 +43,7 @@ use crate::memplan::MemoryPlan;
 use crate::options::EngineSpec;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
+use crate::slots::{self, ResetScope, SlotCx, SlotOps, SlotTable};
 use crate::runner::{
     GraphKey, GraphStats, Inkling2Runner, MropeSpan, PassRun, Qwen4Runner, Runtime,
 };
@@ -241,6 +242,7 @@ impl Engine {
             kv_budget_shrunk: false,
             kv_stats: Default::default(),
             kv_ahead: vec![usize::MAX; slots],
+            slot_table: SlotTable::new(slots),
             snap_buf,
             snap_seg,
             prof: Runtime::profile_from_env(),
@@ -343,11 +345,11 @@ impl Engine {
     }
 
     pub fn is_slot_in_use(&self, slot: usize) -> bool {
-        self.runner.is_slot_in_use(slot)
+        self.rt.slot_table.is_live(slot)
     }
 
     pub(crate) fn set_slot_in_use_for_test(&mut self, slot: usize, in_use: bool) -> Option<bool> {
-        self.runner.set_slot_in_use_for_test(slot, in_use)
+        self.rt.slot_table.set_live_for_test(slot, in_use)
     }
 
     pub(crate) fn set_kv_budget_for_test(&mut self, budget: Option<usize>) -> Option<usize> {
@@ -602,50 +604,12 @@ impl Engine {
 
     /// Start a sequence in a free slot.
     pub fn new_sequence(&mut self) -> Result<usize, String> {
-        let eos = self.eos();
-        let slot = match &mut self.runner {
-            ModelRunner::Qwen4(q) => q
-                .state
-                .alloc_slot(eos as u64)
-                .ok_or("no free sequence slot")?,
-            ModelRunner::Inkling2(i) => i
-                .state
-                .alloc_slot()
-                .ok_or("no free sequence slot")?,
-        };
-        let res: Result<(), String> = (|| {
-            self.kv_release(slot, Some(0))?;
-            match &mut self.runner {
-                ModelRunner::Qwen4(q) => {
-                    q.state.reset_slot(slot)?;
-                    q.drafter.reset_slot(slot, true)?;
-                }
-                ModelRunner::Inkling2(i) => {
-                    i.state.reset_slot(slot)?;
-                    if let Some(ds) = i.dspark.as_mut() {
-                        ds.reset_slot(slot, true)?;
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = res {
-            match &mut self.runner {
-                ModelRunner::Qwen4(q) => q.state.free_slot(slot),
-                ModelRunner::Inkling2(i) => i.state.free_slot(slot),
-            }
-            return Err(e);
-        }
-        self.rt.last_rows[slot] = 0;
-        Ok(slot)
+        slots::new_sequence(self)
     }
 
     /// Release a slot so another sequence can use it.
     pub fn free_sequence(&mut self, slot: usize) {
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.state.free_slot(slot),
-            ModelRunner::Inkling2(i) => i.state.free_slot(slot),
-        }
+        slots::free(self, slot);
     }
 
     /// Start a sequence in a chosen free slot (the prefix cache's admission),
@@ -655,66 +619,13 @@ impl Engine {
         if slot >= slots {
             return Err(format!("slot {slot} out of range {slots}"));
         }
-        let eos = self.eos();
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => {
-                q.state
-                    .claim_slot(slot, eos as u64, reset == SlotReset::Keep)?;
-                let res: Result<(), String> = match reset {
-                    SlotReset::All => (|| {
-                        q.state.reset_slot(slot)?;
-                        q.drafter.reset_slot(slot, true)?;
-                        Ok(())
-                    })(),
-                    SlotReset::State => (|| {
-                        q.state.reset_slot_state(slot)?;
-                        q.drafter.reset_slot(slot, false)?;
-                        Ok(())
-                    })(),
-                    SlotReset::Keep => return Ok(()),
-                };
-                if let Err(e) = res {
-                    q.state.free_slot(slot);
-                    return Err(e);
-                }
-                q.mrope_spans[slot].clear();
-            }
-            ModelRunner::Inkling2(i) => {
-                i.state.claim_slot(slot, reset == SlotReset::Keep)?;
-                let res: Result<(), String> = match reset {
-                    SlotReset::All => (|| {
-                        i.state.reset_slot(slot)?;
-                        if let Some(ds) = i.dspark.as_mut() {
-                            ds.reset_slot(slot, true)?;
-                        }
-                        Ok(())
-                    })(),
-                    SlotReset::State => (|| {
-                        i.state.reset_slot_state(slot)?;
-                        if let Some(ds) = i.dspark.as_mut() {
-                            ds.reset_slot(slot, false)?;
-                        }
-                        Ok(())
-                    })(),
-                    SlotReset::Keep => return Ok(()),
-                };
-                if let Err(e) = res {
-                    i.state.free_slot(slot);
-                    return Err(e);
-                }
-            }
-        }
-        self.rt.last_rows[slot] = 0;
-        Ok(())
+        slots::claim(self, slot, reset)
     }
 
     /// Release a slot but keep its length and state, so the prefix cache can
     /// resume it ([`Engine::claim_sequence`] with [`SlotReset::Keep`]).
     pub fn release_sequence(&mut self, slot: usize) {
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.state.in_use[slot] = false,
-            ModelRunner::Inkling2(i) => i.state.in_use[slot] = false,
-        }
+        slots::release(self, slot);
     }
 
     /// Run `tokens` for the sequence in `slot` and return the logits of the
@@ -900,6 +811,50 @@ impl Engine {
 
     pub(crate) fn forward_rows(&mut self, tokens: &[u32], slots: &[usize], rows: &[usize]) -> Result<Vec<f32>, String> {
         self.forward_impl(tokens, slots, rows, &[])
+    }
+}
+
+impl SlotOps for Engine {
+    fn table(&mut self) -> &mut SlotTable {
+        &mut self.rt.slot_table
+    }
+
+    fn cx(&self) -> SlotCx {
+        SlotCx { eos: self.eos() as u64 }
+    }
+
+    fn kv_release_all(&mut self, slot: usize) -> Result<(), String> {
+        self.kv_release(slot, Some(0)).map(drop)
+    }
+
+    fn parts_claim(&mut self, slot: usize, keep: bool, cx: &SlotCx) {
+        let (pool, drafter) = self.runner.slot_parts_mut();
+        pool.claim(slot, keep, cx);
+        if let Some(d) = drafter {
+            d.claim(slot, keep, cx);
+        }
+    }
+
+    fn parts_reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
+        let (pool, drafter) = self.runner.slot_parts_mut();
+        pool.reset(slot, scope)?;
+        drafter.map_or(Ok(()), |d| d.reset(slot, scope))
+    }
+
+    fn parts_free(&mut self, slot: usize) {
+        let (pool, drafter) = self.runner.slot_parts_mut();
+        pool.free(slot);
+        if let Some(d) = drafter {
+            d.free(slot);
+        }
+    }
+
+    fn after_claim_reset(&mut self, slot: usize) {
+        self.runner.clear_mrope(slot);
+    }
+
+    fn zero_last_rows(&mut self, slot: usize) {
+        self.rt.last_rows[slot] = 0;
     }
 }
 

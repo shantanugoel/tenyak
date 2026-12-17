@@ -21,6 +21,7 @@ use tenyak_model::{
 use crate::dspark::DsparkDrafter;
 use crate::forward::Engine;
 use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, PassRun, Runtime, EXTRA_LOGITS_ROWS};
+use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered};
 use crate::vision_inkling2::Inkling2VisionTower;
 
@@ -722,7 +723,6 @@ pub struct Inkling2StatePool {
     pub num_visits: usize,
 
     pub seq_len: Vec<usize>,
-    pub in_use: Vec<bool>,
 }
 
 /// The sizes [`Inkling2StatePool::build`] allocates, computed without
@@ -967,7 +967,6 @@ impl Inkling2StatePool {
             num_swa_visits,
             num_visits: visits.len(),
             seq_len: vec![0; slots],
-            in_use: vec![false; slots],
         };
         // The table is what memplan and the startup guard trust: what was
         // allocated must be exactly what it asked for, key for key.  The
@@ -1042,29 +1041,6 @@ impl Inkling2StatePool {
             }
         }
         v
-    }
-
-    pub fn alloc_slot(&mut self) -> Option<usize> {
-        let slot = self.in_use.iter().position(|u| !*u)?;
-        self.in_use[slot] = true;
-        self.seq_len[slot] = 0;
-        Some(slot)
-    }
-
-    pub fn claim_slot(&mut self, slot: usize, keep: bool) -> Result<(), String> {
-        if self.in_use[slot] {
-            return Err(format!("slot {slot} is in use"));
-        }
-        self.in_use[slot] = true;
-        if !keep {
-            self.seq_len[slot] = 0;
-        }
-        Ok(())
-    }
-
-    pub fn free_slot(&mut self, slot: usize) {
-        self.in_use[slot] = false;
-        self.seq_len[slot] = 0;
     }
 
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
@@ -1163,6 +1139,26 @@ impl Inkling2StatePool {
 
     pub(crate) fn positional_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
         self.global_kv.positional(slot, r, true, false)
+    }
+}
+
+impl SlotState for Inkling2StatePool {
+    /// Without `keep` the length starts over.
+    fn claim(&mut self, slot: usize, keep: bool, _cx: &SlotCx) {
+        if !keep {
+            self.seq_len[slot] = 0;
+        }
+    }
+
+    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
+        match scope {
+            ResetScope::All => self.reset_slot(slot),
+            ResetScope::State => self.reset_slot_state(slot),
+        }
+    }
+
+    fn free(&mut self, slot: usize) {
+        self.seq_len[slot] = 0;
     }
 }
 

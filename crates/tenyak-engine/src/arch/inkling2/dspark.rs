@@ -33,6 +33,7 @@ use tenyak_cuda::{
 use tenyak_model::safetensors::Dtype;
 use tenyak_model::{Inkling2MtpConfig, Inkling2TextConfig, ModelStore, TensorId};
 
+use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::state::KvBank;
 
 const NSPLIT: usize = 8;
@@ -2304,6 +2305,16 @@ impl DsparkDrafter {
     pub fn f_rnn_for_test(&self) -> &DeviceBuf {
         &self.state.f_rnn
     }
+}
+
+impl SlotState for DsparkDrafter {
+    fn claim(&mut self, _slot: usize, _keep: bool, _cx: &SlotCx) {}
+
+    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
+        self.reset_slot(slot, scope == ResetScope::All)
+    }
+
+    fn free(&mut self, _slot: usize) {}
 }
 
 #[cfg(test)]

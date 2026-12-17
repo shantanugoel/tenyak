@@ -19,6 +19,7 @@ use crate::forward::Engine;
 use crate::mtp::MtpHead;
 use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
+use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::state::QsaBank;
 
 /// Static capabilities of the active drafter, queried by the scheduler and server.
@@ -187,6 +188,16 @@ impl Drafter {
             m.rows[dst] = m.rows[src];
         }
     }
+}
+
+impl SlotState for Drafter {
+    fn claim(&mut self, _slot: usize, _keep: bool, _cx: &SlotCx) {}
+
+    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
+        self.reset_slot(slot, scope == ResetScope::All)
+    }
+
+    fn free(&mut self, _slot: usize) {}
 }
 
 /// What one speculative step produced.
