@@ -373,7 +373,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     }
     let mut block = None;
     if engine.planned_dflash().is_some() {
-        block = Some(tenyak_engine::dflash::default_dflash_block(engine.logits_rows())?);
+        block = Some(tenyak_engine::arch::qwen4::dflash::default_dflash_block(engine.logits_rows())?);
         engine.enable_planned_dflash()?;
     }
     eprintln!("[tenyak] {}", opts.drafter.describe(engine.drafter_caps().name, block));

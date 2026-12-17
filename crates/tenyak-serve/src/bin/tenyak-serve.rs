@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use tenyak_engine::imageproc_inkling2::ImageProcessor as ArchImageProcessor;
+use tenyak_engine::arch::inkling2::imageproc_inkling2::ImageProcessor as ArchImageProcessor;
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::SPEC_MAX_K;
 use tenyak_engine::{EngineOptions, PlannedStartup};

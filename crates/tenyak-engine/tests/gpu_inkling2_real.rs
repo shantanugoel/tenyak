@@ -11,7 +11,7 @@ use std::sync::Arc;
 use common::{compare_metrics, repo_root, require, verify_dspark_case, GPU_TEST_LOCK};
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
 use tenyak_engine::runner::ImageInput;
-use tenyak_engine::vision_inkling2::Inkling2VisionTower;
+use tenyak_engine::arch::inkling2::vision_inkling2::Inkling2VisionTower;
 use tenyak_model::{ModelConfig, ModelStore, StoreOptions, StorePolicy, VisionArchConfig};
 
 fn read_f32_bin(path: &Path) -> Vec<f32> {

@@ -15,7 +15,7 @@ use tenyak_cuda::{DeviceBuf, GraphExec, Lt, PinnedBuf, Stream};
 use tenyak_model::{CommonTextConfig, ModelArch, ModelConfig, ModelStore};
 
 use crate::kvpool::KvStats;
-use crate::mtp::SpecTiming;
+use crate::spec::SpecTiming;
 use crate::prefix::{CopyFault, RestoreFault};
 use crate::prefixstore::Part;
 use crate::profile::{Profile, Stage};
@@ -609,7 +609,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.ws.device_bytes(),
             Self::Inkling2(i) => {
-                i.ws.device_bytes() + i.drafter.get::<crate::dspark::DsparkDrafter>().map_or(0, |d| d.ws_device_bytes())
+                i.ws.device_bytes() + i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>().map_or(0, |d| d.ws_device_bytes())
             }
         }
     }
@@ -619,7 +619,7 @@ impl ModelRunner {
             Self::Qwen4(q) => q.state.per_slot_bytes(),
             Self::Inkling2(i) => {
                 let (mut fixed, mut per_tok) = i.state.per_slot_bytes();
-                if let Some(ds) = i.drafter.get::<crate::dspark::DsparkDrafter>() {
+                if let Some(ds) = i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>() {
                     let (df, dt) = ds.per_slot_bytes();
                     fixed += df;
                     per_tok += dt;

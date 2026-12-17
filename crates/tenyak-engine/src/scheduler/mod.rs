@@ -1397,7 +1397,7 @@ impl Scheduler {
                 let end = (start + rows).min(seq.prompt_len.saturating_sub(1));
                 let mut p = start;
                 while p < end {
-                    let n = (end - p).min(crate::forward::EXTRA_LOGITS_ROWS);
+                    let n = (end - p).min(crate::runner::EXTRA_LOGITS_ROWS);
                     let idx: Vec<usize> = (off + p - start..off + p - start + n).collect();
                     self.engine.logits_of_rows(&idx, &mut self.prompt_rows)?;
                     h.on_prompt_logits(p, &self.prompt_rows, vocab);

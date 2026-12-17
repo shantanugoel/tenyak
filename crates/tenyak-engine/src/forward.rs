@@ -1349,7 +1349,7 @@ impl Qwen4Runner {
 
         let t0 = std::time::Instant::now();
         rt.mark("embed", &t0);
-        let dflash_r0 = if groups.len() == 1 { t.saturating_sub(crate::dflash::WINDOW) } else { 0 };
+        let dflash_r0 = if groups.len() == 1 { t.saturating_sub(crate::arch::qwen4::dflash::WINDOW) } else { 0 };
         // ---- layers ----------------------------------------------------
         let mut gi = 0usize; // DeltaNet layer index
         let mut qi = 0usize; // QSA layer index
@@ -1380,7 +1380,7 @@ impl Qwen4Runner {
             rt.gmark(Stage::HyperConn);
             rt.mark(&format!("layer {l} attn hc"), &t0);
             rt.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
-            if self.drafter.is::<crate::dflash::DflashDraft>() {
+            if self.drafter.is::<crate::arch::qwen4::dflash::DflashDraft>() {
                 self.dflash_tap(rt, l, dflash_r0, t)?;
             }
             rt.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
@@ -1471,7 +1471,7 @@ impl Qwen4Runner {
             }
         }
 
-        if self.drafter.is::<crate::dflash::DflashDraft>() {
+        if self.drafter.is::<crate::arch::qwen4::dflash::DflashDraft>() {
             self.dflash_ctx(rt, dflash_r0, t)?;
         }
 
@@ -2187,7 +2187,7 @@ pub(crate) struct ReplaySeg {
 }
 
 /// Speculative verify: recording the stateful ops' inputs, and replaying
-/// them on the accepted rows (see [`crate::mtp::SpecRecord`]).
+/// them on the accepted rows (see [`crate::spec::SpecRecord`]).
 impl Qwen4Runner {
     fn record_rows(&self, rt: &Runtime, dst: *mut c_void, src: *const c_void, row_bytes: usize, t: usize) -> Result<(), String> {
         let rec = self.spec_rec.as_ref().ok_or("recording without a record buffer")?;
@@ -2230,7 +2230,7 @@ impl Qwen4Runner {
             return Ok(());
         }
         rt.drop_recording_graphs();
-        self.spec_rec = Some(crate::mtp::SpecRecord::new(&self.cfg, rows.max(8))?);
+        self.spec_rec = Some(crate::spec::SpecRecord::new(&self.cfg, rows.max(8))?);
         Ok(())
     }
 

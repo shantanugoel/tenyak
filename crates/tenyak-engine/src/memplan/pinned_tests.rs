@@ -1419,7 +1419,7 @@ fn overflow_controls_refuse_instead_of_wrapping() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.safetensors"), u64::MAX.to_le_bytes()).unwrap();
-    let err = crate::dflash::dflash_meta(&dir).unwrap_err();
+    let err = crate::arch::qwen4::dflash::dflash_meta(&dir).unwrap_err();
     assert!(err.contains("header length"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

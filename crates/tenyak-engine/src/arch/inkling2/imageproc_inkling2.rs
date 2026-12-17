@@ -30,7 +30,7 @@
 //!      `(py in 0..patch_size, px in 0..patch_size)` with `[R, G, B]` innermost,
 //!      plus `grid_thw = [1, rows, cols]`.
 
-use crate::forward::ImageInput;
+use crate::runner::ImageInput;
 use crate::imageproc::{decode_png_raw, png_exif_orientation, DecodedPng, ImageProcConfig, RgbImage, CHANNELS};
 use crate::jpeg::{apply_orientation_bytes, decode_jpeg};
 use crate::vision::Grid;
@@ -156,7 +156,7 @@ pub struct ProcessedImage {
 }
 
 impl ProcessedImage {
-    /// Convert into [`crate::forward::ImageInput`].
+    /// Convert into [`crate::runner::ImageInput`].
     pub fn into_image_input(self) -> ImageInput {
         ImageInput {
             pixel_values: self.pixel_values,
@@ -199,7 +199,7 @@ impl Inkling2ImageProcessor {
         Ok(ProcessedImage { pixel_values, grid })
     }
 
-    /// Decode and process directly into an [`crate::forward::ImageInput`].
+    /// Decode and process directly into an [`crate::runner::ImageInput`].
     pub fn process_to_input(&self, bytes: &[u8]) -> Result<ImageInput, String> {
         Ok(self.process(bytes)?.into_image_input())
     }
@@ -227,7 +227,7 @@ impl ImageProcessor {
         Ok(ProcessedImage { pixel_values, grid })
     }
 
-    /// Decode and process raw PNG/JPEG bytes into an [`crate::forward::ImageInput`].
+    /// Decode and process raw PNG/JPEG bytes into an [`crate::runner::ImageInput`].
     pub fn process_to_input(&self, bytes: &[u8]) -> Result<ImageInput, String> {
         Ok(self.process(bytes)?.into_image_input())
     }

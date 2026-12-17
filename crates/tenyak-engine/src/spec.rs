@@ -17,10 +17,10 @@ use tenyak_model::TextConfig;
 
 use crate::arch::inkling2::verify::Inkling2Verify;
 use crate::arch::qwen4::verify::Qwen4Verify;
-use crate::dflash::DflashDraft;
+use crate::arch::qwen4::dflash::DflashDraft;
 use crate::forward::Engine;
-use crate::dflash::DflashDriver;
-use crate::mtp::{MtpDriver, MtpHead};
+use crate::arch::qwen4::dflash::DflashDriver;
+use crate::arch::qwen4::mtp::{MtpDriver, MtpHead};
 use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
 use crate::slots::{ResetScope, SlotCx, SlotState};

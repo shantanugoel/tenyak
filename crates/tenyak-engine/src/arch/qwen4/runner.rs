@@ -70,7 +70,7 @@ pub struct Qwen4Runner {
     /// Scratch for the merged image embeddings, grown on demand.
     pub(crate) vision_out: Option<DeviceBuf>,
     /// The stateful ops' inputs of the last recorded forward.
-    pub(crate) spec_rec: Option<crate::mtp::SpecRecord>,
+    pub(crate) spec_rec: Option<crate::spec::SpecRecord>,
 }
 
 impl Qwen4Runner {
@@ -250,7 +250,7 @@ impl Qwen4Runner {
             Some(mw) => {
                 let max_rows = crate::memplan::mtp_rows(max_tokens);
                 let snap_rows = max_rows;
-                ActiveDrafter::new(crate::mtp::MtpHead::new(
+                ActiveDrafter::new(crate::arch::qwen4::mtp::MtpHead::new(
                     *mw,
                     &cfg,
                     slots,
@@ -401,8 +401,8 @@ impl Qwen4Runner {
         );
 
         // 5. Active drafter identity (MTP head weight format or DFlash2 checkpoint identity).
-        hash_drafter_format(&mut h, self.drafter.get::<crate::mtp::MtpHead>().map(|m| &m.w.moe));
-        match self.drafter.get::<crate::dflash::DflashDraft>() {
+        hash_drafter_format(&mut h, self.drafter.get::<crate::arch::qwen4::mtp::MtpHead>().map(|m| &m.w.moe));
+        match self.drafter.get::<crate::arch::qwen4::dflash::DflashDraft>() {
             Some(df) => {
                 let (file_len, hdr_hash, block, fp8) = df.fingerprint();
                 h.update_u64(1);
@@ -428,7 +428,7 @@ impl Qwen4Runner {
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
         let mut per_row = self.state.n_full * 2 * self.state.kv_row;
-        if let Some(m) = self.drafter.get::<crate::mtp::MtpHead>() {
+        if let Some(m) = self.drafter.get::<crate::arch::qwen4::mtp::MtpHead>() {
             per_row += 2 * m.state.kv_row;
         }
         per_row

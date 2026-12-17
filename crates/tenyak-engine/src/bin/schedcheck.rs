@@ -417,7 +417,7 @@ fn main() {
     if !dry {
         if let Some(dir) = checkkit::drafter(model_dir).dflash {
             let mut e = checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine");
-            e.enable_dflash(Path::new(&dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+            e.enable_dflash(Path::new(&dir), tenyak_engine::arch::qwen4::dflash::MAX_BLOCK).expect("dflash");
             let mut eng = Some(e);
             let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
                 let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
@@ -484,7 +484,7 @@ fn main() {
                 continue;
             }
             if let Some(dir) = &drafter {
-                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+                e.enable_dflash(Path::new(dir), tenyak_engine::arch::qwen4::dflash::MAX_BLOCK).expect("dflash");
             }
             let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);
@@ -583,7 +583,7 @@ fn main() {
                 continue;
             }
             if let Some(dir) = &drafter {
-                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+                e.enable_dflash(Path::new(dir), tenyak_engine::arch::qwen4::dflash::MAX_BLOCK).expect("dflash");
             }
             let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);
@@ -705,7 +705,7 @@ fn main() {
                 continue;
             }
             if let Some(dir) = &drafter {
-                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+                e.enable_dflash(Path::new(dir), tenyak_engine::arch::qwen4::dflash::MAX_BLOCK).expect("dflash");
             }
             let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);

@@ -39,7 +39,7 @@
 use std::path::Path;
 
 use tenyak_engine::checkkit;
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::Scheduler;
@@ -381,7 +381,7 @@ fn run_inkling2(dir: &Path, ref_dir: &Path, mcfg: &ModelConfig, args: &[String])
     if let Some(i) = args.iter().position(|a| a == "--image") {
         let img_path = args.get(i + 1).expect("--image requires a path");
         let png = std::fs::read(img_path).expect("image");
-        let (ours, og) = tenyak_engine::imageproc_inkling2::process_image(&png).expect("process");
+        let (ours, og) = tenyak_engine::arch::inkling2::imageproc_inkling2::process_image(&png).expect("process");
         let same = og == grid
             && ours.len() == pixel_values.len()
             && ours

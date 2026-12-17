@@ -2377,7 +2377,7 @@ impl DraftDriver for DsparkDriver {
             let (rt, i) = e.split_inkling2_mut();
             let ds = i
                 .drafter
-                .get_mut::<crate::dspark::DsparkDrafter>()
+                .get_mut::<crate::arch::inkling2::dspark::DsparkDrafter>()
                 .ok_or("no speculative drafter is enabled")?;
             let k = max_k.min(ds.gamma());
             if k == 0 {
@@ -2424,7 +2424,7 @@ impl DraftDriver for DsparkDriver {
             let (rt, i) = e.split_inkling2_mut();
             let ds = i
                 .drafter
-                .get_mut::<crate::dspark::DsparkDrafter>()
+                .get_mut::<crate::arch::inkling2::dspark::DsparkDrafter>()
                 .ok_or("no speculative drafter is enabled")?;
             let k = k_req.min(ds.gamma());
             if k == 0 {

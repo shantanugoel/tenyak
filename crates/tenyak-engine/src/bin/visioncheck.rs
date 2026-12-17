@@ -56,10 +56,10 @@ use std::time::Instant;
 use knobs::Ns;
 
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::vision::{Grid, VisionTower};
-use tenyak_engine::vision_inkling2::Inkling2VisionTower;
+use tenyak_engine::arch::inkling2::vision_inkling2::Inkling2VisionTower;
 use tenyak_model::{
     Config, ModelArch, ModelConfig, ModelStore, StoreOptions, StorePolicy, VisionArchConfig,
 };

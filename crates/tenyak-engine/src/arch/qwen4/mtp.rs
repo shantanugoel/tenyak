@@ -63,7 +63,7 @@ use tenyak_model::TextConfig;
 use crate::scheduler::SPEC_MAX_K;
 use crate::prefixstore::{AuxBank, AuxId, AuxRows};
 use crate::spec::{spec_mtp_multi_k, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
-use crate::state::{copy_device_to_device as copy_d2d, KvBank, QsaBank, QsaState};
+use crate::state::{copy_device_to_device as copy_d2d, KvBank, QsaState};
 use crate::weights::MtpWeights;
 use crate::workspace::Qwen4Workspace;
 
@@ -73,7 +73,7 @@ pub struct MtpHead {
     /// The head's own activation workspace.
     pub ws: Qwen4Workspace,
     /// The head's own 1-layer QSA state bank (shared implementation with [`crate::state::Qwen4StatePool`]).
-    pub state: QsaBank,
+    pub state: KvBank,
     /// `hidden_size`.
     h: usize,
     /// `hc_count * hidden_size`.
@@ -156,7 +156,7 @@ impl MtpHead {
             DeviceBuf::new(bytes).map_err(|e| format!("mtp {what}: {e}"))
         };
         let ws = Qwen4Workspace::new(cfg, max_rows, max_rows.min(256))?;
-        let state = QsaBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
+        let state = KvBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
         let last_multi = next("last_multi", "multi")?;
         let last_sample = next("last_sample", "sample")?;
         let z = next("z", "z")?;
@@ -526,7 +526,7 @@ impl Engine {
         emb_from: &[(usize, usize)],
     ) -> Result<(), String> {
         let (rt, q) = self.split_qwen4();
-        let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
+        let mtp = q.drafter.get::<crate::arch::qwen4::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
         if t > mtp.ws.max_tokens {
             return Err(format!(
                 "the MTP head's workspace holds {} rows, but {t} were requested",
@@ -786,7 +786,7 @@ impl Engine {
         let (ctrl_first, nctrl) = if ctrl { ctrl_span(cols, vocab) } else { (cols, 0) };
         let logits_ptr = {
             let (rt, q) = self.split_qwen4();
-            let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
+            let mtp = q.drafter.get::<crate::arch::qwen4::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
             if rows > mtp.ws.logits_rows {
                 return Err(format!("{rows} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
@@ -825,7 +825,7 @@ impl Engine {
         let h = self.as_qwen4().cfg.hidden_size;
         self.mtp_layer(&[token], &[p], slot, hidden, 1)?;
         let (rt, q) = self.split_qwen4_mut();
-        let mtp = q.drafter.get_mut::<crate::mtp::MtpHead>().ok_or("no MTP head")?;
+        let mtp = q.drafter.get_mut::<crate::arch::qwen4::mtp::MtpHead>().ok_or("no MTP head")?;
         let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
         let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
         copy_d2d(&rt.stream, multi, mtp.ws.hidden.as_ptr() as *const c_void, hdim * 2)?;
@@ -945,7 +945,7 @@ impl Engine {
                 unsafe { base.add(part[0].src * hdim * 2) as *const c_void }
             } else {
                 let (rt, q) = self.split_qwen4();
-                let mtp = q.drafter.get::<crate::mtp::MtpHead>().unwrap();
+                let mtp = q.drafter.get::<crate::arch::qwen4::mtp::MtpHead>().unwrap();
                 let dst = mtp.ws.hidden.as_ptr() as *mut u8;
                 let mut j = 0;
                 while j < n {
@@ -971,7 +971,7 @@ impl Engine {
                 .collect();
             self.mtp_layer_rows_emb(&toks, &positions, &slots, hidden, n, &emb_from)?;
             let (rt, q) = self.split_qwen4_mut();
-            let mtp = q.drafter.get_mut::<crate::mtp::MtpHead>().unwrap();
+            let mtp = q.drafter.get_mut::<crate::arch::qwen4::mtp::MtpHead>().unwrap();
             for (j, r) in part.iter().enumerate() {
                 if j + 1 < n && part[j + 1].slot == r.slot {
                     continue;
@@ -1000,7 +1000,7 @@ impl Engine {
         let vocab = self.unpadded_vocab_size();
         let src = {
             let (rt, q) = self.split_qwen4();
-            let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
+            let mtp = q.drafter.get::<crate::arch::qwen4::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
             if n > mtp.ws.logits_rows {
                 return Err(format!("{n} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
@@ -1043,7 +1043,7 @@ impl Engine {
         let cols = cols.clamp(1, self.unpadded_vocab_size());
         let positions: Vec<usize> = {
             let (rt, q) = self.split_qwen4();
-            let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
+            let mtp = q.drafter.get::<crate::arch::qwen4::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
             let positions: Vec<usize> = seqs.iter().map(|&(slot, _)| mtp.rows[slot]).collect();
             for (&(slot, _), &p) in seqs.iter().zip(&positions) {
                 if p < q.state.seq_len[slot] {
@@ -1067,7 +1067,7 @@ impl Engine {
         self.mtp_layer_rows(&toks, &positions, &slots, hidden, n)?;
         let src = {
             let (rt, q) = self.split_qwen4_mut();
-            let mtp = q.drafter.get_mut::<crate::mtp::MtpHead>().unwrap();
+            let mtp = q.drafter.get_mut::<crate::arch::qwen4::mtp::MtpHead>().unwrap();
             for (j, &(slot, _)) in seqs.iter().enumerate() {
                 let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
                 let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;

@@ -18,13 +18,13 @@ use tenyak_model::{
     QuantScheme, TensorId, VisionArchConfig, WeightMatrix,
 };
 
-use crate::dspark::DsparkDrafter;
+use crate::arch::inkling2::dspark::DsparkDrafter;
 use crate::spec::ActiveDrafter;
 use crate::forward::Engine;
 use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, PassRun, Runtime, EXTRA_LOGITS_ROWS};
 use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered};
-use crate::vision_inkling2::Inkling2VisionTower;
+use crate::arch::inkling2::vision_inkling2::Inkling2VisionTower;
 
 // Split-K partitions of a decode row's keys (at least 128 keys each; #52).
 // 32..128 measured the same at 8k and 64k; 48 fills the 48 SMs with the 8 kv
@@ -2134,7 +2134,7 @@ impl Inkling2Runner {
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
         let mut per = self.state.num_global_visits * 2 * self.state.global_kv.kv_row;
-        if let Some(fk) = self.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
+        if let Some(fk) = self.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
             per += fk.layers * 2 * fk.kv_row;
         }
         per
@@ -2509,7 +2509,7 @@ impl Inkling2Runner {
             }
         }
         if !rt.recording {
-            if let Some(ds) = self.drafter.get_mut::<crate::dspark::DsparkDrafter>() {
+            if let Some(ds) = self.drafter.get_mut::<crate::arch::inkling2::dspark::DsparkDrafter>() {
                 let last_row_per_seq: Vec<(usize, usize)> = groups
                     .iter()
                     .map(|g| (g.slot, g.start + g.len - 1))

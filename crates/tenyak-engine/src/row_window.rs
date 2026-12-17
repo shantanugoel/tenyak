@@ -14,7 +14,7 @@ pub const ROW_INVARIANT_MAX_T: usize = 16;
 
 const _: () = assert!(crate::scheduler::SPEC_MAX_ROWS <= ROW_INVARIANT_MAX_T);
 const _: () = assert!(crate::scheduler::SPEC_MAX_K < ROW_INVARIANT_MAX_T);
-const _: () = assert!(crate::dflash::MAX_BLOCK < ROW_INVARIANT_MAX_T);
+const _: () = assert!(crate::arch::qwen4::dflash::MAX_BLOCK < ROW_INVARIANT_MAX_T);
 
 #[cfg(test)]
 mod tests {

@@ -184,7 +184,7 @@ pub const CHANNELS: usize = 3;
 ///
 /// `pixel_values` is row-major `[t*h*w, in_channels * temporal_patch_size *
 /// patch_size * patch_size]` in `(channel, temporal, patch_h, patch_w)` order,
-/// which is exactly what [`crate::forward::ImageInput`] expects.  `grid` is
+/// which is exactly what [`crate::runner::ImageInput`] expects.  `grid` is
 /// `[t, h, w]` in patches; `t` is always 1 for a still image.
 ///
 /// Returns `Err` for an input that is neither PNG nor JPEG, a malformed file, an image whose aspect

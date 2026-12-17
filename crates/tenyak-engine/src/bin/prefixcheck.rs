@@ -75,7 +75,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use tenyak_engine::checkkit;
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, IdentityTweak, PrefixConfig, RestoreFault, REPLY_KEEP};
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
@@ -1746,7 +1746,7 @@ fn main() {
     }
     if let Some(df) = ctx.eng.as_ref().and_then(|e| e.planned_dflash()).map(Path::to_path_buf) {
         let mut e = ctx.eng.take().unwrap();
-        e.enable_dflash(&df, tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+        e.enable_dflash(&df, tenyak_engine::arch::qwen4::dflash::MAX_BLOCK).expect("dflash");
         ctx.eng = Some(e);
         // plain decoding with the drafter loaded (its ring is now in every
         // snapshot) must not change, and DFlash2 must match it

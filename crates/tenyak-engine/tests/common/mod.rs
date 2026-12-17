@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tenyak_cuda::{
     bf16_to_f32, f32_to_bf16, memcpy_async, memset, DeviceBuf, Stream, MEMCPY_HOST_TO_DEVICE,
 };
-use tenyak_engine::dspark::DsparkDrafter;
+use tenyak_engine::arch::inkling2::dspark::DsparkDrafter;
 use tenyak_engine::golden::Golden;
 use tenyak_model::{ModelConfig, ModelStore, StoreOptions, StorePolicy};
 

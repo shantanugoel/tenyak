@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::forward::ImageInput;
+use crate::runner::ImageInput;
 
 /// The `(start, length)` of each contiguous run of one placeholder id (an image,
 /// or one frame pair of a video), in prompt order.  One run per image; the

@@ -96,7 +96,7 @@ impl VerifyModel for Qwen4Verify {
                 }
                 let head = q
                     .drafter
-                    .get_mut::<crate::mtp::MtpHead>()
+                    .get_mut::<crate::arch::qwen4::mtp::MtpHead>()
                     .ok_or("no MTP head")?;
                 // The head's row `p` was made from the drafted token at `p + 1`:
                 // only the rows below `lens + min(acc, head_valid)` are for

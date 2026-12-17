@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::videoproc::ProcessedVideo;
 use tenyak_tokenizer::{ChatEncoder, ChatFormat, ChatOptions, Message, ReasoningEffort};
 

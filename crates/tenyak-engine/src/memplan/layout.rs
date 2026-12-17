@@ -7,14 +7,14 @@
 use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
 
 use crate::arch::qwen4::mtp::mtp_head_specs;
-use crate::dflash::dflash_rows;
+use crate::arch::qwen4::dflash::dflash_rows;
 use crate::memplan::model::{CandidateKind, PlanArch, PlanError, PlanInputs};
 use crate::memplan::plan::{
     make_phase, make_substep, Confidence, Ledger, Lifetime, Phase, PhaseKind, PlanBacking, PlannedRow, RowKind,
 };
 use crate::memplan::{forward_rows, mtp_rows};
 use crate::prefix;
-use crate::runner::inkling2::{
+use crate::arch::inkling2::runner::{
     self as inkling_runner, workspace_rows as inkling_workspace_rows, Inkling2StatePlan,
 };
 use crate::state::{self, Qwen4StatePlan};
@@ -1025,7 +1025,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let dspark = inputs.mtp_built() && mtp_cfg.is_some() && iinfo.has_fuse;
     let dspark_plan = if dspark {
         let m = mtp_cfg.unwrap();
-        Some(crate::dspark::plan_state_with_granularity(m, slots, state_plan.max_len, paged, g))
+        Some(crate::arch::inkling2::dspark::plan_state_with_granularity(m, slots, state_plan.max_len, paged, g))
     } else {
         None
     };
@@ -1129,7 +1129,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         dspark_state_ids = ledger
             .add_table("dspark state", &st, Lifetime::Boot, RowKind::Required, false)
             .map_err(PlanError::Invalid)?;
-        let wt = crate::dspark::dspark_workspace_table(cfg, m, slots, max_tokens).map_err(PlanError::Invalid)?;
+        let wt = crate::arch::inkling2::dspark::dspark_workspace_table(cfg, m, slots, max_tokens).map_err(PlanError::Invalid)?;
         dspark_ws_device = wt
             .total(BufBacking::Device)
             .map_err(|e| PlanError::Invalid(e.to_string()))
@@ -1163,11 +1163,11 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             }
         }
         // ingest growth
-        let (cap, seq_cap) = crate::dspark::ingest_initial_caps(slots, max_tokens);
-        let old_bytes = crate::dspark::ingest_buffer_bytes(cap, seq_cap).max(16);
+        let (cap, seq_cap) = crate::arch::inkling2::dspark::ingest_initial_caps(slots, max_tokens);
+        let old_bytes = crate::arch::inkling2::dspark::ingest_buffer_bytes(cap, seq_cap).max(16);
         let new_rows = max_tokens.max(cap);
         let new_seqs = slots.max(seq_cap);
-        let new_bytes = crate::dspark::ingest_buffer_bytes(new_rows, new_seqs).max(16);
+        let new_bytes = crate::arch::inkling2::dspark::ingest_buffer_bytes(new_rows, new_seqs).max(16);
         if new_bytes > old_bytes {
             ingest_growth = true;
             let meta = ledger.push(PlannedRow {
@@ -1387,7 +1387,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             .checked_mul(merge)
             .ok_or_else(|| PlanError::Invalid("vision merge size overflows".into()))?;
         let max_tokens_img = vinfo.max_patches.div_ceil(merge2).max(1);
-        let ws_rows = crate::vision_inkling2::vision_workspace_rows(vcfg, max_tokens_img)
+        let ws_rows = crate::arch::inkling2::vision_inkling2::vision_workspace_rows(vcfg, max_tokens_img)
             .map_err(PlanError::Invalid)?;
         let vwt = BufTable::from_rows("inkling2 vision workspace", ws_rows);
         vision_ids.extend(
@@ -1400,7 +1400,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                     false)
                 .map_err(PlanError::Invalid)?,
         );
-        let wrows = crate::vision_inkling2::vision_weight_rows(vcfg).map_err(PlanError::Invalid)?;
+        let wrows = crate::arch::inkling2::vision_inkling2::vision_weight_rows(vcfg).map_err(PlanError::Invalid)?;
         // two rows (qkv_w, qkv_b) per vision layer: keep the layer index so
         // repeated names stay distinct
         for (i, row) in wrows.iter().enumerate() {

@@ -703,7 +703,7 @@ pub(crate) fn plan_cache_points(
 pub fn snapshot_bytes(plan: &crate::state::Qwen4StatePlan, cfg: &tenyak_model::TextConfig, mtp: bool, dflash: bool) -> usize {
     let ratio = cfg.indexer_compress_ratio;
     let head = ratio * cfg.indexer_head_dim * 2 + ratio * 4 + 12 + (cfg.hc_count + 1) * cfg.hidden_size * 2;
-    plan.snapshot_bytes() + if mtp { head } else { 0 } + if dflash { crate::dflash::RING_BYTES } else { 0 }
+    plan.snapshot_bytes() + if mtp { head } else { 0 } + if dflash { crate::arch::qwen4::dflash::RING_BYTES } else { 0 }
 }
 
 /// The highest position a prompt may resume at: one token must be fed, and

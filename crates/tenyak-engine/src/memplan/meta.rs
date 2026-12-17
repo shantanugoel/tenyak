@@ -85,7 +85,7 @@ pub fn mrope_pool_from_env() -> Option<usize> {
 }
 
 pub fn moed_max_t_from_env() -> usize {
-    crate::runner::inkling2::moed_max_t()
+    crate::arch::inkling2::runner::moed_max_t()
 }
 
 /// The machine snapshot, read from `/proc/meminfo` at the adapter boundary.
@@ -144,11 +144,11 @@ pub fn collect_inputs(
                 Some(_) => return Err("Inkling plan received a non-Inkling vision_config".into()),
                 None => None,
             };
-            let derived_layers = crate::runner::inkling2::derived_weight_rows(store, &cfg)?;
+            let derived_layers = crate::arch::inkling2::runner::derived_weight_rows(store, &cfg)?;
             let mtp = model_cfg.mtp.clone();
             let dspark_derived = match (&mtp, req.include_mtp && has_fuse) {
                 (Some(m), true) => Some(DsparkDerivedInfo {
-                    rows: crate::dspark::dspark_derived_rows(store, &cfg, m)?,
+                    rows: crate::arch::inkling2::dspark::dspark_derived_rows(store, &cfg, m)?,
                 }),
                 _ => None,
             };
@@ -176,7 +176,7 @@ pub fn collect_inputs(
                     (None, Some(Kind::Dflash2(d))) => d.as_path(),
                     _ => return Err("dflash2 requested without a directory".into()),
                 };
-                match crate::dflash::dflash_meta(dir)? {
+                match crate::arch::qwen4::dflash::dflash_meta(dir)? {
                     Some((file_len, packed_len)) => DrafterInfo::Dflash2(DflashInfo {
                         file_len,
                         packed_len,
