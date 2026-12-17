@@ -23,7 +23,7 @@ use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{dflash as dk, ops, DeviceBuf};
 use tenyak_model::safetensors::ShardHeader;
 
-use crate::spec::{DrafterCaps, DrafterOps};
+use crate::spec::{dflash_tau, running_products, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
 use crate::Engine;
 
 const H: usize = 2048;
@@ -712,12 +712,80 @@ impl DrafterOps for DflashDraft {
         vec![("drafter ring", vec![self.ring(slot)])]
     }
 
+    #[allow(private_interfaces)]
+    fn driver(&self) -> &'static dyn DraftDriver {
+        &DflashDriver
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+/// Drafting with the DFlash2 drafter.
+pub(crate) struct DflashDriver;
+
+impl DraftDriver for DflashDriver {
+    fn draft_one(
+        &self,
+        e: &mut Engine,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        draft_cols: usize,
+    ) -> Result<OneDraft, String> {
+        let t_draft = std::time::Instant::now();
+        let mut drafts = e.dflash_draft(slot, token, draft_cols)?;
+        drafts.truncate(max_k.max(1));
+        let conf = &e.dflash().ok_or("DFlash2 is not enabled")?.conf;
+        let tau = dflash_tau();
+        if tau > 0.0 {
+            let mut c = 1.0f32;
+            let mut keep = 0;
+            while keep < drafts.len() {
+                c *= conf[keep];
+                if c < tau {
+                    break;
+                }
+                keep += 1;
+            }
+            drafts.truncate(keep.max(1));
+        }
+        let chain = running_products(&conf[..drafts.len().min(conf.len())]);
+        let draft_s = t_draft.elapsed().as_secs_f64();
+        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
+    }
+
+    fn draft_multi(
+        &self,
+        e: &mut Engine,
+        b: &DraftBatch<'_>,
+        drafts: &mut [Vec<u32>],
+        chains: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        let &DraftBatch { slots, anchors, kmax, ready, cols, calib, .. } = b;
+        let q: Vec<(usize, u32)> =
+            ready.iter().map(|&j| (slots[j], anchors[j])).collect();
+        let t_draft = std::time::Instant::now();
+        let out = e.dflash_draft_multi(&q, cols)?;
+        e.note_draft_time(t_draft.elapsed().as_secs_f64());
+        for (&j, (mut d, conf)) in ready.iter().zip(out) {
+            d.truncate(kmax[j]);
+            let mut c = 1.0f64;
+            chains[j] = conf[..d.len()]
+                .iter()
+                .map(|&p| {
+                    c *= (p as f64 * calib).min(1.0);
+                    c
+                })
+                .collect();
+            drafts[j] = d;
+        }
+        Ok(())
     }
 }
 

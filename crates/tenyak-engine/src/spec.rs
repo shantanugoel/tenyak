@@ -17,7 +17,8 @@ use tenyak_model::TextConfig;
 
 use crate::dflash::DflashDraft;
 use crate::forward::Engine;
-use crate::mtp::MtpHead;
+use crate::dflash::DflashDriver;
+use crate::mtp::{MtpDriver, MtpHead};
 use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
 use crate::slots::{ResetScope, SlotCx, SlotState};
@@ -77,8 +78,45 @@ pub trait DrafterOps: std::any::Any {
     fn digest_parts(&self, _slot: usize) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
         Vec::new()
     }
+    /// How this drafter drafts, given the whole engine (trunk workspace, `lm_head`,
+    /// runtime).  Crate-only, so a drafter lives in this crate.
+    #[allow(private_interfaces)]
+    fn driver(&self) -> &'static dyn DraftDriver;
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// The half of a drafter that needs the whole engine.  A driver is stateless: it reaches its
+/// drafter through the engine once the borrow that returned it has ended.
+pub(crate) trait DraftDriver: Sync {
+    /// Up to `max_k` tokens after `token`, for one sequence.
+    fn draft_one(&self, e: &mut Engine, slot: usize, token: u32, max_k: usize, cols: usize) -> Result<OneDraft, String>;
+    /// Fill `drafts` and `chains` for the sequences of `b.ready`.
+    fn draft_multi(
+        &self,
+        e: &mut Engine,
+        b: &DraftBatch<'_>,
+        drafts: &mut [Vec<u32>],
+        chains: &mut [Vec<f64>],
+    ) -> Result<(), String>;
+    /// Keep the drafter's state in step after a trunk forward, if it needs that.
+    fn sync_multi(&self, _e: &mut Engine, _items: &[(usize, &[u32], u32)]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The inputs of one multi-sequence draft ([`Engine::drafter_draft_multi`]).
+pub(crate) struct DraftBatch<'a> {
+    pub slots: &'a [usize],
+    pub anchors: &'a [u32],
+    pub kmax: &'a [usize],
+    /// The sequences that asked for drafts (`kmax > 0`), never empty.
+    pub ready: &'a [usize],
+    pub n: usize,
+    pub kcap: usize,
+    pub cap: usize,
+    pub cols: usize,
+    pub calib: f64,
 }
 
 /// The one drafter a runner holds, or none.  Every method on an empty one does nothing.
@@ -105,6 +143,10 @@ impl ActiveDrafter {
 
     pub fn is_active(&self) -> bool {
         self.0.is_some()
+    }
+
+    pub(crate) fn driver(&self) -> Option<&'static dyn DraftDriver> {
+        self.0.as_ref().map(|d| d.driver())
     }
 
     pub fn caps(&self, logits_rows: usize) -> DrafterCaps {
@@ -264,15 +306,11 @@ pub(crate) fn running_products(conf: &[f32]) -> Vec<f64> {
         .collect()
 }
 
-/// A sequence's MTP head drafts deeper only while its chain so far is at least
-/// this likely to be accepted.
-const MTP_CHAIN_MIN: f64 = 0.3;
-
 /// `TENYAK_DF_TAU` (default 0.3): verify a DFlash draft only while the
 /// running product of its per-token confidences stays at or above this
 /// (0 = verify the whole block).  Each extra verify row costs ~7-8 ms of
 /// expert reads on real text, so a long unlikely tail is not worth checking.
-fn dflash_tau() -> f32 {
+pub(crate) fn dflash_tau() -> f32 {
     static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
         std::env::var("TENYAK_DF_TAU")
@@ -285,7 +323,7 @@ fn dflash_tau() -> f32 {
 /// `TENYAK_DSPARK_TAU` (default 0.25): verify a DSpark draft only while the
 /// running product of its per-token softmax confidences stays at or above this
 /// (0 = verify the whole block).
-fn dspark_tau() -> f32 {
+pub(crate) fn dspark_tau() -> f32 {
     static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
         std::env::var("TENYAK_DSPARK_TAU")
@@ -441,11 +479,9 @@ impl Engine {
     /// Sync the active drafter after a trunk forward, if it requires post-sync
     /// (currently MTP; a no-op for DFlash2 and `None`).
     pub fn drafter_sync_multi(&mut self, items: &[(usize, &[u32], u32)]) -> Result<(), String> {
-        match &self.runner {
-            crate::runner::ModelRunner::Qwen4(q) if q.drafter.is::<crate::mtp::MtpHead>() => {
-                self.mtp_sync_multi(items)
-            }
-            _ => Ok(()),
+        match self.runner.drafter().driver() {
+            Some(drv) => drv.sync_multi(self, items),
+            None => Ok(()),
         }
     }
 
@@ -472,59 +508,8 @@ impl Engine {
         max_k: usize,
         draft_cols: usize,
     ) -> Result<OneDraft, String> {
-        match &self.runner {
-            crate::runner::ModelRunner::Qwen4(q) if q.drafter.is::<DflashDraft>() => {
-                self.dflash_draft_one(slot, token, max_k, draft_cols)
-            }
-            crate::runner::ModelRunner::Qwen4(q) if q.drafter.is::<MtpHead>() => {
-                self.mtp_draft_one(slot, token, max_k, draft_cols)
-            }
-            crate::runner::ModelRunner::Qwen4(_) => Err("no speculative drafter is enabled".into()),
-            crate::runner::ModelRunner::Inkling2(_) => {
-                self.dspark_draft_one(slot, token, max_k, draft_cols)
-            }
-        }
-    }
-
-    fn dspark_draft_one(
-        &mut self,
-        slot: usize,
-        token: u32,
-        max_k: usize,
-        draft_cols: usize,
-    ) -> Result<OneDraft, String> {
-        let anchor_pos = self.seq_len(slot);
-        let t_draft = std::time::Instant::now();
-        let (drafts, chain) = {
-            let (rt, i) = self.split_inkling2_mut();
-            let ds = i
-                .drafter.get_mut::<crate::dspark::DsparkDrafter>()
-                .ok_or("no speculative drafter is enabled")?;
-            let k = max_k.min(ds.gamma());
-            if k == 0 {
-                (Vec::new(), Vec::new())
-            } else {
-                let (mut d, probs) =
-                    ds.draft_with_conf(&rt.stream, slot, token, anchor_pos, k, draft_cols)?;
-                let tau = dspark_tau();
-                if tau > 0.0 && !d.is_empty() {
-                    let mut c = 1.0f32;
-                    let mut keep = 0;
-                    while keep < d.len() {
-                        c *= probs[keep];
-                        if c < tau {
-                            break;
-                        }
-                        keep += 1;
-                    }
-                    d.truncate(keep.max(1));
-                }
-                (d, running_products(&probs))
-            }
-        };
-        let draft_s = t_draft.elapsed().as_secs_f64();
-        let chain = chain[..drafts.len().min(chain.len())].to_vec();
-        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
+        let drv = self.runner.drafter().driver().ok_or("no speculative drafter is enabled")?;
+        drv.draft_one(self, slot, token, max_k, draft_cols)
     }
 
     /// Draft tokens and cumulative acceptance chains for a batch of decoding
@@ -547,95 +532,9 @@ impl Engine {
         if ready.is_empty() {
             return Ok((drafts, chains));
         }
-        match &self.runner {
-            crate::runner::ModelRunner::Qwen4(q) if q.drafter.is::<DflashDraft>() => {
-                let q: Vec<(usize, u32)> =
-                    ready.iter().map(|&j| (slots[j], anchors[j])).collect();
-                let t_draft = std::time::Instant::now();
-                let out = self.dflash_draft_multi(&q, cols)?;
-                self.note_draft_time(t_draft.elapsed().as_secs_f64());
-                for (&j, (mut d, conf)) in ready.iter().zip(out) {
-                    d.truncate(kmax[j]);
-                    let mut c = 1.0f64;
-                    chains[j] = conf[..d.len()]
-                        .iter()
-                        .map(|&p| {
-                            c *= (p as f64 * calib).min(1.0);
-                            c
-                        })
-                        .collect();
-                    drafts[j] = d;
-                }
-            }
-            crate::runner::ModelRunner::Qwen4(q) if q.drafter.is::<MtpHead>() => {
-                let ready_slots: Vec<usize> = ready.iter().map(|&j| slots[j]).collect();
-                let t_draft = std::time::Instant::now();
-                let d1 = self.mtp_draft1_multi(&ready_slots, cols)?;
-                for (&j, (tok, p)) in ready.iter().zip(d1) {
-                    drafts[j] = vec![tok];
-                    chains[j] = vec![(p as f64 * calib).min(1.0)];
-                }
-                for depth in 1..kcap {
-                    let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
-                    let next: Vec<usize> = ready
-                        .iter()
-                        .copied()
-                        .filter(|&j| {
-                            kmax[j] > depth
-                                && chains[j].len() == depth
-                                && chains[j][depth - 1] >= MTP_CHAIN_MIN
-                        })
-                        .collect();
-                    if next.is_empty() || rows_now >= cap {
-                        break;
-                    }
-                    let q: Vec<(usize, u32)> = next
-                        .iter()
-                        .map(|&j| (slots[j], drafts[j][depth - 1]))
-                        .collect();
-                    let dn = self.mtp_draft_next_multi(&q, cols)?;
-                    for (&j, (tok, p)) in next.iter().zip(dn) {
-                        let prev = chains[j][depth - 1];
-                        drafts[j].push(tok);
-                        chains[j].push(prev * (p as f64 * calib).min(1.0));
-                    }
-                }
-                self.note_draft_time(t_draft.elapsed().as_secs_f64());
-            }
-            crate::runner::ModelRunner::Qwen4(_) => {}
-            crate::runner::ModelRunner::Inkling2(_) => {
-                let reqs: Vec<(usize, u32, usize)> = ready
-                    .iter()
-                    .map(|&j| (slots[j], anchors[j], self.seq_len(slots[j])))
-                    .collect();
-                let k_req = ready.iter().map(|&j| kmax[j]).max().unwrap_or(0);
-                let t_draft = std::time::Instant::now();
-                let out = {
-                    let (rt, i) = self.split_inkling2_mut();
-                    let ds = i
-                        .drafter.get_mut::<crate::dspark::DsparkDrafter>()
-                        .ok_or("no speculative drafter is enabled")?;
-                    let k = k_req.min(ds.gamma());
-                    if k == 0 {
-                        vec![(Vec::new(), Vec::new()); reqs.len()]
-                    } else {
-                        ds.draft_batch_with_conf(&rt.stream, &reqs, k, cols)?
-                    }
-                };
-                self.note_draft_time(t_draft.elapsed().as_secs_f64());
-                for (&j, (mut d, probs)) in ready.iter().zip(out) {
-                    d.truncate(kmax[j]);
-                    let mut c = 1.0f64;
-                    chains[j] = probs[..d.len()]
-                        .iter()
-                        .map(|&p| {
-                            c *= (p as f64 * calib).min(1.0);
-                            c
-                        })
-                        .collect();
-                    drafts[j] = d;
-                }
-            }
+        if let Some(drv) = self.runner.drafter().driver() {
+            let batch = DraftBatch { slots, anchors, kmax, ready: &ready, n, kcap, cap, cols, calib };
+            drv.draft_multi(self, &batch, &mut drafts, &mut chains)?;
         }
         Ok((drafts, chains))
     }
@@ -659,33 +558,8 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
-        let d = self.mtp_draft_one(slot, token, k, draft_cols)?;
+        let d = MtpDriver.draft_one(self, slot, token, k, draft_cols)?;
         self.spec_verify(slot, token, d.drafts, d.draft_s, true, pick)
-    }
-
-    fn mtp_draft_one(
-        &mut self,
-        slot: usize,
-        token: u32,
-        k: usize,
-        draft_cols: usize,
-    ) -> Result<OneDraft, String> {
-        let snap_rows = self
-            .mtp()
-            .ok_or("this checkpoint has no MTP head")?
-            .snap_rows;
-        if k + 1 > snap_rows {
-            return Err(format!(
-                "a draft of {k} tokens needs {} snapshot rows, but the head keeps {snap_rows}",
-                k + 1
-            ));
-        }
-
-        let t_draft = std::time::Instant::now();
-        let drafts = self.mtp_draft_cols(slot, token, k, draft_cols)?;
-        self.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-        let draft_s = t_draft.elapsed().as_secs_f64();
-        Ok(OneDraft { drafts, chain: None, draft_s, mtp: true })
     }
 
     pub fn dflash_step_with(
@@ -696,37 +570,8 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
-        let d = self.dflash_draft_one(slot, token, max_k, draft_cols)?;
+        let d = DflashDriver.draft_one(self, slot, token, max_k, draft_cols)?;
         self.spec_verify(slot, token, d.drafts, d.draft_s, false, pick)
-    }
-
-    fn dflash_draft_one(
-        &mut self,
-        slot: usize,
-        token: u32,
-        max_k: usize,
-        draft_cols: usize,
-    ) -> Result<OneDraft, String> {
-        let t_draft = std::time::Instant::now();
-        let mut drafts = self.dflash_draft(slot, token, draft_cols)?;
-        drafts.truncate(max_k.max(1));
-        let conf = &self.dflash().ok_or("DFlash2 is not enabled")?.conf;
-        let tau = dflash_tau();
-        if tau > 0.0 {
-            let mut c = 1.0f32;
-            let mut keep = 0;
-            while keep < drafts.len() {
-                c *= conf[keep];
-                if c < tau {
-                    break;
-                }
-                keep += 1;
-            }
-            drafts.truncate(keep.max(1));
-        }
-        let chain = running_products(&conf[..drafts.len().min(conf.len())]);
-        let draft_s = t_draft.elapsed().as_secs_f64();
-        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
     }
 
     fn spec_verify(
@@ -1280,6 +1125,85 @@ mod bufspec_c4_tests {
             assert_eq!(table.rows().len(), 1, "{ctx}");
             assert_eq!(table.rows()[0].spec.bytes, bytes.max(4), "{ctx}");
             assert_eq!(table.total(tenyak_cuda::bufspec::BufBacking::Device).unwrap(), bytes.max(4), "{ctx}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod drafter_tests {
+    //! CPU only: what a runner sees through [`ActiveDrafter`].
+    use super::*;
+
+    const LR: usize = 16;
+
+    /// A drafter the engine does not know: the trait and a constructor are all it takes.
+    struct Fake;
+
+    struct FakeDriver;
+
+    impl DraftDriver for FakeDriver {
+        fn draft_one(&self, _e: &mut Engine, _slot: usize, _token: u32, _max_k: usize, _cols: usize) -> Result<OneDraft, String> {
+            Err("fake".into())
+        }
+        fn draft_multi(&self, _e: &mut Engine, _b: &DraftBatch<'_>, _d: &mut [Vec<u32>], _c: &mut [Vec<f64>]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl DrafterOps for Fake {
+        fn caps(&self, logits_rows: usize) -> DrafterCaps {
+            DrafterCaps { name: "fake", max_k: logits_rows, needs_post_sync: false, has_kv_bank: false }
+        }
+        fn multi_k_cap(&self, _n: usize, spec_k: usize) -> usize {
+            spec_k
+        }
+        fn state_device_bytes(&self) -> usize {
+            1
+        }
+        fn reset_slot(&mut self, _slot: usize, _include_positional: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn prefix_pieces(&self, _slot: usize) -> Vec<(*mut c_void, usize)> {
+            Vec::new()
+        }
+        #[allow(private_interfaces)]
+        fn driver(&self) -> &'static dyn DraftDriver {
+            &FakeDriver
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn an_empty_drafter_does_nothing() {
+        let mut d = ActiveDrafter::default();
+        let caps = d.caps(LR);
+        assert_eq!((caps.name, caps.max_k, caps.needs_post_sync, caps.has_kv_bank), (DrafterCaps::NONE, 0, false, false));
+        assert!(!d.is_active() && d.driver().is_none() && d.get::<MtpHead>().is_none());
+        assert_eq!((d.multi_k_cap(2, 3), d.state_device_bytes(), d.head_rows(0)), (0, 0, 0));
+        assert_eq!(d.reset_slot(0, true), Ok(()));
+        assert!(d.kv_bank().is_none() && d.prefix_pieces(0).is_empty() && d.digest_parts(0).is_empty());
+    }
+
+    #[test]
+    fn a_new_drafter_plugs_in_through_the_trait() {
+        let d = ActiveDrafter::new(Fake);
+        assert!(d.is_active() && d.get::<Fake>().is_some() && d.driver().is_some());
+        assert!(d.is::<Fake>() && !d.is::<MtpHead>() && !d.is::<DflashDraft>());
+        assert_eq!(d.caps(LR).max_k, LR);
+        assert_eq!((d.multi_k_cap(2, 3), d.state_device_bytes()), (3, 1));
+    }
+
+    #[test]
+    fn drafter_names_are_constants_and_distinct() {
+        assert_eq!(ActiveDrafter::default().caps(LR).name, DrafterCaps::NONE);
+        assert_eq!(ActiveDrafter::new(Fake).caps(LR).name, "fake");
+        for (i, a) in DrafterCaps::ALL.iter().enumerate() {
+            assert!(!DrafterCaps::ALL[i + 1..].contains(a), "{a}");
         }
     }
 }
