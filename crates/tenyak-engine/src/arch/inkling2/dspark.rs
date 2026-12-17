@@ -33,7 +33,7 @@ use tenyak_cuda::{
 use tenyak_model::safetensors::Dtype;
 use tenyak_model::{Inkling2MtpConfig, Inkling2TextConfig, ModelStore, TensorId};
 
-use crate::slots::{ResetScope, SlotCx, SlotState};
+use crate::spec::{DrafterCaps, DrafterOps};
 use crate::state::KvBank;
 
 const NSPLIT: usize = 8;
@@ -2307,14 +2307,43 @@ impl DsparkDrafter {
     }
 }
 
-impl SlotState for DsparkDrafter {
-    fn claim(&mut self, _slot: usize, _keep: bool, _cx: &SlotCx) {}
-
-    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
-        self.reset_slot(slot, scope == ResetScope::All)
+impl DrafterOps for DsparkDrafter {
+    fn caps(&self, logits_rows: usize) -> DrafterCaps {
+        DrafterCaps {
+            name: DrafterCaps::DSPARK,
+            max_k: self.gamma().min(logits_rows.saturating_sub(1)),
+            needs_post_sync: false,
+            has_kv_bank: self.full_kv().is_some(),
+        }
     }
 
-    fn free(&mut self, _slot: usize) {}
+    fn multi_k_cap(&self, _n: usize, spec_k: usize) -> usize {
+        spec_k
+    }
+
+    fn state_device_bytes(&self) -> usize {
+        DsparkDrafter::state_device_bytes(self)
+    }
+
+    fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        DsparkDrafter::reset_slot(self, slot, include_positional)
+    }
+
+    fn kv_bank(&self) -> Option<&KvBank> {
+        self.full_kv()
+    }
+
+    fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        DsparkDrafter::prefix_pieces(self, slot)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use tenyak_model::{
 };
 
 use crate::dspark::DsparkDrafter;
+use crate::spec::ActiveDrafter;
 use crate::forward::Engine;
 use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, PassRun, Runtime, EXTRA_LOGITS_ROWS};
 use crate::slots::{ResetScope, SlotCx, SlotState};
@@ -1828,7 +1829,8 @@ pub struct Inkling2Runner {
     pub state: Inkling2StatePool,
     pub vision: Option<Inkling2VisionTower>,
     vision_out: Option<DeviceBuf>,
-    pub dspark: Option<DsparkDrafter>,
+    /// The DSpark drafter, or none.
+    pub drafter: ActiveDrafter,
     pub(crate) verify_sconv: Option<VerifySconvRec>,
     pub(crate) visits: Vec<(usize, usize, usize)>,
     pub(crate) num_pre_loop_blocks: usize,
@@ -1967,7 +1969,7 @@ impl Inkling2Runner {
             state,
             vision: None,
             vision_out: None,
-            dspark,
+            drafter: dspark.map_or_else(ActiveDrafter::default, ActiveDrafter::new),
             verify_sconv: None,
             visits,
             num_pre_loop_blocks,
@@ -2099,7 +2101,7 @@ impl Inkling2Runner {
         );
 
         // 5. DSpark drafter identity.
-        match (&self.dspark, rt.model_cfg.mtp.as_ref()) {
+        match (self.drafter.get::<DsparkDrafter>(), rt.model_cfg.mtp.as_ref()) {
             (Some(_), Some(mtp)) => {
                 h.update_u64(1);
                 h.update_u64(mtp.num_hidden_layers as u64);
@@ -2122,15 +2124,13 @@ impl Inkling2Runner {
 
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let mut v = self.state.prefix_pieces(slot);
-        if let Some(ds) = &self.dspark {
-            v.extend(ds.prefix_pieces(slot));
-        }
+        v.extend(self.drafter.prefix_pieces(slot));
         v
     }
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
         let mut per = self.state.num_global_visits * 2 * self.state.global_kv.kv_row;
-        if let Some(fk) = self.dspark.as_ref().and_then(|d| d.full_kv()) {
+        if let Some(fk) = self.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
             per += fk.layers * 2 * fk.kv_row;
         }
         per
@@ -2148,7 +2148,7 @@ impl Inkling2Runner {
             .into_iter()
             .map(|(p, n)| (p, n, Part::Kv))
             .collect();
-        if let Some(fk) = self.dspark.as_ref().and_then(|d| d.full_kv()) {
+        if let Some(fk) = self.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
             v.extend(
                 fk.positional(slot, r, true, false)
                     .into_iter()
@@ -2405,7 +2405,7 @@ impl Inkling2Runner {
             }
         }
         if self.state.paged {
-            let full_kv = self.dspark.as_ref().and_then(|d| d.full_kv());
+            let full_kv = self.drafter.kv_bank();
             let banks: Vec<&KvBank> = match full_kv {
                 Some(fk) => vec![&self.state.global_kv, fk],
                 None => vec![&self.state.global_kv],
@@ -2491,7 +2491,7 @@ impl Inkling2Runner {
             return Ok(Vec::new());
         }
         if self.state.paged && !done {
-            let full_kv = self.dspark.as_ref().and_then(|d| d.full_kv());
+            let full_kv = self.drafter.kv_bank();
             let banks: Vec<&KvBank> = match full_kv {
                 Some(fk) => vec![&self.state.global_kv, fk],
                 None => vec![&self.state.global_kv],
@@ -2514,7 +2514,7 @@ impl Inkling2Runner {
             }
         }
         if !rt.recording {
-            if let Some(ds) = self.dspark.as_mut() {
+            if let Some(ds) = self.drafter.get_mut::<crate::dspark::DsparkDrafter>() {
                 let last_row_per_seq: Vec<(usize, usize)> = groups
                     .iter()
                     .map(|g| (g.slot, g.start + g.len - 1))
@@ -2828,7 +2828,7 @@ impl Inkling2Runner {
                 None
             };
 
-            if let Some(ds) = &self.dspark {
+            if let Some(ds) = self.drafter.get::<DsparkDrafter>() {
                 if let Some(tap_idx) = ds.tap_index(visit_idx) {
                     ds.capture_tap(s, self.ws.partial.as_ptr() as *const c_void, t, tap_idx)?;
                 }
@@ -2871,7 +2871,7 @@ impl Inkling2Runner {
         .map_err(|e| format!("final attn_res: {e}"))?;
         rt.cap("final_norm", self.ws.final_norm.as_ptr(), t * h);
 
-        if let Some(ds) = &self.dspark {
+        if let Some(ds) = self.drafter.get::<DsparkDrafter>() {
             if let Some(tap_idx) = ds.tap_index(self.visits.len()) {
                 ds.capture_tap(s, self.ws.final_norm.as_ptr() as *const c_void, t, tap_idx)?;
             }

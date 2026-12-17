@@ -23,6 +23,7 @@ use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{dflash as dk, ops, DeviceBuf};
 use tenyak_model::safetensors::ShardHeader;
 
+use crate::spec::{DrafterCaps, DrafterOps};
 use crate::Engine;
 
 const H: usize = 2048;
@@ -680,6 +681,46 @@ pub fn default_dflash_block(logits_rows: usize) -> Result<usize, String> {
     Ok(MAX_BLOCK)
 }
 
+impl DrafterOps for DflashDraft {
+    fn caps(&self, logits_rows: usize) -> DrafterCaps {
+        DrafterCaps {
+            name: DrafterCaps::DFLASH2,
+            max_k: self.block.min(logits_rows).saturating_sub(1),
+            needs_post_sync: false,
+            has_kv_bank: false,
+        }
+    }
+
+    fn multi_k_cap(&self, _n: usize, spec_k: usize) -> usize {
+        spec_k
+    }
+
+    /// No QSA bank: the context rings are counted with the drafter's own allocations.
+    fn state_device_bytes(&self) -> usize {
+        0
+    }
+
+    fn reset_slot(&mut self, _slot: usize, _include_positional: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        vec![self.ring(slot)]
+    }
+
+    fn digest_parts(&self, slot: usize) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
+        vec![("drafter ring", vec![self.ring(slot)])]
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 impl Engine {
     /// Load the DFlash2 drafter the engine was built for, if it was built for one
     /// ([`Engine::planned_dflash`]), with the [`default_dflash_block`].
@@ -706,7 +747,7 @@ impl Engine {
             self.kv_quiesce()?;
             let (rt, q) = self.split_qwen4_mut();
             if q.state.paged {
-                if let Some(bank) = q.drafter.qsa_bank() {
+                if let Some(bank) = q.drafter.kv_bank() {
                     let mut freed = 0usize;
                     for slot in 0..q.state.slots {
                         freed += bank.kv_trim(slot, None)?;
@@ -718,7 +759,7 @@ impl Engine {
                 }
             }
         }
-        self.as_qwen4_mut().drafter = crate::spec::Drafter::Dflash(Box::new(d));
+        self.as_qwen4_mut().drafter = crate::spec::ActiveDrafter::new(d);
         self.drop_graphs();
         Ok(())
     }
@@ -763,7 +804,7 @@ impl Engine {
             }
         }
         let (rt, q) = self.split_qwen4();
-        let df = q.drafter.dflash().ok_or("dflash is not enabled")?;
+        let df = q.drafter.get::<crate::dflash::DflashDraft>().ok_or("dflash is not enabled")?;
         let m = seqs.len();
         if m == 0 {
             return Ok(Vec::new());
@@ -919,7 +960,7 @@ impl Engine {
 impl crate::runner::Qwen4Runner {
     /// Copy layer `l`'s attention input rows `[r0, t)` into the tap buffer.
     pub(crate) fn dflash_tap(&self, rt: &crate::runner::Runtime, l: usize, r0: usize, t: usize) -> Result<(), String> {
-        let (Some(df), Some(j)) = (self.drafter.dflash(), DflashDraft::tap_index(l)) else {
+        let (Some(df), Some(j)) = (self.drafter.get::<crate::dflash::DflashDraft>(), DflashDraft::tap_index(l)) else {
             return Ok(());
         };
         let src = unsafe { (self.ws.mixed.as_ptr() as *const u8).add(r0 * H * 2) } as *const c_void;
@@ -929,7 +970,7 @@ impl crate::runner::Qwen4Runner {
     /// Project the tapped rows `[r0, t)` and write their context K/V into the
     /// rings of their slots, at their positions.
     pub(crate) fn dflash_ctx(&self, rt: &crate::runner::Runtime, r0: usize, t: usize) -> Result<(), String> {
-        let Some(df) = self.drafter.dflash() else { return Ok(()) };
+        let Some(df) = self.drafter.get::<crate::dflash::DflashDraft>() else { return Ok(()) };
         let n = t - r0;
         if n == 0 {
             return Ok(());

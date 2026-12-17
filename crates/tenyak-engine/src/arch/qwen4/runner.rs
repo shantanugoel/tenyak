@@ -11,7 +11,7 @@ use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
 
 use crate::rope::RopeTable;
 use crate::runner::{decode_u32_slice, encode_u32_slice, DraftVocabPolicy, MropeSpan, Runtime};
-use crate::spec::Drafter;
+use crate::spec::ActiveDrafter;
 use crate::state::{Qwen4StatePlan, Qwen4StatePool};
 use crate::vision::VisionTower;
 use crate::weights::{expert_format_bit, hash_drafter_format, Qwen4Weights};
@@ -52,7 +52,7 @@ pub struct Qwen4Runner {
     /// Verification only: the injection directory for the MTP head's layer.
     pub(crate) inject_mtp_dir: Option<String>,
     /// Active speculative drafter (`None`, MTP head, or DFlash2).
-    pub drafter: Drafter,
+    pub drafter: ActiveDrafter,
     /// M-RoPE: each slot's image spans, in row order.
     pub(crate) mrope_spans: Vec<Vec<MropeSpan>>,
     /// First row of the rotary table's image region; 0 until `enable_vision`.
@@ -245,12 +245,12 @@ impl Qwen4Runner {
         stream.sync().map_err(|e| format!("sync: {e}"))?;
 
         let drafter = match &w.mtp {
-            None => Drafter::None,
-            Some(_) if !include_mtp => Drafter::None,
+            None => ActiveDrafter::default(),
+            Some(_) if !include_mtp => ActiveDrafter::default(),
             Some(mw) => {
                 let max_rows = crate::memplan::mtp_rows(max_tokens);
                 let snap_rows = max_rows;
-                Drafter::Mtp(Box::new(crate::mtp::MtpHead::new(
+                ActiveDrafter::new(crate::mtp::MtpHead::new(
                     *mw,
                     &cfg,
                     slots,
@@ -260,7 +260,7 @@ impl Qwen4Runner {
                     state.kv_dtype,
                     max_rows,
                     snap_rows,
-                )?))
+                )?)
             }
         };
 
@@ -400,8 +400,8 @@ impl Qwen4Runner {
         );
 
         // 5. Active drafter identity (MTP head weight format or DFlash2 checkpoint identity).
-        hash_drafter_format(&mut h, self.drafter.mtp().map(|m| &m.w.moe));
-        match self.drafter.dflash() {
+        hash_drafter_format(&mut h, self.drafter.get::<crate::mtp::MtpHead>().map(|m| &m.w.moe));
+        match self.drafter.get::<crate::dflash::DflashDraft>() {
             Some(df) => {
                 let (file_len, hdr_hash, block, fp8) = df.fingerprint();
                 h.update_u64(1);
@@ -424,7 +424,7 @@ impl Qwen4Runner {
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
         let mut per_row = self.state.n_full * 2 * self.state.kv_row;
-        if let Some(m) = self.drafter.mtp() {
+        if let Some(m) = self.drafter.get::<crate::mtp::MtpHead>() {
             per_row += 2 * m.state.kv_row;
         }
         per_row
@@ -440,7 +440,7 @@ impl Qwen4Runner {
         let mut v: Vec<(*mut c_void, usize, Part)> = Vec::new();
         v.extend(self.state.positional(slot, r, false).into_iter().map(|(p, n)| (p, n, Part::Kv)));
         v.extend(self.state.pooled_keys(slot, r).into_iter().map(|(p, n)| (p, n, Part::Idx)));
-        if let Some(bank) = self.drafter.qsa_bank() {
+        if let Some(bank) = self.drafter.kv_bank() {
             v.extend(bank.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
         }
         v
