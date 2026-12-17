@@ -2089,7 +2089,8 @@ impl Inkling2Runner {
             (0, None)
         } else {
             let sizes: Vec<usize> = self.prefix_pieces(0).iter().map(|p| p.1).collect();
-            (self.prefix_store_ranges(0, 0).len(), Some(sizes))
+            let aux = crate::runner::aux_ranges(&self.drafter, 0, 0, 0).len();
+            (self.prefix_store_ranges(0, 0).len() + aux, Some(sizes))
         };
         crate::fingerprint::kv_geometry(
             &mut h,
@@ -2119,6 +2120,9 @@ impl Inkling2Runner {
             _ => h.update_u64(0),
         }
 
+        // 6. The drafter's aux banks: what an entry frames beside the trunk's rows.
+        crate::fingerprint::aux_banks(&mut h, &self.drafter.aux_layout());
+
         h.finish()
     }
 
@@ -2142,20 +2146,11 @@ impl Inkling2Runner {
         r: usize,
     ) -> Vec<(*mut c_void, usize, crate::prefixstore::Part)> {
         use crate::prefixstore::Part;
-        let mut v: Vec<(*mut c_void, usize, Part)> = self
-            .state
+        self.state
             .positional_ranges(slot, r)
             .into_iter()
             .map(|(p, n)| (p, n, Part::Kv))
-            .collect();
-        if let Some(fk) = self.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
-            v.extend(
-                fk.positional(slot, r, true, false)
-                    .into_iter()
-                    .map(|(p, n)| (p, n, Part::Kv)),
-            );
-        }
-        v
+            .collect()
     }
 
     pub(crate) fn ensure_verify_sconv(

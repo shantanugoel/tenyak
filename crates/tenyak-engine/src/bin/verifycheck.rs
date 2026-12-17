@@ -106,7 +106,7 @@ impl Ctx {
     }
 
     fn head_in_step(&self, slot: usize) -> Result<(), String> {
-        let (head, len) = (self.e.head_rows(slot), self.e.seq_len(slot));
+        let (head, len) = (self.e.aux_rows(slot), self.e.seq_len(slot));
         if self.mtp && head != len {
             return Err(format!("the head is at row {head}, the trunk at {len}"));
         }
@@ -325,7 +325,7 @@ fn head_rewind(c: &mut Ctx, p: &[u32], r: &Reference, k: usize) -> Result<String
         c.start(TEST, p)?;
         let base = c.e.seq_len(TEST);
         let d = c.e.drafter_draft_one(TEST, r.anchor, k, vocab)?;
-        let h = c.e.head_rows(TEST);
+        let h = c.e.aux_rows(TEST);
         if h <= base {
             return Err(format!("({sub}): VACUOUS: the draft left the head at row {h} of {base}"));
         }

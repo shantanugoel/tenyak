@@ -24,6 +24,7 @@ use crate::mtp::{MtpDriver, MtpHead};
 use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
 use crate::slots::{ResetScope, SlotCx, SlotState};
+use crate::prefixstore::AuxBank;
 use crate::state::KvBank;
 
 /// Static capabilities of the active drafter, queried by the scheduler and server.
@@ -62,11 +63,16 @@ pub trait DrafterOps: std::any::Any {
     /// left untouched (see `SlotReset::State`).
     fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String>;
     /// Rows written in the per-slot state (0 for a drafter without its own row counter).
-    fn head_rows(&self, _slot: usize) -> usize {
+    fn aux_rows(&self, _slot: usize) -> usize {
         0
     }
     /// Set the per-slot row counter (no-op without one).
-    fn set_head_rows(&mut self, _slot: usize, _rows: usize) {}
+    fn set_aux_rows(&mut self, _slot: usize, _rows: usize) {}
+    /// The positional banks the prefix store keeps beside the trunk's rows.
+    #[allow(private_interfaces)]
+    fn prefix_banks(&self) -> Vec<AuxBank<'_>> {
+        Vec::new()
+    }
     /// Copy host-side per-slot metadata from `src` to `dst`.
     fn copy_slot_meta(&mut self, _src: usize, _dst: usize) {}
     /// The per-slot KV bank `kvpool` manages alongside the trunk's.
@@ -170,14 +176,23 @@ impl ActiveDrafter {
         self.0.as_mut().map_or(Ok(()), |d| d.reset_slot(slot, include_positional))
     }
 
-    pub fn head_rows(&self, slot: usize) -> usize {
-        self.0.as_ref().map_or(0, |d| d.head_rows(slot))
+    pub fn aux_rows(&self, slot: usize) -> usize {
+        self.0.as_ref().map_or(0, |d| d.aux_rows(slot))
     }
 
-    pub fn set_head_rows(&mut self, slot: usize, rows: usize) {
+    pub fn set_aux_rows(&mut self, slot: usize, rows: usize) {
         if let Some(d) = &mut self.0 {
-            d.set_head_rows(slot, rows);
+            d.set_aux_rows(slot, rows);
         }
+    }
+
+    /// [`AuxBank::layout`] of every aux bank, for the model digest.
+    pub(crate) fn aux_layout(&self) -> Vec<(u32, u32, u64, u64)> {
+        self.prefix_banks().iter().map(AuxBank::layout).collect()
+    }
+
+    pub(crate) fn prefix_banks(&self) -> Vec<AuxBank<'_>> {
+        self.0.as_ref().map_or_else(Vec::new, |d| d.prefix_banks())
     }
 
     pub fn copy_slot_meta(&mut self, src: usize, dst: usize) {
@@ -987,7 +1002,7 @@ mod drafter_tests {
         let caps = d.caps(LR);
         assert_eq!((caps.name, caps.max_k, caps.needs_post_sync, caps.has_kv_bank), (DrafterCaps::NONE, 0, false, false));
         assert!(!d.is_active() && d.driver().is_none() && d.get::<MtpHead>().is_none());
-        assert_eq!((d.multi_k_cap(2, 3), d.state_device_bytes(), d.head_rows(0)), (0, 0, 0));
+        assert_eq!((d.multi_k_cap(2, 3), d.state_device_bytes(), d.aux_rows(0)), (0, 0, 0));
         assert_eq!(d.reset_slot(0, true), Ok(()));
         assert!(d.kv_bank().is_none() && d.prefix_pieces(0).is_empty() && d.digest_parts(0).is_empty());
     }

@@ -12,7 +12,7 @@ use crate::prefix::CachePoint;
 use super::format::{align_up, compute_layout, unix_now_secs};
 use super::io::{entry_file_path, RingGuard};
 use super::writer::{ChunkTarget, DirectWritePlan, WriterMsg};
-use super::{DevSlice, DirectPointDesc, DiskTier, ExtentsSpillJob, CHECKSUM_CHUNK, DIRECT_ALIGN};
+use super::{point_bank_rows, DevSlice, DirectPointDesc, DiskTier, ExtentsSpillJob, CHECKSUM_CHUNK, DIRECT_ALIGN};
 
 impl DiskTier {
     /// Start an asynchronous spill from pinned L1 extents.
@@ -30,14 +30,18 @@ impl DiskTier {
         job.lt_chain = lt_chain;
         // Check upfront whether the full file fits in the disk budget so we don't
         // waste NVMe writes on an oversized entry.
-        let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = job
+        let pts_meta: Vec<(usize, CachePoint, Vec<usize>, Option<u32>, &[u8], u64)> = job
             .points
             .iter()
-            .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.point_meta.as_slice(), p.stamp))
+            .map(|p| {
+                let rows = point_bank_rows(&job.aux_banks, p.pos, p.aux_rows);
+                (p.pos, p.kind, rows, p.head_next, p.point_meta.as_slice(), p.stamp)
+            })
             .collect();
         let est = compute_layout(
             job.tokens.len(),
             job.calls.len(),
+            job.aux_banks.len(),
             &job.sizes,
             job.snap_bytes,
             &pts_meta,
@@ -73,7 +77,7 @@ impl DiskTier {
         uid: u64,
         tokens: Vec<u32>,
         calls: Vec<usize>,
-        head_rows: usize,
+        aux_rows: usize,
         points: Vec<DirectPointDesc>,
         protect: Option<u64>,
         stamp: u64,
@@ -92,14 +96,18 @@ impl DiskTier {
             return Ok(false);
         };
         let len = tokens.len();
-        let ranges = engine.store_ranges(slot, len, head_rows);
+        let ranges = engine.store_ranges(slot, len, aux_rows);
+        let aux_banks = engine.disk_aux_banks(len, aux_rows);
         let sizes: Vec<usize> = ranges.iter().map(|r| r.1).collect();
         let snap_bytes = engine.prefix_snapshot_bytes();
-        let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = points
+        let pts_meta: Vec<(usize, CachePoint, Vec<usize>, Option<u32>, &[u8], u64)> = points
             .iter()
-            .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.point_meta.as_slice(), p.stamp))
+            .map(|p| {
+                let rows = point_bank_rows(&aux_banks, p.pos, p.aux_rows);
+                (p.pos, p.kind, rows, p.head_next, p.point_meta.as_slice(), p.stamp)
+            })
             .collect();
-        let layout = compute_layout(tokens.len(), calls.len(), &sizes, snap_bytes, &pts_meta);
+        let layout = compute_layout(tokens.len(), calls.len(), aux_banks.len(), &sizes, snap_bytes, &pts_meta);
         if layout.total_file_bytes > self.budget_bytes {
             drop(first_guard);
             self.stats.skipped += 1;
@@ -126,7 +134,7 @@ impl DiskTier {
             created_unix,
             tokens,
             calls,
-            head_rows,
+            aux_banks,
             snap_bytes,
             stamp,
             layout,

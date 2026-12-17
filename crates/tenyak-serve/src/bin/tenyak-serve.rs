@@ -182,7 +182,8 @@ fn usage() -> ! {
                             it (outputs can differ from a cold run); needs
                             --prefix-store-dir
   --prefix-store-prune      delete this model's disk entries from other builds
-                            (they are otherwise kept, outside the budget);
+                            and every entry of an older store layout (they
+                            are otherwise kept, outside the budget);
                             needs --prefix-store-dir and the directory to
                             itself: refused while another tenyak process has it
                             open

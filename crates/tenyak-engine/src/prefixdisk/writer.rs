@@ -14,7 +14,7 @@ use crate::prefix::CachePoint;
 
 use super::format::{align_up, compute_layout, encode_header, hash_chunks, unix_now_secs, HeaderLayout};
 use super::io::{entry_file_path, pwrite_all_direct, DirectFd, PinnedRing, RingGuard};
-use super::{DevSlice, DiskEntry, ExtentsSpillJob, SpillFinished, WriterIdentity, DIRECT_ALIGN};
+use super::{point_bank_rows, DevSlice, DiskAuxBank, DiskEntry, ExtentsSpillJob, SpillFinished, WriterIdentity, DIRECT_ALIGN};
 
 // ------------------------------------------------------------------ background writer
 
@@ -47,7 +47,7 @@ pub(super) struct DirectWritePlan {
     pub(super) created_unix: u64,
     pub(super) tokens: Vec<u32>,
     pub(super) calls: Vec<usize>,
-    pub(super) head_rows: usize,
+    pub(super) aux_banks: Vec<DiskAuxBank>,
     pub(super) snap_bytes: usize,
     pub(super) stamp: u64,
     pub(super) layout: HeaderLayout,
@@ -170,14 +170,18 @@ fn run_extents_job(
 
     let path = entry_file_path(dir, job.uid);
     let created_unix = unix_now_secs();
-    let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = job
+    let pts_meta: Vec<(usize, CachePoint, Vec<usize>, Option<u32>, &[u8], u64)> = job
         .points
         .iter()
-        .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.point_meta.as_slice(), p.stamp))
+        .map(|p| {
+            let rows = point_bank_rows(&job.aux_banks, p.pos, p.aux_rows);
+            (p.pos, p.kind, rows, p.head_next, p.point_meta.as_slice(), p.stamp)
+        })
         .collect();
     let mut layout = compute_layout(
         job.tokens.len(),
         job.calls.len(),
+        job.aux_banks.len(),
         &job.sizes,
         job.snap_bytes,
         &pts_meta,
@@ -219,7 +223,7 @@ fn run_extents_job(
             &job.lt_chain,
             job.uid,
             created_unix,
-            job.head_rows,
+            &job.aux_banks,
             job.snap_bytes,
             layout.total_file_bytes,
             layout.header_region_bytes,
@@ -239,7 +243,7 @@ fn run_extents_job(
             stamp: job.stamp,
             tokens: job.tokens,
             calls: job.calls,
-            head_rows: job.head_rows,
+            aux_banks: job.aux_banks,
             snap_bytes: job.snap_bytes,
             ranges: layout.ranges,
             points: layout.points,
@@ -348,7 +352,7 @@ pub(super) fn writer_loop(
                             &act.plan.lt_chain,
                             act.plan.uid,
                             act.plan.created_unix,
-                            act.plan.head_rows,
+                            &act.plan.aux_banks,
                             act.plan.snap_bytes,
                             act.plan.layout.total_file_bytes,
                             act.plan.layout.header_region_bytes,
@@ -367,7 +371,7 @@ pub(super) fn writer_loop(
                             stamp: act.plan.stamp,
                             tokens: act.plan.tokens,
                             calls: act.plan.calls,
-                            head_rows: act.plan.head_rows,
+                            aux_banks: act.plan.aux_banks,
                             snap_bytes: act.plan.snap_bytes,
                             ranges: act.plan.layout.ranges,
                             points: act.plan.layout.points,

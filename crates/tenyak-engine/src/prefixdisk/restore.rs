@@ -14,7 +14,7 @@ use crate::prefixstore::{Part, Restored};
 use super::format::{align_up, hash_chunks, unix_now_secs};
 use super::index::Removal;
 use super::io::{pread_all_direct, read_header_direct, RingGuard};
-use super::{older_is_stale, verdict, DiskTier, HeaderErr, RestoreError, Verdict, CHECKSUM_CHUNK, READ_THREADS};
+use super::{banks_match, own_bank, verdict, DiskTier, HeaderErr, RestoreError, Verdict, CHECKSUM_CHUNK, READ_THREADS};
 
 impl DiskTier {
     /// Restore `slot` from disk entry `uid` at point `pos` using parallel
@@ -52,9 +52,8 @@ impl DiskTier {
                 self.remove_corrupt(uid, &path, false);
                 return Err(RestoreError::Corrupt(e));
             }
-            Err(HeaderErr::Older { ver, v2_model, .. }) => {
-                let stale = older_is_stale(v2_model, &self.ident);
-                self.remove_entry(uid, &path, false, if stale { Removal::Stale } else { Removal::Foreign });
+            Err(HeaderErr::Older { ver, .. }) => {
+                self.remove_entry(uid, &path, false, Removal::Stale);
                 return Err(RestoreError::Corrupt(format!(
                     "prefix disk: entry {uid} has an older layout (v{ver})"
                 )));
@@ -95,8 +94,15 @@ impl DiskTier {
             }
         };
         let pt = &disk_e.points[k];
-        let (mtp_rows, head_next, kind, point_meta) = (pt.mtp_rows, pt.head_next, pt.kind, pt.point_meta.clone());
-        let head = mtp_rows.min(pos);
+        let (head_next, kind, point_meta) = (pt.head_next, pt.kind, pt.point_meta.clone());
+        // the digest already pins the banks: this is defence in depth
+        if !banks_match(&disk_e.aux_banks, &engine.disk_aux_banks(0, 0)) {
+            self.remove_corrupt(uid, &path, false);
+            return Err(RestoreError::Corrupt(format!("prefix disk: entry {uid} frames other aux banks")));
+        }
+        let own = own_bank(&disk_e.aux_banks);
+        let own_rows = own.map_or(0, |(i, _)| pt.aux_rows[i]);
+        let aux = own_rows.min(pos);
         if pos > engine.max_len() {
             self.remove_corrupt(uid, &path, false);
             return Err(RestoreError::Corrupt(format!(
@@ -107,9 +113,9 @@ impl DiskTier {
         if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
-        let ranges = engine.store_ranges(slot, pos, head);
+        let ranges = engine.store_ranges(slot, pos, aux);
         if ranges.len() != disk_e.ranges.len()
-            || head > disk_e.head_rows
+            || aux > own.map_or(0, |(_, rows)| rows)
             || pos > disk_e.tokens.len()
             || disk_e.snap_bytes != engine.prefix_snapshot_bytes()
         {
@@ -363,7 +369,7 @@ impl DiskTier {
 
         engine.set_seq_len(slot, pos);
         engine.restore_point_meta(slot, &point_meta);
-        engine.set_head_rows(slot, mtp_rows);
+        engine.set_aux_rows(slot, own_rows);
         engine.prefix_cut(slot, pos);
         engine.runner.clear_mrope(slot);
 

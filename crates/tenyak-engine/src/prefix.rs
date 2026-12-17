@@ -282,8 +282,8 @@ pub enum Fault {
     SkipKvRows,
     /// A copy that leaves out the trunk's pooled indexer keys (NaN-filled).
     SkipIndexerKeys,
-    /// A copy that leaves out the MTP head's KV rows (NaN-filled).
-    SkipHeadRows,
+    /// A copy that leaves out the drafter's aux bank rows (NaN-filled).
+    SkipAuxRows,
     /// A resume from the prefix store that copies the rows but not the
     /// point's running state (the slot keeps what it had).  The three
     /// faults above apply to store resumes too.
@@ -295,7 +295,7 @@ impl Fault {
         RowCopy {
             kv: self != Fault::SkipKvRows,
             idx: self != Fault::SkipIndexerKeys,
-            head: self != Fault::SkipHeadRows,
+            aux: self != Fault::SkipAuxRows,
         }
     }
 }
@@ -331,7 +331,7 @@ pub enum RestoreFault {
 pub(crate) struct RowCopy {
     kv: bool,
     idx: bool,
-    head: bool,
+    aux: bool,
 }
 
 /// What admission decided for one request.
@@ -424,7 +424,7 @@ struct Snap {
     stamp: u64,
     /// The token the MTP head's last row consumed, when the head was in step.
     head_next: Option<u32>,
-    mtp_rows: usize,
+    aux_rows: usize,
     point_meta: Vec<u8>,
     /// Per slot: whether that slot's rows `[0, pos)` are the ones this
     /// snapshot was taken against.
@@ -1075,9 +1075,9 @@ impl PrefixCache {
             }
             Point::Snap(i) => {
                 // the free slot that loses the fewest cached tokens
-                let (uid, holders, head_rows) = {
+                let (uid, holders, aux_rows) = {
                     let sn = &self.snaps[i];
-                    (sn.uid, sn.holders.clone(), sn.mtp_rows.min(r))
+                    (sn.uid, sn.holders.clone(), sn.aux_rows.min(r))
                 };
                 let slot = *free
                     .iter()
@@ -1116,7 +1116,7 @@ impl PrefixCache {
                 let stored = if lost > 0 || from != slot { self.spill(engine, slot, None) } else { true };
                 lost_tokens = self.note_lost(lost, stored);
                 engine.claim_sequence(slot, SlotReset::Keep)?;
-                let (kind, head_next) = match self.resume_snap(engine, slot, from, r, head_rows, uid, prompt) {
+                let (kind, head_next) = match self.resume_snap(engine, slot, from, r, aux_rows, uid, prompt) {
                     Ok(got) => got,
                     Err(e) => {
                         self.forget(slot);
@@ -1139,7 +1139,7 @@ impl PrefixCache {
                 let skip = move |p: Part| match p {
                     Part::Kv => !what.kv,
                     Part::Idx => !what.idx,
-                    Part::Head => !what.head,
+                    Part::Aux => !what.aux,
                 };
                 let clock = self.clock;
                 let st = self.store.as_mut().expect("a store");
@@ -1194,8 +1194,8 @@ impl PrefixCache {
         };
         let store = matches!(point, Point::Store { .. });
         let from_busy = from != slot && engine.is_slot_in_use(from) && self.entries[from].busy;
-        let head_rows = engine.drafter_caps().needs_post_sync.then(|| engine.head_rows(slot));
-        let head = head_next.is_some() && head_rows == Some(r);
+        let aux_rows = engine.drafter_caps().needs_post_sync.then(|| engine.aux_rows(slot));
+        let head = head_next.is_some() && aux_rows == Some(r);
         let head_stale = head && head_next != prompt.get(r).copied();
         let splits = if self.record_calls {
             self.entries[slot].calls.iter().copied().filter(|&c| c <= r).collect()
@@ -1236,12 +1236,12 @@ impl PrefixCache {
         slot: usize,
         from: usize,
         r: usize,
-        head_rows: usize,
+        aux_rows: usize,
         uid: u64,
         prompt: &[u32],
     ) -> Result<(CachePoint, Option<u32>), String> {
         if from != slot {
-            engine.copy_prefix_parts(from, slot, r, head_rows, self.fault.copy())?;
+            engine.copy_prefix_parts(from, slot, r, aux_rows, self.fault.copy())?;
             // the slot now holds `from`'s rows [0, r), and with them
             // the snapshots taken against them (and where those rows
             // came from in the prefix store)
@@ -1330,14 +1330,14 @@ impl PrefixCache {
         if engine.is_paged() && engine.kv_rows(slot) < len {
             return false;
         }
-        let mtp_rows = engine.head_rows(slot);
-        let head_rows = mtp_rows.min(len);
+        let aux_rows = engine.aux_rows(slot);
+        let aux_rows = aux_rows.min(len);
         // the live end and its rows must fit without evicting `protect`:
         // checked before anything is taken out of the entry it came from, so
         // a save that could only fail leaves that entry and every other one
         // exactly as they were
         self.store.as_mut().expect("a store").poll_disk(engine, protect);
-        if !self.store.as_ref().expect("a store").can_save(engine, len, head_rows, protect) {
+        if !self.store.as_ref().expect("a store").can_save(engine, len, aux_rows, protect) {
             self.store.as_mut().expect("a store").note_skipped();
             if self.log {
                 eprintln!("[tenyak] prefix store: slot {slot} ({len} tokens) does not fit the store; not stored");
@@ -1351,7 +1351,7 @@ impl PrefixCache {
         let live = NewPoint {
             pos: len,
             kind: CachePoint::LiveEnd,
-            mtp_rows,
+            aux_rows,
             head_next,
             point_meta: engine.capture_point_meta(slot),
             stamp: clock,
@@ -1364,7 +1364,7 @@ impl PrefixCache {
         // an earlier turn's live end, prompt end and tail are not
         let mut others: Vec<NewPoint> = Vec::new();
         if let Some((u, r)) = origin.filter(|o| Some(o.0) != protect) {
-            for p in st.take_points(u, r.min(len - 1), head_rows) {
+            for p in st.take_points(u, r.min(len - 1), aux_rows) {
                 if p.kind == CachePoint::Message {
                     others.push(Store::moved(p));
                 } else {
@@ -1372,12 +1372,12 @@ impl PrefixCache {
                 }
             }
         }
-        for sn in self.snaps.iter().filter(|s| s.holders[slot] && s.pos < len && s.mtp_rows.min(s.pos) <= head_rows) {
+        for sn in self.snaps.iter().filter(|s| s.holders[slot] && s.pos < len && s.aux_rows.min(s.pos) <= aux_rows) {
             if !others.iter().any(|o| o.pos == sn.pos) {
                 others.push(NewPoint {
                     pos: sn.pos,
                     kind: sn.kind,
-                    mtp_rows: sn.mtp_rows,
+                    aux_rows: sn.aux_rows,
                     head_next: sn.head_next,
                     point_meta: sn.point_meta.clone(),
                     stamp: sn.stamp,
@@ -1398,7 +1398,7 @@ impl PrefixCache {
         let mut points = vec![live];
         points.extend(others);
         let calls = if self.record_calls { calls } else { Vec::new() };
-        match st.save(engine, slot, clock, tokens, calls, head_rows, points, protect, clock) {
+        match st.save(engine, slot, clock, tokens, calls, aux_rows, points, protect, clock) {
             Ok(true) => {
                 if self.log {
                     let s = st.stats();
@@ -1460,7 +1460,7 @@ impl PrefixCache {
         let s = &self.snaps[i];
         engine.set_seq_len(slot, pos);
         engine.restore_point_meta(slot, &s.point_meta);
-        engine.set_head_rows(slot, s.mtp_rows);
+        engine.set_aux_rows(slot, s.aux_rows);
         engine.prefix_cut(slot, pos);
         Ok(())
     }
@@ -1553,8 +1553,8 @@ impl PrefixCache {
             self.free.push(seg);
             return Err(e);
         }
-        let mtp_rows = engine.head_rows(o.slot);
-        let head_next = o.head_next.filter(|_| engine.drafter_caps().needs_post_sync && mtp_rows == o.pos);
+        let aux_rows = engine.aux_rows(o.slot);
+        let head_next = o.head_next.filter(|_| engine.drafter_caps().needs_post_sync && aux_rows == o.pos);
         let mut holders = vec![false; self.entries.len()];
         holders[o.slot] = true;
         for &(c, id) in &o.also {
@@ -1570,7 +1570,7 @@ impl PrefixCache {
             seg,
             stamp: self.clock,
             head_next,
-            mtp_rows,
+            aux_rows,
             point_meta: engine.capture_point_meta(o.slot),
             holders,
         });
@@ -2379,18 +2379,18 @@ impl Engine {
         self.rt.last_rows[slot] = 0;
     }
 
-    pub fn copy_prefix(&mut self, src: usize, dst: usize, r: usize, head_rows: usize) -> Result<(), String> {
-        self.copy_prefix_parts(src, dst, r, head_rows, RowCopy { kv: true, idx: true, head: true })
+    pub fn copy_prefix(&mut self, src: usize, dst: usize, r: usize, aux_rows: usize) -> Result<(), String> {
+        self.copy_prefix_parts(src, dst, r, aux_rows, RowCopy { kv: true, idx: true, aux: true })
     }
 
-    pub(crate) fn copy_prefix_parts(&mut self, src: usize, dst: usize, r: usize, head_rows: usize, what: RowCopy) -> Result<(), String> {
+    pub(crate) fn copy_prefix_parts(&mut self, src: usize, dst: usize, r: usize, aux_rows: usize, what: RowCopy) -> Result<(), String> {
         let slots = self.slots();
         let max_len = self.max_len();
         if src >= slots || dst >= slots || src == dst {
             return Err(format!("copy_prefix: slots {src} -> {dst} of {slots}"));
         }
-        if r > max_len || head_rows > r {
-            return Err(format!("copy_prefix: {r} rows ({head_rows} head rows) of max_len {max_len}"));
+        if r > max_len || aux_rows > r {
+            return Err(format!("copy_prefix: {r} rows ({aux_rows} aux rows) of max_len {max_len}"));
         }
         if self.is_paged() {
             if self.kv_rows(src) < r {
@@ -2400,7 +2400,7 @@ impl Engine {
         }
         let ranges = self
             .runner
-            .prefix_copy_ranges(src, dst, r, head_rows, what.kv, what.idx, what.head);
+            .prefix_copy_ranges(src, dst, r, aux_rows, what.kv, what.idx, what.aux);
         let armed = self.check_copy_fault();
         let total = if armed.is_some() { ranges.iter().filter(|r| r.2 > 0).count() } else { 0 };
         if armed == Some(0) {
@@ -2458,8 +2458,8 @@ impl Engine {
         }
         self.claim_sequence(dst, SlotReset::Keep)?;
         let len = self.seq_len(src);
-        let head = self.head_rows(src).min(len);
-        let r = self.copy_prefix(src, dst, len, head).and_then(|_| self.copy_running(src, dst));
+        let aux = self.aux_rows(src).min(len);
+        let r = self.copy_prefix(src, dst, len, aux).and_then(|_| self.copy_running(src, dst));
         if r.is_err() {
             self.free_sequence(dst);
         }

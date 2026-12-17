@@ -8,9 +8,9 @@ use std::sync::Arc;
 use crate::fingerprint::LtChain;
 use crate::forward::Engine;
 
-use super::format::unix_now_secs;
+use super::format::{unix_now_secs, DecodedHeader};
 use super::io::{read_header_direct, PinnedRing};
-use super::{older_is_stale, verdict, DiskEntry, DiskStats, DiskTier, HeaderErr, SpillFinished, StoreIdentity, Verdict};
+use super::{verdict, DiskEntry, DiskStats, DiskTier, HeaderErr, SpillFinished, StoreIdentity, Verdict};
 
 /// Unlink one stale entry the prune pass owns.  Counted only when the unlink
 /// really succeeded: a file that survives is reported once, as stale, by the
@@ -30,7 +30,9 @@ fn prune_one(path: &Path, file_bytes: u64, stats: &mut DiskStats) {
 /// Normal mode: index the entries that are [`Verdict::Ours`], keep foreign and
 /// stale ones (counting each), and drop the torn, corrupt and expired ones.
 ///
-/// Prune mode (`prune_only`): delete **only** this model's stale entries and
+/// An older layout is stale.
+///
+/// Prune mode (`prune_only`): delete **only** the stale entries and
 /// record `pruned` / `pruned_bytes`; index nothing, delete nothing else and
 /// print nothing, so the normal scan that follows is the only pass that builds
 /// the index.
@@ -38,6 +40,21 @@ fn prune_one(path: &Path, file_bytes: u64, stats: &mut DiskStats) {
 pub(super) fn scan_dir(
     dir: &Path,
     ring: &Arc<PinnedRing>,
+    ident: &StoreIdentity,
+    lt: &LtChain,
+    ttl_secs: u64,
+    prune_only: bool,
+    stats: &mut DiskStats,
+) -> Result<(Vec<DiskEntry>, u64), String> {
+    let read = |path: &Path| read_header_direct(path, ring).map(|(dec, _fd)| dec);
+    scan_dir_with(dir, read, ident, lt, ttl_secs, prune_only, stats)
+}
+
+/// [`scan_dir`] over any header reader, so a CPU test needs no pinned ring.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_dir_with(
+    dir: &Path,
+    read: impl Fn(&Path) -> Result<DecodedHeader, HeaderErr>,
     ident: &StoreIdentity,
     lt: &LtChain,
     ttl_secs: u64,
@@ -64,8 +81,8 @@ pub(super) fn scan_dir(
         if let Some(u) = file_uid {
             max_seen_uid = max_seen_uid.max(u);
         }
-        match read_header_direct(&path, ring) {
-            Ok((dec, _fd)) => {
+        match read(&path) {
+            Ok(dec) => {
                 max_seen_uid = max_seen_uid.max(dec.entry.uid);
                 match verdict(&dec.ident, ident, lt) {
                     Verdict::Foreign => {
@@ -111,18 +128,13 @@ pub(super) fn scan_dir(
                 let _ = fs::remove_file(&path);
                 stats.corrupt += 1;
             }
-            Err(HeaderErr::Older { ver: _, v2_model, file_bytes }) => {
-                // this model's own pre-#99 entry is stale; another model's v2
-                // entry, or any other older layout, is foreign
-                if older_is_stale(v2_model, ident) {
-                    if prune_only {
-                        prune_one(&path, file_bytes, stats);
-                    } else {
-                        stats.stale += 1;
-                        stats.stale_bytes += file_bytes;
-                    }
-                } else if !prune_only {
-                    stats.fingerprint_mismatches += 1;
+            Err(HeaderErr::Older { ver: _, file_bytes }) => {
+                // no build reads an older layout again: stale, whatever wrote it
+                if prune_only {
+                    prune_one(&path, file_bytes, stats);
+                } else {
+                    stats.stale += 1;
+                    stats.stale_bytes += file_bytes;
                 }
             }
             Err(HeaderErr::Newer(_)) => {

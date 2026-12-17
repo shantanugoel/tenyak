@@ -1007,8 +1007,9 @@ def verify_lines(extra):
                       r"negative control: one reference token changed -> detected$", end=r"verifycheck: PASS$")
 
 
-PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows", r"SkipRecurrent \(reply\)",
-                   r"WrongSnapshot \(reply\)", "lru", r"SkipStoreState \(store\)", r"SkipKvRows \(store\)"]
+PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows", "SkipAuxRows",
+                   r"SkipRecurrent \(reply\)", r"WrongSnapshot \(reply\)", "lru",
+                   r"SkipStoreState \(store\)", r"SkipKvRows \(store\)", r"SkipAuxRows \(store\)"]
 # graphcheck prints the group-boundary result for the model's own architecture:
 # Qwen4 splits the graph key at 16->17 rows in a group and at four->two groups,
 # Inkling2 reuses one key across both.

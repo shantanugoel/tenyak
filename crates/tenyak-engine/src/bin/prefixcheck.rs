@@ -994,6 +994,7 @@ fn main() {
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
     let has_head = eng.mtp().is_some();
     let has_dspark = eng.drafter_caps().name == "dspark";
+    let has_aux = eng.has_prefix_aux();
     let has_spec = has_head || has_dspark;
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
     let mut fails = 0usize;
@@ -1244,8 +1245,8 @@ fn main() {
     if has_indexer {
         copy_faults.push(Fault::SkipIndexerKeys);
     }
-    if has_head {
-        copy_faults.push(Fault::SkipHeadRows);
+    if has_aux {
+        copy_faults.push(Fault::SkipAuxRows);
     }
     for fault in copy_faults {
         let (_, r2, d2) = shared_system(&mut ctx, &sh, k_head, fault);
@@ -1532,13 +1533,13 @@ fn main() {
             }
         }
         // negative controls: a store resume without the running state, or
-        // leaving out the KV rows, the pooled indexer keys or the head's rows
+        // leaving out the KV rows, the pooled indexer keys or the drafter's aux banks
         let mut faults = vec![Fault::SkipStoreState, Fault::SkipKvRows];
         if has_indexer {
             faults.push(Fault::SkipIndexerKeys);
         }
-        if has_head {
-            faults.push(Fault::SkipHeadRows);
+        if has_aux {
+            faults.push(Fault::SkipAuxRows);
         }
         for fault in faults {
             let (steps, digests, _, _) = store_scenario(&mut ctx, &convs[..5], &msgs, 1, 0, k_head, fault, store_bytes, m);
@@ -1955,7 +1956,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             let hi = sc.engine().store_row_bytes(toks.len(), toks.len());
             let (bl, bh) = (lo.div_ceil(BLOCK), hi.div_ceil(BLOCK));
             if bl != bh {
-                bad.push(format!("an entry of {} tokens needs {bl}..{bh} blocks: its head rows are not derivable", toks.len()));
+                bad.push(format!("an entry of {} tokens needs {bl}..{bh} blocks: its own aux rows are not derivable", toks.len()));
             }
             want += bl.max(bh) as u64 + pts.len() as u64 * snap_blocks;
         }
@@ -2069,7 +2070,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     sc.prefix_cache_mut().expect("a cache").set_record(true);
     let mut bad: Vec<String> = Vec::new();
     if row_lo != row_hi {
-        bad.push(format!("fixture: a {short_len}-token entry takes {row_lo}..{row_hi} store blocks: its head rows are not derivable"));
+        bad.push(format!("fixture: a {short_len}-token entry takes {row_lo}..{row_hi} store blocks: its own aux rows are not derivable"));
     }
     // T1 -> slot 0; X1 is a miss that spills T1 into the one-entry store
     if let Err(e) = run_to_idle(&mut sc, text(20, short_len), 1, Vec::new()) {
@@ -2460,10 +2461,10 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     );
 
     // ---- section 7: build identity (#99) ----------------------------------
-    // Another build's, another numerics epoch's, another pick table's and this
-    // model's own pre-#99 entries are kept on disk and never restored; a
+    // Another build's, another numerics epoch's and another pick table's entries,
+    // and any entry of an older layout, are kept on disk and never restored; a
     // trust-written entry is stale to a normal run; only --prefix-store-prune
-    // deletes, and only this model's stale entries, under the directory lock.
+    // deletes, and only stale entries, under the directory lock.
     let mut bad7: Vec<String> = Vec::new();
     let id_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-faults-id-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&id_dir);
@@ -2557,57 +2558,40 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         expect_stale("7d no picks", &d7d, &f7d, Some(IdentityTweak::NoPicks), &p7d, &cold7d, &mut bad7);
     }
 
-    // 7e. An older layout: the version is checked first, so no checksum reseal is needed.
-    // 7e1. This model's own v2 entry: its v2 fingerprint (bytes 24..56) is the model digest.
-    let d7e1 = id_dir.join("own-v2");
-    let (p7e1, cold7e1, f7e1) = make_disk_entry(&d7e1, 140, None, false);
-    {
-        let mut bytes = std::fs::read(&f7e1).expect("read entry");
-        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
-        let model_fp: [u8; 32] = bytes[56..88].try_into().unwrap();
-        bytes[24..56].copy_from_slice(&model_fp);
-        std::fs::write(&f7e1, &bytes).expect("write entry");
-        expect_stale("7e1 own v2", &d7e1, &f7e1, None, &p7e1, &cold7e1, &mut bad7);
-    }
-
-    // 7e2. Another model's v2 entry: bytes 24..56 hold its build digest, not the model digest.
-    let d7e2 = id_dir.join("other-v2");
-    let (p7e2, cold7e2, f7e2) = make_disk_entry(&d7e2, 150, None, false);
-    {
-        let mut bytes = std::fs::read(&f7e2).expect("read entry");
-        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
-        std::fs::write(&f7e2, &bytes).expect("write entry");
-        match open_and_run(&d7e2, &p7e2, None, false, false) {
-            Ok((st, toks, adm)) => {
-                if st.disk_fingerprint_mismatches != 1 || st.disk_stale != 0 || st.disk_entries != 0
-                    || adm.from_disk || !f7e2.exists() || toks != cold7e2
-                {
-                    bad7.push(format!(
-                        "7e2 other-model v2 not kept as foreign: mismatches={}, stale={}, entries={}, \
-                         from_disk={}, file_kept={}, cold_equal={}",
-                        st.disk_fingerprint_mismatches, st.disk_stale, st.disk_entries, adm.from_disk,
-                        f7e2.exists(), toks == cold7e2
-                    ));
-                }
-            }
-            Err(e) => bad7.push(format!("7e2 other-model v2: {e}")),
+    // another KV format than the engine's own: another model's digest
+    let other_dt = {
+        let cur_dt = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("eng").kv_dtype();
+        if cur_dt == tenyak_engine::KvDtype::Fp8 {
+            tenyak_engine::KvDtype::Bf16
+        } else {
+            tenyak_engine::KvDtype::Fp8
         }
-    }
+    };
+
+    // 7e. An older layout: only magic and version are read, so it is stale whichever
+    // model wrote it, and needs no checksum reseal.
+    let older = |f: &std::path::Path| {
+        let mut bytes = std::fs::read(f).expect("read entry");
+        bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(f, &bytes).expect("write entry");
+    };
+    let d7e1 = id_dir.join("own-v3");
+    let (p7e1, cold7e1, f7e1) = make_disk_entry(&d7e1, 140, None, false);
+    older(&f7e1);
+    expect_stale("7e1 own v3", &d7e1, &f7e1, None, &p7e1, &cold7e1, &mut bad7);
+    let d7e2 = id_dir.join("other-v3");
+    let (p7e2, cold7e2, f7e2) = make_disk_entry(&d7e2, 150, Some(other_dt), false);
+    older(&f7e2);
+    expect_stale("7e2 other-model v3", &d7e2, &f7e2, None, &p7e2, &cold7e2, &mut bad7);
 
     // 7f. An entry a trust-mode process wrote is stale to a normal process of the same build.
     let d7f = id_dir.join("trust-written");
     let (p7f, cold7f, f7f) = make_disk_entry(&d7f, 160, None, true);
     expect_stale("7f trust-written", &d7f, &f7f, None, &p7f, &cold7f, &mut bad7);
 
-    // 7g. The prune: only this model's stale entries, only with the directory to itself.
+    // 7g. The prune: only stale entries, only with the directory to itself.
     {
         // another model's entry, from a different KV dtype (the 6d control, in a fresh dir)
-        let cur_dt = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("eng").kv_dtype();
-        let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
-            tenyak_engine::KvDtype::Bf16
-        } else {
-            tenyak_engine::KvDtype::Fp8
-        };
         let d7g_other = id_dir.join("other-kv");
         let (_, _, f7g_other) = make_disk_entry(&d7g_other, 170, Some(other_dt), false);
 
@@ -2636,11 +2620,11 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         }
         drop(sc_open);
 
-        // alone on the directory: this model's stale entries go, foreign ones stay
+        // alone on the directory: stale entries go, foreign ones stay
         for (what, d, f, tweak, want_pruned) in [
             ("7g prune stale epoch", &d7a, &f7a, Some(IdentityTweak::Epoch(epoch + 1)), 1u64),
-            ("7g prune own v2", &d7e1, &f7e1, None, 1u64),
-            ("7g prune other-model v2", &d7e2, &f7e2, None, 0u64),
+            ("7g prune own v3", &d7e1, &f7e1, None, 1u64),
+            ("7g prune other-model v3", &d7e2, &f7e2, None, 1u64),
             ("7g prune other KV", &d7g_other, &f7g_other, None, 0u64),
         ] {
             let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");

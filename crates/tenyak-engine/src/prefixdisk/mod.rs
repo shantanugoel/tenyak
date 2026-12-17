@@ -57,6 +57,7 @@ use tenyak_cuda::Event;
 use crate::fingerprint::{path_knob_names, with_build_identity, BuildIdentity, LtChain};
 use crate::forward::Engine;
 use crate::prefix::{CachePoint, IdentityTweak};
+use crate::prefixstore::{AuxId, AuxRows};
 
 use format::model_digest;
 use index::scan_dir;
@@ -88,12 +89,11 @@ pub const DEFAULT_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const DEFAULT_DISK_BYTES: u64 = 64u64 << 30;
 
 const MAGIC: [u8; 8] = *b"TYPFX001";
-pub(crate) const FORMAT_VERSION: u32 = 3;
+pub(crate) const FORMAT_VERSION: u32 = 4;
 const FIXED_HEADER_LEN: usize = 224;
 const CHECKSUM_FIELD_OFF: usize = 216;
-/// A v2 header's `fingerprint` field: #98's model digest.
-const V2_FINGERPRINT_OFF: usize = 24;
-const V2_FINGERPRINT_END: usize = 56;
+/// Most aux banks a header may frame.
+const MAX_AUX_BANKS: usize = 8;
 /// The directory lock every open tier holds (shared) and a prune takes
 /// exclusively.  It is not an `entry-*.tpx`, so the scan ignores it, and it is
 /// never unlinked.
@@ -115,8 +115,9 @@ pub struct DiskStats {
     pub corrupt: u64,
     pub skipped: u64,
     pub fingerprint_mismatches: u64,
-    /// Entries of this model written by another build or numerics: kept on
-    /// disk, never indexed, outside `budget_bytes`.
+    /// Entries of this model written by another build or numerics, and every
+    /// entry of an older store layout: kept on disk, never indexed, outside
+    /// `budget_bytes`.
     pub stale: u64,
     pub stale_bytes: u64,
     /// Stale entries `--prefix-store-prune` unlinked.
@@ -130,7 +131,7 @@ pub(crate) struct DiskOpts {
     /// Restore entries of other kernels and epochs, and tag what this process
     /// writes so no normal run ever restores it.
     pub trust_build: bool,
-    /// Delete this model's stale entries, under the exclusive directory lock.
+    /// Delete the stale entries, under the exclusive directory lock.
     pub prune: bool,
     /// A check control: open as if this were another build.
     pub tweak: Option<IdentityTweak>,
@@ -145,12 +146,39 @@ pub(crate) struct DiskRange {
     pub chunk_checksums: Vec<u64>,
 }
 
+/// One drafter bank an entry frames beside the trunk's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskAuxBank {
+    pub id: AuxId,
+    pub kind: AuxRows,
+    /// Trunk: the entry's tokens.  Own: the drafter's own rows.
+    pub rows: usize,
+}
+
+/// A point's row count in each of `banks`: a trunk bank's is the point's
+/// position, one with its own counter takes the point's `own` rows.
+pub(crate) fn point_bank_rows(banks: &[DiskAuxBank], pos: usize, own: usize) -> Vec<usize> {
+    banks.iter().map(|b| b.kind.of(pos, own)).collect()
+}
+
+/// The entry's own aux rows (0 without a bank with its own counter), and where
+/// that bank is in `banks`.
+pub(crate) fn own_bank(banks: &[DiskAuxBank]) -> Option<(usize, usize)> {
+    banks.iter().enumerate().find(|(_, b)| b.kind == AuxRows::Own).map(|(i, b)| (i, b.rows))
+}
+
+/// Whether an entry's banks are the engine's, in order.
+pub(crate) fn banks_match(entry: &[DiskAuxBank], engine: &[DiskAuxBank]) -> bool {
+    entry.len() == engine.len() && entry.iter().zip(engine).all(|(a, b)| (a.id, a.kind) == (b.id, b.kind))
+}
+
 /// One resume point stored on disk.
 #[derive(Clone, Debug)]
 pub(crate) struct DiskPoint {
     pub pos: usize,
     pub kind: CachePoint,
-    pub mtp_rows: usize,
+    /// Rows in each of the entry's aux banks, in their order.
+    pub aux_rows: Vec<usize>,
     pub head_next: Option<u32>,
     pub point_meta: Vec<u8>,
     pub stamp: u64,
@@ -170,7 +198,7 @@ pub(crate) struct DiskEntry {
     pub stamp: u64,
     pub tokens: Vec<u32>,
     pub calls: Vec<usize>,
-    pub head_rows: usize,
+    pub aux_banks: Vec<DiskAuxBank>,
     pub snap_bytes: usize,
     pub ranges: Vec<DiskRange>,
     pub points: Vec<DiskPoint>,
@@ -200,7 +228,8 @@ pub(crate) struct DevSlice {
 pub(crate) struct SpillPointDesc {
     pub pos: usize,
     pub kind: CachePoint,
-    pub mtp_rows: usize,
+    /// The drafter's own rows.
+    pub aux_rows: usize,
     pub head_next: Option<u32>,
     pub point_meta: Vec<u8>,
     pub stamp: u64,
@@ -212,7 +241,7 @@ pub(crate) struct ExtentsSpillJob {
     pub uid: u64,
     pub tokens: Vec<u32>,
     pub calls: Vec<usize>,
-    pub head_rows: usize,
+    pub aux_banks: Vec<DiskAuxBank>,
     pub snap_bytes: usize,
     pub sizes: Vec<usize>,
     pub stamp: u64,
@@ -230,7 +259,8 @@ pub(crate) struct ExtentsSpillJob {
 pub(crate) struct DirectPointDesc {
     pub pos: usize,
     pub kind: CachePoint,
-    pub mtp_rows: usize,
+    /// The drafter's own rows.
+    pub aux_rows: usize,
     pub head_next: Option<u32>,
     pub point_meta: Vec<u8>,
     pub stamp: u64,
@@ -311,18 +341,10 @@ pub(crate) fn verdict(h: &HeaderIdent, me: &StoreIdentity, lt: &LtChain) -> Verd
 #[derive(Debug)]
 pub(crate) enum HeaderErr {
     Corrupt(String),
-    /// An older layout.  `v2_model` is #98's model digest (bytes 24..56) when
-    /// the file is a v2 one: equal to this model means stale, anything else
-    /// means another model's entry.
-    Older { ver: u32, v2_model: Option<[u8; 32]>, file_bytes: u64 },
+    /// An older layout, of which only the magic and version are read: stale.
+    Older { ver: u32, file_bytes: u64 },
     /// A layout from the future: kept, never pruned.
     Newer(u32),
-}
-
-/// An older layout is this model's own pre-#99 entry (stale) when its v2
-/// fingerprint is the model digest; anything else is another model's.
-fn older_is_stale(v2_model: Option<[u8; 32]>, me: &StoreIdentity) -> bool {
-    v2_model == Some(me.model)
 }
 
 /// `flock(2)`, retrying on `EINTR`.
@@ -484,7 +506,7 @@ impl DiskTier {
             ..DiskStats::default()
         };
 
-        // A prune runs in two phases: delete this model's stale entries under
+        // A prune runs in two phases: delete the stale entries under
         // the exclusive lock without indexing anything, then downgrade and run
         // the normal scan, so `self.entries` only ever reflects disk while no
         // other pruner can take the lock.
@@ -515,7 +537,7 @@ impl DiskTier {
         }
         if stats.stale > 0 {
             eprintln!(
-                "[tenyak] prefix disk: skipped {} stale entries ({:.1} GiB) from another build or numerics \
+                "[tenyak] prefix disk: skipped {} stale entries ({:.1} GiB) from another build, numerics or store layout \
                  (kernel id {}, numerics epoch {}); they are kept, --prefix-store-prune removes them",
                 stats.stale,
                 crate::memguard::gib(stats.stale_bytes),
