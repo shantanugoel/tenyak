@@ -73,13 +73,15 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tenyak_engine::checkkit;
+use tenyak_engine::options::EngineOptions;
 use tenyak_engine::runner::ImageInput;
-use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, IdentityTweak, PrefixConfig, RestoreFault, REPLY_KEEP};
+use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, IdentityTweak, PrefixCache, PrefixConfig, RestoreFault, REPLY_KEEP};
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
-use tenyak_engine::{Engine, Scheduler};
+use tenyak_engine::{Engine, KvDtype, Scheduler};
 use tenyak_model::ModelConfig;
 
 /// What one request produced.
@@ -1815,8 +1817,156 @@ fn run_to_idle(sc: &mut Scheduler, tokens: Vec<u32>, max_new: usize, points: Vec
     Ok(sc.take_admissions().pop().map(|(_, a)| a))
 }
 
+/// Tokens up to which section 2 looks for a long length that does not fit.
+const FAULTS_LONG_MAX: usize = 131_072;
+
+/// Sizes read once from section 1's engine before any store is enabled.
+struct FaultSizes {
+    snap: usize,
+    n_ranges: usize,
+    row64_bytes: usize,
+    b64_lo: u64,
+    b64_hi: u64,
+    rowb48: u64,
+    rowb60: u64,
+    rowb64: u64,
+    rowb80: u64,
+    entry: usize,
+    disk: u64,
+    pool5: usize,
+    long_len: Option<usize>,
+}
+
+fn blocks_of(x: usize) -> u64 {
+    x.div_ceil(BLOCK) as u64
+}
+
+fn engine_entry(eng: &Engine) -> (usize, usize, usize) {
+    let snap = eng.prefix_snapshot_bytes();
+    let rows = eng.store_row_bytes(256, 0).max(eng.store_row_bytes(256, 256)).div_ceil(BLOCK) * BLOCK;
+    let snap_b = snap.div_ceil(BLOCK) * BLOCK;
+    (rows + snap_b + (1 << 20), rows, snap_b)
+}
+
+fn disk_budget(entry: usize) -> u64 {
+    (128u64 << 20).max(8 * entry as u64)
+}
+
+impl FaultSizes {
+    fn rowb(eng: &Engine, n: usize) -> u64 {
+        blocks_of(eng.store_row_bytes(n, 0).max(eng.store_row_bytes(n, n)))
+    }
+
+    fn read(eng: &Engine) -> Self {
+        let snap = eng.prefix_snapshot_bytes();
+        let per_tok = eng.kv_token_bytes();
+        let n_ranges = eng.store_range_count();
+        let r64_lo = eng.store_row_bytes(64, 0);
+        let r64_hi = eng.store_row_bytes(64, 64);
+        let b64_lo = blocks_of(r64_lo);
+        let b64_hi = blocks_of(r64_hi);
+        let rowb64 = b64_lo.max(b64_hi);
+        let (entry, _, _) = engine_entry(eng);
+        let disk = disk_budget(entry);
+        let raw_pool = (64usize << 20)
+            .max(4 * n_ranges * (2usize << 20))
+            .max(4 * per_tok * 256);
+        let pool5 = raw_pool.div_ceil(2 << 20) * (2 << 20);
+        let long_len = if per_tok == 0 {
+            None
+        } else {
+            // Smallest multiple of 64 above 64 whose entry cannot be held by
+            // the evictable slot B (`rowb64` blocks) while A is protected.
+            let mut l = ((rowb64 * BLOCK as u64 + 1).div_ceil(per_tok as u64)).div_ceil(64) * 64;
+            if l <= 64 {
+                l = 128;
+            }
+            let mut found = None;
+            while l <= FAULTS_LONG_MAX as u64 {
+                let lo = eng.store_row_bytes(l as usize, 0);
+                let hi = eng.store_row_bytes(l as usize, l as usize);
+                if blocks_of(lo.min(hi)) > rowb64 {
+                    found = Some(l as usize);
+                    break;
+                }
+                l += 64;
+            }
+            found
+        };
+        Self {
+            snap,
+            n_ranges,
+            row64_bytes: r64_lo.max(r64_hi),
+            b64_lo,
+            b64_hi,
+            rowb48: Self::rowb(eng, 48),
+            rowb60: Self::rowb(eng, 60),
+            rowb64,
+            rowb80: Self::rowb(eng, 80),
+            entry,
+            disk,
+            pool5,
+            long_len,
+        }
+    }
+
+    fn snap_blocks(&self) -> u64 {
+        blocks_of(self.snap)
+    }
+
+    fn store1(&self) -> usize {
+        // The second turn holds 76 tokens. Allow its rows and two snapshots
+        // plus room for the other entries to reach the injected copy fault.
+        (32usize << 20).max((self.rowb80 + 2 * self.snap_blocks()) as usize * 4 * BLOCK)
+    }
+
+    fn store2(&self) -> usize {
+        (2 * ((self.rowb64 + self.snap_blocks()) * BLOCK as u64)) as usize
+    }
+
+    fn store5(&self) -> usize {
+        (16usize << 20).max((4 * (self.rowb48 + self.snap_blocks()) * BLOCK as u64) as usize)
+    }
+}
+
+static ENGINE_LIVE: AtomicBool = AtomicBool::new(false);
+
+struct EngineLive;
+
+impl Drop for EngineLive {
+    fn drop(&mut self) {
+        ENGINE_LIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn fault_engine(site: &str, options: EngineOptions) -> (EngineLive, Engine) {
+    if ENGINE_LIVE.swap(true, Ordering::SeqCst) {
+        println!("FAIL faults: two engines alive at {site}");
+        std::process::exit(1);
+    }
+    (EngineLive, checkkit::build(options).expect("faults engine"))
+}
+
+fn fault_reply(sc: &mut Scheduler, id: u64) -> Result<Vec<u32>, String> {
+    sc.take_finished()
+        .into_iter()
+        .find_map(|(request, tokens)| (request == id).then_some(tokens))
+        .ok_or_else(|| format!("request {id} produced no completed reply"))
+}
+
+struct DiskFaultEntry {
+    prompt: Vec<u32>,
+    cold: Vec<u32>,
+    path: std::path::PathBuf,
+    budget: u64,
+}
+
 /// `--faults`: injected failures in the prefix cache and the prefix store,
 /// and what each one must leave behind (issue #45).
+///
+/// Invariant: no point in `run_faults` has two engines alive.  Each section
+/// builds, uses and drops its engine before the next one is built; the
+/// temporary engines that read a size or a KV dtype are also sequential.
 fn run_faults(dir: &Path, cfg: &ModelConfig) {
     let text = |seed: usize, len: usize| synthetic_text(cfg, seed, len);
     let mut fails = 0usize;
@@ -1827,15 +1977,25 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
 
     // ---- section 1: a store copy failure leaks no blocks -----------------
     // (one 2-slot engine, handed from scheduler to scheduler)
-    let pcfg1 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 32 << 20, ..PrefixConfig::default() };
-    let mut eng = checkkit::build(checkkit::options(dir, 32, 2, 1024, SPEC_MAX_ROWS)).expect("engine");
-    let n_ranges = eng.store_range_count();
+    let (live1, mut eng) = fault_engine("section 1", checkkit::options(dir, 32, 2, 1024, SPEC_MAX_ROWS));
+    let kv_dtype = eng.kv_dtype();
+    let sizes = FaultSizes::read(&eng);
+    let n_ranges = sizes.n_ranges;
     let n_pieces = eng.prefix_piece_count();
-    let per_tok = eng.kv_token_bytes();
-    let snap_bytes = eng.prefix_snapshot_bytes();
-    if !(n_ranges > 0 && n_pieces > 0 && snap_bytes <= BLOCK) {
+    let snap_bytes = sizes.snap;
+    let store1 = sizes.store1();
+    let store2 = sizes.store2();
+    let row64_bytes = sizes.row64_bytes;
+    println!(
+        "faults: sizes: snapshot {snap_bytes} B, row64 {row64_bytes} B, store1 {store1} B, store2 {store2} B, long {}, pool5 {} B, disk {} B",
+        sizes.long_len.unwrap_or(0),
+        sizes.pool5,
+        sizes.disk
+    );
+    if !(n_ranges > 0 && n_pieces > 0) {
         fail(format!("section 1: unusable engine: {n_ranges} ranges, {n_pieces} pieces, {snap_bytes} snapshot bytes"));
     }
+    let pcfg1 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: store1, ..PrefixConfig::default() };
     let mut s1_ok = 0usize;
     let mut s1_total = 0usize;
     let cases: [(&str, u32); 3] = [
@@ -1877,9 +2037,32 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         if let Err(e) = run_to_idle(&mut sc, text(3, 60), 1, Vec::new()) {
             bad.push(format!("C: {e}"));
         }
-        let used = sc.prefix_cache().expect("a cache").store_stats().expect("a store").used_bytes;
-        if used != 0 {
-            bad.push(format!("{used} bytes held after a failed save"));
+        let (used, saves, skipped) = {
+            let st = sc.prefix_cache().expect("a cache").store_stats().expect("a store");
+            (st.used_bytes, st.saves, st.skipped)
+        };
+        if used != 0 || saves != 0 || skipped != 0 {
+            bad.push(format!(
+                "positive control: saves {saves}, skipped {skipped}, used {used} (store {store1} B, row {} blocks, snapshot {} blocks)",
+                sizes.rowb60,
+                sizes.snap_blocks()
+            ));
+        }
+        // D is one more miss with no new fault armed: the one-shot fault
+        // disarmed on C, so D takes B's slot and its save succeeds.
+        if let Err(e) = run_to_idle(&mut sc, text(7, 60), 1, Vec::new()) {
+            bad.push(format!("D: {e}"));
+        }
+        let (used, saves, skipped) = {
+            let st = sc.prefix_cache().expect("a cache").store_stats().expect("a store");
+            (st.used_bytes, st.saves, st.skipped)
+        };
+        if used == 0 || saves != 1 || skipped != 0 {
+            bad.push(format!(
+                "positive control: saves {saves}, skipped {skipped}, used {used} (store {store1} B, row {} blocks, snapshot {} blocks)",
+                sizes.rowb60,
+                sizes.snap_blocks()
+            ));
         }
         if let Err(e) = sc.check_invariants() {
             bad.push(e);
@@ -1932,6 +2115,12 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             other => bad.push(format!("A's store entry holds no message point at 32: {other:?}")),
         }
         let before = sc.prefix_cache().expect("a cache").store_stats().expect("a store");
+        if before.saves < 1 || before.skipped != 0 {
+            bad.push(format!(
+                "precondition: saves {}, skipped {} (expected saves >= 1, skipped == 0)",
+                before.saves, before.skipped
+            ));
+        }
         sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Nth { call: 1, after: 64 });
         // E is a miss that takes A turn 2's slot: `spill` moves A's message
         // point out of its entry (dropping A) and `Store::save` then fails 64
@@ -1946,8 +2135,11 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         }
         // the fault must have aborted the save: otherwise `want` (summed over
         // the surviving entries) would match a store that simply saved E
-        if stats.saves != before.saves {
-            bad.push(format!("E's save was not aborted by StoreFault (saves {} -> {})", before.saves, stats.saves));
+        if stats.saves != before.saves || stats.skipped != before.skipped {
+            bad.push(format!(
+                "E's save was not aborted by StoreFault (saves {} -> {}, skipped {} -> {})",
+                before.saves, stats.saves, before.skipped, stats.skipped
+            ));
         }
         let snap_blocks = snap_bytes.div_ceil(BLOCK) as u64;
         let mut want = 0u64;
@@ -1981,79 +2173,98 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         eng = sc.into_engine();
     }
     drop(eng);
+    drop(live1);
     println!("faults: store copy failure leaks no blocks: {s1_ok}/{s1_total} cases ok (n_ranges={n_ranges}, n_pieces={n_pieces})");
 
     // ---- section 2: a save that does not fit evicts nothing --------------
     let short_len = 64usize;
-    let long_len = BLOCK / per_tok + 64;
+    let long_len = sizes.long_len.unwrap_or(128);
     let faults_max_len = (long_len + 512).max(2560);
-    let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK, ..PrefixConfig::default() };
-    let eng2 = checkkit::build(checkkit::options(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS)).expect("engine");
-    let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
-    if sc.engine().drafter_caps().max_k > 0 {
-        sc.set_speculative(1);
-    }
-    sc.enable_prefix_cache(pcfg2).expect("prefix cache");
-    sc.prefix_cache_mut().expect("a cache").set_record(true);
-    let mut bad: Vec<String> = Vec::new();
-    for (name, seed, len) in [("A", 10, short_len), ("B", 11, short_len), ("C", 12, long_len), ("D", 13, short_len)] {
-        if let Err(e) = run_to_idle(&mut sc, text(seed, len), 1, Vec::new()) {
-            bad.push(format!("{name}: {e}"));
+    if sizes.b64_lo != sizes.b64_hi {
+        fail(format!(
+            "section 2: fixture: a 64-token entry takes {}..{} store blocks",
+            sizes.b64_lo, sizes.b64_hi
+        ));
+        println!("faults: a save that does not fit evicts nothing: entries 0, evictions 0, skipped 0 (FAILED)");
+    } else if let Some(long_len) = sizes.long_len {
+        let pcfg2 = PrefixConfig {
+            checkpoints: 0,
+            tail_min_prompt: 4096,
+            tail: 4,
+            min_spacing: 4096,
+            min_split: 4096,
+            store_bytes: store2,
+            ..PrefixConfig::default()
+        };
+        let (_live, eng2) = fault_engine("section 2", checkkit::options(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS));
+        let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
+        if sc.engine().drafter_caps().max_k > 0 {
+            sc.set_speculative(1);
         }
-    }
-    // E and F are misses that spill the two least recently used slots (A, B)
-    for (name, seed) in [("E", 14), ("F", 15)] {
-        if let Err(e) = run_to_idle(&mut sc, text(seed, short_len), 1, Vec::new()) {
-            bad.push(format!("{name}: {e}"));
+        sc.enable_prefix_cache(pcfg2).expect("prefix cache");
+        sc.prefix_cache_mut().expect("a cache").set_record(true);
+        let mut bad: Vec<String> = Vec::new();
+        for (name, seed, len) in [("A", 10, short_len), ("B", 11, short_len), ("C", 12, long_len), ("D", 13, short_len)] {
+            if let Err(e) = run_to_idle(&mut sc, text(seed, len), 1, Vec::new()) {
+                bad.push(format!("{name}: {e}"));
+            }
         }
-    }
-    {
-        let pc = sc.prefix_cache().expect("a cache");
-        let st = pc.store_stats().expect("a store");
-        let n = pc.store_entries().len();
-        if n != 2 || st.used_bytes != 4 * BLOCK as u64 || st.evictions != 0 || st.skipped != 0 {
-            bad.push(format!(
-                "precondition: {n} entries, {} bytes, {} evictions, {} skipped",
-                st.used_bytes, st.evictions, st.skipped
-            ));
+        // E and F are misses that spill the two least recently used slots (A, B)
+        for (name, seed) in [("E", 14), ("F", 15)] {
+            if let Err(e) = run_to_idle(&mut sc, text(seed, short_len), 1, Vec::new()) {
+                bad.push(format!("{name}: {e}"));
+            }
         }
+        {
+            let pc = sc.prefix_cache().expect("a cache");
+            let st = pc.store_stats().expect("a store");
+            let n = pc.store_entries().len();
+            if n != 2 || st.used_bytes != store2 as u64 || st.evictions != 0 || st.skipped != 0 {
+                bad.push(format!(
+                    "precondition: {n} entries, {} bytes, {} evictions, {} skipped (store {store2})",
+                    st.used_bytes, st.evictions, st.skipped
+                ));
+            }
+        }
+        // A's next turn hits A in the store and has to spill the slot it takes
+        let mut a2 = text(10, short_len);
+        a2.extend(text(16, 16));
+        match run_to_idle(&mut sc, a2, 1, Vec::new()) {
+            Ok(Some(a)) if a.store && a.cached == short_len => {}
+            other => bad.push(format!("A turn 2 did not resume from the store at {short_len}: {other:?}")),
+        }
+        let (s2_entries, s2_evictions, s2_skipped) = {
+            let pc = sc.prefix_cache().expect("a cache");
+            let st = pc.store_stats().expect("a store");
+            (pc.store_entries().len(), st.evictions, st.skipped)
+        };
+        if s2_entries != 2 {
+            bad.push(format!("{s2_entries} entries left, expected 2"));
+        }
+        if s2_evictions != 0 {
+            bad.push(format!("{s2_evictions} evictions, expected 0"));
+        }
+        if s2_skipped != 1 {
+            bad.push(format!("{s2_skipped} skips, expected 1"));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(e);
+        }
+        let s2_ok = bad.is_empty();
+        for b in bad {
+            fail(format!("section 2: {b}"));
+        }
+        println!(
+            "faults: a save that does not fit evicts nothing: entries {s2_entries}, evictions {s2_evictions}, skipped {s2_skipped} ({})",
+            if s2_ok { "ok" } else { "FAILED" }
+        );
+    } else {
+        fail(format!("section 2: no long length up to {FAULTS_LONG_MAX} tokens"));
+        println!("faults: a save that does not fit evicts nothing: entries 0, evictions 0, skipped 0 (FAILED)");
     }
-    // A's next turn hits A in the store and has to spill the slot it takes
-    let mut a2 = text(10, short_len);
-    a2.extend(text(16, 16));
-    match run_to_idle(&mut sc, a2, 1, Vec::new()) {
-        Ok(Some(a)) if a.store && a.cached == short_len => {}
-        other => bad.push(format!("A turn 2 did not resume from the store at {short_len}: {other:?}")),
-    }
-    let (s2_entries, s2_evictions, s2_skipped) = {
-        let pc = sc.prefix_cache().expect("a cache");
-        let st = pc.store_stats().expect("a store");
-        (pc.store_entries().len(), st.evictions, st.skipped)
-    };
-    if s2_entries != 2 {
-        bad.push(format!("{s2_entries} entries left, expected 2"));
-    }
-    if s2_evictions != 0 {
-        bad.push(format!("{s2_evictions} evictions, expected 0"));
-    }
-    if s2_skipped != 1 {
-        bad.push(format!("{s2_skipped} skips, expected 1"));
-    }
-    if let Err(e) = sc.check_invariants() {
-        bad.push(e);
-    }
-    let s2_ok = bad.is_empty();
-    for b in bad {
-        fail(format!("section 2: {b}"));
-    }
-    println!(
-        "faults: a save that does not fit evicts nothing: entries {s2_entries}, evictions {s2_evictions}, skipped {s2_skipped} ({})",
-        if s2_ok { "ok" } else { "FAILED" }
-    );
-    drop(sc);
 
     // ---- section 3: a spill that does not fit keeps the superseded entry --
-    let eng3 = checkkit::build(checkkit::options(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS)).expect("engine");
+    let (live3, eng3) = fault_engine("section 3", checkkit::options(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS));
     // The store holds exactly one short live end (its rows plus its snapshot),
     // whatever that costs on this model: X1's spill is then skipped while T1
     // is protected, and M1's spill of the long T2 does not fit at all.
@@ -2158,6 +2369,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         if s3_ok { "ok" } else { "FAILED" }
     );
     drop(sc);
+    drop(live3);
 
     // ---- section 4: a failed resume frees its slot -----------------------
     let pcfg4 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0, ..PrefixConfig::default() };
@@ -2166,7 +2378,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     let u2 = text(32, 20);
     let mut s4_ok = 0usize;
     for (name, arm_copy) in [("CopyFault", true), ("RestoreFault", false)] {
-        let eng4 = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
+        let (_live, eng4) = fault_engine(name, checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS));
         let mut sc = Scheduler::new(eng4, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(pcfg4.clone()).expect("prefix cache");
         sc.prefix_cache_mut().expect("a cache").set_record(true);
@@ -2220,81 +2432,103 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     );
 
     // ---- section 5: a failed store resume still frees its slot -----------
-    let pcfg5 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 16 << 20, ..PrefixConfig::default() };
-    let mut eng5 = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(Some(64 << 20))).expect("engine");
-    let unit = eng5.kv_fresh(255);
-    eng5.set_kv_budget(unit).expect("budget");
-    let mut sc = Scheduler::new(eng5, 32, 16).expect("scheduler");
-    sc.enable_prefix_cache(pcfg5).expect("prefix cache");
-    let mut bad: Vec<String> = Vec::new();
-    // A -> slot 0; the budget is one slot's worth, so B has to give A's idle
-    // slot up: A is spilled into the store and its slot forgotten
-    if let Err(e) = run_to_idle(&mut sc, text(40, 40), 1, Vec::new()) {
-        bad.push(format!("A: {e}"));
-    }
-    if let Err(e) = run_to_idle(&mut sc, text(41, 40), 1, Vec::new()) {
-        bad.push(format!("B: {e}"));
-    }
-    // exactly one slot is left holding nothing (the other holds B), and A is
-    // the store's only entry: the next store hit takes that slot, with nothing
-    // to spill
-    let untouched = {
-        let pc = sc.prefix_cache().expect("a cache");
-        let n = pc.store_entries().len();
-        let empty: Vec<usize> = (0..2).filter(|&s| !pc.entry(s).expect("an entry").valid).collect();
-        if n != 1 || empty.len() != 1 {
-            bad.push(format!("precondition: {n} store entries, slots holding nothing: {empty:?}"));
-        }
-        empty.first().copied().unwrap_or(usize::MAX)
+    let pool5 = sizes.pool5;
+    let store5 = sizes.store5();
+    let pcfg5 = PrefixConfig {
+        checkpoints: 0,
+        tail_min_prompt: 4096,
+        tail: 4,
+        min_spacing: 4096,
+        min_split: 4096,
+        store_bytes: store5,
+        ..PrefixConfig::default()
     };
-    if let Err(e) = sc.engine_mut().set_kv_budget(2 * unit) {
-        bad.push(format!("budget: {e}"));
+    let (live5, mut eng5) = fault_engine("section 5", checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(Some(pool5)));
+    let unit = eng5.kv_fresh(255);
+    let mut s5_ok = false;
+    let mut untouched = usize::MAX;
+    if unit > pool5 / 2 {
+        drop(eng5);
+        fail(format!("section 5: pool {pool5} B too small for a {unit} B unit"));
+    } else {
+        eng5.set_kv_budget(unit).expect("budget");
+        let mut sc = Scheduler::new(eng5, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(pcfg5).expect("prefix cache");
+        let mut bad: Vec<String> = Vec::new();
+        // A -> slot 0; the budget is one slot's worth, so B has to give A's idle
+        // slot up: A is spilled into the store and its slot forgotten
+        if let Err(e) = run_to_idle(&mut sc, text(40, 40), 1, Vec::new()) {
+            bad.push(format!("A: {e}"));
+        }
+        if let Err(e) = run_to_idle(&mut sc, text(41, 40), 1, Vec::new()) {
+            bad.push(format!("B: {e}"));
+        }
+        // exactly one slot is left holding nothing (the other holds B), and A is
+        // the store's only entry: the next store hit takes that slot, with nothing
+        // to spill
+        untouched = {
+            let pc = sc.prefix_cache().expect("a cache");
+            let n = pc.store_entries().len();
+            let empty: Vec<usize> = (0..2).filter(|&s| !pc.entry(s).expect("an entry").valid).collect();
+            if n != 1 || empty.len() != 1 {
+                bad.push(format!("precondition: {n} store entries, slots holding nothing: {empty:?}"));
+            }
+            empty.first().copied().unwrap_or(usize::MAX)
+        };
+        if let Err(e) = sc.engine_mut().set_kv_budget(2 * unit) {
+            bad.push(format!("budget: {e}"));
+        }
+        if sc.engine().kv_budget_shrunk() {
+            bad.push("the KV budget was marked shrunk".into());
+        }
+        sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Always { after: 0 });
+        // A's next turn is a store hit that takes the untouched slot: nothing
+        // to spill, and the store's restore fails on its first copy
+        let mut a2 = text(40, 40);
+        a2.extend(text(42, 16));
+        if let Err(e) = sc.submit_with(a2, 1, Vec::new(), None, Vec::new(), None) {
+            bad.push(format!("A turn 2: {e}"));
+        }
+        let want = "prefix store: injected copy failure after 0 of";
+        match sc.step() {
+            Err(e) if e.contains(want) => {}
+            other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
+        }
+        let in_use = (0..2).filter(|&s| sc.engine().is_slot_in_use(s)).count();
+        if in_use != 0 {
+            bad.push(format!("{in_use} of 2 slots are still in use"));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(e);
+        }
+        s5_ok = bad.is_empty();
+        for b in bad {
+            fail(format!("section 5: {b}"));
+        }
+        drop(sc);
     }
-    if sc.engine().kv_budget_shrunk() {
-        bad.push("the KV budget was marked shrunk".into());
-    }
-    sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Always { after: 0 });
-    // A's next turn is a store hit that takes the untouched slot: nothing
-    // to spill, and the store's restore fails on its first copy
-    let mut a2 = text(40, 40);
-    a2.extend(text(42, 16));
-    if let Err(e) = sc.submit_with(a2, 1, Vec::new(), None, Vec::new(), None) {
-        bad.push(format!("A turn 2: {e}"));
-    }
-    let want = "prefix store: injected copy failure after 0 of";
-    match sc.step() {
-        Err(e) if e.contains(want) => {}
-        other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
-    }
-    let in_use = (0..2).filter(|&s| sc.engine().is_slot_in_use(s)).count();
-    if in_use != 0 {
-        bad.push(format!("{in_use} of 2 slots are still in use"));
-    }
-    if let Err(e) = sc.check_invariants() {
-        bad.push(e);
-    }
-    let s5_ok = bad.is_empty();
-    for b in bad {
-        fail(format!("section 5: {b}"));
-    }
+    drop(live5);
     println!(
         "faults: a failed store resume still frees its slot: StoreFault freed slot {untouched} ({})",
         if s5_ok { "ok" } else { "FAILED" }
     );
-    drop(sc);
 
     // ---- section 6: O_DIRECT disk tier negative controls (#41) -----------
-    // Torn header, truncated payload, single-bit flip (header + payload),
-    // fingerprint mismatch (bf16 vs fp8 KV), and disk-budget eviction.
+    // Torn header, single-bit flips in the header and payload, and
+    // a fingerprint mismatch (bf16 vs fp8 KV).
     let mut bad: Vec<String> = Vec::new();
     let fault_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-faults-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&fault_dir);
-    let make_disk_entry = |dir_p: &std::path::Path, seed_id: usize, kv: Option<tenyak_engine::KvDtype>, trust: bool|
-     -> (Vec<u32>, Vec<u32>, std::path::PathBuf) {
-        let eng = match kv {
-            Some(dt) => checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(None).kv_dtype(dt)).expect("engine"),
-            None => checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine"),
+    let other_dt = if kv_dtype == KvDtype::Fp8 { KvDtype::Bf16 } else { KvDtype::Fp8 };
+    let disk_opts = || checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS);
+    let make_disk_entry = |dir_p: &Path, seed_id, kv: Option<KvDtype>, trust| -> Result<DiskFaultEntry, String> {
+        let opts = match kv {
+            Some(dt) => disk_opts().kv_pool(None).kv_dtype(dt),
+            None => disk_opts(),
         };
+        let (live, eng) = fault_engine("disk fixture", opts);
+        let (entry, rows, snap) = engine_entry(&eng);
+        let disk = disk_budget(sizes.entry.max(entry));
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             checkpoints: 0,
@@ -2304,52 +2538,63 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             min_split: 4096,
             store_bytes: 0,
             store_dir: Some(dir_p.to_path_buf()),
-            store_disk_bytes: 128 << 20,
+            store_disk_bytes: disk,
             trust_build: trust,
             ..PrefixConfig::default()
         })
         .expect("prefix cache");
         sc.prefix_cache_mut().unwrap().set_record(true);
-        let p1 = text(seed_id, 64);
-        let id1 = sc.submit(p1.clone(), 4);
+        let mut prompt = text(seed_id, 64);
+        let id = sc.submit(prompt.clone(), 4);
         while !sc.is_idle() {
-            sc.step().expect("p1 step");
+            sc.step().map_err(|e| format!("p1: {e}"))?;
         }
-        let p1_reply = sc.take_finished().into_iter().find(|(i, _)| *i == id1).unwrap().1;
-        // Occupy slot 1, then evict slot 0 by running a 3rd conversation so p1 spills to disk.
-        let _ = run_to_idle(&mut sc, text(seed_id + 1, 64), 2, Vec::new()).expect("p2");
-        let _ = run_to_idle(&mut sc, text(seed_id + 2, 64), 2, Vec::new()).expect("p3");
+        let reply = fault_reply(&mut sc, id)?;
+        // Fill slot 1, then take slot 0 on a miss to spill p1.
+        run_to_idle(&mut sc, text(seed_id + 1, 64), 2, Vec::new()).map_err(|e| format!("p2: {e}"))?;
+        run_to_idle(&mut sc, text(seed_id + 2, 64), 2, Vec::new()).map_err(|e| format!("p3: {e}"))?;
         sc.flush_prefix_disk();
-        let paths = sc.prefix_cache().unwrap().disk_entry_paths();
-        let entry_path = paths.first().expect("spilled disk entry").1.clone();
-        // Cold reference for p1 + p1_reply + follow-up on a fresh engine.
-        let mut p1_t2 = p1.clone();
-        p1_t2.extend(&p1_reply);
-        p1_t2.extend(text(seed_id + 9, 12));
+        let path = sc.prefix_cache().unwrap().disk_entry_paths().into_iter().next().map(|(_, p)| p)
+            .ok_or_else(|| format!("no entry spilled to disk: budget {disk} B, entry {entry} B (rows {rows} B + snapshot {snap} B)"))?;
+        prompt.extend(reply);
+        prompt.extend(text(seed_id + 9, 12));
         drop(sc);
-        let eng_cold = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("engine cold");
-        let mut sc_cold = Scheduler::new(eng_cold, 32, 16).expect("sched cold");
-        let id = sc_cold.submit(p1_t2.clone(), 4);
-        while !sc_cold.is_idle() {
-            sc_cold.step().expect("cold step");
+        drop(live);
+
+        let (_live, eng) = fault_engine("disk fixture cold reference", checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS));
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler cold");
+        let id = sc.submit(prompt.clone(), 4);
+        while !sc.is_idle() {
+            sc.step().map_err(|e| format!("cold step: {e}"))?;
         }
-        let cold_toks = sc_cold.take_finished().into_iter().find(|(i, _)| *i == id).unwrap().1;
-        (p1_t2, cold_toks, entry_path)
+        let cold = fault_reply(&mut sc, id)?;
+        Ok(DiskFaultEntry { prompt, cold, path, budget: disk })
+    };
+    let disk_case = |case: &str, path: &Path, seed, kv, trust, bad: &mut Vec<String>| {
+        match make_disk_entry(path, seed, kv, trust) {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                bad.push(format!("{case}: {e}"));
+                None
+            }
+        }
     };
 
     // 6a. Torn header (truncated mid-header to 2048 bytes): dropped on startup scan.
-    {
+    'case_6a: {
         let d = fault_dir.join("torn-hdr");
-        let (_, _, fpath) = make_disk_entry(&d, 60, None, false);
+        let Some(DiskFaultEntry { path: fpath, .. }) = disk_case("6a", &d, 60, None, false, &mut bad) else {
+            break 'case_6a;
+        };
         let f = std::fs::OpenOptions::new().write(true).open(&fpath).expect("open");
         f.set_len(2048).expect("truncate");
         drop(f);
-        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
+        let (_live, eng) = fault_engine("6a reopen", disk_opts());
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
             store_dir: Some(d.clone()),
-            store_disk_bytes: 128 << 20,
+            store_disk_bytes: sizes.disk,
             ..PrefixConfig::default()
         })
         .expect("prefix cache");
@@ -2363,18 +2608,20 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     }
 
     // 6b. Single-bit flip in header: caught on restore/scan, dropped cleanly.
-    {
+    'case_6b: {
         let d = fault_dir.join("flip-hdr");
-        let (_, _, fpath) = make_disk_entry(&d, 70, None, false);
+        let Some(DiskFaultEntry { path: fpath, .. }) = disk_case("6b", &d, 70, None, false, &mut bad) else {
+            break 'case_6b;
+        };
         let mut bytes = std::fs::read(&fpath).expect("read");
         bytes[32] ^= 0x01;
         std::fs::write(&fpath, &bytes).expect("write");
-        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
+        let (_live, eng) = fault_engine("6b reopen", disk_opts());
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
             store_dir: Some(d.clone()),
-            store_disk_bytes: 128 << 20,
+            store_disk_bytes: sizes.disk,
             ..PrefixConfig::default()
         })
         .expect("prefix cache");
@@ -2386,19 +2633,21 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
 
     // 6c. Single-bit flip in payload (KV/state bytes): header passes startup scan,
     //     payload checksum catches it during restore, unlinks file, falls back to cold prefill!
-    {
+    'case_6c: {
         let d = fault_dir.join("flip-payload");
-        let (p_t2, cold_toks, fpath) = make_disk_entry(&d, 80, None, false);
+        let Some(DiskFaultEntry { prompt: p_t2, cold: cold_toks, path: fpath, .. }) = disk_case("6c", &d, 80, None, false, &mut bad) else {
+            break 'case_6c;
+        };
         let mut bytes = std::fs::read(&fpath).expect("read");
         let flip_off = bytes.len() - 4096;
         bytes[flip_off] ^= 0x80;
         std::fs::write(&fpath, &bytes).expect("write");
-        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
+        let (_live, eng) = fault_engine("6c reopen", disk_opts());
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
             store_dir: Some(d.clone()),
-            store_disk_bytes: 128 << 20,
+            store_disk_bytes: sizes.disk,
             ..PrefixConfig::default()
         })
         .expect("prefix cache");
@@ -2406,10 +2655,22 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         let st0 = sc.prefix_cache().unwrap().store_stats().unwrap();
         let id = sc.submit(p_t2, 4);
         while !sc.is_idle() {
-            sc.step().expect("fallback step");
+            if let Err(e) = sc.step() {
+                bad.push(format!("6c fallback step: {e}"));
+                break 'case_6c;
+            }
         }
-        let got_toks = sc.take_finished().into_iter().find(|(i, _)| *i == id).unwrap().1;
-        let adm = sc.take_admissions().pop().expect("admission").1;
+        let got_toks = match fault_reply(&mut sc, id) {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                bad.push(format!("6c fallback: {e}"));
+                break 'case_6c;
+            }
+        };
+        let Some((_, adm)) = sc.take_admissions().pop() else {
+            bad.push("6c fallback was not admitted".into());
+            break 'case_6c;
+        };
         let st1 = sc.prefix_cache().unwrap().store_stats().unwrap();
         if st0.disk_entries != 1 || st1.disk_corrupt != 1 || adm.from_disk || adm.cached != 0 || fpath.exists() || got_toks != cold_toks {
             bad.push(format!(
@@ -2423,21 +2684,18 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     }
 
     // 6d. Fingerprint mismatch: entry saved under current KvDtype is rejected by another KvDtype.
-    {
+    'case_6d: {
         let d = fault_dir.join("fp-mismatch");
-        let (_, _, fpath) = make_disk_entry(&d, 90, None, false);
-        let cur_dt = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("eng").kv_dtype();
-        let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
-            tenyak_engine::KvDtype::Bf16
-        } else {
-            tenyak_engine::KvDtype::Fp8
+        let Some(DiskFaultEntry { path: fpath, .. }) = disk_case("6d", &d, 90, None, false, &mut bad) else {
+            break 'case_6d;
         };
-        let eng_other = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(None).kv_dtype(other_dt)).expect("other engine");
+        let (_live, eng_other) = fault_engine("6d other KV", disk_opts().kv_pool(None).kv_dtype(other_dt));
+        let disk = disk_budget(sizes.entry.max(engine_entry(&eng_other).0));
         let mut sc = Scheduler::new(eng_other, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
             store_dir: Some(d.clone()),
-            store_disk_bytes: 128 << 20,
+            store_disk_bytes: disk,
             ..PrefixConfig::default()
         })
         .expect("prefix cache");
@@ -2475,216 +2733,176 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         k
     };
 
-    // Open `d` as another build, run `p` through it and report what it did.
-    let open_and_run = |d: &std::path::Path, p: &[u32], tweak: Option<IdentityTweak>, trust: bool, prune: bool|
+    // Open the fixture as another build and compare its reply with a cold run.
+    let open_and_run = |d: &Path, fixture: &DiskFaultEntry, tweak: Option<IdentityTweak>, trust: bool|
      -> Result<(tenyak_engine::prefixstore::StoreStats, Vec<u32>, Admission), String> {
-        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
+        let (_live, eng) = fault_engine("section 7 reopen", disk_opts());
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
             store_dir: Some(d.to_path_buf()),
-            store_disk_bytes: 128 << 20,
+            store_disk_bytes: fixture.budget,
             trust_build: trust,
-            prune,
             identity_tweak: tweak,
             ..PrefixConfig::default()
         })?;
         sc.prefix_cache_mut().unwrap().set_record(true);
-        let id = sc.submit(p.to_vec(), 4);
+        let id = sc.submit(fixture.prompt.clone(), 4);
         while !sc.is_idle() {
             sc.step()?;
         }
-        let toks = sc.take_finished().into_iter().find(|(i, _)| *i == id).unwrap().1;
-        let adm = sc.take_admissions().pop().expect("admission").1;
+        let toks = fault_reply(&mut sc, id)?;
+        let (_, adm) = sc.take_admissions().pop().ok_or("request was not admitted")?;
         let st = sc.prefix_cache().unwrap().store_stats().unwrap();
         Ok((st, toks, adm))
     };
 
-    // A kept-and-skipped entry: not indexed, not corrupt, never restored, and
-    // the output is a cold run's.
-    let expect_stale = |what: &str, d: &std::path::Path, fpath: &std::path::Path, tweak: Option<IdentityTweak>,
-                        p: &[u32], cold: &[u32], bad7: &mut Vec<String>| {
-        match open_and_run(d, p, tweak, false, false) {
+    let expect_stale = |what: &str, d: &Path, fixture: &DiskFaultEntry, tweak: Option<IdentityTweak>, bad: &mut Vec<String>| {
+        match open_and_run(d, fixture, tweak, false) {
             Ok((st, toks, adm)) => {
                 if st.disk_entries != 0 || st.disk_stale != 1 || st.disk_corrupt != 0 || adm.from_disk
-                    || adm.cached != 0 || !fpath.exists() || toks != cold
+                    || adm.cached != 0 || !fixture.path.exists() || toks != fixture.cold
                 {
-                    bad7.push(format!(
-                        "{what} not kept-and-skipped: entries={}, stale={}, corrupt={}, from_disk={}, cached={}, \
-                         file_kept={}, cold_equal={}",
+                    bad.push(format!(
+                        "{what} not kept-and-skipped: entries={}, stale={}, corrupt={}, from_disk={}, cached={}, file_kept={}, cold_equal={}",
                         st.disk_entries, st.disk_stale, st.disk_corrupt, adm.from_disk, adm.cached,
-                        fpath.exists(), toks == cold
+                        fixture.path.exists(), toks == fixture.cold
                     ));
                 }
             }
-            Err(e) => bad7.push(format!("{what}: {e}")),
+            Err(e) => bad.push(format!("{what}: {e}")),
         }
     };
 
     // 7a. Another numerics epoch.
     let d7a = id_dir.join("stale-epoch");
-    let (p7a, cold7a, f7a) = make_disk_entry(&d7a, 100, None, false);
-    expect_stale("7a stale epoch", &d7a, &f7a, Some(IdentityTweak::Epoch(epoch + 1)), &p7a, &cold7a, &mut bad7);
+    let new_epoch = Some(IdentityTweak::Epoch(epoch + 1));
+    let f7a = disk_case("7a", &d7a, 100, None, false, &mut bad7);
+    if let Some(fixture) = &f7a {
+        expect_stale("7a stale epoch", &d7a, fixture, new_epoch, &mut bad7);
+    }
 
     // 7b. Another kernel build.
     let d7b = id_dir.join("stale-kernel");
-    let (p7b, cold7b, f7b) = make_disk_entry(&d7b, 110, None, false);
-    expect_stale("7b stale kernel", &d7b, &f7b, Some(IdentityTweak::Kernel(flipped_kernel)), &p7b, &cold7b, &mut bad7);
-
-    // 7c. Trust restores another kernel's entry; the output is the cold run split alike.
-    let d7c = id_dir.join("trust");
-    let (p7c, cold7c, f7c) = make_disk_entry(&d7c, 120, None, false);
-    match open_and_run(&d7c, &p7c, Some(IdentityTweak::Kernel(flipped_kernel)), true, false) {
-        Ok((st, toks, adm)) => {
-            if !adm.from_disk || adm.cached == 0 || toks != cold7c || !f7c.exists() || st.disk_entries != 1 {
-                bad7.push(format!(
-                    "7c trust did not restore: entries={}, from_disk={}, cached={}, cold_equal={}",
-                    st.disk_entries, adm.from_disk, adm.cached, toks == cold7c
-                ));
-            }
-        }
-        Err(e) => bad7.push(format!("7c trust: {e}")),
+    let new_kernel = Some(IdentityTweak::Kernel(flipped_kernel));
+    if let Some(fixture) = disk_case("7b", &d7b, 110, None, false, &mut bad7) {
+        expect_stale("7b stale kernel", &d7b, &fixture, new_kernel, &mut bad7);
     }
 
-    // 7d. A reader whose pick table is empty: stale, unless the entry used no picks.
+    // 7c. Trust restores another kernel's entry.
+    let d7c = id_dir.join("trust");
+    if let Some(fixture) = disk_case("7c", &d7c, 120, None, false, &mut bad7) {
+        match open_and_run(&d7c, &fixture, new_kernel, true) {
+            Ok((st, toks, adm)) => {
+                if !adm.from_disk || adm.cached == 0 || toks != fixture.cold || !fixture.path.exists() || st.disk_entries != 1 {
+                    bad7.push(format!(
+                        "7c trust did not restore: entries={}, from_disk={}, cached={}, cold_equal={}",
+                        st.disk_entries, adm.from_disk, adm.cached, toks == fixture.cold
+                    ));
+                }
+            }
+            Err(e) => bad7.push(format!("7c trust: {e}")),
+        }
+    }
+
+    // 7d. A reader with an empty pick table sees a stale entry.
     let d7d = id_dir.join("no-picks");
-    let (p7d, cold7d, f7d) = make_disk_entry(&d7d, 130, None, false);
-    {
-        let bytes = std::fs::read(&f7d).expect("read entry");
+    if let Some(fixture) = disk_case("7d", &d7d, 130, None, false, &mut bad7) {
+        let bytes = std::fs::read(&fixture.path).expect("read entry");
         let lt_count = u64::from_le_bytes(bytes[120..128].try_into().unwrap());
         if lt_count == 0 {
             bad7.push("7d: the entry holds no cuBLASLt picks, so the pick control would pass vacuously".into());
         }
-        expect_stale("7d no picks", &d7d, &f7d, Some(IdentityTweak::NoPicks), &p7d, &cold7d, &mut bad7);
+        expect_stale("7d no picks", &d7d, &fixture, Some(IdentityTweak::NoPicks), &mut bad7);
     }
 
-    // another KV format than the engine's own: another model's digest
-    let other_dt = {
-        let cur_dt = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("eng").kv_dtype();
-        if cur_dt == tenyak_engine::KvDtype::Fp8 {
-            tenyak_engine::KvDtype::Bf16
-        } else {
-            tenyak_engine::KvDtype::Fp8
-        }
-    };
-
-    // 7e. An older layout: only magic and version are read, so it is stale whichever
-    // model wrote it, and needs no checksum reseal.
-    let older = |f: &std::path::Path| {
+    // 7e. The reader recognizes an older layout from its magic and version.
+    let older = |f: &Path| {
         let mut bytes = std::fs::read(f).expect("read entry");
         bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
         std::fs::write(f, &bytes).expect("write entry");
     };
     let d7e1 = id_dir.join("own-v3");
-    let (p7e1, cold7e1, f7e1) = make_disk_entry(&d7e1, 140, None, false);
-    older(&f7e1);
-    expect_stale("7e1 own v3", &d7e1, &f7e1, None, &p7e1, &cold7e1, &mut bad7);
+    let f7e1 = disk_case("7e1", &d7e1, 140, None, false, &mut bad7);
+    if let Some(fixture) = &f7e1 {
+        older(&fixture.path);
+        expect_stale("7e1 own v3", &d7e1, fixture, None, &mut bad7);
+    }
     let d7e2 = id_dir.join("other-v3");
-    let (p7e2, cold7e2, f7e2) = make_disk_entry(&d7e2, 150, Some(other_dt), false);
-    older(&f7e2);
-    expect_stale("7e2 other-model v3", &d7e2, &f7e2, None, &p7e2, &cold7e2, &mut bad7);
+    let f7e2 = disk_case("7e2", &d7e2, 150, Some(other_dt), false, &mut bad7);
+    if let Some(fixture) = &f7e2 {
+        older(&fixture.path);
+        expect_stale("7e2 other-model v3", &d7e2, fixture, None, &mut bad7);
+    }
 
-    // 7f. An entry a trust-mode process wrote is stale to a normal process of the same build.
+    // 7f. A normal reader sees an entry written in trust mode as stale.
     let d7f = id_dir.join("trust-written");
-    let (p7f, cold7f, f7f) = make_disk_entry(&d7f, 160, None, true);
-    expect_stale("7f trust-written", &d7f, &f7f, None, &p7f, &cold7f, &mut bad7);
+    if let Some(fixture) = disk_case("7f", &d7f, 160, None, true, &mut bad7) {
+        expect_stale("7f trust-written", &d7f, &fixture, None, &mut bad7);
+    }
 
-    // 7g. The prune: only stale entries, only with the directory to itself.
-    {
-        // another model's entry, from a different KV dtype (the 6d control, in a fresh dir)
-        let d7g_other = id_dir.join("other-kv");
-        let (_, _, f7g_other) = make_disk_entry(&d7g_other, 170, Some(other_dt), false);
-
-        // refused while a normal tier has the directory open, and nothing is touched
-        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
-        let mut sc_open = Scheduler::new(eng, 32, 16).expect("scheduler");
-        sc_open
-            .enable_prefix_cache(PrefixConfig {
-                store_bytes: 0,
-                store_dir: Some(d7a.clone()),
-                store_disk_bytes: 128 << 20,
-                ..PrefixConfig::default()
-            })
-            .expect("prefix cache");
-        let refused = open_and_run(&d7a, &p7a, Some(IdentityTweak::Epoch(epoch + 1)), false, true);
-        match refused {
-            Err(e) => {
-                if !e.contains("needs") || !e.contains("to itself") {
-                    bad7.push(format!("7g prune refusal message: {e}"));
-                }
-            }
+    // 7g. The prune removes only stale entries and requires an exclusive lock.
+    let d7g_other = id_dir.join("other-kv");
+    let f7g_other = disk_case("7g other KV", &d7g_other, 170, Some(other_dt), false, &mut bad7);
+    let disk_config = |d: &Path, fixture: &DiskFaultEntry| PrefixConfig {
+        checkpoints: 0,
+        store_bytes: 0,
+        store_dir: Some(d.to_path_buf()),
+        store_disk_bytes: fixture.budget,
+        ..PrefixConfig::default()
+    };
+    if let Some(fixture) = &f7a {
+        let (_live, eng) = fault_engine("7g normal tier", disk_opts());
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(disk_config(&d7a, fixture)).expect("prefix cache");
+        let refusal = PrefixCache::new(sc.engine(), PrefixConfig {
+            prune: true,
+            identity_tweak: new_epoch,
+            ..disk_config(&d7a, fixture)
+        });
+        match refusal {
+            Err(e) if e.contains("needs") && e.contains("to itself") => {}
+            Err(e) => bad7.push(format!("7g prune refusal message: {e}")),
             Ok(_) => bad7.push("7g prune was not refused while another tier had the directory open".into()),
         }
-        if !f7a.exists() {
+        if !fixture.path.exists() {
             bad7.push("7g a refused prune touched a file".into());
         }
-        drop(sc_open);
+    }
 
-        // alone on the directory: stale entries go, foreign ones stay
-        for (what, d, f, tweak, want_pruned) in [
-            ("7g prune stale epoch", &d7a, &f7a, Some(IdentityTweak::Epoch(epoch + 1)), 1u64),
-            ("7g prune own v3", &d7e1, &f7e1, None, 1u64),
-            ("7g prune other-model v3", &d7e2, &f7e2, None, 1u64),
-            ("7g prune other KV", &d7g_other, &f7g_other, None, 0u64),
-        ] {
-            let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
-            let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
-            if let Err(e) = sc.enable_prefix_cache(PrefixConfig {
-                store_bytes: 0,
-                store_dir: Some(d.clone()),
-                store_disk_bytes: 128 << 20,
-                prune: true,
-                identity_tweak: tweak,
-                ..PrefixConfig::default()
-            }) {
-                bad7.push(format!("{what}: {e}"));
-                continue;
-            }
-            let st = sc.prefix_cache().unwrap().store_stats().unwrap();
-            let gone = !f.exists();
-            if st.disk_pruned != want_pruned || gone != (want_pruned == 1) {
-                bad7.push(format!(
-                    "{what}: pruned={} (want {want_pruned}), file_gone={gone}",
-                    st.disk_pruned
-                ));
-            }
-            // `sc` stays open on purpose: a second normal tier opening next to it
-            // is only possible if the pruner really downgraded `LOCK_EX` to
-            // `LOCK_SH` (a released lock would pass this too, which the next
-            // check rules out).
-            let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
-            let mut sc2 = Scheduler::new(eng, 32, 16).expect("scheduler");
-            if let Err(e) = sc2.enable_prefix_cache(PrefixConfig {
-                store_bytes: 0,
-                store_dir: Some(d.clone()),
-                store_disk_bytes: 128 << 20,
-                ..PrefixConfig::default()
-            }) {
-                bad7.push(format!("{what}: a normal tier was refused while the pruner still held the directory: {e}"));
-            }
-            drop(sc2);
-            // ... and the pruner still holds the lock: a second prune is refused.
-            let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
-            let mut sc3 = Scheduler::new(eng, 32, 16).expect("scheduler");
-            match sc3.enable_prefix_cache(PrefixConfig {
-                store_bytes: 0,
-                store_dir: Some(d.clone()),
-                store_disk_bytes: 128 << 20,
-                prune: true,
-                identity_tweak: tweak,
-                ..PrefixConfig::default()
-            }) {
-                Err(e) => {
-                    if !e.contains("needs") || !e.contains("to itself") {
-                        bad7.push(format!("{what}: the second prune was refused for the wrong reason: {e}"));
-                    }
-                }
-                Ok(_) => bad7.push(format!(
-                    "{what}: a second prune was accepted while the first pruner still had the directory open"
-                )),
-            }
-            drop(sc3);
-            drop(sc);
+    for (what, d, fixture, tweak, want_pruned) in [
+        ("7g prune stale epoch", &d7a, &f7a, new_epoch, 1),
+        ("7g prune own v3", &d7e1, &f7e1, None, 1),
+        ("7g prune other-model v3", &d7e2, &f7e2, None, 1),
+        ("7g prune other KV", &d7g_other, &f7g_other, None, 0),
+    ] {
+        let Some(fixture) = fixture else { continue };
+        let (_live, eng) = fault_engine(what, disk_opts());
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        let prune_config = PrefixConfig {
+            prune: true,
+            identity_tweak: tweak,
+            ..disk_config(d, fixture)
+        };
+        if let Err(e) = sc.enable_prefix_cache(prune_config.clone()) {
+            bad7.push(format!("{what}: {e}"));
+            continue;
+        }
+        let st = sc.prefix_cache().unwrap().store_stats().unwrap();
+        let gone = !fixture.path.exists();
+        if st.disk_pruned != want_pruned || gone != (want_pruned == 1) {
+            bad7.push(format!("{what}: pruned={} (want {want_pruned}), file_gone={gone}", st.disk_pruned));
+        }
+        // Open both additional tiers on the live engine. The normal open proves
+        // the pruner downgraded its lock. A second prune proves it still holds it.
+        match PrefixCache::new(sc.engine(), disk_config(d, fixture)) {
+            Ok(tier) => drop(tier),
+            Err(e) => bad7.push(format!("{what}: a normal tier was refused while the pruner still held the directory: {e}")),
+        }
+        match PrefixCache::new(sc.engine(), prune_config) {
+            Err(e) if e.contains("needs") && e.contains("to itself") => {}
+            Err(e) => bad7.push(format!("{what}: the second prune was refused for the wrong reason: {e}")),
+            Ok(_) => bad7.push(format!("{what}: a second prune was accepted while the first pruner still had the directory open")),
         }
     }
 

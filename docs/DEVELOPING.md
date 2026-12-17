@@ -277,8 +277,10 @@ The report ends with the time of every step.
 | `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`; the real-checkpoint correctness rows (`forwardcheck` against the fp32/bf16 oracles, `prefixcheck`, `forkcheck`, `visioncheck`, `logprobcheck`, `rowinv` T=8/16 across the SWA window, `detcheck` T=1/20/400 with `--runs 2`, `structcheck`, `graphcheck` (permutation replay and cross-boundary key reuse)); and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
 | `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, and the mixed-load latency row (three decoding agents beside a 64k uncached prompt: overlap ITL p99 / mean and the long prompt's TTFT, #105), against `bench/baseline.json` |
 
-Real `prefixcheck --faults` stays off the gate (tiny Inkling gates all seven fault sections),
-and `logprobcheck`'s normal row covers its speculation helper (`--spec-only`).
+Real `prefixcheck --faults` stays off the gate (tiny Inkling gates all seven fault
+sections; on a real checkpoint every store, pool and disk budget is sized from the
+engine, and one engine is alive at a time, #221), and `logprobcheck`'s normal row
+covers its speculation helper (`--spec-only`).
 
 A test that cannot find its fixture fails; GPU tests live in `crates/*/tests/gpu_*.rs`,
 never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU. The two
