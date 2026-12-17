@@ -15,6 +15,8 @@ use std::os::raw::c_void;
 use tenyak_cuda::DeviceBuf;
 use tenyak_model::TextConfig;
 
+use crate::arch::inkling2::verify::Inkling2Verify;
+use crate::arch::qwen4::verify::Qwen4Verify;
 use crate::dflash::DflashDraft;
 use crate::forward::Engine;
 use crate::dflash::DflashDriver;
@@ -445,6 +447,54 @@ impl SpecRecord {
     }
 }
 
+/// The rows of one verify, packed: each sequence's `[token, drafts..]` one after another.
+pub(crate) struct Packed<'a> {
+    pub toks: &'a [u32],
+    /// Where each sequence's rows start.
+    pub offs: &'a [usize],
+    /// Each sequence's length before the verify.
+    pub lens: &'a [usize],
+    /// Rows in all.
+    pub t: usize,
+}
+
+/// What a model's rollback did ([`SpecTiming`]).
+pub(crate) struct RollbackOut {
+    pub rollbacks: usize,
+    pub head_rewinds: usize,
+}
+
+/// The model half of the speculative verify (`Engine::spec_verify_with`): a model supplies
+/// these in its `verify.rs`.  `steps` and `stopped` are per sequence; a stopped sequence is
+/// over and its state is left as the verify wrote it.
+pub(crate) trait VerifyModel {
+    /// What `snapshot` keeps for `rollback`.
+    type Saved;
+    /// Refuse sequences the model cannot verify, before anything is touched.
+    fn precheck(_seqs: &[SpecSeq]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Keep what a rejection will need, before the forward.
+    fn snapshot(e: &mut Engine, seqs: &[SpecSeq], p: &Packed<'_>) -> Result<Self::Saved, String>;
+    /// Put the state where only the accepted rows would have left it.
+    fn rollback(
+        e: &mut Engine,
+        seqs: &[SpecSeq],
+        p: &Packed<'_>,
+        steps: &[SpecStep],
+        stopped: &[bool],
+        saved: Self::Saved,
+    ) -> Result<RollbackOut, String>;
+    /// Bring the drafter's state up to the committed rows, and sync the stream.
+    fn sync(
+        e: &mut Engine,
+        seqs: &[SpecSeq],
+        p: &Packed<'_>,
+        steps: &[SpecStep],
+        stopped: &[bool],
+    ) -> Result<(), String>;
+}
+
 impl Engine {
     /// Active MTP head, if MTP is the active drafter.
     pub fn mtp(&self) -> Option<&MtpHead> {
@@ -625,14 +675,19 @@ impl Engine {
         pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
     ) -> Result<Vec<SpecStep>, String> {
         match &self.runner {
-            crate::runner::ModelRunner::Qwen4(_) => self.spec_verify_qwen4(seqs, draft_s, pick),
+            crate::runner::ModelRunner::Qwen4(_) => {
+                self.spec_verify_with::<Qwen4Verify>(seqs, draft_s, pick)
+            }
             crate::runner::ModelRunner::Inkling2(_) => {
-                self.spec_verify_inkling2(seqs, draft_s, pick)
+                self.spec_verify_with::<Inkling2Verify>(seqs, draft_s, pick)
             }
         }
     }
 
-    fn spec_verify_inkling2(
+    /// The speculative verify every model shares: run `[token, drafts..]` of each sequence
+    /// through the trunk in one forward, accept drafts while the trunk agrees, then let the
+    /// model put its state where only the accepted rows would have left it.
+    fn spec_verify_with<M: VerifyModel>(
         &mut self,
         seqs: &[SpecSeq],
         draft_s: f64,
@@ -642,15 +697,7 @@ impl Engine {
         if n == 0 {
             return Ok(Vec::new());
         }
-        for q in seqs {
-            let m_j = q.drafts.len() + 1;
-            if m_j > crate::dspark::SWA_RING_SLACK {
-                return Err(format!(
-                    "inkling2 verify: sequence row count {m_j} exceeds SWA_RING_SLACK ({})",
-                    crate::dspark::SWA_RING_SLACK
-                ));
-            }
-        }
+        M::precheck(seqs)?;
         let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
         let lr = self.logits_rows();
         if t > lr {
@@ -671,184 +718,13 @@ impl Engine {
             slots.extend(std::iter::repeat_n(q.slot, q.drafts.len() + 1));
         }
 
-        {
-            let (rt, i) = self.split_inkling2_mut();
-            i.ensure_verify_sconv(rt, t, n)?;
-            let seg = i.sconv_snapshot_bytes();
-            let snap_buf = &i
-                .verify_sconv
-                .as_ref()
-                .ok_or("missing verify_sconv record")?
-                .snap_buf;
-            for (j, seq) in seqs.iter().enumerate() {
-                i.snapshot_sconv_at(seq.slot, &rt.stream, snap_buf, j * seg)?;
-            }
-        }
-
-        let t_verify = std::time::Instant::now();
-        self.rt.recording = true;
-        let rows: Vec<usize> = (0..t).collect();
-        let r = self.forward_rows(&toks, &slots, &rows);
-        self.rt.recording = false;
-        let mut logits = r?;
-        let verify_s = t_verify.elapsed().as_secs_f64();
-
-        let mut steps: Vec<SpecStep> = Vec::with_capacity(n);
-        let mut stopped: Vec<bool> = Vec::with_capacity(n);
-        for (j, q) in seqs.iter().enumerate() {
-            let k = q.drafts.len();
-            let mut out: Vec<u32> = Vec::with_capacity(k + 1);
-            let mut stop = false;
-            for i in 0..=k {
-                let r0 = (offs[j] + i) * v;
-                let (tok, s) = pick(j, i, &mut logits[r0..r0 + v]);
-                out.push(tok);
-                if s {
-                    stop = true;
-                    break;
-                }
-                if i == k || tok != q.drafts[i] {
-                    break;
-                }
-            }
-            steps.push(SpecStep {
-                accepted: out.len() - 1,
-                tokens: out,
-                verified_rows: k + 1,
-            });
-            stopped.push(stop);
-        }
-
-        let settle = self.rt.spec_settle;
-        let stopped: Vec<bool> = stopped.into_iter().map(|s| s && !settle).collect();
-        if stopped.iter().all(|&s| s) {
-            if let Some(tm) = self.rt.spec_timing.as_mut() {
-                tm.draft_s += draft_s;
-                tm.verify_s += verify_s;
-                tm.steps += 1;
-            }
-            return Ok(steps);
-        }
-
-        let t_roll = std::time::Instant::now();
-        let mut rollbacks = 0usize;
-        {
-            let (rt, i) = self.split_inkling2_mut();
-            let seg = i.sconv_snapshot_bytes();
-            let snap_buf = &i
-                .verify_sconv
-                .as_ref()
-                .ok_or("missing verify_sconv record")?
-                .snap_buf;
-            for (j, seq) in seqs.iter().enumerate() {
-                if stopped[j] {
-                    continue;
-                }
-                let m_j = seq.drafts.len() + 1;
-                let committed = steps[j].accepted + 1;
-                i.state.seq_len[seq.slot] = lens[j] + committed;
-                rt.last_rows[seq.slot] = committed;
-                if committed < m_j {
-                    rollbacks += 1;
-                    i.rollback_sconv(seq.slot, &rt.stream, snap_buf, j * seg, offs[j], committed)?;
-                }
-            }
-        }
-        let rollback_s = t_roll.elapsed().as_secs_f64();
-
-        let t_sync = std::time::Instant::now();
-        {
-            let (rt, i) = self.split_inkling2_mut();
-            if let Some(ds) = i.drafter.get_mut::<crate::dspark::DsparkDrafter>() {
-                let active: Vec<(usize, usize, usize, usize)> = seqs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| !stopped[j])
-                    .map(|(j, seq)| (seq.slot, lens[j], offs[j], steps[j].accepted + 1))
-                    .collect();
-                if active.len() == 1 {
-                    let (slot, _, row_off, committed) = active[0];
-                    let pos_dev = unsafe { (i.ws.positions.as_ptr() as *const i32).add(row_off) };
-                    let slot_dev = unsafe { (i.ws.slots.as_ptr() as *const i32).add(row_off) };
-                    ds.ingest_taps_range(
-                        &rt.stream,
-                        row_off,
-                        committed,
-                        pos_dev,
-                        slot_dev,
-                        &[(slot, row_off + committed - 1)],
-                    )?;
-                } else if active.len() > 1 {
-                    ds.ingest_taps_packed(&rt.stream, &active)?;
-                }
-            }
-            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-        }
-        let sync_s = t_sync.elapsed().as_secs_f64();
-
-        if let Some(tm) = self.rt.spec_timing.as_mut() {
-            tm.draft_s += draft_s;
-            tm.verify_s += verify_s;
-            tm.rollback_s += rollback_s;
-            tm.sync_s += sync_s;
-            tm.rollbacks += rollbacks;
-            tm.steps += 1;
-        }
-        Ok(steps)
-    }
-
-    fn spec_verify_qwen4(
-        &mut self,
-        seqs: &[SpecSeq],
-        draft_s: f64,
-        mut pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
-    ) -> Result<Vec<SpecStep>, String> {
-        let n = seqs.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
-        let lr = self.logits_rows();
-        if t > lr {
-            return Err(format!(
-                "a verify of {t} rows, but the engine keeps {lr} logits rows"
-            ));
-        }
-        let v = self.unpadded_vocab_size();
-        let mut toks: Vec<u32> = Vec::with_capacity(t);
-        let mut slots: Vec<usize> = Vec::with_capacity(t);
-        let mut offs: Vec<usize> = Vec::with_capacity(n);
-        let mut lens: Vec<usize> = Vec::with_capacity(n);
-        for q in seqs {
-            offs.push(toks.len());
-            lens.push(self.seq_len(q.slot));
-            toks.push(q.token);
-            toks.extend_from_slice(&q.drafts);
-            slots.extend(std::iter::repeat_n(q.slot, q.drafts.len() + 1));
-        }
-
-        self.ensure_snap_segments(n)?;
-        let ctxs: Vec<Vec<u64>> = {
-            let (rt, q) = self.split_qwen4();
-            if let Some(snap_buf) = rt.snap_buf.as_ref() {
-                for (j, seq) in seqs.iter().enumerate() {
-                    q.state.snapshot_at(
-                        seq.slot,
-                        &rt.stream,
-                        snap_buf,
-                        j * rt.snap_seg,
-                        false,
-                    )?;
-                }
-            }
-            seqs.iter()
-                .map(|seq| q.state.ngram_ctx[seq.slot].clone())
-                .collect()
+        let packed = Packed {
+            toks: &toks,
+            offs: &offs,
+            lens: &lens,
+            t,
         };
-        {
-            let (rt, q) = self.split_qwen4_mut();
-            q.ensure_spec_record(rt, t)?;
-        }
+        let saved = M::snapshot(self, seqs, &packed)?;
         let t_verify = std::time::Instant::now();
         self.rt.recording = true;
         let rows: Vec<usize> = (0..t).collect();
@@ -895,89 +771,16 @@ impl Engine {
         }
 
         let t_roll = std::time::Instant::now();
-        let mut segs: Vec<crate::forward::ReplaySeg> = Vec::new();
-        {
-            let (rt, q) = self.split_qwen4();
-            for (j, seq) in seqs.iter().enumerate() {
-                let acc = steps[j].accepted;
-                if stopped[j] || acc == seq.drafts.len() {
-                    continue;
-                }
-                if let Some(snap_buf) = rt.snap_buf.as_ref() {
-                    crate::state::Qwen4StateSnapshot::restore_at(
-                        &q.state,
-                        seq.slot,
-                        &rt.stream,
-                        snap_buf,
-                        j * rt.snap_seg,
-                    )?;
-                }
-                segs.push(crate::forward::ReplaySeg {
-                    slot: seq.slot,
-                    pos0: lens[j],
-                    r0: offs[j],
-                    n: acc + 1,
-                });
-            }
-        }
-        let rollbacks = segs.len();
-        {
-            let (rt, q) = self.split_qwen4_mut();
-            q.replay_multi(rt, &segs)?;
-        }
-        for (j, seq) in seqs.iter().enumerate() {
-            let acc = steps[j].accepted;
-            if stopped[j] || acc == seq.drafts.len() {
-                continue;
-            }
-            let kept = &toks[offs[j]..offs[j] + acc + 1];
-            let (rt, q) = self.split_qwen4_mut();
-            q.state.ngram_ctx[seq.slot] = q.ngram_ctx_after(&ctxs[j], kept);
-            q.state.seq_len[seq.slot] = lens[j] + acc + 1;
-            rt.last_rows[seq.slot] = acc + 1;
-        }
-        let mut head_rewinds = 0usize;
-        {
-            let (rt, q) = self.split_qwen4_mut();
-            for (j, seq) in seqs.iter().enumerate() {
-                let acc = steps[j].accepted;
-                if !seq.sync_head || stopped[j] {
-                    continue;
-                }
-                let head = q.drafter.get_mut::<crate::mtp::MtpHead>().ok_or("no MTP head")?;
-                // The head's row `p` was made from the drafted token at `p + 1`:
-                // only the rows below `lens + min(acc, head_valid)` are for
-                // tokens that were committed *and* drafted by the head itself.
-                let keep = lens[j] + acc.min(seq.head_valid);
-                if head.rows[seq.slot] > keep {
-                    let st = head.slot_state(seq.slot);
-                    head.load_snapshot(seq.slot, keep - 1, &st, &rt.stream)?;
-                    head_rewinds += (head.rows[seq.slot] <= lens[j] + acc) as usize;
-                    head.rows[seq.slot] = keep;
-                }
-            }
-        }
+        let RollbackOut {
+            rollbacks,
+            head_rewinds,
+        } = M::rollback(self, seqs, &packed, &steps, &stopped, saved)?;
         let rollback_s = t_roll.elapsed().as_secs_f64();
 
         let t_sync = std::time::Instant::now();
-        let items: Vec<(usize, &[u32], u32)> = seqs
-            .iter()
-            .enumerate()
-            .filter(|(j, q)| q.sync_head && !stopped[*j])
-            .map(|(j, q)| {
-                let acc = steps[j].accepted;
-                (
-                    q.slot,
-                    &toks[offs[j]..offs[j] + acc + 1],
-                    steps[j].tokens[acc],
-                )
-            })
-            .collect();
-        if !items.is_empty() {
-            self.mtp_sync_multi(&items)?;
-        }
-        self.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        M::sync(self, seqs, &packed, &steps, &stopped)?;
         let sync_s = t_sync.elapsed().as_secs_f64();
+
         if let Some(tm) = self.rt.spec_timing.as_mut() {
             tm.draft_s += draft_s;
             tm.verify_s += verify_s;

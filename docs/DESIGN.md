@@ -199,8 +199,8 @@ would not help: the prefill MoE runs at 15–33 of 103 TFLOP/s, latency-bound.)
 
 `mtp.*` is one extra decoder layer that drafts tokens for speculative
 decoding. transformers drops it, so the wiring follows vLLM and SGLang; the
-code is `crates/tenyak-engine/src/arch/qwen4/mtp.rs` (head, draft, sync) and `spec.rs`
-(verify, rollback), the reference `tools/oracle/mtp_ref.py` (upstream modules,
+code is `crates/tenyak-engine/src/arch/qwen4/mtp.rs` (head, draft, sync),
+`arch/qwen4/verify.rs` (rollback) and `spec.rs` (verify), the reference `tools/oracle/mtp_ref.py` (upstream modules,
 this wiring). `mtpcheck` passes 23/23 on the tiny and real checkpoints,
 internals included — but a wiring error shared by `mtp.rs` and `mtp_ref.py`
 would pass it too.
@@ -394,7 +394,10 @@ and the memory/RSS breakdown.
   tokens, but each extra verify row costs ~5–8 ms of distinct expert reads,
   which caps the gain at ~1.3× (MTP) to ~1.7× (DFlash2) at one stream. Every
   verify-path kernel computes row i exactly as a one-row forward would, so
-  speculative output is **bit-identical** to plain decoding.
+  speculative output is **bit-identical** to plain decoding.  The accept and
+  settle loop exists once, in `spec.rs`; a model supplies the precheck,
+  snapshot, rollback and sync hooks (`arch/qwen4/verify.rs`,
+  `arch/inkling2/verify.rs`).
 * **Batching** shares dense reads and overlapping expert reads: 32 real
   streams touch 56–64 of 256 experts per layer.
 * **Prefill** touches every expert per chunk (a 128-token chunk already hits

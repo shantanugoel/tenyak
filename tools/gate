@@ -971,6 +971,7 @@ FAST_PRIO = {"serve_e2e tiny": 51, "inkmoedcheck": 53.9, "serve smoke tiny Inkli
              "inkdecodecheck tiny Inkling": 1.5, "logprobcheck tiny Inkling": 2,
              "graphcheck tiny": 1.7, "rowinv tiny T=8": 1.7, "rowinv tiny T=16": 1.7,
              "detcheck tiny T=1": 1.2, "detcheck tiny T=32": 1.2, "detcheck tiny T=400": 1.2,
+             "verifycheck tiny": 1.3, "verifycheck tiny Inkling": 1.4,
              **{f"kvpoolcheck tiny Inkling, {dt} KV": 39 for dt in INK_KV_DTYPES},
              "kvpoolcheck tiny Inkling": 21,
              **{f"schedcheck tiny Inkling, {dt} KV": 8 for dt in INK_KV_DTYPES},
