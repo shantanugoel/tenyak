@@ -37,7 +37,6 @@ fn main() {
     // The splice is read out of the embedding matrix, so stop right after it: the
     // forward always runs zero layers, whatever the caller set.  The override goes
     // above the snapshot, so the banner shows it too.
-    std::env::remove_var("TENYAK_MAX_LAYERS");  // deprecated alias, goes in 0.11.0 (#108)
     std::env::set_var(
         "TENYAK_CHECK",
         knobs::ns::with_entry(std::env::var("TENYAK_CHECK").ok().as_deref(), "max-layers", Some("0")),

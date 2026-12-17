@@ -133,7 +133,7 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(sorted(p["dropped"]), ["TENYAK_HOLD"])
         self.assertEqual(sorted(p["secret"]), [SECRET])
         self.assertEqual(p["earliest"]["release"], [0, 10, 0])
-        # 41 at 0.10.0 after #107 removed its seven local rows and moved the four engine selectors to 0.11.0 aliases
+        # the Delete, Threshold and temporary rows due at 0.10.0
         self.assertEqual(p["earliest"]["count"], 41)
         self.assertTrue(p["earliest"]["name"].startswith("TENYAK_"))
         # the file is a projection, not a second inventory

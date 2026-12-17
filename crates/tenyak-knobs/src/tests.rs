@@ -222,9 +222,7 @@ fn registry_complete() {
 #[test]
 fn registry_rows_are_referenced() {
     // The reverse direction: a row nobody mentions any more is an obsolete row
-    // (its own sources are not evidence).  A deprecated alias row (#108) is read
-    // by `ns::resolve` inside this crate, so it counts only through its key: the
-    // key must be read outside `crates/tenyak-knobs/` (`keys_are_referenced`).
+    // (its own sources are not evidence).
     let mut all = Vec::new();
     for (rel, kind) in [("crates", Root::Crates), ("kernels", Root::Kernels), ("tools", Root::Tools)] {
         collect_dir(&root(), rel, kind, &mut all).expect("scan");
@@ -235,16 +233,10 @@ fn registry_rows_are_referenced() {
         .filter(|m| !m.path.starts_with("crates/tenyak-knobs/"))
         .map(|m| m.name.as_str())
         .collect();
-    let read = read_keys_outside();
-    let through_key = |name: &str| {
-        KEYS.iter().any(|k| {
-            k.alias.is_some_and(|a| a.env == name && a.env != keys::VALUE_ALIAS_ENV) && read.contains(k.key)
-        })
-    };
     let orphans: Vec<&str> = KNOBS
         .iter()
         .map(|k| k.name)
-        .filter(|n| !seen.contains(n) && !through_key(n))
+        .filter(|n| !seen.contains(n))
         .collect();
     assert!(orphans.is_empty(), "registered but mentioned nowhere outside the registry: {orphans:?}");
 }
@@ -406,7 +398,7 @@ fn config_renders_every_row_once() {
         ("TENYAK_CHECK", true),
         ("TENYAK_LT_TUNE", true),
         ("TENYAK_CODED", true),
-        ("TENYAK_LOAD_TRACE", false),
+        ("TENYAK_DEBUG", false),
         ("TENYAK_SPEC_MTP_K", false),
     ] {
         let k = find(name).unwrap_or_else(|| panic!("{name} is registered"));
@@ -487,8 +479,7 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("expired at 0.10.0"), "{err}");
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
-    // 41 after #107 removed its seven local rows and moved the four engine
-    // selectors to the 0.11.0 aliases; #106 lowers it again and must restate it
+    // #106 and #109 lower this again and must restate it
     assert_eq!(due.len(), 41, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
@@ -501,46 +492,13 @@ fn engine_version_is_the_authority() {
                  "TENYAK_MROPE"] {
         assert!(due.iter().any(|k| k.name == name), "{name} must expire at 0.10.0");
     }
-    // #108 + #107: the 33 deprecated alias rows are not due at 0.10.0 and all are at 0.11.0
-    let aliases: Vec<&str> = KEYS
-        .iter()
-        .filter_map(|k| k.alias.map(|a| a.env))
-        .filter(|env| *env != keys::VALUE_ALIAS_ENV)
-        .collect();
-    assert_eq!(aliases.len(), 33, "{aliases:?}");
-    let mut sorted = aliases.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(sorted.len(), 33, "the 33 deprecated names are distinct");
-    for name in &aliases {
-        assert!(!due.iter().any(|k| k.name == *name), "{name} must not expire at 0.10.0");
-        assert!(expired((0, 11, 0)).iter().any(|k| k.name == *name), "{name} must expire at 0.11.0");
-        assert!(find(name).is_some_and(|k| k.expires == keys::ALIAS_EXPIRY), "{name} must carry ALIAS_EXPIRY");
-    }
-    assert_eq!(expired((0, 11, 0)).len(), expired((0, 10, 0)).len() + 33);
-    // only the alias rows are dated after 0.10.0
+    // nothing is dated after 0.10.0
+    assert_eq!(expired((0, 11, 0)).len(), due.len());
     for k in KNOBS {
         if let Some(t) = k.expires.tuple() {
-            assert!(t == (0, 10, 0) || (t == (0, 11, 0) && aliases.contains(&k.name)), "{} is dated {t:?}", k.name);
+            assert_eq!(t, (0, 10, 0), "{}", k.name);
         }
     }
-    // the release that removes them refuses the registry while a key still has one
-    let err = validate_expiry((0, 11, 0)).unwrap_err();
-    assert!(err.contains("expired at 0.11.0"), "{err}");
-    // the two TENYAK_CODED value aliases have no row of their own: a table with no
-    // due row still fails while a key carries one
-    let quiet: Vec<&'static Knob> = KNOBS.iter().filter(|k| k.expires == Expiry::Stable).collect();
-    let coded_only: &'static [Key] = Box::leak(
-        KEYS.iter()
-            .filter(|k| k.alias.is_some_and(|a| a.env == keys::VALUE_ALIAS_ENV))
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    );
-    let err = validate_expiry_of(&quiet, coded_only, (0, 11, 0)).unwrap_err();
-    assert!(err.contains("namespace key(s) still carry a deprecated alias at 0.11.0"), "{err}");
-    assert!(err.contains("TENYAK_CHECK=coded-force <- TENYAK_CODED=force"), "{err}");
-    assert!(validate_expiry_of(&quiet, coded_only, (0, 10, 0)).is_ok());
 }
 
 fn synthetic(name: &'static str) -> Knob {
@@ -660,7 +618,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_DECODE_STEPS", "02"),   // an equal number
         ("TENYAK_DF_TAU", "0.30"),        // an equal float
         ("TENYAK_CODED", "1"),            // an enum value that reads as the default
-        ("TENYAK_LOAD_TRACE", "0"),       // `== "1"` is off, and off is the default
+        ("TENYAK_DFLASH_FP8", "0"),       // `== "1"` is off, and off is the default
         ("TENYAK_MROPE", "1"),            // `!= "0"` is on, and on is the default
         ("TENYAK_NGRAM_DIRECT", "0"),
         ("TENYAK_SKINNY_MAX_M", "016"),   // the row-knob grammar reads 016 as 16
@@ -678,7 +636,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_SPEC_MTP_K", "2"),       // the default at <= 2 streams, but it depends on the stream count
         ("TENYAK_DF_TAU", "0.31"),
         ("TENYAK_CODED", "0"),
-        ("TENYAK_LOAD_TRACE", "1"),
+        ("TENYAK_DFLASH_FP8", "1"),
         ("TENYAK_MROPE", "0"),
         ("TENYAK_NGRAM_DIRECT", "TRUE"),
         ("TENYAK_LT_TUNE", "01"),         // a leading zero is off, whatever it parses to
@@ -703,9 +661,11 @@ fn defaults_are_compared_by_the_read_rule() {
 
 #[test]
 fn presence_and_empty_values() {
-    // presence even for `0`
-    let obs = classify(&pairs(&[("TENYAK_TRACE", "0"), ("TENYAK_SLICE_LOG", ""), ("TENYAK_MAX_LAYERS", "0")]));
-    assert_eq!(names(&obs), ["TENYAK_MAX_LAYERS", "TENYAK_SLICE_LOG", "TENYAK_TRACE"]);
+    // a namespace entry is listed whatever it holds, `0` included
+    let obs = classify(&pairs(&[(DBG, "trace,slice-log"), (CHK, "max-layers=0")]));
+    assert_eq!(names(&obs), [CHK, DBG]);
+    assert!(obs.ns.flag(Ns::Debug, "trace") && obs.ns.flag(Ns::Debug, "slice-log"));
+    assert_eq!(obs.ns.value(Ns::Check, "max-layers"), Some("0"));
     // an empty value is an override, except where the reader filters it out
     let obs = classify(&pairs(&[("TENYAK_CACHE_DIR", ""), ("TENYAK_LT_CACHE", ""), ("TENYAK_API_KEY", "")]));
     assert_eq!(names(&obs), ["TENYAK_LT_CACHE"]);
@@ -722,9 +682,9 @@ fn per_model_and_automatic_defaults_are_always_overrides() {
 
 #[test]
 fn masks_and_malformed_values_are_listed() {
-    let obs = classify(&pairs(&[("TENYAK_PDL", "0"), ("TENYAK_GDN_CHUNK", "abc"), ("TENYAK_QSA_SCORE_GPB", "0")]));
-    assert_eq!(names(&obs), ["TENYAK_GDN_CHUNK", "TENYAK_PDL", "TENYAK_QSA_SCORE_GPB"]);
-    assert_eq!(obs.overrides[0].display(), "abc");
+    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_GDN_CHUNK", "abc"), ("TENYAK_QSA_SCORE_GPB", "0")]));
+    assert_eq!(names(&obs), [DBG, "TENYAK_GDN_CHUNK", "TENYAK_QSA_SCORE_GPB"]);
+    assert_eq!(obs.overrides[1].display(), "abc");
 }
 
 #[test]
@@ -758,11 +718,11 @@ fn define_and_historical_names_warn_and_build_names_do_not() {
 
 #[test]
 fn values_are_escaped_and_never_lost() {
-    let obs = classify(&pairs(&[("TENYAK_LT_CACHE", "a b=c\nd\"e\\f\u{1}"), ("TENYAK_CAP_ONLY", "x y")]));
+    let obs = classify(&pairs(&[("TENYAK_LT_CACHE", "a b=c\nd\"e\\f\u{1}"), (DBG, "dump-dir=x y")]));
     let banner = obs.banner();
     assert_eq!(banner.lines().count(), 1, "{banner:?}");
     assert!(banner.contains("TENYAK_LT_CACHE=a\\x20b\\x3dc\\x0ad\\x22e\\\\f\\x01"), "{banner}");
-    assert!(banner.contains("TENYAK_CAP_ONLY=x\\x20y"), "{banner}");
+    assert!(banner.contains("TENYAK_DEBUG=dump-dir\\x3dx\\x20y"), "{banner}");
 }
 
 #[test]
@@ -856,7 +816,6 @@ fn synthetic_key(ns_: Ns, key: &'static str, value: keys::Value) -> &'static Key
         doc: "a synthetic key",
         owner: Owner::EngineCore,
         affects_numerics: false,
-        alias: None,
         tracking: "#108",
     }))
 }
@@ -1006,116 +965,54 @@ fn ns_errors_never_print_user_text() {
 }
 
 #[test]
-fn every_alias_matches_its_key() {
-    struct Case {
-        old: &'static str,
-        old_value: &'static str,
-        ns_var: &'static str,
-        entry: &'static str,
-        ns: Ns,
-        key: &'static str,
-        old_reads: Option<&'static str>,
-        new_reads: Option<&'static str>,
+fn ns_list_splits_at_plus() {
+    let r = ns_resolve(&[(DBG, "cap-only=a+b c,trace")]);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert_eq!(r.list(Ns::Debug, "cap-only"), Some(vec!["a".to_string(), "b c".to_string()]));
+    assert_eq!(r.value(Ns::Debug, "cap-only"), Some("a+b c"));
+    // one name is one entry, and an absent key has no list
+    assert_eq!(ns_resolve(&[(DBG, "cap-only=a")]).list(Ns::Debug, "cap-only"), Some(vec!["a".to_string()]));
+    assert_eq!(ns_resolve(&[(DBG, "trace")]).list(Ns::Debug, "cap-only"), None);
+}
+
+#[test]
+fn ns_absent_empty_and_explicit_values() {
+    let none = ns_resolve(&[]);
+    let empty = ns_resolve(&[(DBG, ""), (CHK, "")]);
+    for r in [&none, &empty] {
+        assert!(r.errors().is_empty() && r.entries().is_empty());
+        assert_eq!(r.value(Ns::Check, "poison"), None);
+        assert!(!r.flag(Ns::Debug, "trace"));
     }
-    // (deprecated variable, its value, the namespace entry that must read the same)
-    let cases: &[Case] = &[
-        Case { old: "TENYAK_TRACE", old_value: "0", ns_var: DBG, entry: "trace", ns: Ns::Debug, key: "trace", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_PROFILE", old_value: "", ns_var: DBG, entry: "profile", ns: Ns::Debug, key: "profile", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_GPUPROF", old_value: "x", ns_var: DBG, entry: "gpuprof", ns: Ns::Debug, key: "gpuprof", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_LOAD_TRACE", old_value: "1", ns_var: DBG, entry: "load-trace", ns: Ns::Debug, key: "load-trace", old_reads: Some(""), new_reads: Some("") },
-        // `== "1"`: anything else is off, and still warns
-        Case { old: "TENYAK_LOAD_TRACE", old_value: "2", ns_var: "", entry: "", ns: Ns::Debug, key: "load-trace", old_reads: None, new_reads: None },
-        Case { old: "TENYAK_SPEC_TRACE", old_value: "1", ns_var: DBG, entry: "spec-trace", ns: Ns::Debug, key: "spec-trace", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_GRAMMAR_TRACE", old_value: "1", ns_var: DBG, entry: "grammar-trace", ns: Ns::Debug, key: "grammar-trace", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_MROPE_TRACE", old_value: "", ns_var: DBG, entry: "mrope-trace", ns: Ns::Debug, key: "mrope-trace", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_SLICE_LOG", old_value: "0", ns_var: DBG, entry: "slice-log", ns: Ns::Debug, key: "slice-log", old_reads: Some(""), new_reads: Some("") },
-        // C `atoi(e) > 0`
-        Case { old: "TENYAK_QSA_TIMING", old_value: "2", ns_var: DBG, entry: "qsa-timing", ns: Ns::Debug, key: "qsa-timing", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_QSA_TIMING", old_value: "0", ns_var: "", entry: "", ns: Ns::Debug, key: "qsa-timing", old_reads: None, new_reads: None },
-        Case { old: "TENYAK_QSA_TIMING", old_value: "-1", ns_var: "", entry: "", ns: Ns::Debug, key: "qsa-timing", old_reads: None, new_reads: None },
-        Case { old: "TENYAK_QSA_TIMING", old_value: "abc", ns_var: "", entry: "", ns: Ns::Debug, key: "qsa-timing", old_reads: None, new_reads: None },
-        Case { old: "TENYAK_QSA_TC_STATS", old_value: "", ns_var: DBG, entry: "qsa-tc-stats", ns: Ns::Debug, key: "qsa-tc-stats", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_INV_TRACE", old_value: "0", ns_var: DBG, entry: "inv-trace", ns: Ns::Debug, key: "inv-trace", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_MTP_DEBUG", old_value: "1", ns_var: DBG, entry: "mtp-debug", ns: Ns::Debug, key: "mtp-debug", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_DUMP_DIR", old_value: "/tmp/d", ns_var: DBG, entry: "dump-dir=/tmp/d", ns: Ns::Debug, key: "dump-dir", old_reads: Some("/tmp/d"), new_reads: Some("/tmp/d") },
-        // the list reads the same; the raw text differs by design
-        Case { old: "TENYAK_CAP_ONLY", old_value: "a, b", ns_var: DBG, entry: "cap-only=a+b", ns: Ns::Debug, key: "cap-only", old_reads: Some("a, b"), new_reads: Some("a+b") },
-        Case { old: "TENYAK_PDL", old_value: "0x6", ns_var: DBG, entry: "pdl=0x6", ns: Ns::Debug, key: "pdl", old_reads: Some("0x6"), new_reads: Some("0x6") },
-        Case { old: "TENYAK_QSA_SELFCHECK", old_value: "2", ns_var: CHK, entry: "qsa-selfcheck=2", ns: Ns::Check, key: "qsa-selfcheck", old_reads: Some("2"), new_reads: Some("2") },
-        Case { old: "TENYAK_QSA_EXACTCHECK", old_value: "2", ns_var: CHK, entry: "qsa-exactcheck=2", ns: Ns::Check, key: "qsa-exactcheck", old_reads: Some("2"), new_reads: Some("2") },
-        Case { old: "TENYAK_QSA_EXACTCHECK_MIN_POS", old_value: "0", ns_var: CHK, entry: "qsa-exactcheck-min-pos=0", ns: Ns::Check, key: "qsa-exactcheck-min-pos", old_reads: Some("0"), new_reads: Some("0") },
-        Case { old: "TENYAK_QSA_TC_SELFCHECK", old_value: "2", ns_var: CHK, entry: "qsa-tc-selfcheck=2", ns: Ns::Check, key: "qsa-tc-selfcheck", old_reads: Some("2"), new_reads: Some("2") },
-        Case { old: "TENYAK_QSA_ATTN_SELFCHECK", old_value: "2", ns_var: CHK, entry: "qsa-attn-selfcheck=2", ns: Ns::Check, key: "qsa-attn-selfcheck", old_reads: Some("2"), new_reads: Some("2") },
-        Case { old: "TENYAK_TOKCACHE_CHECK", old_value: "1", ns_var: CHK, entry: "tokcache-check", ns: Ns::Check, key: "tokcache-check", old_reads: Some(""), new_reads: Some("") },
-        // both reset levels; `2` is neither
-        Case { old: "TENYAK_RESET_POISON", old_value: "all", ns_var: CHK, entry: "reset-poison=all", ns: Ns::Check, key: "reset-poison", old_reads: Some("all"), new_reads: Some("all") },
-        Case { old: "TENYAK_RESET_POISON", old_value: "1", ns_var: CHK, entry: "reset-poison", ns: Ns::Check, key: "reset-poison", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_RESET_POISON", old_value: "2", ns_var: "", entry: "", ns: Ns::Check, key: "reset-poison", old_reads: None, new_reads: None },
-        Case { old: "TENYAK_POISON", old_value: "0", ns_var: CHK, entry: "poison=0", ns: Ns::Check, key: "poison", old_reads: Some("0"), new_reads: Some("0") },
-        Case { old: "TENYAK_MOE_ZERO", old_value: "force", ns_var: CHK, entry: "moe-zero", ns: Ns::Check, key: "moe-zero", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_MAX_LAYERS", old_value: "3", ns_var: CHK, entry: "max-layers=3", ns: Ns::Check, key: "max-layers", old_reads: Some("3"), new_reads: Some("3") },
-        Case { old: "TENYAK_MROPE_POOL", old_value: "8", ns_var: CHK, entry: "mrope-pool=8", ns: Ns::Check, key: "mrope-pool", old_reads: Some("8"), new_reads: Some("8") },
-        Case { old: "TENYAK_QSA_IDX", old_value: "/tmp/f", ns_var: CHK, entry: "qsa-idx=/tmp/f", ns: Ns::Check, key: "qsa-idx", old_reads: Some("/tmp/f"), new_reads: Some("/tmp/f") },
-        Case { old: "TENYAK_QSA_IDX_DIR", old_value: "/tmp/d", ns_var: CHK, entry: "qsa-idx-dir=/tmp/d", ns: Ns::Check, key: "qsa-idx-dir", old_reads: Some("/tmp/d"), new_reads: Some("/tmp/d") },
-        Case { old: "TENYAK_ROUTER_DIR", old_value: "/tmp/r", ns_var: CHK, entry: "router-dir=/tmp/r", ns: Ns::Check, key: "router-dir", old_reads: Some("/tmp/r"), new_reads: Some("/tmp/r") },
-        // the four #107 engine selectors: one TENYAK_CHECK key each, deprecated alias until 0.11.0
-        Case { old: "TENYAK_GRAPH_MAX_T", old_value: "0", ns_var: CHK, entry: "graph-max-t=0", ns: Ns::Check, key: "graph-max-t", old_reads: Some("0"), new_reads: Some("0") },
-        Case { old: "TENYAK_INKLING_MOED_MAX_T", old_value: "16", ns_var: CHK, entry: "moed-max-t=16", ns: Ns::Check, key: "moed-max-t", old_reads: Some("16"), new_reads: Some("16") },
-        Case { old: "TENYAK_QSA_SELECT", old_value: "legacy", ns_var: CHK, entry: "qsa-select=legacy", ns: Ns::Check, key: "qsa-select", old_reads: Some("legacy"), new_reads: Some("legacy") },
-        Case { old: "TENYAK_QSA_SCORE_WS_MIB", old_value: "1", ns_var: CHK, entry: "qsa-score-ws-mib=1", ns: Ns::Check, key: "qsa-score-ws-mib", old_reads: Some("1"), new_reads: Some("1") },
-        // the two TENYAK_CODED value aliases
-        Case { old: "TENYAK_CODED", old_value: "force", ns_var: CHK, entry: "coded-force", ns: Ns::Check, key: "coded-force", old_reads: Some(""), new_reads: Some("") },
-        Case { old: "TENYAK_CODED", old_value: "zero-trailer", ns_var: CHK, entry: "coded-zero-trailer", ns: Ns::Check, key: "coded-zero-trailer", old_reads: Some(""), new_reads: Some("") },
-        // every other TENYAK_CODED value is ordinary configuration
-        Case { old: "TENYAK_CODED", old_value: "1", ns_var: "", entry: "", ns: Ns::Check, key: "coded-force", old_reads: None, new_reads: None },
-    ];
-    for c in cases {
-        let old = ns_resolve(&[(c.old, c.old_value)]);
-        let new = if c.ns_var.is_empty() { ns_resolve(&[]) } else { ns_resolve(&[(c.ns_var, c.entry)]) };
-        assert!(old.errors().is_empty(), "{}={}: {:?}", c.old, c.old_value, old.errors());
-        assert!(new.errors().is_empty(), "{}: {:?}", c.entry, new.errors());
-        assert_eq!(old.value(c.ns, c.key), c.old_reads, "{}={}", c.old, c.old_value);
-        assert_eq!(new.value(c.ns, c.key), c.new_reads, "{}", c.entry);
-        assert_eq!(old.flag(c.ns, c.key), new.flag(c.ns, c.key), "{} vs {}", c.old, c.entry);
-        assert_eq!(old.list(c.ns, c.key), new.list(c.ns, c.key), "{} vs {}", c.old, c.entry);
-        // the old spelling warns (a value alias only on its literal), the new one does not
-        let fires = c.old != keys::VALUE_ALIAS_ENV || c.old_value == "force" || c.old_value == "zero-trailer";
-        assert_eq!(old.deprecated().len(), if fires { 1 } else { 0 }, "{}={}", c.old, c.old_value);
-        assert!(new.deprecated().is_empty(), "{}", c.entry);
-    }
-    // the table covers every aliased key
-    for k in KEYS {
-        let Some(alias) = k.alias else { continue };
-        let covered = cases.iter().any(|c| {
-            c.old == alias.env
-                && (alias.env != keys::VALUE_ALIAS_ENV || matches!(alias.read, keys::Legacy::Eq(l) if l == c.old_value))
-        });
-        assert!(covered, "no case for {} <- {}", k.key, alias.env);
-    }
-    // the legacy INKLING alias keeps its raw read even where the key would refuse it
-    let legacy7 = ns_resolve(&[("TENYAK_INKLING_MOED_MAX_T", "7")]);
-    assert!(legacy7.errors().is_empty(), "{:?}", legacy7.errors());
-    assert_eq!(legacy7.value(Ns::Check, "moed-max-t"), Some("7"));
-    // the cap-only list reads the same through both spellings
-    let old = ns_resolve(&[("TENYAK_CAP_ONLY", "a, b")]);
-    let new = ns_resolve(&[(DBG, "cap-only=a+b")]);
-    assert_eq!(old.list(Ns::Debug, "cap-only"), Some(vec!["a".to_string(), "b".to_string()]));
-    assert_eq!(old.list(Ns::Debug, "cap-only"), new.list(Ns::Debug, "cap-only"));
-    // an ordinary TENYAK_CODED value does not warn
-    assert!(ns_resolve(&[("TENYAK_CODED", "1")]).deprecated().is_empty());
+    // a bare entry reads as "", an explicit `0` stays `0`
+    let r = ns_resolve(&[(CHK, "reset-poison,poison=0")]);
+    assert_eq!(r.value(Ns::Check, "reset-poison"), Some(""));
+    assert!(r.flag(Ns::Check, "reset-poison"));
+    assert_eq!(r.value(Ns::Check, "poison"), Some("0"));
+    assert!(!r.flag(Ns::Check, "poison"));
+}
+
+#[test]
+fn ns_duplicate_pairs_resolve_to_the_last_one() {
+    let r = ns_resolve(&[(CHK, "max-layers=1"), (DBG, "trace"), (CHK, "max-layers=2"), (DBG, "profile")]);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert_eq!(r.value(Ns::Check, "max-layers"), Some("2"));
+    assert!(r.flag(Ns::Debug, "profile"));
+    assert!(!r.flag(Ns::Debug, "trace"));
+    // an earlier invalid value is replaced, not reported
+    assert!(ns_resolve(&[(CHK, "nonsense"), (CHK, "poison=1")]).errors().is_empty());
 }
 
 #[test]
 fn ns_conflicts() {
     // (pairs): every case must leave an error and resolve no value at all
     let cases: &[&[(&str, &str)]] = &[
-        &[("TENYAK_LOAD_TRACE", "0"), (DBG, "load-trace")],
-        &[("TENYAK_MAX_LAYERS", "3"), (CHK, "max-layers=3")],
         &[(DBG, "nopdl,pdl=1")],
-        &[("TENYAK_PDL", "1"), (DBG, "nopdl")],
         &[(CHK, "coded-force,coded-zero-trailer")],
-        &[("TENYAK_CODED", "force"), (CHK, "coded-zero-trailer")],
         &[("TENYAK_CODED", "0"), (CHK, "coded-force")],
+        &[("TENYAK_CODED", "off"), (CHK, "coded-force")],
+        &[("TENYAK_CODED", "false"), (CHK, "coded-zero-trailer")],
+        &[(CHK, "moed-max-t=7")],
     ];
     for case in cases {
         let r = ns_resolve(case);
@@ -1124,71 +1021,33 @@ fn ns_conflicts() {
         assert!(!r.bad_vars().is_empty(), "{case:?}");
         let text = r.errors().join("\n");
         // the message names registered keys only
-        assert!(!text.contains("=3") && !text.contains("=1"), "{text}");
+        assert!(!text.contains("=7") && !text.contains("=1"), "{text}");
     }
-    // the two named cross-spelling cases are caught, and the pair table is the only rule
-    let pdm = ns_resolve(&[("TENYAK_PDL", "1"), (DBG, "nopdl")]);
+    let pdm = ns_resolve(&[(DBG, "nopdl,pdl=1")]);
     assert!(pdm.errors()[0].contains("nopdl conflicts with pdl"), "{:?}", pdm.errors());
-    let coded = ns_resolve(&[("TENYAK_CODED", "force"), (CHK, "coded-zero-trailer")]);
-    assert!(coded.errors()[0].contains("coded-zero-trailer"), "{:?}", coded.errors());
-    // a deprecated variable that is set but off still conflicts with its key
-    let off = ns_resolve(&[("TENYAK_LOAD_TRACE", "0"), (DBG, "load-trace")]);
-    assert!(off.errors()[0].contains("load-trace is also set through its deprecated name TENYAK_LOAD_TRACE"), "{:?}", off.errors());
+    // an invalid namespace is dropped; the valid one stays
+    let r = ns_resolve(&[(CHK, "max-layers=x"), (DBG, "trace")]);
+    assert_eq!(r.bad_vars(), [Ns::Check]);
+    assert!(r.flag(Ns::Debug, "trace") && r.value(Ns::Check, "max-layers").is_none());
     // and the whole projection drops the conflicting variable: it is in neither the
     // banner nor provenance, and `scan` writes only the error lines
     for case in [
-        vec![("TENYAK_PDL", "1"), (DBG, "nopdl")],
-        vec![("TENYAK_MAX_LAYERS", "3"), (CHK, "max-layers=3")],
-        vec![("TENYAK_CODED", "force"), (CHK, "coded-zero-trailer")],
+        vec![(DBG, "nopdl,pdl=1")],
+        vec![("TENYAK_CODED", "off"), (CHK, "coded-force")],
+        vec![(CHK, "moed-max-t=7")],
     ] {
         let obs = classify(&pairs(&case));
         assert!(!obs.ns_errors().is_empty(), "{case:?} must conflict");
-        // the deprecated variable's own row is ordinary configuration and stays; the
-        // namespace that took part in the conflict is in neither the banner nor provenance
-        for name in [DBG, CHK] {
-            assert!(!names(&obs).contains(&name), "{case:?} listed {name}: {:?}", names(&obs));
-            assert!(!obs.resolved().iter().any(|(n, _)| *n == name), "{case:?}");
-            assert!(!obs.banner().contains(name), "{case:?}: {}", obs.banner());
-        }
+        let dropped = if case.iter().any(|(n, _)| *n == CHK) { CHK } else { DBG };
+        assert!(!names(&obs).contains(&dropped), "{case:?} listed {dropped}: {:?}", names(&obs));
+        assert!(!obs.resolved().iter().any(|(n, _)| *n == dropped), "{case:?}");
+        assert!(!obs.banner().contains(dropped), "{case:?}: {}", obs.banner());
         let mut written = Vec::new();
         obs.write_scan(&mut written);
         let text = String::from_utf8_lossy(&written).into_owned();
         assert!(text.lines().all(|l| l.starts_with("[knobs] error: ")), "{case:?}: {text}");
-        assert!(!text.contains("=3") && !text.contains("=1"), "{case:?}: {text}");
+        assert!(!text.contains("=7") && !text.contains("=1"), "{case:?}: {text}");
     }
-}
-
-#[test]
-fn deprecation_warnings_never_print_values() {
-    const SENTINEL: &str = "SENTINEL-VALUE";
-    let mut items: Vec<(String, String)> = Vec::new();
-    for k in KEYS {
-        let Some(alias) = k.alias else { continue };
-        if alias.env == keys::VALUE_ALIAS_ENV {
-            continue;
-        }
-        items.push((alias.env.to_string(), SENTINEL.to_string()));
-    }
-    assert_eq!(items.len(), 33);
-    // the one value alias: its own literal, never the caller's text
-    items.push(("TENYAK_CODED".to_string(), "force".to_string()));
-    let refs: Vec<(&str, &str)> = items.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let obs = classify(&pairs(&refs));
-    let lines = obs.warning_lines();
-    let deprecated: Vec<&String> = lines.iter().filter(|l| l.contains("is deprecated and goes in 0.11.0")).collect();
-    assert_eq!(deprecated.len(), 34, "{lines:?}");
-    for line in &deprecated {
-        assert!(!line.contains(SENTINEL), "{line}");
-    }
-    // each warning names its key; only the one value alias whose literal fired warns
-    for k in KEYS {
-        let Some(alias) = k.alias else { continue };
-        let want = format!("{}={}", k.ns.env(), k.form());
-        let hit = deprecated.iter().filter(|l| l.contains(&format!("use {want}"))).count();
-        let fired = alias.env != keys::VALUE_ALIAS_ENV || matches!(alias.read, keys::Legacy::Eq(l) if l == "force");
-        assert_eq!(hit, if fired { 1 } else { 0 }, "{want}: {deprecated:?}");
-    }
-    assert!(deprecated.iter().any(|l| l.contains("TENYAK_CODED=force is deprecated")), "{deprecated:?}");
 }
 
 #[test]
@@ -1359,20 +1218,6 @@ fn keys_are_referenced() {
     let read = read_keys_outside();
     let orphans: Vec<&str> = KEYS.iter().map(|k| k.key).filter(|k| !read.contains(k)).collect();
     assert!(orphans.is_empty(), "key(s) no reader outside crates/tenyak-knobs/ uses: {orphans:?}");
-    // every C reader keeps its legacy branch next to the key's lookup
-    for (path, text) in text_files(&root(), "kernels") {
-        for (i, line) in text.lines().enumerate() {
-            let Some(p) = line.find("getenv(\"TENYAK_") else { continue };
-            let rest = &line[p + "getenv(\"".len()..];
-            let Some(end) = rest.find('"') else { continue };
-            let name = &rest[..end];
-            let Some(key) = KEYS.iter().find(|k| k.alias.is_some_and(|a| a.env == name)) else { continue };
-            let near = key_uses()
-                .iter()
-                .any(|u| u.reads && u.path == path && u.key == key.key && u.line.abs_diff(i + 1) <= 8);
-            assert!(near, "{path}:{}: getenv(\"{name}\") has no ty_ns_get(\"{}\", \"{}\") next to it", i + 1, key.ns.env(), key.key);
-        }
-    }
 }
 
 #[test]
@@ -1395,7 +1240,7 @@ fn config_renders_the_key_tables() {
             }
             let name = line.split('`').nth(1).unwrap();
             assert!(seen.insert(name.to_string()), "{name} rendered twice in {table}");
-            assert_eq!(line.matches('|').count() - line.matches("\\|").count(), 7, "6 columns: {line}");
+            assert_eq!(line.matches('|').count() - line.matches("\\|").count(), 6, "5 columns: {line}");
         }
         let want: BTreeSet<String> = KEYS.iter().filter(|k| k.ns == ns).map(|k| k.key.to_string()).collect();
         assert_eq!(seen, want, "{table}");

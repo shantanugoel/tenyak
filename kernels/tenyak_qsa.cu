@@ -1745,9 +1745,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     cudaStream_t st = (cudaStream_t)stream;
 
     if (qsa_timing < 0) {
-        if (ty_ns_get("TENYAK_DEBUG", "qsa-timing", nullptr, 0)) qsa_timing = 1;
-        else { const char *e = getenv("TENYAK_QSA_TIMING");  // deprecated alias, goes in 0.11.0 (#108)
-               qsa_timing = (e && atoi(e) > 0) ? 1 : 0; }
+        qsa_timing = ty_ns_get("TENYAK_DEBUG", "qsa-timing", nullptr, 0) ? 1 : 0;
     }
     std::vector<cudaEvent_t> evs;  // start, after pooling, then (scored, selected) per batch
     if (qsa_timing) {
@@ -1811,9 +1809,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 
     if (qsa_selfcheck_left < 0) {
         char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
-        if (ty_ns_get("TENYAK_CHECK", "qsa-selfcheck", b, sizeof b)) qsa_selfcheck_left = atoi(b);
-        else { const char *e = getenv("TENYAK_QSA_SELFCHECK");  // deprecated alias, goes in 0.11.0 (#108)
-               qsa_selfcheck_left = (e && atoi(e) > 0) ? atoi(e) : 0; }
+        qsa_selfcheck_left = ty_ns_get("TENYAK_CHECK", "qsa-selfcheck", b, sizeof b) ? atoi(b) : 0;
     }
     static int qsa_mma_scorer = -1;
     if (qsa_mma_scorer < 0) {
@@ -2003,12 +1999,8 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     }
     if (qsa_exact.left < 0) {
         char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
-        if (ty_ns_get("TENYAK_CHECK", "qsa-exactcheck", b, sizeof b)) qsa_exact.left = atoi(b);
-        else { const char *e = getenv("TENYAK_QSA_EXACTCHECK");  // deprecated alias, goes in 0.11.0 (#108)
-               qsa_exact.left = (e && atoi(e) > 0) ? atoi(e) : 0; }
-        if (ty_ns_get("TENYAK_CHECK", "qsa-exactcheck-min-pos", b, sizeof b)) qsa_exact.minpos = atoi(b);
-        else { const char *m = getenv("TENYAK_QSA_EXACTCHECK_MIN_POS");  // deprecated alias, goes in 0.11.0 (#108)
-               qsa_exact.minpos = m ? atoi(m) : 0; }
+        qsa_exact.left = ty_ns_get("TENYAK_CHECK", "qsa-exactcheck", b, sizeof b) ? atoi(b) : 0;
+        qsa_exact.minpos = ty_ns_get("TENYAK_CHECK", "qsa-exactcheck-min-pos", b, sizeof b) ? atoi(b) : 0;
     }
     float *ec_scores = nullptr;
     int *ec_idx = nullptr;
@@ -3282,9 +3274,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
         static int sc_left = -1;
         if (sc_left < 0) {
             char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
-            if (ty_ns_get("TENYAK_CHECK", "qsa-attn-selfcheck", b, sizeof b)) sc_left = atoi(b);
-            else { const char *e = getenv("TENYAK_QSA_ATTN_SELFCHECK");  // deprecated alias, goes in 0.11.0 (#108)
-                   sc_left = e ? atoi(e) : 0; }
+            sc_left = ty_ns_get("TENYAK_CHECK", "qsa-attn-selfcheck", b, sizeof b) ? atoi(b) : 0;
         }
         const size_t nel = (size_t)T * Hq * D;
         bf16 *qcopy = nullptr;

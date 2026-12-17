@@ -615,8 +615,7 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
 
     static int tc_stats = -1;
     if (tc_stats < 0) {
-        if (ty_ns_get("TENYAK_DEBUG", "qsa-tc-stats", nullptr, 0)) tc_stats = 1;
-        else tc_stats = getenv("TENYAK_QSA_TC_STATS") != nullptr ? 1 : 0;  // deprecated alias, goes in 0.11.0 (#108)
+        tc_stats = ty_ns_get("TENYAK_DEBUG", "qsa-tc-stats", nullptr, 0) ? 1 : 0;
     }
     if (tc_stats) {
         int nt = 0;
@@ -648,9 +647,7 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     static int sc_left = -1;
     if (sc_left < 0) {
         char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
-        if (ty_ns_get("TENYAK_CHECK", "qsa-tc-selfcheck", b, sizeof b)) sc_left = atoi(b);
-        else { const char *e = getenv("TENYAK_QSA_TC_SELFCHECK");  // deprecated alias, goes in 0.11.0 (#108)
-               sc_left = e ? atoi(e) : 0; }
+        sc_left = ty_ns_get("TENYAK_CHECK", "qsa-tc-selfcheck", b, sizeof b) ? atoi(b) : 0;
     }
     bf16 *qcopy = nullptr;
     const size_t nq_el = (size_t)T * Hq * QTC_D;

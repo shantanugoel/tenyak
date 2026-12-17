@@ -48,8 +48,6 @@ const QsaSelEnv &qsa_sel_env() {
         char b[32];
         const char *sel = nullptr;
         if (ty_ns_get("TENYAK_CHECK", "qsa-select", b, sizeof b)) sel = b;
-        else { const char *e = getenv("TENYAK_QSA_SELECT");  // deprecated alias, goes in 0.11.0 (#107)
-               sel = e; }
         if (sel) {
             if (!strcmp(sel, "legacy")) env.mode = QSA_SEL_LEGACY;
             else if (!strcmp(sel, "force")) env.mode = QSA_SEL_FORCE;
@@ -66,8 +64,6 @@ const QsaSelEnv &qsa_sel_env() {
         if (ty_ns_get("TENYAK_CHECK", "qsa-score-ws-mib", b, sizeof b)) {
             int v = atoi(b);
             if (v > 0) mib = v;
-        } else {
-            mib = geti("TENYAK_QSA_SCORE_WS_MIB", 512);  // deprecated alias, goes in 0.11.0 (#107)
         }
         env.score_ws_bytes = (size_t)mib << 20;
         init = true;
