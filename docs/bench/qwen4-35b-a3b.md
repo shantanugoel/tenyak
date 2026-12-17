@@ -63,7 +63,7 @@ decodes back to the exact BF16 bit patterns: every logit is bit-identical to the
 raw); the slab is 2.80 GiB, packed in ≈0.2 s on a side stream after the first forward, and prefill (5.43k vs
 5.40k tok/s at 8k) is unchanged because it reads the raw weights. Micro-benchmark (`skinnycoded --bench`, real
 weights): coded/raw time at M = 1 is 0.74 on `lm_head` (3.23 vs 4.35 ms), 0.76-0.78 on the 8k-row projections and
-0.77 on the KS = 2 `out_proj`/`o_proj`; it is capped at M ≤ 8 for KS = 2. (These are #60's numbers; the
+0.77 on the KS = 2 `out_proj`/`o_proj` (KS = 2 was capped at M ≤ 8 until #140). (These are #60's numbers; the
 hyper-connection matrices #71 adds on top are counted separately below.)
 
 FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02) if every dense matrix is

@@ -280,7 +280,7 @@ fn selftest_case(
             let served = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &cm, y1.as_ptr(), m, n_call, opts)
                 .map_err(|e| format!("coded gemm: cuda {e}"))?;
             s.sync().map_err(|e| format!("sync: cuda {e}"))?;
-            let want_served = m <= if ks == SkinnyKs::One { 16 } else { 8 };
+            let want_served = m <= 16;
             if served.is_some() != want_served {
                 return Err(format!("{}: M={m} n={n_call}: dispatcher served={served:?}, expected {want_served}", c.name));
             }
@@ -607,9 +607,9 @@ fn bench(args: &[String], opts: SkinnyOpts) -> i32 {
         s.sync().unwrap();
         let reps = if n > 100_000 { 16 } else { 100 };
         for &m in &ms {
-            let max_m = if ks == SkinnyKs::One { 16 } else { 8 };
+            let max_m = 16;
             if m > max_m {
-                println!("  M={m:2}: above the coded limit for KS={ks_code} ({max_m}), served raw");
+                println!("  M={m:2}: above the coded limit ({max_m}), served raw");
                 continue;
             }
             let cm = |i: usize| CodedMat { cw: cws[i % ncopy].0.as_ptr(), rawtab: cws[i % ncopy].1.as_ptr(), ..mat };
