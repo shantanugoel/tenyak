@@ -590,14 +590,29 @@ int ty_lt_gemm_bf16_bias(TyLt *lt, void *stream, const void *A, const void *W, c
                          void *C, int m, int n, int k);
 int ty_lt_gemm_bf16_f32(TyLt *lt, void *stream, const void *A, const void *W, float *C, int m,
                         int n, int k);
-/* The cuBLASLt autotune picks this process holds, in order (host only; the
- * prefix store's build identity binds an entry to the picks it was computed
- * with). ty_lt_pick_count loads the pick cache as the first tuned GEMM would
- * and returns how many picks there are; ty_lt_picks copies picks
+/* The effective cuBLASLt picks, in order (host only; the prefix store's build
+ * identity binds an entry to the picks it was computed with): the pins
+ * (ty_lt_set_pins) in file order, then the cache's and this process's picks that
+ * no pin covers. ty_lt_pick_count loads the pick cache as the first tuned GEMM
+ * would and returns how many picks there are; ty_lt_picks copies picks
  * [start, start+cap) as five ints each (m n k ws_mb idx) and returns how many
- * it copied. Both return 0 when tuning is off (TENYAK_LT_TUNE=0). */
+ * it copied. Both return 0 when tuning is off (TENYAK_LT_TUNE=0). Load the pins
+ * before the first of these calls. */
 int ty_lt_pick_count(void);
 int ty_lt_picks(int start, int *out, int cap);
+/* "<GPU name, non-alnum as _>-<cuBLASLt version>", the key of the cache file and
+ * of the checked-in pick table. */
+int ty_lt_host_key(char *buf, int len);
+/* The checked-in pick table: '#' comments and "m n k ws_mb index" rows. A second
+ * call with the same bytes does nothing; 1 = other bytes, 2 = malformed or
+ * repeated row. */
+int ty_lt_set_pins(const char *text, size_t len);
+/* ltcheck's probes of the candidate list the engine picks from, C[m,n] =
+ * A[m,k] W[n,k]^T: info = candidates, then the reduction scheme, tile id, stages
+ * and split-K of `idx` (-1 when unknown or out of range). */
+int ty_lt_cand_info(TyLt *lt, int m, int n, int k, int idx, int *info);
+int ty_lt_cand_run(TyLt *lt, void *stream, const void *A, const void *W, void *C, int m, int n,
+                   int k, int idx);
 int ty_graph_begin(void *stream);
 int ty_graph_end(void *stream, void **exec);
 int ty_graph_launch(void *exec, void *stream);

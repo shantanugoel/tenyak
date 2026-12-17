@@ -9,6 +9,9 @@
 //     Ct[n, m] = Wt[k, n]^T * At[k, m]
 // with transa = T, transb = N, and lda = ldb = k, ldc = n.
 
+#include <algorithm>
+#include <array>
+#include <map>
 #include <mutex>
 #include <vector>
 #include <string>
@@ -412,20 +415,49 @@ struct LtBiasPlan {
 static constexpr int LT_PLAN_SLOTS = 512;
 static constexpr int LT_BIAS_SLOTS = 16;
 
-// ---- persisted autotune choices
+// ---- pinned and persisted autotune choices
 //
 // The timed choice between cuBLASLt candidates is noisy, so two processes can
 // pick different algorithms for one shape -- and with them a different fp32
 // summation order, which made the real forwardcheck flip between runs.  The
-// first process to tune a shape appends "m n k ws_mb index" to a cache file
-// (per GPU and cuBLASLt version); every later process reuses that index, so
-// results are reproducible on a machine.  TENYAK_LT_CACHE overrides the path,
-// TENYAK_LT_CACHE=off disables it.
+// checked-in pick table (crates/tenyak-cuda/ltpicks, loaded once through
+// ty_lt_set_pins) fixes the pick for every live shape it lists, so those
+// outputs depend on the commit.  For any other (m, n, k, ws) the first process
+// to tune it appends "m n k ws_mb index" to a cache file (per GPU and cuBLASLt
+// version) and every later process reuses that index.  TENYAK_LT_CACHE
+// overrides the path, TENYAK_LT_CACHE=off disables the file (the pins still
+// apply).
 struct LtChoice { int m, n, k, ws_mb, idx; };
 static std::mutex g_lt_cache_mu;
 static std::vector<LtChoice> g_lt_cache;
 static std::string g_lt_cache_path;
 static bool g_lt_cache_loaded = false;
+// the pins in file order, their lookup, and the cache's picks that no pin
+// covers, in order: the effective table is g_lt_pins then g_lt_extra
+static std::vector<LtChoice> g_lt_pins, g_lt_extra;
+static std::map<std::array<int, 4>, int> g_lt_pin_map;
+static std::string g_lt_pins_text;
+static bool g_lt_pins_set = false;
+
+static bool lt_pinned(const LtChoice &c) {
+    return g_lt_pin_map.count({c.m, c.n, c.k, c.ws_mb}) != 0;
+}
+
+// "<GPU name, non-alnum as _>-<cuBLASLt version>": names the cache file and
+// selects the checked-in pick table.  0, or nonzero with no device.
+static int lt_host_key(std::string *out) {
+    cudaDeviceProp prop;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 1;
+    }
+    std::string name = prop.name;
+    for (char &c : name)
+        if (!isalnum((unsigned char)c)) c = '_';
+    *out = name + "-" + std::to_string((long)cublasLtGetVersion());
+    return 0;
+}
 
 static void lt_cache_load() {
     if (g_lt_cache_loaded) return;
@@ -442,27 +474,43 @@ static void lt_cache_load() {
         if (dir.empty()) return;
         dir += "/tenyak";
         mkdir(dir.c_str(), 0755);
-        cudaDeviceProp prop;
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaGetDeviceProperties(&prop, dev);
-        std::string name = prop.name;
-        for (char &c : name)
-            if (!isalnum((unsigned char)c)) c = '_';
+        std::string key;
+        if (lt_host_key(&key) != 0) return;
         // "2": candidates are drawn from the fp32-reduction-only heuristic
         // list (see ty_lt_gemm_bf16), so indices from the old list are void
-        path = dir + "/ltplans2-" + name + "-" + std::to_string((long)cublasLtGetVersion()) + ".txt";
+        path = dir + "/ltplans2-" + key + ".txt";
     }
     g_lt_cache_path = path;
     FILE *f = fopen(path.c_str(), "r");
     if (!f) return;
     LtChoice c;
-    while (fscanf(f, "%d %d %d %d %d", &c.m, &c.n, &c.k, &c.ws_mb, &c.idx) == 5) g_lt_cache.push_back(c);
+    while (fscanf(f, "%d %d %d %d %d", &c.m, &c.n, &c.k, &c.ws_mb, &c.idx) == 5) {
+        g_lt_cache.push_back(c);
+        if (!lt_pinned(c)) g_lt_extra.push_back(c);
+    }
     fclose(f);
 }
 
-static int lt_cache_find(int m, int n, int k, int ws_mb) {
+// A pin past the host's candidate list cannot run: drop it, so that shape is
+// tuned, cached and listed like any unpinned one.
+static void lt_unpin(const std::array<int, 4> &key) {
+    const auto same = [&key](const LtChoice &c) {
+        return std::array<int, 4>{c.m, c.n, c.k, c.ws_mb} == key;
+    };
+    g_lt_pin_map.erase(key);
+    g_lt_pins.erase(std::remove_if(g_lt_pins.begin(), g_lt_pins.end(), same), g_lt_pins.end());
+    for (const auto &c : g_lt_cache)
+        if (same(c)) g_lt_extra.push_back(c);
+}
+
+// The pinned or cached index of a shape with `returned` candidates, or -1.
+static int lt_cache_find(int m, int n, int k, int ws_mb, int returned) {
     std::lock_guard<std::mutex> g(g_lt_cache_mu);
+    auto pin = g_lt_pin_map.find({m, n, k, ws_mb});
+    if (pin != g_lt_pin_map.end()) {
+        if (pin->second < returned) return pin->second;
+        lt_unpin({m, n, k, ws_mb});
+    }
     lt_cache_load();
     for (const auto &c : g_lt_cache)
         if (c.m == m && c.n == n && c.k == k && c.ws_mb == ws_mb) return c.idx;
@@ -471,12 +519,56 @@ static int lt_cache_find(int m, int n, int k, int ws_mb) {
 
 static void lt_cache_add(int m, int n, int k, int ws_mb, int idx) {
     std::lock_guard<std::mutex> g(g_lt_cache_mu);
-    g_lt_cache.push_back({m, n, k, ws_mb, idx});
+    const LtChoice c = {m, n, k, ws_mb, idx};
+    g_lt_cache.push_back(c);
+    if (!lt_pinned(c)) g_lt_extra.push_back(c);
     if (g_lt_cache_path.empty()) return;
     FILE *f = fopen(g_lt_cache_path.c_str(), "a");
     if (!f) return;
     fprintf(f, "%d %d %d %d %d\n", m, n, k, ws_mb, idx);
     fclose(f);
+}
+
+extern "C" int ty_lt_host_key(char *buf, int len) {
+    std::string key;
+    if (lt_host_key(&key) != 0 || !buf || len <= (int)key.size()) return 1;
+    memcpy(buf, key.c_str(), key.size() + 1);
+    return 0;
+}
+
+// Load the checked-in pick table: '#' comment lines and "m n k ws_mb index"
+// rows.  Idempotent for the same bytes; 1 for different bytes, 2 for a
+// malformed or repeated row (nothing is loaded).
+extern "C" int ty_lt_set_pins(const char *text, size_t len) {
+    if (!text) return 2;
+    std::lock_guard<std::mutex> g(g_lt_cache_mu);
+    const std::string body(text, len);
+    if (g_lt_pins_set) return body == g_lt_pins_text ? 0 : 1;
+    std::vector<LtChoice> pins;
+    std::map<std::array<int, 4>, int> map;
+    size_t at = 0;
+    while (at < body.size()) {
+        size_t nl = body.find('\n', at);
+        if (nl == std::string::npos) nl = body.size();
+        const std::string line = body.substr(at, nl - at);
+        at = nl + 1;
+        if (line.empty() || line[0] == '#') continue;
+        LtChoice c;
+        int used = 0;
+        if (sscanf(line.c_str(), "%d %d %d %d %d%n", &c.m, &c.n, &c.k, &c.ws_mb, &c.idx, &used) != 5 ||
+            used != (int)line.size() || c.m <= 0 || c.n <= 0 || c.k <= 0 || c.ws_mb <= 0 || c.idx < 0 ||
+            !map.emplace(std::array<int, 4>{c.m, c.n, c.k, c.ws_mb}, c.idx).second)
+            return 2;
+        pins.push_back(c);
+    }
+    g_lt_pins.swap(pins);
+    g_lt_pin_map.swap(map);
+    g_lt_pins_text = body;
+    g_lt_pins_set = true;
+    g_lt_extra.clear();
+    for (const auto &c : g_lt_cache)
+        if (!lt_pinned(c)) g_lt_extra.push_back(c);
+    return 0;
 }
 
 // TENYAK_LT_TUNE=0: take the heuristic's first candidate.  Timing picks can
@@ -492,14 +584,17 @@ static bool lt_tune_on() {
     return on;
 }
 
-// The picks this process holds, in order, for the prefix store's build
-// identity (#99): an entry binds to the picks it was computed with.  Host
-// only, no device code.  Loading here matches what the first tuned GEMM does.
+// The effective picks, in order, for the prefix store's build identity (#99):
+// an entry binds to the picks it was computed with.  The pins come first, in
+// file order, then the cache's picks that no pin covers, so a host with an
+// empty cache and one whose cache only repeats the pins give the same table.
+// Host only, no device code.  Loading here matches what the first tuned GEMM
+// does.  ty_lt_set_pins must have run first (the Rust wrappers see to it).
 extern "C" int ty_lt_pick_count(void) {
     if (!lt_tune_on()) return 0;
     std::lock_guard<std::mutex> g(g_lt_cache_mu);
     lt_cache_load();
-    return (int)g_lt_cache.size();
+    return (int)(g_lt_pins.size() + g_lt_extra.size());
 }
 
 extern "C" int ty_lt_picks(int start, int *out, int cap) {
@@ -508,8 +603,9 @@ extern "C" int ty_lt_picks(int start, int *out, int cap) {
     std::lock_guard<std::mutex> g(g_lt_cache_mu);
     lt_cache_load();
     int n = 0;
-    for (size_t i = (size_t)start; i < g_lt_cache.size() && n < cap; ++i, ++n) {
-        const LtChoice &c = g_lt_cache[i];
+    const size_t pinned = g_lt_pins.size(), total = pinned + g_lt_extra.size();
+    for (size_t i = (size_t)start; i < total && n < cap; ++i, ++n) {
+        const LtChoice &c = i < pinned ? g_lt_pins[i] : g_lt_extra[i - pinned];
         out[n * 5 + 0] = c.m;
         out[n * 5 + 1] = c.n;
         out[n * 5 + 2] = c.k;
@@ -518,6 +614,16 @@ extern "C" int ty_lt_picks(int start, int *out, int cap) {
     }
     return n;
 }
+
+static constexpr int LT_MAX_CAND = 8;
+
+// One shape's descriptors and the heuristic's candidate list.
+struct LtCand {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulHeuristicResult_t heur[LT_MAX_CAND];
+    int returned = 0;
+};
 
 struct TyLt {
     cublasLtHandle_t handle;
@@ -529,6 +635,7 @@ struct TyLt {
     int plan_f32_count;
     LtBiasPlan bias_plans[LT_BIAS_SLOTS];
     int bias_next;
+    std::map<std::array<int, 3>, LtCand> probes;  // ltcheck's (m, n, k) candidate lists
 };
 
 extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
@@ -557,6 +664,128 @@ extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
     return lt;
 }
 
+static void lt_cand_free(LtCand *c) {
+    if (c->lc) cublasLtMatrixLayoutDestroy(c->lc);
+    if (c->lb) cublasLtMatrixLayoutDestroy(c->lb);
+    if (c->la) cublasLtMatrixLayoutDestroy(c->la);
+    if (c->op) cublasLtMatmulDescDestroy(c->op);
+    c->op = nullptr;
+    c->la = c->lb = c->lc = nullptr;
+}
+
+// The descriptors and candidates of one GEMM, C[m,n] = A[m,k] W[n,k]^T: the
+// one builder for the engine's tuner and ltcheck's probes.  0, or -1 (desc),
+// -2 (layouts), -3 (preference), -4 (no algorithm), with `c` left empty.
+static int lt_build(TyLt *lt, int m, int n, int k, LtCand *c) {
+    if (cublasLtMatmulDescCreate(&c->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+        CUBLAS_STATUS_SUCCESS)
+        return -1;
+    cublasOperation_t transa = CUBLAS_OP_T, transb = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(c->op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
+                                   sizeof(transa));
+    cublasLtMatmulDescSetAttribute(c->op, CUBLASLT_MATMUL_DESC_TRANSB, &transb,
+                                   sizeof(transb));
+
+    // Column-major views: A_cm is k x m (ld k), W_cm is k x n (ld k),
+    // C_cm is n x m (ld n). Result C_cm = W_cm^T * A_cm.
+    cublasLtMatmulPreference_t pref = nullptr;
+    int status = 0;
+    if (cublasLtMatrixLayoutCreate(&c->la, CUDA_R_16BF, k, n, k) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&c->lb, CUDA_R_16BF, k, m, k) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&c->lc, CUDA_R_16BF, n, m, n) !=
+            CUBLAS_STATUS_SUCCESS) {
+        status = -2;
+    } else if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        status = -3;
+    } else {
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            &lt->workspace_bytes, sizeof(lt->workspace_bytes));
+        // Split-K partials must be reduced in fp32.  With the default mask the
+        // heuristic also offers kernels that reduce them in the output type
+        // (bf16) or in place in C, which rounds every output twice: at m = 2..16
+        // the timed choice for 5 of the model's 8 projection shapes was such a
+        // kernel, and only ~55-60% of its outputs equalled the once-rounded
+        // product (ltcheck).  Upstream's linear rounds once.
+        uint32_t mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
+        // Ask for several candidates and time them.  The hyper-connection
+        // GEMMs are [T,8192]x[8192,256]: with n=256 a 128x128 tiling leaves only
+        // 32 output tiles for 48 SMs, and the single heuristic candidate cuBLASLt
+        // returns first is not always the one that handles that well.  These
+        // GEMMs are ~11% of prefill, so the choice of algorithm is worth a
+        // one-off measurement per shape.
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            lt->handle, c->op, c->la, c->lb, c->lc, c->lc, pref, LT_MAX_CAND, c->heur,
+            &c->returned);
+        if (hs != CUBLAS_STATUS_SUCCESS || c->returned == 0) status = -4;
+    }
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (status != 0) lt_cand_free(c);
+    return status;
+}
+
+static cublasStatus_t lt_run_cand(TyLt *lt, LtCand *c, int idx, const void *A, const void *W,
+                                  void *C, void *stream) {
+    const float alpha = 1.0f, beta = 0.0f;
+    return cublasLtMatmul(lt->handle, c->op, &alpha, W, c->la, A, c->lb, &beta, C, c->lc, C,
+                          c->lc, &c->heur[idx].algo, lt->workspace, lt->workspace_bytes,
+                          (cudaStream_t)stream);
+}
+
+// Pick the fastest candidate for a shape nothing pins or remembers: 2 warm-ups
+// each, then 5 rounds of 10 multiplications interleaved round-robin across the
+// candidates, and the median round time decides (so a burst of other load does
+// not fall on one candidate).  A candidate cuBLASLt rejects is skipped; -1
+// when the events cannot be made or none runs.
+static int lt_time_candidates(TyLt *lt, LtCand *c, const void *A, const void *W, void *C,
+                              void *stream) {
+    constexpr int WARMUPS = 2, ROUNDS = 5, ITERS = 10;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    if (cudaEventCreate(&ev0) != cudaSuccess) return -1;
+    if (cudaEventCreate(&ev1) != cudaSuccess) {
+        cudaEventDestroy(ev0);
+        return -1;
+    }
+    bool ok[LT_MAX_CAND];
+    std::vector<float> ms[LT_MAX_CAND];
+    for (int i = 0; i < c->returned; ++i) {
+        ok[i] = true;
+        for (int w = 0; w < WARMUPS; ++w)
+            ok[i] = ok[i] && lt_run_cand(lt, c, i, A, W, C, stream) == CUBLAS_STATUS_SUCCESS;
+    }
+    cudaStreamSynchronize((cudaStream_t)stream);
+    for (int r = 0; r < ROUNDS; ++r) {
+        for (int i = 0; i < c->returned; ++i) {
+            if (!ok[i]) continue;
+            cudaEventRecord(ev0, (cudaStream_t)stream);
+            for (int it = 0; it < ITERS; ++it) lt_run_cand(lt, c, i, A, W, C, stream);
+            cudaEventRecord(ev1, (cudaStream_t)stream);
+            cudaEventSynchronize(ev1);
+            float t = 0.f;
+            cudaEventElapsedTime(&t, ev0, ev1);
+            ms[i].push_back(t);
+        }
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    int best = -1;
+    float best_ms = 0.f;
+    for (int i = 0; i < c->returned; ++i) {
+        if (!ok[i] || ms[i].empty()) continue;
+        std::sort(ms[i].begin(), ms[i].end());
+        const float median = ms[i][ms[i].size() / 2];
+        if (best < 0 || median < best_ms) {
+            best = i;
+            best_ms = median;
+        }
+    }
+    return best;
+}
+
 extern "C" void ty_lt_destroy(TyLt *lt) {
     if (!lt) return;
     auto destroy_plans = [](LtPlan *plans, int count) {
@@ -570,6 +799,7 @@ extern "C" void ty_lt_destroy(TyLt *lt) {
             }
         }
     };
+    for (auto &kv : lt->probes) lt_cand_free(&kv.second);
     destroy_plans(lt->plans, lt->plan_count);
     destroy_plans(lt->plans_f32, lt->plan_f32_count);
     for (int i = 0; i < LT_BIAS_SLOTS; ++i) {
@@ -622,130 +852,80 @@ extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
         }
     }
 
-    cublasLtMatmulDesc_t op = nullptr;
-    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
-    int status = 0;
+    LtCand c;
+    const int built = lt_build(lt, m, n, k, &c);
+    if (built != 0) return built;
 
-    if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
-        CUBLAS_STATUS_SUCCESS)
-        return -1;
-    cublasOperation_t transa = CUBLAS_OP_T, transb = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
-                                   sizeof(transa));
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transb,
-                                   sizeof(transb));
-
-    // Column-major views: A_cm is k x m (ld k), W_cm is k x n (ld k),
-    // C_cm is n x m (ld n). Result C_cm = W_cm^T * A_cm.
-    if (cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, k, n, k) !=
-            CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, k, m, k) !=
-            CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, n, m, n) !=
-            CUBLAS_STATUS_SUCCESS) {
-        status = -2;
-        goto cleanup;
-    }
-    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-        status = -3;
-        goto cleanup;
-    }
-    cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-        &lt->workspace_bytes, sizeof(lt->workspace_bytes));
-    {
-        // Split-K partials must be reduced in fp32.  With the default mask the
-        // heuristic also offers kernels that reduce them in the output type
-        // (bf16) or in place in C, which rounds every output twice: at m = 2..16
-        // the timed choice for 5 of the model's 8 projection shapes was such a
-        // kernel, and only ~55-60% of its outputs equalled the once-rounded
-        // product (ltcheck).  Upstream's linear rounds once.
-        uint32_t mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-        cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
-    }
-
-    {
-        // Ask for several candidates and time them.  The hyper-connection
-        // GEMMs are [T,8192]x[8192,256]: with n=256 a 128x128 tiling leaves only
-        // 32 output tiles for 48 SMs, and the single heuristic candidate cuBLASLt
-        // returns first is not always the one that handles that well.  These
-        // GEMMs are ~11% of prefill, so the choice of algorithm is worth a
-        // one-off measurement per shape.
-        constexpr int MAX_CAND = 8;
-        cublasLtMatmulHeuristicResult_t heur[MAX_CAND];
-        int returned = 0;
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
-            lt->handle, op, la, lb, lc, lc, pref, MAX_CAND, heur, &returned);
-        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
-            status = -4;
-            goto cleanup;
-        }
-
-        // TENYAK_LT_TUNE=0: take the heuristic's first candidate (see
-        // lt_tune_on).
-        const bool tune = lt_tune_on();
-        int best = 0;
-        const int ws_mb = (int)(lt->workspace_bytes >> 20);
-        const int cached = (tune && returned > 1) ? lt_cache_find(m, n, k, ws_mb) : -1;
-        if (cached >= 0 && cached < returned) {
-            best = cached;
-        } else if (tune && returned > 1) {
-            cudaEvent_t ev0, ev1;
-            if (cudaEventCreate(&ev0) == cudaSuccess &&
-                cudaEventCreate(&ev1) == cudaSuccess) {
-                float best_ms = 1e30f;
-                for (int c = 0; c < returned; ++c) {
-                    // warm up, then time a few iterations
-                    cublasLtMatmul(lt->handle, op, &alpha, W, la, A, lb, &beta,
-                                   C, lc, C, lc, &heur[c].algo, lt->workspace,
-                                   lt->workspace_bytes, (cudaStream_t)stream);
-                    cudaStreamSynchronize((cudaStream_t)stream);
-                    cudaEventRecord(ev0, (cudaStream_t)stream);
-                    for (int it = 0; it < 3; ++it) {
-                        cublasLtMatmul(lt->handle, op, &alpha, W, la, A, lb,
-                                       &beta, C, lc, C, lc, &heur[c].algo,
-                                       lt->workspace, lt->workspace_bytes,
-                                       (cudaStream_t)stream);
-                    }
-                    cudaEventRecord(ev1, (cudaStream_t)stream);
-                    cudaEventSynchronize(ev1);
-                    float ms = 0.f;
-                    cudaEventElapsedTime(&ms, ev0, ev1);
-                    if (ms < best_ms) { best_ms = ms; best = c; }
-                }
-                cudaEventDestroy(ev0);
-                cudaEventDestroy(ev1);
-                lt_cache_add(m, n, k, ws_mb, best);
-            }
-        }
-
-        cublasStatus_t ms = cublasLtMatmul(
-            lt->handle, op, &alpha, W, la, A, lb, &beta, C, lc, C, lc,
-            &heur[best].algo, lt->workspace, lt->workspace_bytes,
-            (cudaStream_t)stream);
-        if (ms != CUBLAS_STATUS_SUCCESS) {
-            fprintf(stderr, "[tenyak] cublasLtMatmul failed: %d\n", (int)ms);
-            status = -5;
-            goto cleanup;
-        }
-        if (lt->plan_count < LT_PLAN_SLOTS) {
-            LtPlan *p = &lt->plans[lt->plan_count++];
-            p->m = m; p->n = n; p->k = k;
-            p->op = op; p->la = la; p->lb = lb; p->lc = lc;
-            p->algo = heur[best].algo; p->valid = true;
-            return 0; // ownership moved into the plan
+    // TENYAK_LT_TUNE=0: take the heuristic's first candidate (see
+    // lt_tune_on).
+    const bool tune = lt_tune_on();
+    int best = 0;
+    const int ws_mb = (int)(lt->workspace_bytes >> 20);
+    const int cached = (tune && c.returned > 1) ? lt_cache_find(m, n, k, ws_mb, c.returned) : -1;
+    if (cached >= 0 && cached < c.returned) {
+        best = cached;
+    } else if (tune && c.returned > 1) {
+        const int timed = lt_time_candidates(lt, &c, A, W, C, stream);
+        if (timed >= 0) {
+            best = timed;
+            lt_cache_add(m, n, k, ws_mb, best);
         }
     }
 
-cleanup:
-    if (pref) cublasLtMatmulPreferenceDestroy(pref);
-    if (lc) cublasLtMatrixLayoutDestroy(lc);
-    if (lb) cublasLtMatrixLayoutDestroy(lb);
-    if (la) cublasLtMatrixLayoutDestroy(la);
-    if (op) cublasLtMatmulDescDestroy(op);
-    return status;
+    cublasStatus_t ms = lt_run_cand(lt, &c, best, A, W, C, stream);
+    if (ms != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "[tenyak] cublasLtMatmul failed: %d\n", (int)ms);
+        lt_cand_free(&c);
+        return -5;
+    }
+    if (lt->plan_count < LT_PLAN_SLOTS) {
+        LtPlan *p = &lt->plans[lt->plan_count++];
+        p->m = m; p->n = n; p->k = k;
+        p->op = c.op; p->la = c.la; p->lb = c.lb; p->lc = c.lc;
+        p->algo = c.heur[best].algo; p->valid = true;
+        return 0; // ownership moved into the plan
+    }
+    lt_cand_free(&c);
+    return 0;
+}
+
+// ltcheck's probes of the same candidate list the engine picks from.
+// The (m, n, k) entry is built once per TyLt, outside any graph capture.
+static LtCand *lt_probe(TyLt *lt, int m, int n, int k) {
+    if (!lt || m < 1 || n < 1 || k < 1) return nullptr;
+    auto it = lt->probes.find({m, n, k});
+    if (it != lt->probes.end()) return &it->second;
+    LtCand c;
+    if (lt_build(lt, m, n, k, &c) != 0) return nullptr;
+    return &lt->probes.emplace(std::array<int, 3>{m, n, k}, c).first->second;
+}
+
+// info: [candidates, reduction scheme of `idx` (a cublasLtReductionScheme_t;
+// -1 when it has none or `idx` is out of range), tile id, stages, split-K].
+extern "C" int ty_lt_cand_info(TyLt *lt, int m, int n, int k, int idx, int *info) {
+    LtCand *c = lt_probe(lt, m, n, k);
+    if (!c || !info) return 1;
+    info[0] = c->returned;
+    const cublasLtMatmulAlgoConfigAttributes_t at[4] = {
+        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, CUBLASLT_ALGO_CONFIG_TILE_ID,
+        CUBLASLT_ALGO_CONFIG_STAGES_ID, CUBLASLT_ALGO_CONFIG_SPLITK_NUM};
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = 0;
+        size_t w = 0;
+        info[1 + i] = -1;
+        if (idx >= 0 && idx < c->returned &&
+            cublasLtMatmulAlgoConfigGetAttribute(&c->heur[idx].algo, at[i], &v, sizeof(v), &w) ==
+                CUBLAS_STATUS_SUCCESS)
+            info[1 + i] = (int)v;
+    }
+    return 0;
+}
+
+extern "C" int ty_lt_cand_run(TyLt *lt, void *stream, const void *A, const void *W, void *C,
+                              int m, int n, int k, int idx) {
+    LtCand *c = lt_probe(lt, m, n, k);
+    if (!c || idx < 0 || idx >= c->returned) return 1;
+    return lt_run_cand(lt, c, idx, A, W, C, stream) == CUBLAS_STATUS_SUCCESS ? 0 : -1;
 }
 
 static void lt_bias_free(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la,

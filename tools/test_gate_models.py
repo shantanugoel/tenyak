@@ -524,9 +524,9 @@ class GateModelsTest(unittest.TestCase):
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
-        # #114 added the `maxctx tests` row to `unit_items`
+        # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [10, 80, 4, 7])
+                         [11, 80, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -2348,7 +2348,7 @@ class GateModelsTest(unittest.TestCase):
                 self.assertFalse(g.checks[-1][2], g.checks[-1])
                 self.assertIn(needle, g.checks[-1][3])
 
-        # the other four CPU targets keep their hand-set thresholds and forbid markers
+        # the other CPU targets keep their hand-set thresholds and forbid markers
         g, mod, _ = self._floor_gate(root, lambda r: self._six(100))
         captured = {}
 
@@ -2357,10 +2357,11 @@ class GateModelsTest(unittest.TestCase):
 
         g.cargo_test = fake_cargo_test
         for stage, name, fn in g.unit_items():
-            if name in ("ffi_check tests", "sampler tests", "tokenizer crosscheck", "doc tests"):
+            if name in ("ffi_check tests", "lt_pins tests", "sampler tests", "tokenizer crosscheck", "doc tests"):
                 fn()
         self.assertEqual(captured, {
             "ffi_check tests": (18, None),
+            "lt_pins tests": (1, None),
             "sampler tests": (16, None),
             "tokenizer crosscheck": (10, "skipping: no vocabulary"),
             "doc tests": (2, None),
