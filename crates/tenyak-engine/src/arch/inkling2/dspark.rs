@@ -33,7 +33,8 @@ use tenyak_cuda::{
 use tenyak_model::safetensors::Dtype;
 use tenyak_model::{Inkling2MtpConfig, Inkling2TextConfig, ModelStore, TensorId};
 
-use crate::slots::{ResetScope, SlotCx, SlotState};
+use crate::forward::Engine;
+use crate::spec::{dspark_tau, running_products, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
 use crate::state::KvBank;
 
 const NSPLIT: usize = 8;
@@ -2307,14 +2308,139 @@ impl DsparkDrafter {
     }
 }
 
-impl SlotState for DsparkDrafter {
-    fn claim(&mut self, _slot: usize, _keep: bool, _cx: &SlotCx) {}
-
-    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
-        self.reset_slot(slot, scope == ResetScope::All)
+impl DrafterOps for DsparkDrafter {
+    fn caps(&self, logits_rows: usize) -> DrafterCaps {
+        DrafterCaps {
+            name: DrafterCaps::DSPARK,
+            max_k: self.gamma().min(logits_rows.saturating_sub(1)),
+            needs_post_sync: false,
+            has_kv_bank: self.full_kv().is_some(),
+        }
     }
 
-    fn free(&mut self, _slot: usize) {}
+    fn multi_k_cap(&self, _n: usize, spec_k: usize) -> usize {
+        spec_k
+    }
+
+    fn state_device_bytes(&self) -> usize {
+        DsparkDrafter::state_device_bytes(self)
+    }
+
+    fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        DsparkDrafter::reset_slot(self, slot, include_positional)
+    }
+
+    fn kv_bank(&self) -> Option<&KvBank> {
+        self.full_kv()
+    }
+
+    fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        DsparkDrafter::prefix_pieces(self, slot)
+    }
+
+    #[allow(private_interfaces)]
+    fn driver(&self) -> &'static dyn DraftDriver {
+        &DsparkDriver
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Drafting with the DSpark drafter.
+pub(crate) struct DsparkDriver;
+
+impl DraftDriver for DsparkDriver {
+    fn draft_one(
+        &self,
+        e: &mut Engine,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        draft_cols: usize,
+    ) -> Result<OneDraft, String> {
+        let anchor_pos = e.seq_len(slot);
+        let t_draft = std::time::Instant::now();
+        let (drafts, chain) = {
+            let (rt, i) = e.split_inkling2_mut();
+            let ds = i
+                .drafter
+                .get_mut::<crate::dspark::DsparkDrafter>()
+                .ok_or("no speculative drafter is enabled")?;
+            let k = max_k.min(ds.gamma());
+            if k == 0 {
+                (Vec::new(), Vec::new())
+            } else {
+                let (mut d, probs) =
+                    ds.draft_with_conf(&rt.stream, slot, token, anchor_pos, k, draft_cols)?;
+                let tau = dspark_tau();
+                if tau > 0.0 && !d.is_empty() {
+                    let mut c = 1.0f32;
+                    let mut keep = 0;
+                    while keep < d.len() {
+                        c *= probs[keep];
+                        if c < tau {
+                            break;
+                        }
+                        keep += 1;
+                    }
+                    d.truncate(keep.max(1));
+                }
+                (d, running_products(&probs))
+            }
+        };
+        let draft_s = t_draft.elapsed().as_secs_f64();
+        let chain = chain[..drafts.len().min(chain.len())].to_vec();
+        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
+    }
+
+    fn draft_multi(
+        &self,
+        e: &mut Engine,
+        b: &DraftBatch<'_>,
+        drafts: &mut [Vec<u32>],
+        chains: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        let &DraftBatch { slots, anchors, kmax, ready, cols, calib, .. } = b;
+        let reqs: Vec<(usize, u32, usize)> = ready
+            .iter()
+            .map(|&j| (slots[j], anchors[j], e.seq_len(slots[j])))
+            .collect();
+        let k_req = ready.iter().map(|&j| kmax[j]).max().unwrap_or(0);
+        let t_draft = std::time::Instant::now();
+        let out = {
+            let (rt, i) = e.split_inkling2_mut();
+            let ds = i
+                .drafter
+                .get_mut::<crate::dspark::DsparkDrafter>()
+                .ok_or("no speculative drafter is enabled")?;
+            let k = k_req.min(ds.gamma());
+            if k == 0 {
+                vec![(Vec::new(), Vec::new()); reqs.len()]
+            } else {
+                ds.draft_batch_with_conf(&rt.stream, &reqs, k, cols)?
+            }
+        };
+        e.note_draft_time(t_draft.elapsed().as_secs_f64());
+        for (&j, (mut d, probs)) in ready.iter().zip(out) {
+            d.truncate(kmax[j]);
+            let mut c = 1.0f64;
+            chains[j] = probs[..d.len()]
+                .iter()
+                .map(|&p| {
+                    c *= (p as f64 * calib).min(1.0);
+                    c
+                })
+                .collect();
+            drafts[j] = d;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

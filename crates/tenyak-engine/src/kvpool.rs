@@ -99,13 +99,13 @@ pub(crate) fn bank_committed_slots(banks: &[&crate::state::KvBank], slots: usize
 /// for a dense pool (its rows are charged in the state device bytes).
 pub(crate) fn qwen_bank_committed(
     state: &crate::state::Qwen4StatePool,
-    drafter: &crate::spec::Drafter,
+    drafter: &crate::spec::ActiveDrafter,
     slots: usize,
 ) -> usize {
     if !state.paged {
         return 0;
     }
-    match drafter.qsa_bank() {
+    match drafter.kv_bank() {
         Some(h) => bank_committed_slots(&[&state.qsa, h], slots),
         None => bank_committed_slots(&[&state.qsa], slots),
     }

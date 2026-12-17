@@ -20,7 +20,7 @@ use crate::prefix::{CopyFault, RestoreFault};
 use crate::prefixstore::Part;
 use crate::profile::{Profile, Stage};
 use crate::slots::{SlotState, SlotTable};
-use crate::spec::DrafterCaps;
+use crate::spec::{ActiveDrafter, DrafterCaps};
 use crate::state::KvBank;
 use crate::vision::Grid;
 
@@ -539,11 +539,25 @@ impl ModelRunner {
         }
     }
 
-    /// The per-slot state owners a slot transition drives: the state pool, then the drafter.
-    pub(crate) fn slot_parts_mut(&mut self) -> (&mut dyn SlotState, Option<&mut dyn SlotState>) {
+    pub(crate) fn drafter(&self) -> &ActiveDrafter {
         match self {
-            Self::Qwen4(q) => (&mut q.state, Some(&mut q.drafter)),
-            Self::Inkling2(i) => (&mut i.state, i.dspark.as_mut().map(|d| d as &mut dyn SlotState)),
+            Self::Qwen4(q) => &q.drafter,
+            Self::Inkling2(i) => &i.drafter,
+        }
+    }
+
+    pub(crate) fn drafter_mut(&mut self) -> &mut ActiveDrafter {
+        match self {
+            Self::Qwen4(q) => &mut q.drafter,
+            Self::Inkling2(i) => &mut i.drafter,
+        }
+    }
+
+    /// The per-slot state owners a slot transition drives: the state pool, then the drafter.
+    pub(crate) fn slot_parts_mut(&mut self) -> (&mut dyn SlotState, &mut dyn SlotState) {
+        match self {
+            Self::Qwen4(q) => (&mut q.state, &mut q.drafter),
+            Self::Inkling2(i) => (&mut i.state, &mut i.drafter),
         }
     }
 
@@ -556,11 +570,11 @@ impl ModelRunner {
 
     pub(crate) fn kv_banks_with<R>(&self, f: impl FnOnce(&[&KvBank]) -> R) -> R {
         match self {
-            Self::Qwen4(q) => match q.drafter.qsa_bank() {
+            Self::Qwen4(q) => match q.drafter.kv_bank() {
                 Some(h) => f(&[&q.state.qsa, h]),
                 None => f(&[&q.state.qsa]),
             },
-            Self::Inkling2(i) => match i.dspark.as_ref().and_then(|d| d.full_kv()) {
+            Self::Inkling2(i) => match i.drafter.kv_bank() {
                 Some(fk) => f(&[&i.state.global_kv, fk]),
                 None => f(&[&i.state.global_kv]),
             },
@@ -595,7 +609,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.ws.device_bytes(),
             Self::Inkling2(i) => {
-                i.ws.device_bytes() + i.dspark.as_ref().map_or(0, |d| d.ws_device_bytes())
+                i.ws.device_bytes() + i.drafter.get::<crate::dspark::DsparkDrafter>().map_or(0, |d| d.ws_device_bytes())
             }
         }
     }
@@ -605,7 +619,7 @@ impl ModelRunner {
             Self::Qwen4(q) => q.state.per_slot_bytes(),
             Self::Inkling2(i) => {
                 let (mut fixed, mut per_tok) = i.state.per_slot_bytes();
-                if let Some(ds) = &i.dspark {
+                if let Some(ds) = i.drafter.get::<crate::dspark::DsparkDrafter>() {
                     let (df, dt) = ds.per_slot_bytes();
                     fixed += df;
                     per_tok += dt;
@@ -630,38 +644,19 @@ impl ModelRunner {
     }
 
     pub fn drafter_caps(&self) -> DrafterCaps {
-        match self {
-            Self::Qwen4(q) => q.drafter.caps(q.ws.logits_rows),
-            Self::Inkling2(i) => match &i.dspark {
-                Some(ds) => DrafterCaps {
-                    name: "dspark",
-                    max_k: ds.gamma().min(i.ws.logits_rows.saturating_sub(1)),
-                    needs_post_sync: false,
-                    has_kv_bank: ds.full_kv().is_some(),
-                },
-                None => crate::spec::Drafter::None.caps(i.ws.logits_rows),
-            },
-        }
+        let logits_rows = match self {
+            Self::Qwen4(q) => q.ws.logits_rows,
+            Self::Inkling2(i) => i.ws.logits_rows,
+        };
+        self.drafter().caps(logits_rows)
     }
 
     pub fn drafter_multi_k_cap(&self, n: usize, spec_k: usize) -> usize {
-        match self {
-            Self::Qwen4(q) => q.drafter.multi_k_cap(n, spec_k),
-            Self::Inkling2(i) => {
-                if i.dspark.is_some() {
-                    spec_k
-                } else {
-                    0
-                }
-            }
-        }
+        self.drafter().multi_k_cap(n, spec_k)
     }
 
     pub fn drafter_state_device_bytes(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.drafter.state_device_bytes(),
-            Self::Inkling2(i) => i.dspark.as_ref().map_or(0, |d| d.state_device_bytes()),
-        }
+        self.drafter().state_device_bytes()
     }
 
     pub fn has_vision(&self) -> bool {
@@ -806,7 +801,7 @@ impl ModelRunner {
                     .into_iter()
                     .zip(q.state.pooled_keys(dst, r));
                 ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, idx_copy)));
-                if let Some(bank) = q.drafter.qsa_bank() {
+                if let Some(bank) = q.drafter.kv_bank() {
                     let h = bank
                         .positional(src, head_rows, true, true)
                         .into_iter()
@@ -823,7 +818,7 @@ impl ModelRunner {
                     .zip(i.state.positional_ranges(dst, r))
                     .map(|(s, d)| (d.0, s.0, s.1, kv_copy))
                     .collect();
-                if let Some(fk) = i.dspark.as_ref().and_then(|d| d.full_kv()) {
+                if let Some(fk) = i.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
                     ranges.extend(
                         fk.positional(src, r, true, false)
                             .into_iter()
@@ -847,7 +842,7 @@ impl ModelRunner {
                     ("trunk kv", q.state.positional(slot, len, false)),
                     ("trunk pooled keys", q.state.pooled_keys(slot, len)),
                 ];
-                if let Some(bank) = q.drafter.qsa_bank() {
+                if let Some(bank) = q.drafter.kv_bank() {
                     let h = q.drafter.head_rows(slot).min(len);
                     parts.push(("head kv", bank.positional(slot, h, true, false)));
                     parts.push(("head pooled keys", bank.positional(slot, h, false, true)));
@@ -860,7 +855,7 @@ impl ModelRunner {
             }
             Self::Inkling2(i) => {
                 let mut kv = i.state.positional_ranges(slot, len);
-                if let Some(fk) = i.dspark.as_ref().and_then(|d| d.full_kv()) {
+                if let Some(fk) = i.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
                     kv.extend(fk.positional(slot, len, true, false));
                 }
                 vec![
@@ -872,24 +867,15 @@ impl ModelRunner {
     }
 
     pub fn head_rows(&self, slot: usize) -> usize {
-        match self {
-            Self::Qwen4(q) => q.drafter.head_rows(slot),
-            Self::Inkling2(_) => 0,
-        }
+        self.drafter().head_rows(slot)
     }
 
     pub fn set_head_rows(&mut self, slot: usize, rows: usize) {
-        match self {
-            Self::Qwen4(q) => q.drafter.set_head_rows(slot, rows),
-            Self::Inkling2(_) => {}
-        }
+        self.drafter_mut().set_head_rows(slot, rows);
     }
 
     pub fn copy_slot_meta(&mut self, src: usize, dst: usize) {
-        match self {
-            Self::Qwen4(q) => q.drafter.copy_slot_meta(src, dst),
-            Self::Inkling2(_) => {}
-        }
+        self.drafter_mut().copy_slot_meta(src, dst);
     }
 }
 

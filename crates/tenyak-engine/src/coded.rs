@@ -296,7 +296,7 @@ pub(crate) struct LateCtx<'a> {
     pub plan: &'a mut crate::memplan::MemoryPlan,
     pub store: &'a ModelStore,
     pub state: &'a crate::state::Qwen4StatePool,
-    pub drafter: &'a crate::spec::Drafter,
+    pub drafter: &'a crate::spec::ActiveDrafter,
     pub slots: usize,
 }
 

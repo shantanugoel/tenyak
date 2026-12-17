@@ -60,7 +60,9 @@ use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{ops, DeviceBuf, Stream};
 use tenyak_model::TextConfig;
 
-use crate::state::{copy_device_to_device as copy_d2d, QsaBank, QsaState};
+use crate::scheduler::SPEC_MAX_K;
+use crate::spec::{spec_mtp_multi_k, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
+use crate::state::{copy_device_to_device as copy_d2d, KvBank, QsaBank, QsaState};
 use crate::weights::MtpWeights;
 use crate::workspace::Qwen4Workspace;
 
@@ -324,6 +326,153 @@ use crate::pick::argmax;
 pub(crate) use crate::spec::SpecRecord;
 pub use crate::spec::{SpecSeq, SpecStep, SpecTiming};
 
+impl DrafterOps for MtpHead {
+    fn caps(&self, logits_rows: usize) -> DrafterCaps {
+        DrafterCaps {
+            name: DrafterCaps::MTP,
+            max_k: logits_rows.saturating_sub(1).min(SPEC_MAX_K),
+            needs_post_sync: true,
+            has_kv_bank: true,
+        }
+    }
+
+    fn multi_k_cap(&self, n: usize, _spec_k: usize) -> usize {
+        spec_mtp_multi_k(n)
+    }
+
+    fn state_device_bytes(&self) -> usize {
+        self.state.device_bytes()
+    }
+
+    fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        if include_positional {
+            MtpHead::reset_slot(self, slot)
+        } else {
+            self.reset_slot_state(slot)
+        }
+    }
+
+    fn head_rows(&self, slot: usize) -> usize {
+        self.rows[slot]
+    }
+
+    fn set_head_rows(&mut self, slot: usize, rows: usize) {
+        self.rows[slot] = rows;
+    }
+
+    fn copy_slot_meta(&mut self, src: usize, dst: usize) {
+        self.rows[dst] = self.rows[src];
+    }
+
+    fn kv_bank(&self) -> Option<&KvBank> {
+        Some(&self.state)
+    }
+
+    fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        MtpHead::prefix_pieces(self, slot)
+    }
+
+    fn digest_parts(&self, slot: usize) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
+        MtpHead::digest_parts(self, slot)
+    }
+
+    #[allow(private_interfaces)]
+    fn driver(&self) -> &'static dyn DraftDriver {
+        &MtpDriver
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Drafting with the MTP head.
+pub(crate) struct MtpDriver;
+
+/// A sequence's MTP head drafts deeper only while its chain so far is at least
+/// this likely to be accepted.
+const MTP_CHAIN_MIN: f64 = 0.3;
+
+impl DraftDriver for MtpDriver {
+    fn draft_one(
+        &self,
+        e: &mut Engine,
+        slot: usize,
+        token: u32,
+        k: usize,
+        draft_cols: usize,
+    ) -> Result<OneDraft, String> {
+        let snap_rows = e
+            .mtp()
+            .ok_or("this checkpoint has no MTP head")?
+            .snap_rows;
+        if k + 1 > snap_rows {
+            return Err(format!(
+                "a draft of {k} tokens needs {} snapshot rows, but the head keeps {snap_rows}",
+                k + 1
+            ));
+        }
+
+        let t_draft = std::time::Instant::now();
+        let drafts = e.mtp_draft_cols(slot, token, k, draft_cols)?;
+        e.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        let draft_s = t_draft.elapsed().as_secs_f64();
+        Ok(OneDraft { drafts, chain: None, draft_s, mtp: true })
+    }
+
+    fn draft_multi(
+        &self,
+        e: &mut Engine,
+        b: &DraftBatch<'_>,
+        drafts: &mut [Vec<u32>],
+        chains: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        let &DraftBatch { slots, kmax, ready, n, kcap, cap, cols, calib, .. } = b;
+        let ready_slots: Vec<usize> = ready.iter().map(|&j| slots[j]).collect();
+        let t_draft = std::time::Instant::now();
+        let d1 = e.mtp_draft1_multi(&ready_slots, cols)?;
+        for (&j, (tok, p)) in ready.iter().zip(d1) {
+            drafts[j] = vec![tok];
+            chains[j] = vec![(p as f64 * calib).min(1.0)];
+        }
+        for depth in 1..kcap {
+            let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
+            let next: Vec<usize> = ready
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    kmax[j] > depth
+                        && chains[j].len() == depth
+                        && chains[j][depth - 1] >= MTP_CHAIN_MIN
+                })
+                .collect();
+            if next.is_empty() || rows_now >= cap {
+                break;
+            }
+            let q: Vec<(usize, u32)> = next
+                .iter()
+                .map(|&j| (slots[j], drafts[j][depth - 1]))
+                .collect();
+            let dn = e.mtp_draft_next_multi(&q, cols)?;
+            for (&j, (tok, p)) in next.iter().zip(dn) {
+                let prev = chains[j][depth - 1];
+                drafts[j].push(tok);
+                chains[j].push(prev * (p as f64 * calib).min(1.0));
+            }
+        }
+        e.note_draft_time(t_draft.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    fn sync_multi(&self, e: &mut Engine, items: &[(usize, &[u32], u32)]) -> Result<(), String> {
+        e.mtp_sync_multi(items)
+    }
+}
+
 impl Engine {
     /// Run the MTP head's layer over `t` rows.
     ///
@@ -371,7 +520,7 @@ impl Engine {
         emb_from: &[(usize, usize)],
     ) -> Result<(), String> {
         let (rt, q) = self.split_qwen4();
-        let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
+        let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
         if t > mtp.ws.max_tokens {
             return Err(format!(
                 "the MTP head's workspace holds {} rows, but {t} were requested",
@@ -631,7 +780,7 @@ impl Engine {
         let (ctrl_first, nctrl) = if ctrl { ctrl_span(cols, vocab) } else { (cols, 0) };
         let logits_ptr = {
             let (rt, q) = self.split_qwen4();
-            let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
+            let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
             if rows > mtp.ws.logits_rows {
                 return Err(format!("{rows} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
@@ -670,7 +819,7 @@ impl Engine {
         let h = self.as_qwen4().cfg.hidden_size;
         self.mtp_layer(&[token], &[p], slot, hidden, 1)?;
         let (rt, q) = self.split_qwen4_mut();
-        let mtp = q.drafter.mtp_mut().ok_or("no MTP head")?;
+        let mtp = q.drafter.get_mut::<crate::mtp::MtpHead>().ok_or("no MTP head")?;
         let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
         let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
         copy_d2d(&rt.stream, multi, mtp.ws.hidden.as_ptr() as *const c_void, hdim * 2)?;
@@ -790,7 +939,7 @@ impl Engine {
                 unsafe { base.add(part[0].src * hdim * 2) as *const c_void }
             } else {
                 let (rt, q) = self.split_qwen4();
-                let mtp = q.drafter.mtp().unwrap();
+                let mtp = q.drafter.get::<crate::mtp::MtpHead>().unwrap();
                 let dst = mtp.ws.hidden.as_ptr() as *mut u8;
                 let mut j = 0;
                 while j < n {
@@ -816,7 +965,7 @@ impl Engine {
                 .collect();
             self.mtp_layer_rows_emb(&toks, &positions, &slots, hidden, n, &emb_from)?;
             let (rt, q) = self.split_qwen4_mut();
-            let mtp = q.drafter.mtp_mut().unwrap();
+            let mtp = q.drafter.get_mut::<crate::mtp::MtpHead>().unwrap();
             for (j, r) in part.iter().enumerate() {
                 if j + 1 < n && part[j + 1].slot == r.slot {
                     continue;
@@ -845,7 +994,7 @@ impl Engine {
         let vocab = self.unpadded_vocab_size();
         let src = {
             let (rt, q) = self.split_qwen4();
-            let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
+            let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
             if n > mtp.ws.logits_rows {
                 return Err(format!("{n} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
@@ -888,7 +1037,7 @@ impl Engine {
         let cols = cols.clamp(1, self.unpadded_vocab_size());
         let positions: Vec<usize> = {
             let (rt, q) = self.split_qwen4();
-            let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
+            let mtp = q.drafter.get::<crate::mtp::MtpHead>().ok_or("this checkpoint has no MTP head")?;
             let positions: Vec<usize> = seqs.iter().map(|&(slot, _)| mtp.rows[slot]).collect();
             for (&(slot, _), &p) in seqs.iter().zip(&positions) {
                 if p < q.state.seq_len[slot] {
@@ -912,7 +1061,7 @@ impl Engine {
         self.mtp_layer_rows(&toks, &positions, &slots, hidden, n)?;
         let src = {
             let (rt, q) = self.split_qwen4_mut();
-            let mtp = q.drafter.mtp_mut().unwrap();
+            let mtp = q.drafter.get_mut::<crate::mtp::MtpHead>().unwrap();
             for (j, &(slot, _)) in seqs.iter().enumerate() {
                 let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
                 let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;

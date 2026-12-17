@@ -830,23 +830,19 @@ impl SlotOps for Engine {
     fn parts_claim(&mut self, slot: usize, keep: bool, cx: &SlotCx) {
         let (pool, drafter) = self.runner.slot_parts_mut();
         pool.claim(slot, keep, cx);
-        if let Some(d) = drafter {
-            d.claim(slot, keep, cx);
-        }
+        drafter.claim(slot, keep, cx);
     }
 
     fn parts_reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
         let (pool, drafter) = self.runner.slot_parts_mut();
         pool.reset(slot, scope)?;
-        drafter.map_or(Ok(()), |d| d.reset(slot, scope))
+        drafter.reset(slot, scope)
     }
 
     fn parts_free(&mut self, slot: usize) {
         let (pool, drafter) = self.runner.slot_parts_mut();
         pool.free(slot);
-        if let Some(d) = drafter {
-            d.free(slot);
-        }
+        drafter.free(slot);
     }
 
     fn after_claim_reset(&mut self, slot: usize) {
@@ -1160,7 +1156,7 @@ impl Qwen4Runner {
             }
         }
         if self.state.paged {
-            let qsa_bank_head = self.drafter.qsa_bank();
+            let qsa_bank_head = self.drafter.kv_bank();
             let banks: &[&crate::state::KvBank] = match qsa_bank_head {
                 Some(h) => &[&self.state.qsa, h],
                 None => &[&self.state.qsa],
@@ -1271,7 +1267,7 @@ impl Qwen4Runner {
         }
         if self.state.paged && !done {
             let ends: Vec<(usize, usize)> = groups.iter().map(|g| (g.slot, self.state.seq_len[g.slot] + g.len)).collect();
-            let qsa_bank_head = self.drafter.qsa_bank();
+            let qsa_bank_head = self.drafter.kv_bank();
             let banks: &[&crate::state::KvBank] = match qsa_bank_head {
                 Some(h) => &[&self.state.qsa, h],
                 None => &[&self.state.qsa],
@@ -1384,7 +1380,7 @@ impl Qwen4Runner {
             rt.gmark(Stage::HyperConn);
             rt.mark(&format!("layer {l} attn hc"), &t0);
             rt.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
-            if self.drafter.is_dflash() {
+            if self.drafter.is::<crate::dflash::DflashDraft>() {
                 self.dflash_tap(rt, l, dflash_r0, t)?;
             }
             rt.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
@@ -1475,7 +1471,7 @@ impl Qwen4Runner {
             }
         }
 
-        if self.drafter.is_dflash() {
+        if self.drafter.is::<crate::dflash::DflashDraft>() {
             self.dflash_ctx(rt, dflash_r0, t)?;
         }
 
