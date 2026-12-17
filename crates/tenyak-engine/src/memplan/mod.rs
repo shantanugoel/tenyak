@@ -17,13 +17,12 @@ pub mod layout;
 pub mod meta;
 pub mod model;
 pub mod plan;
-pub mod policy;
 pub mod report;
 
 pub use model::{
     AutoOff, CandidateCheck, CodedInfo, DflashInfo, DrafterInfo, EffectiveChoices, GranularitySource,
     InklingInfo, MemoryMinima, MemoryPlan, MemorySnapshot, PlanArch, PlanError, PlanInputs, PrefixInfo,
-    Projections, QwenInfo, VisionInfo, WeightInfo, STARTUP_UNMODELED,
+    Projections, QwenInfo, VisionInfo, WeightInfo,
 };
 pub use plan::{Ledger, Lifetime, Phase, PhaseKind, PlanBacking, PlannedRow, RowKind};
 

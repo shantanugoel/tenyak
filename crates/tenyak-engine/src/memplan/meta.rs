@@ -280,8 +280,3 @@ pub fn open_and_collect(
     let inputs = collect_inputs(model_cfg, &store, req)?;
     Ok((store, inputs))
 }
-
-/// Re-export for callers that only need the coded-mode helper.
-pub fn coded_requested() -> bool {
-    coded_mode() != CodedMode::Off
-}

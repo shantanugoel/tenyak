@@ -1028,13 +1028,6 @@ fn memledger_scope_names_are_plan_owners() {
 }
 
 #[test]
-fn deferred_shared_exports_exist() {
-    // A small compile-time guard that the compatibility exports are still
-    // root-accessible for the CLI and the engine.
-    let _ = crate::memplan::STARTUP_UNMODELED;
-}
-
-#[test]
 fn resolve_facts_is_consistent() {
     // Layout facts must expose the checked invariants the policy relies on.
     let inputs = builder_for("Q", "bf16", 327680, "dflash2").build();

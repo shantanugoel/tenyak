@@ -15,8 +15,6 @@ use crate::memguard::{gib128, MarginPolicy};
 use crate::memplan::plan::{Phase, PhaseKind, PlannedRow};
 use crate::memplan::layout;
 
-pub use crate::memguard::STARTUP_UNMODELED;
-
 /// Which architecture the inputs describe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanArch {
