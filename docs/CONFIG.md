@@ -199,10 +199,11 @@ Generated from `crates/tenyak-knobs/src/table.rs`: run `cargo run --release -p t
 ## Engine tuning and debugging
 
 For benchmarks, checks and A/B measurements; the defaults are the measured
-best. The `TENYAK_CHECK=qsa-*selfcheck` checks are how the tensor-core QSA path is
+best. A swept setting holds a value chosen by a sweep: change only through
+`tools/ab`. The `TENYAK_CHECK=qsa-*selfcheck` checks are how the tensor-core QSA path is
 validated ([`DEVELOPING.md`](DEVELOPING.md)).
 
-### Tuning, thresholds and selectors
+### Swept settings
 
 | variable | type | default | effect | scope / class | owner | expires | numerics |
 |---|---|---|---|---|---|---|---|

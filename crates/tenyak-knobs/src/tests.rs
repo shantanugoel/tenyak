@@ -500,6 +500,20 @@ fn engine_version_is_the_authority() {
     }
 }
 
+#[test]
+fn the_six_swept_rows_are_the_only_tunables() {
+    let swept: Vec<&Knob> = KNOBS.iter().filter(|k| k.class == Class::Swept).collect();
+    assert_eq!(
+        swept.iter().map(|k| k.name).collect::<Vec<_>>(),
+        ["TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_COST",
+         "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS"]
+    );
+    for k in swept {
+        assert_eq!((k.scope, k.owner, k.expires), (Scope::Engine, Owner::EngineScheduler, Expiry::Stable), "{}", k.name);
+    }
+    assert!(!KNOBS.iter().any(|k| matches!(k.class, Class::Delete | Class::Threshold | Class::Selector)));
+}
+
 fn synthetic(name: &'static str) -> Knob {
     Knob {
         name,

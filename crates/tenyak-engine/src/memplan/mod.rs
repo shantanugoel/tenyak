@@ -169,6 +169,9 @@ pub fn kv_counted_for(state: &Qwen4StatePlan, mtp: bool, kv_budget: u64) -> Resu
 mod tests {
     use super::*;
     use crate::testcfg::real;
+    use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation, BufRow, BufSpec};
+    use tenyak_cuda::kernels::KvDtype;
+    use tenyak_cuda::bufspec::BufSpecError;
 
     #[test]
     fn the_gdn_workspace_is_sized_in_chunks_of_the_launched_size() {
@@ -190,9 +193,6 @@ mod tests {
         assert_eq!(gdn(16384, 4), Ok(156_599_824), "the real preset");
         assert!(gdn(16, usize::MAX).unwrap_err().contains("gdn workspace rows"), "overflow");
     }
-    use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation, BufRow, BufSpec};
-    use tenyak_cuda::kernels::KvDtype;
-    use tenyak_cuda::bufspec::BufSpecError;
 
     #[test]
     fn bufspec_forward_rows() {

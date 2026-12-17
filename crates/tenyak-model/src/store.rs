@@ -2328,12 +2328,10 @@ impl ModelStore {
         let order = self.warm_order();
         let threads = threads.max(1);
 
-        // Promoters.  `copy_to_device` is a synchronous `cudaMemcpy` from a
-        // file-backed mmap, so the cold page faults happen on the *calling*
-        // thread: one promoter reads the disk at 0.89 GB/s, sixteen read it at
-        // its real parallel rate.  Measured split of a cold 70.19 GiB load with
-        // one promoter: H2D copy 84.99 s, cudaMalloc 19.47 s, MADV_DONTNEED
-        // 0.39 s.
+        // Promoters.  A promotion reads its shard on the calling thread into
+        // pinned staging (`O_DIRECT`, or buffered `pread` for a mostly cached
+        // segment or a shard without it) and moves it with asynchronous DMAs, so
+        // several promoters are what reads the disk at its parallel rate.
         let mut handles = Vec::new();
         let sliced_ok = self.sliced().is_ok() && sliced_promotion();
         if sliced_ok {

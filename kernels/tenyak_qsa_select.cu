@@ -475,7 +475,6 @@ cudaError_t qsa_mb_select_launch(const int *slot, const int *pos, const float *s
                                  cudaStream_t st, bool neg_ctl) {
     (void)slot;
     if (T < 1 || T > QSA_MB_MAX_T || sh.npow2_pairs > QSA_MAX_NPOW2) return cudaErrorInvalidValue;
-    const QsaSelEnv &env = qsa_sel_env();
     int nb = (sh.max_groups + QSA_MB_SLICE - 1) / QSA_MB_SLICE;
     if (nb > QSA_MB_MAX_NB) nb = QSA_MB_MAX_NB;
     const int cap = 256 / T; // 256 blocks per pass already fill the 48 SMs several times

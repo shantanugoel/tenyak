@@ -240,7 +240,6 @@ pub enum Gate {
 /// How a value is compared with the row's default, following the reader.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rule {
-    /// Only presence is read: any value, empty included, is an override.
     /// Unset is the default; any value at all is an override.
     Any,
     /// Unset or empty is the default (the reader filters the empty string out).
