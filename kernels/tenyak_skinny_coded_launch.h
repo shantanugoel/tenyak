@@ -14,10 +14,10 @@ template <int M>
 cudaError_t launch_coded_m(const void *x, const void *cw, const void *rawtab, int base, int ks,
                            int nblk, void *y, int n, int k, cudaStream_t s);
 
-// Largest M the coded kernel serves for a K split (the 3a-0 microbench table);
-// above it the dispatcher returns 1 and the caller streams the raw copy.
-// Header-only so the dispatcher and the shards agree.
-constexpr int coded_max_m(int ks) { return ks == 1 ? 16 : 8; }
+// Largest M the coded kernel serves for a K split: KS 1 and 2 both pay to M = 16
+// (#74, #140).  Above it the dispatcher returns 1 and the caller streams the raw
+// copy.  Header-only so the dispatcher and the shards agree.
+constexpr int coded_max_m(int /*ks*/) { return 16; }
 // PIPE (block b+1's loads issued before block b's math): wins at small M on
 // the 8k-row shapes, loses badly (registers) above.  Measured: skinnycoded --bench.
 constexpr int coded_pipe(int m, int ks) { return ks == 1 && m <= 3 ? 1 : 0; }
