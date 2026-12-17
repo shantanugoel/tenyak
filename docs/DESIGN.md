@@ -138,10 +138,17 @@ reads ~6.6 GB of weights (8 of 256 experts per layer plus everything dense).
 A checkpoint's format is read from the checkpoint itself, at three levels, and
 anything the engine does not implement is refused at load, never run:
 
-1. **`config.json` `quantization_config`** (`QuantConfig::validate`): only
-   `fp8` with E4M3 weights, fp32 `weight_scale_inv` and a `[128, 128]` block
-   is accepted. Other methods, block sizes, per-tensor weight scales, UE8M0
-   scales and static activation scales are errors.
+1. **The declared method**, from `hf_quant_config.json` (`quant_method`, or
+   ModelOpt's `quantization.quant_algo`) or `config.json`
+   `quantization_config`; beside that file, the latter may only be ModelOpt's
+   pointer to it. The method must be in the architecture's
+   `ModelCaps::quant_methods` (Qwen4 `fp8`, described in `config.json`;
+   Inkling2 `inkling2`, described in `hf_quant_config.json`). Anything else, or
+   two disagreeing declarations, is refused at config read, before any weight
+   opens. `fp8` is accepted only (`QuantConfig::validate`) with E4M3 weights,
+   fp32 `weight_scale_inv` and a `[128, 128]` block: other block sizes,
+   per-tensor weight scales, UE8M0 scales and static activation scales are
+   errors.
 2. **The store's layout adapters** (`tenyak_model::layout`). A checkpoint
    that stores routed experts per expert (`experts.{e}.gate_proj.weight`, …,
    as the FP8 release and the oracle's `tiny-model` do) is presented as the
@@ -397,7 +404,7 @@ and the memory/RSS breakdown.
 ## 5. Architecture
 
 **Rust host + CUDA C++ kernels**, built with `cargo` and a `build.rs` that
-runs `nvcc` for `sm_121` (`sm_121a` for the block-scaled FP4/FP8 MMA kernels). Model capabilities (prompt lookup, coded weights, QSA indexer, drafters, vision/video/mrope, KV formats, prefix-store aux, the decode expert crossover) are one pure table in `tenyak_model::ModelArch::caps`; add a model's row there instead of comparing `ModelArch` at feature sites. Model-specific types carry the model's prefix; an unprefixed engine type is shared. Rust owns mmap, scheduling, batching, tokenization
+runs `nvcc` for `sm_121` (`sm_121a` for the block-scaled FP4/FP8 MMA kernels). Model capabilities (chat format, quantisation methods, prompt lookup, coded weights, QSA indexer, drafters, vision/video/mrope, KV formats, prefix-store aux, the decode expert crossover) are one pure table in `tenyak_model::ModelArch::caps`; add a model's row there instead of comparing `ModelArch` at feature sites. A tokenizer's chat format is decided from its control tokens or an explicit `tenyak_chat_format`, and must be the model's (`ModelConfig::load_tokenizer`). Model-specific types carry the model's prefix; an unprefixed engine type is shared. Rust owns mmap, scheduling, batching, tokenization
 and the server; CUDA owns the math. Dense GEMMs go through cuBLASLt
 (autotuned, plans cached); everything else is hand-written in `kernels/`:
 the MoE (fused small-T GEMV path for decode and verify, a pipelined grouped

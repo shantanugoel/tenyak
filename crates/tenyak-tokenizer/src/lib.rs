@@ -14,6 +14,14 @@
 //! is tokenized as ordinary text. A literal `<think>` inside a user message
 //! therefore stays ordinary text and does **not** become token 248068.
 //!
+//! The chat format ([`ChatFormat`]) is the one whose control tokens
+//! ([`ChatFormat::markers`]) the vocabulary all holds.  `tokenizer_config.json`
+//! may declare it instead, as `"tenyak_chat_format": "qwen4" | "inkling2"`,
+//! for a synthetic vocabulary too small to hold any; `tokenizer_class` is no
+//! declaration.  No complete set, both, or a declaration the vocabulary
+//! contradicts is an error.  Where there is a model, its format must be the
+//! tokenizer's too (`ModelConfig::load_tokenizer` in `tenyak-model`).
+//!
 //! ```no_run
 //! use std::path::Path;
 //! use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
@@ -43,8 +51,6 @@ pub use chat::{
 pub use error::{Result, TokenizerError};
 use segcache::SegmentCache;
 
-use vocab::MESSAGE_MODEL;
-
 /// A loaded tokenizer (Qwen4 or Inkling-2-Mini).
 pub struct Tokenizer {
     bpe: CoreBpe,
@@ -64,11 +70,11 @@ impl Tokenizer {
         let loaded = vocab::load_vocab_and_config(dir)?;
         let bpe = CoreBpe::with_pattern(loaded.mergeable, loaded.specials, &loaded.pattern)
             .map_err(TokenizerError::Vocab)?;
-        let chat_format = if bpe.special_id(MESSAGE_MODEL).is_some() {
-            ChatFormat::Inkling2
-        } else {
-            ChatFormat::Qwen4
-        };
+        let chat_format = ChatFormat::detect(
+            dir,
+            |m| bpe.special_id(m).is_some(),
+            loaded.declared_format.as_deref(),
+        )?;
 
         let lookup = |token: Option<String>| -> Option<u32> {
             token.and_then(|t| bpe.special_id(&t))

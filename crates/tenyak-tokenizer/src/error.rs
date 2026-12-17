@@ -12,6 +12,9 @@ pub enum TokenizerError {
     Config(String),
     /// The chat protocol rejected the input (bad role, bad tool spec, ...).
     Chat(String),
+    /// The tokenizer's chat format is unknown, ambiguous or misdeclared.  The
+    /// message names the directory.
+    ChatFormat(String),
 }
 
 impl fmt::Display for TokenizerError {
@@ -21,6 +24,7 @@ impl fmt::Display for TokenizerError {
             TokenizerError::Vocab(m) => write!(f, "vocab error: {m}"),
             TokenizerError::Config(m) => write!(f, "tokenizer config error: {m}"),
             TokenizerError::Chat(m) => write!(f, "chat protocol error: {m}"),
+            TokenizerError::ChatFormat(m) => write!(f, "{m}"),
         }
     }
 }

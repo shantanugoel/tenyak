@@ -1,0 +1,40 @@
+{
+  "added_tokens_decoder": {
+    "256": {
+      "content": "<|message_system|>",
+      "special": true
+    },
+    "257": {
+      "content": "<|message_user|>",
+      "special": true
+    },
+    "258": {
+      "content": "<|message_model|>",
+      "special": true
+    },
+    "259": {
+      "content": "<|message_tool|>",
+      "special": true
+    },
+    "260": {
+      "content": "<|content_text|>",
+      "special": true
+    },
+    "261": {
+      "content": "<|content_thinking|>",
+      "special": true
+    },
+    "262": {
+      "content": "<|content_invoke_tool_json|>",
+      "special": true
+    },
+    "263": {
+      "content": "<|end_message|>",
+      "special": true
+    },
+    "264": {
+      "content": "<|content_model_end_sampling|>",
+      "special": true
+    }
+  }
+}

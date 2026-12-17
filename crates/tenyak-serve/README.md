@@ -47,7 +47,7 @@ cargo test  --release -p tenyak-serve
 | flag | default | meaning |
 |---|---|---|
 | `--model DIR` | required | checkpoint (weights + `config.json`) |
-| `--tokenizer DIR` | `--model` | tokenizer files |
+| `--tokenizer DIR` | `--model` | tokenizer files; their chat format must be the model's |
 | `--listen ADDR` | `127.0.0.1:8080` | |
 | `--model-id NAME` | the directory name | what `/v1/models` reports |
 | `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` and `/metrics` stay open |
@@ -827,18 +827,15 @@ the GPU generating for nobody.
 vocabulary that the real Qwen4 tokenizer's ids do not fit, so:
 
 ```bash
-./target/release/mktinytok refdata/tiny-tokenizer
 tools/gpu ./target/release/tenyak-serve \
-  --model tools/oracle/tiny-model-stacked --tokenizer refdata/tiny-tokenizer \
+  --model tools/oracle/tiny-model-stacked --tokenizer tools/oracle/tiny-qwen4-tokenizer \
   --slots 2 --max-len 256 --row-budget 32 --prefill-chunk 16 \
   --listen 127.0.0.1:8099 --default-max-tokens 8 --max-max-tokens 64
 ```
 
-`mktinytok` writes 256 single-byte ranks and no named specials: `CoreBpe::new`
-insists every byte value is a mergeable token and `build_special_tokens` always
-puts the reserved slots at `[num_base, num_base + 276)`, so a 256-wide model can
-never be given control tokens as single ids.  The chat template's
-`<|im_start|>` and friends therefore come out as ordinary ASCII, every id stays
+That tokenizer has no control tokens
+([tools/oracle/README.md](../../tools/oracle/README.md) says why), so the chat
+template's `<|im_start|>` and friends come out as ordinary ASCII, every id stays
 inside the embedding table, and the control-token paths are covered instead by
 `src/stop.rs`'s tests against the real tokenizer.
 

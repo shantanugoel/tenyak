@@ -203,7 +203,7 @@ def main():
     os.makedirs("tmp/logs", exist_ok=True)
     log = open("tmp/logs/serve-e2e-stderr.log", "w")
     if args.tiny:
-        cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "refdata/tiny-tokenizer",
+        cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "tools/oracle/tiny-qwen4-tokenizer",
                "--no-vision", "--slots", "2", "--max-len", "512", "--row-budget", "32", "--prefill-chunk", "16",
                "--prefix-min-split", "96",
                "--max-max-tokens", "64", "--listen", f"127.0.0.1:{port}", "--api-key", KEY]
@@ -1958,7 +1958,7 @@ def start_server(args, extra, label):
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     log = open(f"tmp/logs/serve-e2e-{label}.log", "w")
-    cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "refdata/tiny-tokenizer",
+    cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "tools/oracle/tiny-qwen4-tokenizer",
            "--no-vision", "--max-len", "32768", "--row-budget", "32", "--prefill-chunk", "16",
            "--listen", f"127.0.0.1:{port}", "--api-key", KEY] + extra
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)

@@ -28,6 +28,7 @@ use std::time::Instant;
 use serde_json::json;
 use tenyak_engine::checkkit;
 use tenyak_engine::scheduler::{RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_model::ModelConfig;
 use tenyak_serve::generate::{GenEvent, GenerateRequest, ServeHooks};
 use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice};
 use tenyak_serve::sampler::SamplingParams;
@@ -37,7 +38,7 @@ use tenyak_tokenizer::vocab::{
     CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
     CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL,
 };
-use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, Tokenizer};
+use tenyak_tokenizer::{ChatFormat, ChatOptions, Message};
 
 const MAX_LEN: usize = 4096;
 const ROW_BUDGET: usize = 2048;
@@ -61,7 +62,7 @@ fn main() {
         i += 2;
     }
     let slots = *streams.iter().max().unwrap();
-    let tok = Arc::new(Tokenizer::load(dir).expect("tokenizer"));
+    let tok = Arc::new(ModelConfig::from_dir(dir).expect("config").load_tokenizer(dir).expect("tokenizer"));
     let mut engine =
         checkkit::build(checkkit::options(dir, ROW_BUDGET, slots, MAX_LEN, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS))).expect("engine");
     let dflash = engine.enable_planned_dflash().expect("dflash");

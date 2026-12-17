@@ -37,6 +37,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tenyak_engine::checkkit;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_model::ModelConfig;
 use tenyak_serve::generate::{GenEvent, GenerateRequest, ServeHooks};
 use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use tenyak_serve::sampler::SamplingParams;
@@ -139,7 +140,7 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let tok = Arc::new(Tokenizer::load(dir).expect("tokenizer"));
+    let tok = Arc::new(ModelConfig::from_dir(dir).expect("config").load_tokenizer(dir).expect("tokenizer"));
 
     let t0 = Instant::now();
     let mut engine = checkkit::build(checkkit::options(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)))

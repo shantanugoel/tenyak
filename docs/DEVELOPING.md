@@ -232,8 +232,8 @@ environment.
 * The `Engine` is `!Send` (raw CUDA handles): build it on the thread that uses
   it, which is why `tenyak-serve` builds it inside its worker thread.
 * The tiny oracle model cannot carry the real tokenizer's control tokens (a
-  256-wide vocabulary has no room for them); `tenyak-serve`'s `mktinytok`
-  makes a byte-level tokenizer instead.
+  256-wide vocabulary has no room for them), so it is served with the
+  byte-level `tools/oracle/tiny-qwen4-tokenizer`.
 * The QSA attention writes its output over `q`; a self-check that re-runs it
   must copy `q` first.
 * `ncu` works without root (`RmProfilingAdminOnly: 0`); run it under
@@ -773,10 +773,10 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | path | what |
 |---|---|
 | `crates/tenyak-cuda` | CUDA bindings, cuBLASLt wrapper, kernel launchers |
-| `crates/tenyak-model` | config and `quantization_config` validation, safetensors index, layout adapters (per-expert → stacked), the weight store, n-gram hashing |
+| `crates/tenyak-model` | config, the declared quantisation (checked against `ModelCaps`), safetensors index, layout adapters (per-expert → stacked), the weight store, n-gram hashing |
 | `crates/tenyak-engine` | forward pass, state pool, scheduler, speculative decoding (MTP, DFlash2, DSpark), prefix cache, vision, profiler, most check and bench binaries |
 | `crates/tenyak-engine/src/arch/` | model-specific code: `inkling2/` (runner with `run_visit`, vision tower, image processor, DSpark) and `qwen4/` (runner, MTP head, DFlash2); a new model's code goes in its own directory here. The shared runtime (`runner/`: `Runtime`, `ModelRunner`, `GraphKey`), scheduler, prefix cache and KV pool stay outside; Qwen4's `forward.rs`, `weights.rs`, `workspace.rs` and `state.rs` stay top-level; their Qwen4-only types carry the `Qwen4` prefix (`Qwen4Weights`, `Qwen4Workspace`, `Qwen4StatePool`), while unprefixed items there are shared. The old module paths are re-exports |
-| `crates/tenyak-tokenizer` | tiktoken BPE, special tokens, chat templates |
+| `crates/tenyak-tokenizer` | tiktoken BPE, special tokens, chat templates and their strict detection |
 | `crates/tenyak-knobs` | the `TENYAK_*` registry: the startup banner, `resolved()` for provenance, and the generator of `docs/CONFIG.md`'s knob region and `tools/knob-policy.json` (std only, no CUDA) |
 | `crates/tenyak-serve` | sampler, grammars, logprobs, the HTTP server ([README](../crates/tenyak-serve/README.md)) |
 | `kernels/` | the CUDA kernels |

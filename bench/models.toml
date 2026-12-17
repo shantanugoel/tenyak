@@ -75,7 +75,7 @@ engine = {}
 [tiny.qwen]
 paths = { stacked = "tools/oracle/tiny-model-stacked", mtp = "tools/oracle/tiny-model-mtp", per_expert = "tools/oracle/tiny-model" }
 goldens = { bf16 = "tools/oracle/goldens/tiny-bf16", fp32 = "tools/oracle/goldens/tiny-fp32", mtp = "tools/oracle/goldens/tiny-mtp" }
-tokenizer = "refdata/tiny-tokenizer"
+tokenizer = "tools/oracle/tiny-qwen4-tokenizer"
 
 [tiny.inkling]
 paths = { default = "tools/oracle/tiny-inkling2" }

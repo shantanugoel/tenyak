@@ -281,6 +281,15 @@ pub struct LoadedVocab {
     pub eos_tok: Option<String>,
     pub bos_tok: Option<String>,
     pub pad_tok: Option<String>,
+    /// `tokenizer_config.json`'s `tenyak_chat_format`.
+    pub declared_format: Option<String>,
+}
+
+/// Whether `dir` holds any vocabulary file [`load_vocab_and_config`] reads.
+pub fn has_vocab(dir: &Path) -> bool {
+    ["tiktoken.model", "tiktoken/tokenizer.model", "tokenizer.json"]
+        .iter()
+        .any(|f| dir.join(f).exists())
 }
 
 /// Load vocabulary, special tokens, pre-tokenizer pattern, and metadata from a
@@ -301,6 +310,17 @@ pub fn load_vocab_and_config(dir: &Path) -> Result<LoadedVocab> {
         Some(serde_json::from_slice::<Value>(&bytes)?)
     } else {
         None
+    };
+
+    let declared_format = match config.as_ref().and_then(|c| c.get("tenyak_chat_format")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(TokenizerError::Config(format!(
+                "{}: tenyak_chat_format must be a string",
+                config_path.display()
+            )))
+        }
     };
 
     let special_map_path = dir.join("special_tokens_map.json");
@@ -402,6 +422,7 @@ pub fn load_vocab_and_config(dir: &Path) -> Result<LoadedVocab> {
         eos_tok,
         bos_tok,
         pad_tok,
+        declared_format,
     })
 }
 

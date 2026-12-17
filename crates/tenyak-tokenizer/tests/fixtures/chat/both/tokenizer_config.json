@@ -1,0 +1,64 @@
+{
+  "added_tokens_decoder": {
+    "256": {
+      "content": "<|im_start|>",
+      "special": true
+    },
+    "257": {
+      "content": "<|im_end|>",
+      "special": true
+    },
+    "258": {
+      "content": "<think>",
+      "special": true
+    },
+    "259": {
+      "content": "</think>",
+      "special": true
+    },
+    "260": {
+      "content": "<tool_call>",
+      "special": true
+    },
+    "261": {
+      "content": "</tool_call>",
+      "special": true
+    },
+    "262": {
+      "content": "<|message_system|>",
+      "special": true
+    },
+    "263": {
+      "content": "<|message_user|>",
+      "special": true
+    },
+    "264": {
+      "content": "<|message_model|>",
+      "special": true
+    },
+    "265": {
+      "content": "<|message_tool|>",
+      "special": true
+    },
+    "266": {
+      "content": "<|content_text|>",
+      "special": true
+    },
+    "267": {
+      "content": "<|content_thinking|>",
+      "special": true
+    },
+    "268": {
+      "content": "<|content_invoke_tool_json|>",
+      "special": true
+    },
+    "269": {
+      "content": "<|end_message|>",
+      "special": true
+    },
+    "270": {
+      "content": "<|content_model_end_sampling|>",
+      "special": true
+    }
+  }
+}

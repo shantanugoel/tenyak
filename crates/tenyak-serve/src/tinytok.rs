@@ -1,15 +1,17 @@
 //! Synthetic tokenizer writers for the oracle tiny models (issue #167).
 //!
-//! * [`Layout::Qwen`] — the 256 single-byte ranks with no named specials that
-//!   `refdata/tiny-tokenizer` has always been (`mktinytok`'s original output).
+//! * [`Layout::Qwen`] — 256 single-byte ranks with no named specials, and a
+//!   `tokenizer_config.json` that declares the chat format, which that
+//!   vocabulary cannot show.
 //! * [`Layout::Inkling`] — 256 single-byte ranks plus 64 special slots at ids
 //!   256–319, carrying Inkling-2-Mini's own named specials (image = 310,
 //!   end-of-sampling = 318, matching `tools/oracle/tiny-inkling2/config.json`).
 //!   It never reads `models/`.
 //!
-//! The tracked `tools/oracle/tiny-inkling2-tokenizer` directory is the output
-//! of [`write`] for [`Layout::Inkling`]; `tools/gate unit` regenerates it into
-//! a temp directory and checks the bytes and the loaded `Tokenizer`.
+//! The tracked `tools/oracle/tiny-qwen4-tokenizer` and
+//! `tools/oracle/tiny-inkling2-tokenizer` directories are the output of
+//! [`write`]; `tools/gate unit` regenerates each into a temp directory and
+//! checks the bytes and the loaded `Tokenizer`.
 
 use std::io::Write;
 use std::path::Path;
@@ -63,7 +65,11 @@ fn byte_ranks() -> String {
 fn qwen(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("tiktoken.model"), byte_ranks())?;
-    // No tokenizer_config.json on purpose: see the module docs.
+    // A 256-wide vocabulary cannot hold control tokens: declare the format.
+    let config = serde_json::json!({ "tenyak_chat_format": "qwen4" });
+    let mut cfg = serde_json::to_string_pretty(&config).expect("json");
+    cfg.push('\n');
+    std::fs::write(dir.join("tokenizer_config.json"), cfg)?;
     let mut note = std::fs::File::create(dir.join("README.txt"))?;
     writeln!(
         note,
@@ -164,22 +170,42 @@ mod tests {
     use super::*;
     use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
-    #[test]
-    fn inkling_fixture_regenerates_and_loads() {
-        let dir = std::env::temp_dir().join(format!("tenyak-tinytok-test-{}", std::process::id()));
+    /// Write `layout` into a fresh temp directory of its own (tests run in
+    /// parallel) and compare `files` with the tracked fixture's.
+    fn regenerate(layout: Layout, fixture: &str, files: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tenyak-{fixture}-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        write(&dir, Layout::Inkling).expect("write tinytok");
-        let tracked = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/oracle/tiny-inkling2-tokenizer");
-        for rel in [
-            "tiktoken/tokenizer.model",
-            "tokenizer_config.json",
-            "special_tokens_map.json",
-        ] {
+        write(&dir, layout).expect("write tinytok");
+        let tracked = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle").join(fixture);
+        for rel in files {
             let got = std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
             let want = std::fs::read(tracked.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
             assert_eq!(got, want, "{rel} differs from the tracked fixture");
         }
+        dir
+    }
+
+    #[test]
+    fn qwen_fixture_regenerates_and_loads() {
+        let dir = regenerate(
+            Layout::Qwen,
+            "tiny-qwen4-tokenizer",
+            &["tiktoken.model", "tokenizer_config.json", "README.txt"],
+        );
+        let tok = Tokenizer::load(&dir).expect("load generated tokenizer");
+        assert_eq!(tok.chat_format(), ChatFormat::Qwen4);
+        assert_eq!(tok.eos_id(), None);
+        assert_eq!(tok.vocab_size(), 532);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling_fixture_regenerates_and_loads() {
+        let dir = regenerate(
+            Layout::Inkling,
+            "tiny-inkling2-tokenizer",
+            &["tiktoken/tokenizer.model", "tokenizer_config.json", "special_tokens_map.json"],
+        );
         let tok = Tokenizer::load(&dir).expect("load generated tokenizer");
         assert_eq!(tok.chat_format(), ChatFormat::Inkling2);
         assert_eq!(tok.eos_id(), Some(318));

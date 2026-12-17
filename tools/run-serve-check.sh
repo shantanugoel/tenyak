@@ -7,7 +7,7 @@
 # /metrics, structured outputs, logprobs, /tokenize and /detokenize,
 # --max-queue (429), --request-timeout, graceful shutdown on SIGTERM (and a
 # second signal), and CORS.  This is a shortcut to them under the GPU lease.
-# Needs ./target/release/tenyak-serve and refdata/tiny-tokenizer (mktinytok).
+# Needs ./target/release/tenyak-serve.
 set -eu
 cd "$(dirname "$0")/.."
 exec tools/gpu python3 tools/serve_e2e.py --tiny "$@"
