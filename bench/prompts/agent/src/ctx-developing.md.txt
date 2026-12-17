@@ -1,0 +1,332 @@
+# Developing tenyak
+
+Read this before touching anything. It is the shared context for every agent
+working in this repo, including delegated ones: the machine rules, the traps
+that have already cost hours, how to verify a change and how to measure one.
+
+## What this is
+
+A Rust + CUDA inference engine for the NVIDIA DGX Spark: one GB10 (sm_121,
+CUDA 13.0, aarch64, 20 cores, **121.6 GiB unified memory, no swap**). It
+hosts more than one model — Qwen4-35B-A3B (BF16 and FP8) and Inkling-2-Mini so
+far — and **adding a model or format must not cost an existing one a feature
+or any performance**: `tools/gate` holds every checkpoint present to its
+correctness, exactness and perf baseline.
+
+Goals for Qwen4-35B-A3B: best performance and quality for **1 stream at 1M
+context** and **4 streams at 512k each**, across cold boot, warm boot, prefill
+and decode, with vision and speculative decoding working.
+
+## Build
+
+```bash
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+export TENYAK_KERNEL_DIR=$PWD/kernels
+tools/quiet cargo build --release --workspace
+```
+
+`tools/quiet` runs one foreground host job inside the machine's quiet window
+(see "One GPU, one memory pool"), so a build or a CPU test does not land next
+to somebody else's timing: wrap every heavy host command with it.
+
+`build.rs` compiles every `.cu` in `kernels/` through a **content-addressed
+object cache**, one nvcc per file, all cores at once. A file is recompiled only
+if its bytes, any header it includes (`nvcc -MD` lists them, system headers
+too), the nvcc arguments, or the nvcc / gcc versions changed; everything else is
+a hard link. `cargo build -vv` (or `target/release/build/tenyak-cuda/*/output`)
+prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
+
+A source chooses its CUDA target with a leading directive: `// ty-gencode: sm_121a`
+or `// ty-gencode: sm_121` (the default). It must be in the leading block of
+blank and `//` comment lines, at most once; a malformed, repeated, unknown or
+late (after any code line) directive fails the build with file and line. The
+directive is part of the cache key. `kernels/tenyak_inkling2_mma.cu` selects
+`sm_121a` this way; there is no file-name special case.
+
+The five build variables (`TENYAK_KERNEL_DIR`, `TENYAK_KERNEL_FILES`,
+`TENYAK_NVCC_FLAGS`, `TENYAK_NVCC_JOBS`, `TENYAK_NVCC_CACHE`) are rows of the
+generated knob reference ([`CONFIG.md`](CONFIG.md), "Build and launcher
+variables"), which owns their type, default, effect and expiry. The one detail
+it does not carry: nvcc runs with `--compress-mode=size`, so the fatbins are
+ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only
+compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches.
+
+`tenyak_inkling2*` in a `TENYAK_KERNEL_FILES` list covers all seven Inkling units:
+the six `sm_121` families `tenyak_inkling2_attnres.cu`, `tenyak_inkling2_msggate.cu`,
+`tenyak_inkling2_msggate_fused.cu` (the fused decode message-gate chain, #70),
+`tenyak_inkling2_attn.cu` (decode and prefill attention), `tenyak_inkling2_head.cu` and
+`tenyak_inkling2_misc.cu` (Q/K/V/R split and prep, short convolutions) plus the separate
+`sm_121a` unit `tenyak_inkling2_mma.cu`. The six share `tenyak_inkling2.cuh`; pin the
+prefix, since any one of them alone fails at link time.
+
+`tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
+are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
+a skinny file does not rebuild one 35 s unit. The lossless coded-weight GEMM (`tenyak_skinny_coded.cuh`, #60)
+is 24 kernels in 4 more shards (`tenyak_skinny_coded_s0..s3.cu`, ≈ 3 s each); they include `tenyak_skinny.cuh`
+but leave the raw shards' machine code untouched (`tools/sasscmp` prints IDENTICAL for `tenyak_skinny_s*.o`). The coded decode helpers
+(`coded_decode8`, `coded_patch`) live in `tenyak_coded_dec.cuh`, shared with the coded hyper-connection kernels in `tenyak_hc.cu` (#71). A kernel edit now costs the
+build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
+longest single file); under `release` the Rust bins then re-link for ~35 s
+(thin LTO, one codegen unit) whatever the build script does.
+
+**Kernel edit loop:** `cargo build --profile dev-release --workspace` (binaries
+in `target/dev-release/`, no LTO, 16 codegen units, incremental: a one-line
+`tenyak_ops.cu` edit is ~15 s end to end, 2.4 s of it nvcc, against ~40 s under
+`release`) — or build only the bin you test, `cargo build --release -p tenyak-cuda
+--bin opstest`. Never take perf numbers, baselines or a gate run from
+`dev-release`: the gate and every example in this file use `target/release`.
+
+`cargo build --all-targets` and `cargo clippy --release --workspace
+--all-targets` are warning-free; keep them that way (lint policy: workspace
+`Cargo.toml`).
+
+**The C header.** Every `extern "C"` kernel entry point has a prototype in
+`kernels/tenyak_api.h` (in the section of the `.cu` that defines it, with
+parameter names; `TY_CUDA_ONLY` marks one with no Rust binding) and a `fn` in an
+`extern "C"` block of `crates/tenyak-cuda/src/*.rs`. Add both, then the
+definition. The two sides are held together at build time: every `.cu` that
+defines an `extern "C"` function (all but the 8 raw and 4 coded skinny shards, which define
+none) includes the header first, so nvcc rejects a definition whose parameter types,
+constness, arity or return type differ; `build.rs` compares the header with
+every Rust declaration (`crates/tenyak-cuda/build/ffi_check.rs`; fixtures in
+`cargo test -p tenyak-cuda --test ffi_check`) and fails the build naming both
+signatures. `-Xcompiler -Werror=missing-declarations` makes an `extern "C"`
+definition with no prototype an error, and with it any non-`static` host helper
+nothing declares first: make it `static`, put it in an anonymous namespace, or
+declare it. Device structs copied as raw bytes (`SconvDesc`) are not in the
+header; a `static_assert` in the `.cu` and a const assert in the `.rs` pin
+their layout. `kernels/tests/*.cu` are hand-built and outside all of this.
+
+**In a git worktree:** `export CARGO_TARGET_DIR=$PWD/target` (so agents do not
+share a cargo lock or clobber binaries), keep a **real** `tmp/` and link only
+the three GPU lease files to the main checkout's, so every tree takes the same
+leases. `tools/quiet`, `tools/gpu` and `tools/gate` refuse a linked `tmp/`, a
+missing link or a local regular lock file, and say which link is wrong:
+
+```bash
+export CARGO_TARGET_DIR=$PWD/target
+ln -sfn <main checkout>/models models
+ln -sfn <main checkout>/refdata refdata
+mkdir -p tmp
+for l in gpu.lock gpu.bench.lock gpu.mem.lock; do ln -sfn <main checkout>/tmp/$l tmp/$l; done
+```
+
+Never `git add -A` there (`models` and `refdata` are symlinks, `tmp` is
+ignored): add explicit paths.
+
+## One GPU, one memory pool
+
+* GPU and host allocations come out of the same 121.6 GiB.
+* Qwen4 BF16 is 105.84 GiB on disk and **67.7 GiB resident** (60.0 routed
+  experts + 4.2 dense + 1.9 embed/lm_head + 1.6 MTP); its 38.15 GiB n-gram
+  table is never copied, only streamed from the mmap through the page cache.
+  The FP8 checkpoint is 54.6 GiB on disk, **37.0 GiB resident**, with a
+  19.07 GiB n-gram table.
+* On top of that the coded decode copy of the dense weights (`TENYAK_CODED`,
+  default on) is **3.48 GiB** on both checkpoints (2.80 GiB of decode GEMM
+  matrices and 0.68 GiB of hyper-connection down / up matrices, #71; ≈ 3.42 GiB
+  with the DFlash2 drafter, which builds no MTP head), taken out
+  of the expert warm budget and allocated once after the first forward when the
+  weights are resident; `memplan` counts it (`TENYAK_CODED=0` drops it, and the
+  hyper-connection part goes first when memory is short). `multibench` and
+  `ctxbench` time every pass after the first behind a **steady-state barrier**
+  (all weights resident, no warmer, `Engine::wait_coded()`:
+  `benchstate::steady_barrier`), print a `state` line per pass (resident, coded
+  phase and matrices, graphs; pass 1 says `cold`, later passes `steady`) and
+  exit 2 if that state changes while they time. A run whose weights can never
+  become resident (`TENYAK_WARM=0`, or a pooled KV cache that leaves the warm
+  budget too small) therefore fails at pass 2: `--repeat 1` times the cold pass
+  alone. Inkling has no coded copy yet (#69): its phase reads `none`.
+* **Two processes cannot both load the BF16 checkpoint**, and any timing taken
+  while another process is on the GPU is worthless.
+* **A PR that adds memory resident through Steady** must add its rows to
+  `MemoryPlan`, ship an auto-off on the 8 GiB optional floor unless the memory
+  is required, and re-run its preset with `tools/maxctx` and record the minimum.
+
+So **every command that touches the GPU runs through `tools/gpu`**:
+
+```bash
+tools/gpu ./target/release/opstest                   # short run: shared bench lease
+tools/gpu --exclusive ./target/release/ctxbench ...  # benchmark: exclusive
+```
+
+It takes advisory flock leases in order: `tmp/gpu.mem.lock` (only with
+`--needs-gib N`, which also waits for that much `MemAvailable`),
+`tmp/gpu.bench.lock` (benchmarks exclusive, short runs shared — a benchmark
+drains running short runs and blocks new ones) and `tmp/gpu.lock` (exclusive
+for everyone). An exclusive run then takes the **host quiet window**
+(`tmp/gpu.quiet.lock`, exclusive, via `tools/quiet_lock.py`). They only work
+because everyone uses them.
+
+The quiet window is the host side of the same idea: a timing taken beside
+another agent's compiler is worthless (#150), so a measurement holds it
+exclusively and heavy host work takes it shared through `tools/quiet`:
+
+```bash
+tools/quiet cargo build --release --workspace
+tools/quiet cargo clippy --release --workspace --all-targets
+tools/quiet cargo test --release -p tenyak-engine --lib
+tools/quiet python3 tools/some_cpu_script.py
+```
+
+The full order is `mem → bench → gpu → turn → quiet`; a job waits up to 600 s
+for an exclusive window and 3600 s for a shared one, and a writer that is
+waiting keeps new arrivals out while a waiting reader keeps its place. It is
+advisory like the GPU leases: an unwrapped job is simply not seen. **No
+nesting**: `tools/quiet` refuses `tools/quiet`, `tools/gpu` and `tools/gate`
+(which take the window themselves), and every entry refuses a descriptor
+inherited from an outer lease — that is how a shell started under a quiet
+window would otherwise wait for itself. The lock lives as long as the last
+copy of its descriptor, so never wrap a daemon or an idle shell, and never
+wait for the GPU while holding host access. Wrap the actual foreground job.
+A test that signals a waiting job first proves the child is queued on the exact
+resolved lock path (its `[quiet] waiting for the shared quiet window (<path>)`
+line), never from a fixed sleep.
+
+**Do not run a long benchmark unless the task asks for one.** The parent
+thread owns the long-context runs (512k / 1M). Delegated tasks use short
+correctness runs, and the tiny oracle model (`tools/oracle/tiny-model-stacked`,
+loads in milliseconds) whenever it can answer the question.
+
+**The weight holder** keeps weights resident between processes:
+
+```bash
+tools/gpu ./target/release/tenyak-hold models/qwen4-35b-a3b &   # ~10 s, holds 67.7 GiB
+./target/release/ctxbench models/qwen4-35b-a3b ...               # maps it over CUDA IPC in ~0.7 s
+kill <holder pid>                                                # by PID, never pkill -f
+```
+
+Its IPC handle is published in `/dev/shm/tenyak-hold-*`. While it runs 67.7 GiB is taken: an engine with `TENYAK_HOLD=0`, a second
+checkpoint or a PyTorch reference will not fit beside it. Stop it before a
+cold-boot measurement.
+
+`tools/gate` starts and stops holders of its own (BF16, then FP8): while it
+runs `/dev/shm/tenyak-hold-*` exists and up to ~68 GiB is held. A holder that
+is already running makes it exit 2, and it ignores `TENYAK_HOLD` from the
+environment.
+
+## Traps that have already cost hours
+
+* **Never use `/tmp`** (a ramdisk, lost on reboot). Scratch goes in the
+  gitignored `tmp/`, which may be wiped at any time. Reference data goes in
+  `refdata/`, which must not be (see "Where data lives").
+* **Never edit a running bash script.** Bash reads it by byte offset, so the
+  running copy executes garbage from the new text. Write a new file.
+* **Never install `torchvision` into `refdata/venv-oracle`.** It switches
+  `AutoImageProcessor` from the PIL backend to a different bicubic and
+  silently moves every vision golden. Video and Inkling imageproc use
+  `refdata/venv-video` (below).
+* `TENYAK_CHECK=max-layers=N` makes `forward` return empty logits — never set it for a
+  check that needs logits.
+* `ctxbench` must allocate `len + decode` for the state pool, or decode panics
+  with `"sequence length N exceeds max_len N-1"`.
+* The safetensors numpy loader returns a `bfloat16` numpy cannot use; load
+  with `safe_open(path, 'pt')` and `.float()`.
+* A long `python -c` heredoc containing "delete" is blocked by the permission
+  gate. Write the script to `tmp/` and run it.
+* `refdata/prompts/prompt-16k.txt` is **16,384 token ids, one per line**, not
+  prose (`tools/refbench/detok.py` turns it back into text).
+* `text_config.eos_token_id` is 248044 (`< |endoftext|>`), not the chat
+  terminator `< |im_end|>` (248046); `generation_config.eos_token_id` is both.
+  `tenyak-serve` stops on all of them.
+* The `Engine` is `!Send` (raw CUDA handles): build it on the thread that uses
+  it, which is why `tenyak-serve` builds it inside its worker thread.
+* The tiny oracle model cannot carry the real tokenizer's control tokens (a
+  256-wide vocabulary has no room for them); `tenyak-serve`'s `mktinytok`
+  makes a byte-level tokenizer instead.
+* The QSA attention writes its output over `q`; a self-check that re-runs it
+  must copy `q` first.
+* `ncu` works without root (`RmProfilingAdminOnly: 0`); run it under
+  `tools/gpu --exclusive`. Model-free drivers (`moefp8check`, `moecheck`) are the
+  easiest targets. **Pin the launch with `--launch-skip` and check its grid**:
+  `moefp8check`'s first pipelined MoE launches are T = 17, not a prefill size.
+  GB10 has no `dram__*` metrics; memory traffic is
+  `lts__d_sectors_fill_sysmem.sum` × 32 B. Its durations are at base clock with
+  cold caches, not kernel times.
+* There is no passwordless sudo, so no `/proc/sys/vm/drop_caches`
+  (`tools/coldcache` evicts with `posix_fadvise` instead).
+* A decode profile taken while the background warmer runs is **eager** (no CUDA
+  graphs): use `ctxbench --warm-first` (it runs the barrier before pass 1), or
+  read pass 2 or later.
+
+## Verify
+
+**Merge to `main` only on a full `tools/gate` PASS:**
+
+```bash
+tools/gate                  # everything, ~80–85 min, exit 0 = pass
+tools/gate unit fast cpu    # ~5–7 min: run at least this before calling a change safe
+tools/gate correct exact    # any subset of: unit fast cpu sanitize correct exact fp8 inkling perf
+tools/gate unit             # seconds after the tree is built, no GPU lease: the CPU-only tests while the GPU is busy
+tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
+tools/gate fast --allow-env # with TENYAK_* set: recorded, never a baseline
+```
+
+After the cold-load checks, `correct` and `fp8` run each real-model check
+(bar `storecheck`) against a weight holder; a step that was meant to and did not map it fails, as
+does a cold-load step that did. Inkling, `perf` (bar its warm-boot timing's own short-lived holder) and BF16 `exact` never use one.
+The report ends with the time of every step.
+
+| stage | what it runs |
+|---|---|
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix, `tools/test_provenance.py`: the bench `--json` schema and its agreement with the printed metrics, `tools/test_numerics_epoch.py`: the `NUMERICS_EPOCH` drift rule and the `--update-baseline` reference decision, `tools/test_sasscmp.py`: `tools/sasscmp`'s `KERNEL_ID` modes, `tools/test_ab.py`: `tools/ab`'s provenance rules, verdicts and lease refusals, and `tools/test_readme_numbers.py`: the README headline renderer and source validator; the row reports how many tests ran) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
+| `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, and the fused decode message-gate chain against the four-launch chain it replaces, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, the model-free kernel checks `ltcheck`, `moedcheck`, `qsatccheck`, `skinnyfp8` at the real shapes, and `ngramcheck` (n-gram row ids vs the oracle), `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), `gpu_bufspec` (both models' core owners — Qwen4 workspace, state pool and rotary table, Inkling state pool and workspace — live buffers against the tables they allocated from, one test at a time), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control), tiny Inkling's `forwardcheck`, `schedcheck` and its `--invariants`, `prefixcheck`, `forkcheck`, `kvpoolcheck`, `graphcheck` (permutation replay plus the architecture's group-boundary line), `rowinv`, `detcheck` at default and fp8 KV (`forwardcheck` at default KV only, #95), `inkdecodecheck` against the teacher-forced decode goldens, `logprobcheck` with the tiny tokenizer fixture, and the serve smoke row (`serve_e2e.py --smoke`: one streamed chat, `/metrics`, clean exit); tiny Qwen `graphcheck`, `rowinv` T=8/16 and `detcheck` T=1/32/400 || `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 28 of them (with the coded-GEMM and coded-HC checks, Inkling's `inkattncheck` / `inkmoedcheck` and tiny Inkling's `forwardcheck` / `schedcheck` / `forkcheck` / `logprobcheck` / `inkdecodecheck` / pooled `prefixcheck` under fp8 KV), racecheck on 14 (see "Sanitizer" below), about 11 min; 0 errors, 0 warnings, the check's own pass line || `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present), and the README headline table (`python3 tools/readme-numbers --check`) |
+| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck` (permutation replay and Qwen4's group-boundary split; also `graphcheck head off`), `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_CHECK=qsa-exactcheck=…`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
+| `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
+| `fp8` | FP8 checkpoint when present: `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor, `multibench` exactness |
+| `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`; the real-checkpoint correctness rows (`forwardcheck` against the fp32/bf16 oracles, `prefixcheck`, `forkcheck`, `visioncheck`, `logprobcheck`, `rowinv` T=8/16 across the SWA window, `detcheck` T=1/20/400 with `--runs 2`, `structcheck`, `graphcheck` (permutation replay and cross-boundary key reuse)); and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
+| `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, and the mixed-load latency row (three decoding agents beside a 64k uncached prompt: overlap ITL p99 / mean and the long prompt's TTFT, #105), against `bench/baseline.json` |
+
+Real `prefixcheck --faults` stays off the gate (tiny Inkling gates all seven fault sections),
+and `logprobcheck`'s normal row covers its speculation helper (`--spec-only`).
+
+A test that cannot find its fixture fails; GPU tests live in `crates/*/tests/gpu_*.rs`,
+never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU. The two
+that need checkpoint weights or an optional checkpoint — Inkling-2-Mini's store and
+the FP8 config — are standalone targets in `crates/tenyak-model/tests/`, run at the
+start of the `inkling` and `fp8` stages.
+
+**The `--lib` floor comes from the main base's gate evidence, never a literal.**
+`unit / unit tests` takes the merge-base of `HEAD` with the main ref
+(`refs/remotes/tenyak/main`, else `origin/main`, a unique other remote main, else local
+`main`) and reads `refs/notes/gate` on that base — or on its second parent, only when
+the merge commit has the same tree. A usable note is a clean default-environment PASS
+with every non-optional stage and exactly one `unit / unit tests / pass / N passed`
+row; a branch's own note never lowers the floor. Publish and fetch notes after each
+merge (`git push tenyak refs/notes/gate`, `git fetch tenyak
+refs/notes/gate:refs/notes/gate`); without usable evidence the gate counts the base's
+`--lib` tests in a private `git archive` copy (an extra base build — fetched notes
+avoid it), and fails rather than fall back to zero. Never edit the floor to make a
+count fit. A deliberate net test removal must be acknowledged exactly:
+`tools/gate unit --ack-lib-removal COUNT ISSUE` (both positive decimals, given once,
+only when the unit stage runs), e.g. `--ack-lib-removal 1 184` for 386 → 385. It is
+refused when stale, larger or smaller than the actual loss, or when it would leave no
+tests; a loss without it fails, and the next merged, tested main tree establishes the
+new count. The report records the base, source, minimum and observed count outside
+the check table (and in `report.json` as `unit_floor`).
+
+**Engine settings are flags, not environment.** Every bench and check takes
+`--kv-cache-dtype`, `--kv-cache-gb`, `--drafter mtp|off|dflash2` (default `mtp`, the
+checkpoint's own drafter; not the server's `auto`), `--drafter-dir`, `--mtp-head` (keep
+the MTP head beside DFlash2), `--spec-k` and `--print-options` (print the first engine's
+spec as JSON and exit before any weight opens). `--slots` and `--max-len` are taken only
+where the binary's sections are not pinned to a size. A new bench or check calls
+`checkkit::init` and builds through `checkkit` (`crates/tenyak-engine/src/checkkit.rs`);
+`tenyak-serve` and `memplan` have flags of their own.
+
+The checkpoints, fixtures, drafters, prompt sets, KV formats and each preset's
+published floors live in [`bench/models.toml`](../bench/models.toml), which
+`tools/gate` loads with Python 3.11+'s `tomllib`: one `[models.<id>]` per real
+checkpoint, one `[presets.<id>]` per daily preset. The step lists and commands are
+unchanged; the manifest only says which checkpoint and fixture each recipe uses, and
+`unit` checks the schema and that every path it references outside `models/` and
+`refdata/` is tracked and on disk. The report's `## model × check` section gives
+each model a PASS / FAIL / not run / not applicable per logical check, so a gap is
+visible: `not run` also covers a check no stage runs yet, a re-seeded reference or
+an allowed drift, and a metric that was filtered out or has no baseline, and a row
+marked `(shared by arch)` is one tiny-fixture or kernel run standing in for every
+checkpoint of that architecture, never the real weights. A cell marked `not applicable`
+carries its reason in `bench/models.toml` (`[tiny.inkling.not_applicable]` /
+`[tiny.qwen.not_applicable]`), footnoted below the matrix. The verified max contexts
+and their headroom floor are data in the manifest, not something the gate schedules;
+the method is [`bench/README.md`](bench/README.md) and #114 re-measures them.

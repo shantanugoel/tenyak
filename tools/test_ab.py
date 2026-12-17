@@ -388,6 +388,96 @@ class AbTest(unittest.TestCase):
         for got_argv, _ in runner.calls:
             self.assertEqual(got_argv[-2:], ["--spec-k", "0"])
 
+    def drafter_argv(self, out_name="drafters", a="mtp", b="dflash", allow="engine", bench="multibench"):
+        argv = ["--bench", bench, "--model", "qwen_fp8", "--set", "1x", "--repeat", "2",
+                "--expect-a", HEAD, "--expect-b", HEAD, "--bin", "target/release",
+                "--a-drafter", a, "--b-drafter", b, "--out", self.out_dir(out_name)]
+        return argv + (["--allow-change", allow] if allow else [])
+
+    def test_drafter_mode_runs_one_binary_with_each_arms_engine_flags(self):
+        code, runner, _, out, err = self.run_ab(self.drafter_argv(a="plain"),
+                                                self.docs([100.0, 100.0], [100.0, 100.0]))
+        self.assertEqual(code, 0, err)
+        gm = AB.load_gate(REAL_ROOT).gate_models
+        catalog = gm.load_models(REAL_ROOT)
+        want = {name: gm.engine_args(catalog["drafters"][name]["engine"]) for name in ("plain", "dflash")}
+        self.assertNotEqual(want["plain"], want["dflash"])
+        for (got_argv, _), arm in zip(runner.calls, arms_order(2)):
+            flags = want["plain" if arm == "A" else "dflash"]
+            self.assertEqual(got_argv[-len(flags):], flags)
+        self.assertEqual(len({got_argv[0] for got_argv, _ in runner.calls}), 1)
+        res = self.read_result("drafters")
+        self.assertIn('"a_drafter": "plain"', json.dumps(res))
+        self.assertIn('"b_drafter": "dflash"', json.dumps(res))
+        self.assertIn("multibench qwen_fp8 1x plain->dflash", self.read_summary("drafters"))
+
+    def test_drafter_mode_refusals_come_before_any_run(self):
+        base = self.drafter_argv("refused")
+        other = list(base)
+        other[other.index("--expect-b") + 1] = PREV
+        cases = [
+            (self.drafter_argv("refused", allow=None), "--allow-change engine"),
+            (self.drafter_argv("refused", allow="kv_dtype"), "--allow-change engine"),
+            (self.drafter_argv("refused", b="mtp"), "same drafter"),
+            (self.drafter_argv("refused", bench="ctxbench"), "only for --bench multibench"),
+            (base + ["--drafter", "mtp"], "--drafter cannot be combined"),
+            (base + ["--a", f"{FAKE_X}=1", "--b", ""], "choose exactly one mode"),
+            (base + ["--a-bin", "x", "--b-bin", "y"], "choose exactly one mode"),
+            (self.drafter_argv("refused", b="dspark"), "has no drafter 'dspark'"),
+            (other, "must name the same commit"),
+        ]
+        for argv, needle in cases:
+            code, runner, _, _, err = self.run_ab(argv, [])
+            self.assertEqual((code, runner.calls), (2, []), needle)
+            self.assertIn(needle, err)
+
+    def test_ab_prompt_sets_resolve_and_unknown_sets_are_refused(self):
+        argv = self.argv(out_name="agent")
+        argv[argv.index("--set") + 1] = "agent4x"
+        code, runner, _, _, err = self.run_ab(argv, self.docs([100.0, 100.0], [100.0, 100.0]))
+        self.assertEqual(code, 0, err)
+        want = AB.load_gate(REAL_ROOT).gate_models.load_models(REAL_ROOT)["ab_prompt_sets"]["agent4x"]
+        got = runner.calls[0][0]
+        self.assertEqual(got[got.index("--prompts") + 1], ",".join(want))
+        argv = self.argv(out_name="nope")
+        argv[argv.index("--set") + 1] = "agent8x"
+        code, runner, _, _, err = self.run_ab(argv, [])
+        self.assertEqual((code, runner.calls), (2, []))
+        self.assertIn("has no prompt set 'agent8x'", err)
+        self.assertIn("ctx8k1x", err)
+
+    def test_kv_cache_dtype_and_budget_go_to_both_arms(self):
+        argv = self.argv(out_name="kv", kv_cache_dtype="nvfp4", budget=16384)
+        code, runner, _, _, err = self.run_ab(argv, self.docs([100.0, 100.0], [100.0, 100.0]))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(runner.calls), 4)
+        for got_argv, _ in runner.calls:
+            self.assertEqual(got_argv[got_argv.index("--kv-cache-dtype") + 1], "nvfp4")
+            self.assertEqual(got_argv[got_argv.index("--budget") + 1], "16384")
+        summary = self.read_summary("kv")
+        self.assertIn("budget 16384", summary)
+        self.assertIn("kv nvfp4", summary)
+        argv = ["--bench", "ctxbench", "--model", "qwen_fp8", "--len", "8192", "--chunk", "8192",
+                "--repeat", "2", "--expect-a", HEAD, "--expect-b", HEAD, "--a-bin", "target/release-a",
+                "--b-bin", "target/release-b", "--kv-cache-dtype", "nvfp4", "--out", self.out_dir("kvctx")]
+        docs = self.docs([26.0, 26.0], [26.0, 26.0], tool="ctxbench", metric="decode")
+        code, runner, _, _, err = self.run_ab(argv, docs)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(runner.calls), 4)
+        for got_argv, _ in runner.calls:
+            self.assertEqual(got_argv[got_argv.index("--kv-cache-dtype") + 1], "nvfp4")
+        for over, needle in (({"kv_cache_dtype": "int4"}, "has no KV format 'int4'"),
+                             ({"budget": 0}, "--budget must be positive")):
+            code, runner, _, _, err = self.run_ab(self.argv(out_name="bad", **over), [])
+            self.assertEqual((code, runner.calls), (2, []), needle)
+            self.assertIn(needle, err)
+        argv = ["--bench", "ctxbench", "--model", "qwen_fp8", "--repeat", "2", "--expect-a", HEAD,
+                "--expect-b", HEAD, "--null", "--bin", "target/release", "--budget", "64",
+                "--out", self.out_dir("bad")]
+        code, runner, _, _, err = self.run_ab(argv, [])
+        self.assertEqual((code, runner.calls), (2, []))
+        self.assertIn("--budget is only for --bench multibench", err)
+
     def test_a_commit_older_than_the_engine_flags_is_refused(self):
         gm = AB.load_gate(REAL_ROOT).gate_models
         with mock.patch.object(gm, "takes_engine_flags", return_value=False):

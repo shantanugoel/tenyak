@@ -748,6 +748,30 @@ class GateModelsTest(unittest.TestCase):
             gm.validate_tracked(REAL_ROOT, bad)
         self.assertIn("tools/oracle/tiny-model-stackedd", str(x.exception))
 
+    def test_ab_prompt_sets(self):
+        """`tools/ab`'s own sets: optional, never a model's, and both the .ids and
+        its .json source are paths the manifest requires."""
+        c = self.catalog()
+        self.assertEqual(sorted(c["ab_prompt_sets"]), ["agent1x", "agent4x", "ctx8k1x", "ctx8k4x"])
+        self.assertEqual(sorted(c["prompt_sets"]), ["1x", "2x", "4x"])
+        paths = gm.required_paths(c)
+        for files in c["ab_prompt_sets"].values():
+            for ids in files:
+                self.assertIn(ids, paths)
+                self.assertIn(ids.removesuffix(".ids") + ".json", paths)
+        raw = self.raw()
+        del raw["ab_prompt_sets"]
+        self.assertEqual(gm._validate(raw)["ab_prompt_sets"], {})
+        bad = copy.deepcopy(c)
+        bad["ab_prompt_sets"]["ctx8k1x"] = ["bench/prompts/vanished.ids"]
+        with self.assertRaises(gm.ManifestError) as x:
+            gm.validate_tracked(REAL_ROOT, bad)
+        self.assertIn("bench/prompts/vanished.ids", str(x.exception))
+        sibling = "bench/prompts/ctx8k-a.json"  # an .ids whose .json source is not tracked
+        with self.assertRaises(gm.ManifestError) as x:
+            gm.validate_tracked(REAL_ROOT, c, index=set(gm.git_index(REAL_ROOT)) - {sibling})
+        self.assertIn(sibling, str(x.exception))
+
     def test_removed_model(self):
         """A broken cross-reference and a clean removal from every section: the first
         is a manifest error, the second is caught by the gate's projection (exit 2,
@@ -843,7 +867,20 @@ class GateModelsTest(unittest.TestCase):
         def bad_version(r):
             r["version"] = 2
 
+        def ab_set(name, files):
+            return lambda r: r["ab_prompt_sets"].__setitem__(name, files)
+
+        ids = ["bench/prompts/ctx8k-a.ids"]
+
         cases = [
+            ("an ab set named without a stream count", ab_set("agent", ids), "ab_prompt_sets.agent"),
+            ("an ab set label that starts with a digit", ab_set("8k1x", ids), "ab_prompt_sets.8k1x"),
+            ("a digit before the count is read as part of it", ab_set("ctx81x", ids), "named for 81 streams"),
+            ("an ab set whose name is not its stream count", ab_set("agent2x", ids), "ab_prompt_sets.agent2x"),
+            ("an ab set named like a gate set", ab_set("4x", ids * 4), "ab_prompt_sets.4x"),
+            ("an ab prompt that is not token ids", ab_set("agent1x", ["bench/prompts/ctx8k-a.json"]),
+             "ab_prompt_sets.agent1x[0]"),
+            ("an ab prompt path with traversal", ab_set("agent1x", ["bench/../a.ids"]), "ab_prompt_sets.agent1x[0]"),
             ("perf_order is not a permutation of model_order",
              lambda r: r.__setitem__("perf_order", ["qwen_bf16", "inkling"]), "perf_order"),
             ("a secret-named drafter override", mtp_env, "drafters.dflash.fp8_drafter.TENYAK_API_KEY"),
