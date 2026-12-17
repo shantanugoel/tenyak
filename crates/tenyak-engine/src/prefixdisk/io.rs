@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use tenyak_cuda::PinnedBuf;
 
 use super::format::{decode_header, DecodedHeader};
-use super::{HeaderErr, CHECKSUM_CHUNK, DIRECT_ALIGN, FORMAT_VERSION, MAGIC, V2_FINGERPRINT_END, V2_FINGERPRINT_OFF};
+use super::{HeaderErr, CHECKSUM_CHUNK, DIRECT_ALIGN, FORMAT_VERSION, MAGIC};
 
 // ------------------------------------------------------------------ strict O_DIRECT I/O
 
@@ -297,12 +297,7 @@ pub(super) fn read_header_direct(path: &Path, ring: &Arc<PinnedRing>) -> Result<
         return Err(HeaderErr::Corrupt("prefix disk: format version 0".into()));
     }
     if ver < FORMAT_VERSION {
-        let v2_model = (ver == 2).then(|| {
-            let mut m = [0u8; 32];
-            m.copy_from_slice(&first[V2_FINGERPRINT_OFF..V2_FINGERPRINT_END]);
-            m
-        });
-        return Err(HeaderErr::Older { ver, v2_model, file_bytes: file_len });
+        return Err(HeaderErr::Older { ver, file_bytes: file_len });
     }
     if ver > FORMAT_VERSION {
         return Err(HeaderErr::Newer(ver));

@@ -360,12 +360,12 @@ impl Engine {
         self.runner.drafter_multi_k_cap(n, spec_k)
     }
 
-    pub fn head_rows(&self, slot: usize) -> usize {
-        self.runner.head_rows(slot)
+    pub fn aux_rows(&self, slot: usize) -> usize {
+        self.runner.aux_rows(slot)
     }
 
-    pub fn set_head_rows(&mut self, slot: usize, rows: usize) {
-        self.runner.set_head_rows(slot, rows);
+    pub fn set_aux_rows(&mut self, slot: usize, rows: usize) {
+        self.runner.set_aux_rows(slot, rows);
     }
 
     pub fn copy_slot_meta(&mut self, src: usize, dst: usize) {

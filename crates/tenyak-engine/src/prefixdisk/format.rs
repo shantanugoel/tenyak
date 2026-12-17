@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::forward::Engine;
 use crate::prefix::CachePoint;
 
-use super::{DiskEntry, DiskPoint, DiskRange, HeaderErr, HeaderIdent, WriterIdentity, CHECKSUM_CHUNK, CHECKSUM_FIELD_OFF, DIRECT_ALIGN, FIXED_HEADER_LEN, FORMAT_VERSION, MAGIC, V2_FINGERPRINT_END, V2_FINGERPRINT_OFF};
+use crate::prefixstore::{AuxId, AuxRows};
+
+use super::{DiskAuxBank, DiskEntry, DiskPoint, DiskRange, HeaderErr, HeaderIdent, WriterIdentity, CHECKSUM_CHUNK, CHECKSUM_FIELD_OFF, DIRECT_ALIGN, FIXED_HEADER_LEN, FORMAT_VERSION, MAGIC, MAX_AUX_BANKS};
 
 // ------------------------------------------------------------------ alignment & hashing
 
@@ -111,14 +113,17 @@ pub(super) struct HeaderLayout {
 pub(super) fn compute_layout(
     tokens_len: usize,
     calls_len: usize,
+    n_aux: usize,
     sizes: &[usize],
     snap_bytes: usize,
-    points_meta: &[(usize, CachePoint, usize, Option<u32>, &[u8], u64)],
+    points_meta: &[(usize, CachePoint, Vec<usize>, Option<u32>, &[u8], u64)],
 ) -> HeaderLayout {
     // Compute exact header byte size up front so payload offsets are fixed before writing.
     let mut hdr_len = FIXED_HEADER_LEN;
     hdr_len += tokens_len * 4;
     hdr_len += calls_len * 8;
+    // id(4) + rows_kind(4) + rows(8)
+    hdr_len += 16 * n_aux;
     let mut range_nchunks = Vec::with_capacity(sizes.len());
     for &sz in sizes {
         let padded = align_up(sz, DIRECT_ALIGN);
@@ -130,9 +135,11 @@ pub(super) fn compute_layout(
     let state_padded = align_up(snap_bytes, DIRECT_ALIGN);
     let state_nchunks = state_padded.div_ceil(CHECKSUM_CHUNK);
     for p in points_meta {
-        // pos(8)+kind(1)+pad(3)+head_next(4)+mtp_rows(8)+stamp(8)+meta_len(4)+meta_bytes
-        // +state_offset(8)+state_len(8)+state_padded(8)+n_chunks(4)+state_nchunks*8
-        hdr_len += 64 + p.4.len() + state_nchunks * 8;
+        // pos(8)+kind(1)+pad(3)+head_next(4)+aux_rows(8 n_aux)+stamp(8)+meta_len(4)
+        // +meta_bytes+state_offset(8)+state_len(8)+state_padded(8)+n_chunks(4)
+        // +state_nchunks*8
+        debug_assert_eq!(p.2.len(), n_aux);
+        hdr_len += 56 + 8 * n_aux + p.4.len() + state_nchunks * 8;
     }
 
     let header_region_bytes = align_up_u64(hdr_len as u64, DIRECT_ALIGN as u64);
@@ -149,11 +156,12 @@ pub(super) fn compute_layout(
         cur += padded;
     }
     let mut points = Vec::with_capacity(points_meta.len());
-    for &(pos, kind, mtp_rows, head_next, point_meta, stamp) in points_meta {
+    for (pos, kind, aux_rows, head_next, point_meta, stamp) in points_meta {
+        let (pos, kind, head_next, stamp) = (*pos, *kind, *head_next, *stamp);
         points.push(DiskPoint {
             pos,
             kind,
-            mtp_rows,
+            aux_rows: aux_rows.clone(),
             head_next,
             point_meta: point_meta.to_vec(),
             stamp,
@@ -180,7 +188,7 @@ pub(super) fn encode_header(
     lt_chain: &[u8; 32],
     uid: u64,
     created_unix: u64,
-    head_rows: usize,
+    aux_banks: &[DiskAuxBank],
     snap_bytes: usize,
     total_file_bytes: u64,
     header_region_bytes: u64,
@@ -201,7 +209,7 @@ pub(super) fn encode_header(
     out.extend_from_slice(lt_chain);
     out.extend_from_slice(&uid.to_le_bytes());
     out.extend_from_slice(&created_unix.to_le_bytes());
-    out.extend_from_slice(&(head_rows as u64).to_le_bytes());
+    out.extend_from_slice(&(aux_banks.len() as u64).to_le_bytes());
     out.extend_from_slice(&(snap_bytes as u64).to_le_bytes());
     out.extend_from_slice(&total_file_bytes.to_le_bytes());
     out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
@@ -218,6 +226,11 @@ pub(super) fn encode_header(
     for &c in calls {
         out.extend_from_slice(&(c as u64).to_le_bytes());
     }
+    for b in aux_banks {
+        out.extend_from_slice(&(b.id as u32).to_le_bytes());
+        out.extend_from_slice(&(b.kind as u32).to_le_bytes());
+        out.extend_from_slice(&(b.rows as u64).to_le_bytes());
+    }
     for r in ranges {
         out.extend_from_slice(&r.file_offset.to_le_bytes());
         out.extend_from_slice(&r.exact_len.to_le_bytes());
@@ -232,7 +245,9 @@ pub(super) fn encode_header(
         out.push(kind_to_u8(p.kind));
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&p.head_next.unwrap_or(u32::MAX).to_le_bytes());
-        out.extend_from_slice(&(p.mtp_rows as u64).to_le_bytes());
+        for &n in &p.aux_rows {
+            out.extend_from_slice(&(n as u64).to_le_bytes());
+        }
         out.extend_from_slice(&p.stamp.to_le_bytes());
         out.extend_from_slice(&(p.point_meta.len() as u32).to_le_bytes());
         out.extend_from_slice(&p.point_meta);
@@ -254,7 +269,7 @@ pub(super) fn encode_header(
     out
 }
 
-fn header_checksum(hdr: &[u8]) -> u64 {
+pub(super) fn header_checksum(hdr: &[u8]) -> u64 {
     let mut copy = hdr.to_vec();
     copy[CHECKSUM_FIELD_OFF..CHECKSUM_FIELD_OFF + 8].fill(0);
     fnv1a_bytes(&copy)
@@ -286,7 +301,7 @@ fn read_u64(buf: &[u8], off: &mut usize) -> Result<u64, String> {
 pub(super) fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedHeader, HeaderErr> {
     // The version comes first, before any length field: a layout that moved
     // `header_region_bytes` must be recognised as newer, never as corrupt.
-    if buf.len() < 24 {
+    if buf.len() < 12 {
         return Err(HeaderErr::Corrupt("prefix disk: header buffer too small".into()));
     }
     if buf[0..8] != MAGIC {
@@ -297,25 +312,15 @@ pub(super) fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> 
         return Err(HeaderErr::Corrupt("prefix disk: format version 0".into()));
     }
     if ver < FORMAT_VERSION {
-        let v2_model = if ver == 2 {
-            if buf.len() < V2_FINGERPRINT_END {
-                return Err(HeaderErr::Corrupt("prefix disk: truncated v2 header".into()));
-            }
-            let mut m = [0u8; 32];
-            m.copy_from_slice(&buf[V2_FINGERPRINT_OFF..V2_FINGERPRINT_END]);
-            Some(m)
-        } else {
-            None
-        };
-        return Err(HeaderErr::Older { ver, v2_model, file_bytes: actual_file_len });
+        return Err(HeaderErr::Older { ver, file_bytes: actual_file_len });
     }
     if ver > FORMAT_VERSION {
         return Err(HeaderErr::Newer(ver));
     }
-    decode_v3(buf, path, actual_file_len).map_err(HeaderErr::Corrupt)
+    decode_v4(buf, path, actual_file_len).map_err(HeaderErr::Corrupt)
 }
 
-fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedHeader, String> {
+fn decode_v4(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedHeader, String> {
     if buf.len() < FIXED_HEADER_LEN {
         return Err("prefix disk: header buffer too small".into());
     }
@@ -348,7 +353,7 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
     off += 32;
     let uid = read_u64(buf, &mut off)?;
     let created_unix = read_u64(buf, &mut off)?;
-    let head_rows = read_u64(buf, &mut off)? as usize;
+    let n_aux = read_u64(buf, &mut off)?;
     let snap_bytes = read_u64(buf, &mut off)? as usize;
     let total_file_bytes = read_u64(buf, &mut off)?;
     let n_tokens = read_u32(buf, &mut off)? as usize;
@@ -369,6 +374,10 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
         ));
     }
 
+    if n_aux > MAX_AUX_BANKS as u64 {
+        return Err(format!("prefix disk: {n_aux} aux banks (at most {MAX_AUX_BANKS})"));
+    }
+
     let hdr = &buf[..header_bytes];
     let mut tokens = Vec::with_capacity(n_tokens);
     for _ in 0..n_tokens {
@@ -377,6 +386,25 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
     let mut calls = Vec::with_capacity(n_calls);
     for _ in 0..n_calls {
         calls.push(read_u64(hdr, &mut off)? as usize);
+    }
+    let mut aux_banks: Vec<DiskAuxBank> = Vec::with_capacity(n_aux as usize);
+    for _ in 0..n_aux {
+        let raw_id = read_u32(hdr, &mut off)?;
+        let raw_kind = read_u32(hdr, &mut off)?;
+        let rows = read_u64(hdr, &mut off)? as usize;
+        let id = AuxId::from_u32(raw_id).ok_or_else(|| format!("prefix disk: unknown aux bank {raw_id}"))?;
+        let kind = AuxRows::from_u32(raw_kind)
+            .ok_or_else(|| format!("prefix disk: unknown aux rows rule {raw_kind}"))?;
+        if aux_banks.iter().any(|b| b.id == id) {
+            return Err(format!("prefix disk: aux bank {raw_id} twice"));
+        }
+        if rows > tokens.len() {
+            return Err(format!("prefix disk: aux bank {raw_id} of {rows} rows for {} tokens", tokens.len()));
+        }
+        if kind == AuxRows::Trunk && rows != tokens.len() {
+            return Err(format!("prefix disk: trunk aux bank {raw_id} of {rows} rows for {} tokens", tokens.len()));
+        }
+        aux_banks.push(DiskAuxBank { id, kind, rows });
     }
     let mut ranges = Vec::with_capacity(n_ranges);
     for _ in 0..n_ranges {
@@ -409,7 +437,10 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
         off += 4;
         let hn_raw = read_u32(hdr, &mut off)?;
         let head_next = if hn_raw == u32::MAX { None } else { Some(hn_raw) };
-        let mtp_rows = read_u64(hdr, &mut off)? as usize;
+        let mut aux_rows = Vec::with_capacity(aux_banks.len());
+        for _ in 0..aux_banks.len() {
+            aux_rows.push(read_u64(hdr, &mut off)? as usize);
+        }
         let stamp = read_u64(hdr, &mut off)?;
         let meta_len = read_u32(hdr, &mut off)? as usize;
         if off + meta_len > hdr.len() {
@@ -429,7 +460,10 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
             || state_offset.checked_add(state_padded).is_none_or(|e| e > total_file_bytes)
             || nc != (state_padded as usize).div_ceil(CHECKSUM_CHUNK)
             || pos > tokens.len()
-            || mtp_rows.min(pos) > head_rows
+            || aux_banks.iter().zip(&aux_rows).any(|(b, &n)| match b.kind {
+                AuxRows::Trunk => n != pos,
+                AuxRows::Own => n.min(pos) > b.rows,
+            })
         {
             return Err("prefix disk: malformed point entry in header".into());
         }
@@ -440,7 +474,7 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
         points.push(DiskPoint {
             pos,
             kind,
-            mtp_rows,
+            aux_rows,
             head_next,
             point_meta,
             stamp,
@@ -467,7 +501,7 @@ fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedH
             stamp,
             tokens,
             calls,
-            head_rows,
+            aux_banks,
             snap_bytes,
             ranges,
             points,

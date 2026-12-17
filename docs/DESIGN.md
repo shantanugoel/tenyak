@@ -409,7 +409,7 @@ and the memory/RSS breakdown.
 ## 5. Architecture
 
 **Rust host + CUDA C++ kernels**, built with `cargo` and a `build.rs` that
-runs `nvcc` for `sm_121` (`sm_121a` for the block-scaled FP4/FP8 MMA kernels). Model capabilities (chat format, quantisation methods, prompt lookup, coded weights, QSA indexer, drafters, vision/video/mrope, KV formats, prefix-store aux, the decode expert crossover) are one pure table in `tenyak_model::ModelArch::caps`; add a model's row there instead of comparing `ModelArch` at feature sites. A tokenizer's chat format is decided from its control tokens or an explicit `tenyak_chat_format`, and must be the model's (`ModelConfig::load_tokenizer`). A drafter plugs in through `DrafterOps` (its per-slot state) and `DraftDriver` (drafting with engine access) in `spec.rs`: each runner holds one `ActiveDrafter`, and a new drafter implements both and is constructed into it. Model-specific types carry the model's prefix; an unprefixed engine type is shared. Rust owns mmap, scheduling, batching, tokenization
+runs `nvcc` for `sm_121` (`sm_121a` for the block-scaled FP4/FP8 MMA kernels). Model capabilities (chat format, quantisation methods, prompt lookup, coded weights, QSA indexer, drafters, vision/video/mrope, KV formats, the decode expert crossover) are one pure table in `tenyak_model::ModelArch::caps`; add a model's row there instead of comparing `ModelArch` at feature sites. A tokenizer's chat format is decided from its control tokens or an explicit `tenyak_chat_format`, and must be the model's (`ModelConfig::load_tokenizer`). A drafter plugs in through `DrafterOps` (its per-slot state) and `DraftDriver` (drafting with engine access) in `spec.rs`: each runner holds one `ActiveDrafter`, and a new drafter implements both and is constructed into it. Model-specific types carry the model's prefix; an unprefixed engine type is shared. Rust owns mmap, scheduling, batching, tokenization
 and the server; CUDA owns the math. Dense GEMMs go through cuBLASLt
 (autotuned, plans cached); everything else is hand-written in `kernels/`:
 the MoE (fused small-T GEMV path for decode and verify, a pipelined grouped
@@ -999,8 +999,9 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
   choice starts in it, or the pooled KV cache evicts it), and only then: its
   positional rows `[0, len)` (the QSA KV
   rows in the cache's dtype with their scales, the pooled indexer keys of
-  the complete groups, the MTP head's rows and keys; `Engine::store_ranges`,
-  the same ranges a copy between slots moves) and its resume points, each a
+  the complete groups, and each drafter's aux banks
+  (`DrafterOps::prefix_banks`: the MTP head's KV rows and keys, DSpark's KV);
+  `Engine::store_ranges`, the same ranges a copy between slots moves) and its resume points, each a
   copy of the running state (the snapshot pieces): the live end, and the
   pool snapshots the slot holds, at most `--prefix-checkpoints` of them, the
   most recently used.  A slot cut back in place stores what it held past
@@ -1056,8 +1057,10 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
   An entry's identity is that model digest plus the **build identity** — the
   `KERNEL_ID` of its canonical SASS, `NUMERICS_EPOCH`, the registry's
   `affects_numerics` knobs and the cuBLASLt version — plus the cuBLASLt picks
-  it was computed with.  Another model's entries are kept.  Another build's, or
-  this model's pre-#99, entries are **kept on disk, skipped and never
+  it was computed with.  Another model's entries are kept.  This model's
+  entries from another build, and every entry of an older store layout (the
+  current one, v4, frames the aux banks by id; of an older header only the
+  magic and version are read), are **kept on disk, skipped and never
   restored**, outside `--prefix-store-gb`, and reported at open with their GiB;
   `--prefix-store-prune` removes them under an exclusive lock on
   `DIR/.tenyak-prefix-store.lock` that every open tier holds shared.  `flock`

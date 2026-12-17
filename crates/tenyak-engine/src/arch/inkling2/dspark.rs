@@ -34,6 +34,7 @@ use tenyak_model::safetensors::Dtype;
 use tenyak_model::{Inkling2MtpConfig, Inkling2TextConfig, ModelStore, TensorId};
 
 use crate::forward::Engine;
+use crate::prefixstore::{AuxBank, AuxId, AuxRows};
 use crate::spec::{dspark_tau, running_products, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
 use crate::state::KvBank;
 
@@ -2332,6 +2333,12 @@ impl DrafterOps for DsparkDrafter {
 
     fn kv_bank(&self) -> Option<&KvBank> {
         self.full_kv()
+    }
+
+    #[allow(private_interfaces)]
+    fn prefix_banks(&self) -> Vec<AuxBank<'_>> {
+        let bank = self.full_kv().map(|bank| AuxBank { id: AuxId::DsparkKv, bank, keys: false, rows: AuxRows::Trunk });
+        bank.into_iter().collect()
     }
 
     fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {

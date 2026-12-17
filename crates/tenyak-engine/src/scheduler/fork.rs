@@ -58,7 +58,7 @@ pub(super) struct ForkSnap {
     pub(super) buf: Option<tenyak_cuda::DeviceBuf>,
     /// The MTP head's row count when it was taken (`pos` when the head is in
     /// step).
-    mtp_rows: usize,
+    aux_rows: usize,
 }
 
 /// Deliberately wrong forks, for `forkcheck`'s negative controls.
@@ -215,8 +215,8 @@ impl Scheduler {
             }
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
-                let head = self.engine.head_rows(pslot).min(pos);
-                if let Err(e) = self.engine.copy_prefix(pslot, dst, pos, head) {
+                let aux = self.engine.aux_rows(pslot).min(pos);
+                if let Err(e) = self.engine.copy_prefix(pslot, dst, pos, aux) {
                     self.engine.free_sequence(dst);
                     return Err(e);
                 }
@@ -372,7 +372,7 @@ impl Scheduler {
                     Some(o) if self.fork_copy || !prefer.contains(&dst) => o,
                     _ => dst,
                 };
-                let (pos, mtp_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.mtp_rows));
+                let (pos, aux_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.aux_rows));
                 let end = (pos + SPEC_MAX_K + 1).min(self.engine.max_len());
                 // The pooled KV cache.  A prompt the whole budget can no
                 // longer hold (`set_kv_budget` lowered under the group) can
@@ -445,7 +445,7 @@ impl Scheduler {
                     self.engine.free_sequence(dst);
                     return Err(e);
                 }
-                let head = self.spec_k > 0 && self.needs_head_sync() && mtp_rows == pos;
+                let head = self.spec_k > 0 && self.needs_head_sync() && aux_rows == pos;
                 let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
                 self.started(gi, child, dst, src, true, None, head, report);
             }
@@ -467,7 +467,7 @@ impl Scheduler {
         let snap = pt.snap.as_ref().expect("a saved state");
         let pos = pt.pos;
         if src != dst {
-            self.engine.copy_prefix(src, dst, pos, snap.mtp_rows.min(pos))?;
+            self.engine.copy_prefix(src, dst, pos, snap.aux_rows.min(pos))?;
         }
         if self.fork_fault != ForkFault::SkipRestore {
             self.engine.prefix_restore_opt(dst, snap.buf.as_ref(), 0, 0)?;
@@ -475,7 +475,7 @@ impl Scheduler {
         let e = &mut self.engine;
         e.set_seq_len(dst, pos);
         e.restore_point_meta(dst, &pt.point_meta);
-        e.set_head_rows(dst, snap.mtp_rows);
+        e.set_aux_rows(dst, snap.aux_rows);
         e.prefix_cut(dst, pos);
         Ok(())
     }
@@ -547,8 +547,8 @@ impl Scheduler {
             };
             match saved {
                 Ok(buf) => {
-                    let mtp_rows = self.engine.head_rows(pt.parent_slot);
-                    pt.snap = Some(ForkSnap { buf, mtp_rows });
+                    let aux_rows = self.engine.aux_rows(pt.parent_slot);
+                    pt.snap = Some(ForkSnap { buf, aux_rows });
                 }
                 Err(e) => eprintln!("[tenyak] n > 1: saving the state at the end of request {}'s prompt failed ({e})", g.parent),
             }

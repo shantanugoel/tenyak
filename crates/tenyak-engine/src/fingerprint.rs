@@ -14,7 +14,8 @@
 //! 2. [`shard_manifest`],
 //! 3. the runner's per-layer weight format,
 //! 4. [`kv_geometry`],
-//! 5. the runner's drafter identity.
+//! 5. the runner's drafter identity,
+//! 6. [`aux_banks`].
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -113,6 +114,18 @@ pub(crate) fn kv_geometry(
                 h.update_u64(n as u64);
             }
         }
+    }
+}
+
+/// The drafter's aux banks: their count, then each bank's id, rows rule, number
+/// of positional ranges and bytes per row.
+pub(crate) fn aux_banks(h: &mut Sha256, banks: &[(u32, u32, u64, u64)]) {
+    h.update_u64(banks.len() as u64);
+    for &(id, rows_kind, ranges, row_bytes) in banks {
+        h.update_u64(id as u64);
+        h.update_u64(rows_kind as u64);
+        h.update_u64(ranges);
+        h.update_u64(row_bytes);
     }
 }
 

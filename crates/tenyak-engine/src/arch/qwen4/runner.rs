@@ -388,7 +388,8 @@ impl Qwen4Runner {
             (0, None)
         } else {
             let sizes: Vec<usize> = self.prefix_pieces(0).iter().map(|p| p.1).collect();
-            (self.prefix_store_ranges(0, 0, 0).len(), Some(sizes))
+            let aux = crate::runner::aux_ranges(&self.drafter, 0, 0, 0).len();
+            (self.prefix_store_ranges(0, 0).len() + aux, Some(sizes))
         };
         crate::fingerprint::kv_geometry(
             &mut h,
@@ -413,6 +414,9 @@ impl Qwen4Runner {
             None => h.update_u64(0),
         }
 
+        // 6. The drafter's aux banks: what an entry frames beside the trunk's rows.
+        crate::fingerprint::aux_banks(&mut h, &self.drafter.aux_layout());
+
         h.finish()
     }
 
@@ -434,15 +438,11 @@ impl Qwen4Runner {
         &self,
         slot: usize,
         r: usize,
-        head_rows: usize,
     ) -> Vec<(*mut c_void, usize, crate::prefixstore::Part)> {
         use crate::prefixstore::Part;
         let mut v: Vec<(*mut c_void, usize, Part)> = Vec::new();
         v.extend(self.state.positional(slot, r, false).into_iter().map(|(p, n)| (p, n, Part::Kv)));
         v.extend(self.state.pooled_keys(slot, r).into_iter().map(|(p, n)| (p, n, Part::Idx)));
-        if let Some(bank) = self.drafter.kv_bank() {
-            v.extend(bank.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
-        }
         v
     }
 }

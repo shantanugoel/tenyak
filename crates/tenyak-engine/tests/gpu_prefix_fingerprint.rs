@@ -26,6 +26,7 @@ use tenyak_engine::{DrafterPlan, Engine, EngineOptions, KvDtype};
 /// The two `#[test]`s run on threads of one process and share one GPU.
 static GPU: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy)]
 struct Case {
     name: &'static str,
     model: &'static str,
@@ -70,19 +71,24 @@ fn run(cases: &[Case]) {
 #[test]
 fn qwen4_goldens() {
     run(&[
-        Case { name: "stacked, bf16", model: "tiny-model-stacked", mtp: false, kv: KvDtype::Bf16, pool: None, want: "599f71362985b8f24a69d04b3b0c30807d6e5c866cff4de6952156211b9a216d" },
-        Case { name: "MTP head, bf16", model: "tiny-model-mtp", mtp: true, kv: KvDtype::Bf16, pool: None, want: "e61ea36412da0b9b8e7a9ee6ede4d59192775898f9bb8e30bdb369881c0bd759" },
-        Case { name: "MTP ckpt, head off", model: "tiny-model-mtp", mtp: false, kv: KvDtype::Bf16, pool: None, want: "a3ac218203e163dde39698e3baa4b192ff858b60590661042d6da51e3490c445" },
-        Case { name: "MTP head, fp8, pooled", model: "tiny-model-mtp", mtp: true, kv: KvDtype::Fp8, pool: Some(64 << 20), want: "b70b945b38c973974621627d58f24e894a96db9e7424c88e5b090a5150f8febd" },
-        Case { name: "MTP head, nvfp4, pooled", model: "tiny-model-mtp", mtp: true, kv: KvDtype::Nvfp4, pool: Some(64 << 20), want: "af39e6e62d074900f8260af52740828ddb9d95afb3e34099d8dbb640fd02306b" },
+        Case { name: "stacked, bf16", model: "tiny-model-stacked", mtp: false, kv: KvDtype::Bf16, pool: None, want: "36fc60bac42e0928c59be836e6838a3a3cda4283ce30778326e36239b76e944f" },
+        Case { name: "MTP head, bf16", model: "tiny-model-mtp", mtp: true, kv: KvDtype::Bf16, pool: None, want: "c7974b0afdac26775e10f7f3776b6e7eea7c818b561c1b14ad0a252ad9a43fa5" },
+        Case { name: "MTP ckpt, head off", model: "tiny-model-mtp", mtp: false, kv: KvDtype::Bf16, pool: None, want: "9719bc13dd9aace4101463dda26559b52c2c32763f112ba1759addee299a7376" },
+        Case { name: "MTP head, fp8, pooled", model: "tiny-model-mtp", mtp: true, kv: KvDtype::Fp8, pool: Some(64 << 20), want: "617a09eda75eede35568aca26303a7c4bb28024ea6b6da67c3d30fbe1ce96b52" },
+        Case { name: "MTP head, nvfp4, pooled", model: "tiny-model-mtp", mtp: true, kv: KvDtype::Nvfp4, pool: Some(64 << 20), want: "65b9debce84aec63c4de7787661d5df03d0b8c9480f3830bfed14b3585e3aa8a" },
     ]);
 }
 
 #[test]
 fn inkling2_goldens() {
-    run(&[
-        Case { name: "no DSpark, bf16", model: "tiny-inkling2", mtp: false, kv: KvDtype::Bf16, pool: None, want: "e6d3682611ad31e88b99c82409a4ebe9d0690b6e09f2ea554dfcb061d3d59813" },
-        Case { name: "DSpark, bf16", model: "tiny-inkling2", mtp: true, kv: KvDtype::Bf16, pool: None, want: "6ef4111b08a9b0f1e1f2eaa794c087caa273be85609b4b35a155f79ba4fc1362" },
-        Case { name: "DSpark, fp8", model: "tiny-inkling2", mtp: true, kv: KvDtype::Fp8, pool: None, want: "e58ef3472bf25cd76a258ef43b93308ee75576e70ed42dc5b41d1c75685479d8" },
-    ]);
+    let cases = [
+        Case { name: "no DSpark, bf16", model: "tiny-inkling2", mtp: false, kv: KvDtype::Bf16, pool: None, want: "edd2552bba07a169b8fac9dc5afbf3d153565bc55b6ec8313a441884bf1c006d" },
+        Case { name: "DSpark, bf16", model: "tiny-inkling2", mtp: true, kv: KvDtype::Bf16, pool: None, want: "c47259489749b301e25bdf85ccb215c5e6fbc99b1f7a4518f9b9ed953b585ed6" },
+        Case { name: "DSpark, fp8", model: "tiny-inkling2", mtp: true, kv: KvDtype::Fp8, pool: None, want: "61ef1a268c6dc3834bad89e3865b5f2ff7890b7bcd714208c342cfb409436215" },
+        Case { name: "no DSpark, fp8, pooled", model: "tiny-inkling2", mtp: false, kv: KvDtype::Fp8, pool: Some(64 << 20), want: "79b86c13104b9bb2b8fc6bcc88e9622bd18b69c46b04fdefc3980c83f5f2fde8" },
+    ];
+    run(&cases);
+    // Pooled rows are not hashed: dense and pooled engines share KV bytes and disk entries.
+    let dense = &cases[1];
+    run(&[Case { name: "DSpark, bf16, pooled", pool: Some(64 << 20), ..*dense }]);
 }

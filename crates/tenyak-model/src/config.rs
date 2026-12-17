@@ -549,15 +549,6 @@ pub enum DrafterKind {
     Dspark,
 }
 
-/// How the prefix store keeps a model's extra state when a drafter is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrefixStoreAux {
-    /// Separate head rows (Qwen4's MTP head).
-    SeparateHead,
-    /// DSpark pieces and the aligned full KV (Inkling2's DSpark drafter).
-    AlignedDrafter,
-}
-
 /// What a model architecture supports. Pure, allocation-free and derived from
 /// the architecture alone; loaded heads, processor availability and active
 /// options stay independent checks.
@@ -576,7 +567,6 @@ pub struct ModelCaps {
     pub video: bool,
     pub mrope: bool,
     pub kv_dtypes: &'static [KvDtype],
-    pub prefix_store_aux: PrefixStoreAux,
     pub uses_moed_threshold: bool,
 }
 
@@ -624,7 +614,6 @@ impl ModelArch {
                 video: true,
                 mrope: true,
                 kv_dtypes: QWEN4_KV,
-                prefix_store_aux: PrefixStoreAux::SeparateHead,
                 uses_moed_threshold: false,
             },
             ModelArch::Inkling2Loop => ModelCaps {
@@ -639,7 +628,6 @@ impl ModelArch {
                 video: false,
                 mrope: false,
                 kv_dtypes: INKLING2_KV,
-                prefix_store_aux: PrefixStoreAux::AlignedDrafter,
                 uses_moed_threshold: true,
             },
         }
@@ -2153,7 +2141,6 @@ mod tests {
         assert!(c.supports_kv(KvDtype::Bf16));
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(c.supports_kv(KvDtype::Nvfp4));
-        assert_eq!(c.prefix_store_aux, PrefixStoreAux::SeparateHead);
         assert!(!c.uses_moed_threshold);
     }
 
@@ -2175,7 +2162,6 @@ mod tests {
         assert!(c.supports_kv(KvDtype::Bf16));
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(!c.supports_kv(KvDtype::Nvfp4), "Inkling refuses NVFP4 KV");
-        assert_eq!(c.prefix_store_aux, PrefixStoreAux::AlignedDrafter);
         assert!(c.uses_moed_threshold);
     }
 

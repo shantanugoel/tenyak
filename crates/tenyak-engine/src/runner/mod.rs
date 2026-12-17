@@ -732,16 +732,19 @@ impl ModelRunner {
         }
     }
 
+    /// The trunk's ranges, then the drafter's aux banks'.
     pub(crate) fn prefix_store_ranges(
         &self,
         slot: usize,
         r: usize,
-        head_rows: usize,
+        aux_rows: usize,
     ) -> Vec<(*mut c_void, usize, Part)> {
-        match self {
-            Self::Qwen4(q) => q.prefix_store_ranges(slot, r, head_rows),
+        let mut v = match self {
+            Self::Qwen4(q) => q.prefix_store_ranges(slot, r),
             Self::Inkling2(i) => i.prefix_store_ranges(slot, r),
-        }
+        };
+        v.extend(aux_ranges(self.drafter(), slot, r, aux_rows));
+        v
     }
 
     pub fn has_mrope(&self, slot: usize) -> bool {
@@ -781,12 +784,12 @@ impl ModelRunner {
         src: usize,
         dst: usize,
         r: usize,
-        head_rows: usize,
+        aux_rows: usize,
         kv_copy: bool,
         idx_copy: bool,
-        head_copy: bool,
+        aux_copy: bool,
     ) -> Vec<(*mut c_void, *mut c_void, usize, bool)> {
-        match self {
+        let mut ranges = match self {
             Self::Qwen4(q) => {
                 let mut ranges = Vec::new();
                 let kv = q
@@ -801,34 +804,24 @@ impl ModelRunner {
                     .into_iter()
                     .zip(q.state.pooled_keys(dst, r));
                 ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, idx_copy)));
-                if let Some(bank) = q.drafter.kv_bank() {
-                    let h = bank
-                        .positional(src, head_rows, true, true)
-                        .into_iter()
-                        .zip(bank.positional(dst, head_rows, true, true));
-                    ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, head_copy)));
-                }
                 ranges
             }
-            Self::Inkling2(i) => {
-                let mut ranges: Vec<_> = i
-                    .state
-                    .positional_ranges(src, r)
-                    .into_iter()
-                    .zip(i.state.positional_ranges(dst, r))
-                    .map(|(s, d)| (d.0, s.0, s.1, kv_copy))
-                    .collect();
-                if let Some(fk) = i.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
-                    ranges.extend(
-                        fk.positional(src, r, true, false)
-                            .into_iter()
-                            .zip(fk.positional(dst, r, true, false))
-                            .map(|(s, d)| (d.0, s.0, s.1, kv_copy)),
-                    );
-                }
-                ranges
-            }
+            Self::Inkling2(i) => i
+                .state
+                .positional_ranges(src, r)
+                .into_iter()
+                .zip(i.state.positional_ranges(dst, r))
+                .map(|(s, d)| (d.0, s.0, s.1, kv_copy))
+                .collect(),
+        };
+        for bank in self.drafter().prefix_banks() {
+            let h = bank
+                .ranges(src, r, aux_rows)
+                .into_iter()
+                .zip(bank.ranges(dst, r, aux_rows));
+            ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, aux_copy)));
         }
+        ranges
     }
 
     pub(crate) fn prefix_digest_parts(
@@ -842,11 +835,7 @@ impl ModelRunner {
                     ("trunk kv", q.state.positional(slot, len, false)),
                     ("trunk pooled keys", q.state.pooled_keys(slot, len)),
                 ];
-                if let Some(bank) = q.drafter.kv_bank() {
-                    let h = q.drafter.head_rows(slot).min(len);
-                    parts.push(("head kv", bank.positional(slot, h, true, false)));
-                    parts.push(("head pooled keys", bank.positional(slot, h, false, true)));
-                }
+                parts.extend(aux_digest_parts(&q.drafter, slot, len));
                 parts.push(("running", q.state.pieces(slot)));
                 // the drafter's own: the MTP head's indexer bookkeeping (live tail
                 // entries only) and last row, or the DFlash2 ring
@@ -854,29 +843,59 @@ impl ModelRunner {
                 parts
             }
             Self::Inkling2(i) => {
-                let mut kv = i.state.positional_ranges(slot, len);
-                if let Some(fk) = i.drafter.get::<crate::dspark::DsparkDrafter>().and_then(|d| d.full_kv()) {
-                    kv.extend(fk.positional(slot, len, true, false));
-                }
-                vec![
-                    ("trunk kv", kv),
-                    ("running", i.prefix_pieces(slot)),
-                ]
+                let mut parts = vec![("trunk kv", i.state.positional_ranges(slot, len))];
+                parts.extend(aux_digest_parts(&i.drafter, slot, len));
+                parts.push(("running", i.prefix_pieces(slot)));
+                parts
             }
         }
     }
 
-    pub fn head_rows(&self, slot: usize) -> usize {
-        self.drafter().head_rows(slot)
+    pub fn aux_rows(&self, slot: usize) -> usize {
+        self.drafter().aux_rows(slot)
     }
 
-    pub fn set_head_rows(&mut self, slot: usize, rows: usize) {
-        self.drafter_mut().set_head_rows(slot, rows);
+    pub fn set_aux_rows(&mut self, slot: usize, rows: usize) {
+        self.drafter_mut().set_aux_rows(slot, rows);
     }
 
     pub fn copy_slot_meta(&mut self, src: usize, dst: usize) {
         self.drafter_mut().copy_slot_meta(src, dst);
     }
+}
+
+/// The drafter's aux banks' ranges of `slot` next to `r` trunk rows.
+pub(crate) fn aux_ranges(
+    drafter: &ActiveDrafter,
+    slot: usize,
+    r: usize,
+    aux_rows: usize,
+) -> Vec<(*mut c_void, usize, Part)> {
+    drafter
+        .prefix_banks()
+        .iter()
+        .flat_map(|b| b.ranges(slot, r, aux_rows))
+        .map(|(p, n)| (p, n, Part::Aux))
+        .collect()
+}
+
+/// Each aux bank's rows, and its pooled keys when the store keeps them, as
+/// digest parts of their own.
+fn aux_digest_parts(
+    drafter: &ActiveDrafter,
+    slot: usize,
+    len: usize,
+) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
+    let own = drafter.aux_rows(slot).min(len);
+    let mut parts = Vec::new();
+    for b in drafter.prefix_banks() {
+        let n = b.rows.of(len, own);
+        parts.push((b.id.kv_part_name(), b.bank.positional(slot, n, true, false)));
+        if b.keys {
+            parts.push((b.id.keys_part_name(), b.bank.positional(slot, n, false, true)));
+        }
+    }
+    parts
 }
 
 #[cfg(test)]

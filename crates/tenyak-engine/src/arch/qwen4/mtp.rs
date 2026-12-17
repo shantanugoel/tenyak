@@ -61,6 +61,7 @@ use tenyak_cuda::{ops, DeviceBuf, Stream};
 use tenyak_model::TextConfig;
 
 use crate::scheduler::SPEC_MAX_K;
+use crate::prefixstore::{AuxBank, AuxId, AuxRows};
 use crate::spec::{spec_mtp_multi_k, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
 use crate::state::{copy_device_to_device as copy_d2d, KvBank, QsaBank, QsaState};
 use crate::weights::MtpWeights;
@@ -352,12 +353,17 @@ impl DrafterOps for MtpHead {
         }
     }
 
-    fn head_rows(&self, slot: usize) -> usize {
+    fn aux_rows(&self, slot: usize) -> usize {
         self.rows[slot]
     }
 
-    fn set_head_rows(&mut self, slot: usize, rows: usize) {
+    fn set_aux_rows(&mut self, slot: usize, rows: usize) {
         self.rows[slot] = rows;
+    }
+
+    #[allow(private_interfaces)]
+    fn prefix_banks(&self) -> Vec<AuxBank<'_>> {
+        vec![AuxBank { id: AuxId::MtpKv, bank: &self.state, keys: true, rows: AuxRows::Own }]
     }
 
     fn copy_slot_meta(&mut self, src: usize, dst: usize) {

@@ -80,7 +80,7 @@ cargo test  --release -p tenyak-serve
 | `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` (disk capacity is not RAM) |
 | `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
 | `--prefix-store-trust-build` | off | development only: restore disk entries written by another kernel build or numerics epoch, and tag what this process writes so no normal run ever restores it; outputs can differ from a cold run. Needs `--prefix-store-dir` |
-| `--prefix-store-prune` | | remove this model's disk entries from other builds, which are otherwise kept outside the budget; needs `--prefix-store-dir` and the directory to itself (refused while another tenyak process has it open) |
+| `--prefix-store-prune` | | remove this model's disk entries from other builds and every entry of an older store layout, which are otherwise kept outside the budget; needs `--prefix-store-dir` and the directory to itself (refused while another tenyak process has it open) |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
@@ -636,8 +636,8 @@ DSpark), plus the build's numerics identity (its `KERNEL_ID`, `NUMERICS_EPOCH`,
 numerics knobs and cuBLASLt version) and the cuBLASLt picks each entry was
 computed with; on restart, matching entries are recovered automatically while
 torn, corrupt, or expired files are dropped cleanly.  The tier therefore
-survives a restart **of the same build**.  Entries of other builds (and ones
-written before the build identity existed) are kept on disk but never used, and
+survives a restart **of the same build**.  Entries of other builds (and of
+older store layouts, whatever model wrote them) are kept on disk but never used, and
 sit outside `--prefix-store-gb`; start once with `--prefix-store-prune`, with no
 other tenyak process on the directory, to reclaim their space.  Each slot stored
 logs a line:

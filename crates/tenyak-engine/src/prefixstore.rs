@@ -45,11 +45,11 @@ use tenyak_cuda::{DeviceBuf, Event, Stream};
 
 use crate::forward::Engine;
 use crate::prefix::CachePoint;
-use crate::prefixdisk::{
+use crate::prefixdisk::{DiskAuxBank, 
     align_up_u64, DevSlice, DirectPointDesc, DiskEntry, DiskTier, ExtentsSpillJob, RestoreError,
     SpillPointDesc, DIRECT_ALIGN,
 };
-use crate::state::copy_device_to_device;
+use crate::state::{copy_device_to_device, KvBank};
 
 /// The arena's allocation unit.
 pub const BLOCK: usize = 2 << 20;
@@ -87,8 +87,9 @@ pub struct StoreStats {
     pub disk_corrupt: u64,
     pub disk_skipped: u64,
     pub disk_fingerprint_mismatches: u64,
-    /// Disk entries of this model written by another build or numerics: kept
-    /// on disk, never indexed, outside the budget (issue #99).
+    /// Disk entries of this model written by another build or numerics, and
+    /// entries of an older store layout: kept on disk, never indexed, outside
+    /// the budget (issue #99).
     pub disk_stale: u64,
     pub disk_stale_bytes: u64,
     /// Stale disk entries `--prefix-store-prune` unlinked.
@@ -121,7 +122,7 @@ fn entry_blocks(e: &StoreEntry) -> usize {
 pub(crate) struct StorePoint {
     pub pos: usize,
     pub kind: CachePoint,
-    pub mtp_rows: usize,
+    pub aux_rows: usize,
     pub head_next: Option<u32>,
     pub point_meta: Vec<u8>,
     /// Last saved or restored.
@@ -136,10 +137,10 @@ pub(crate) struct StoreEntry {
     pub tokens: Vec<u32>,
     /// Ends of the prefill calls that built them (recording only).
     pub calls: Vec<usize>,
-    /// The MTP head's rows held (`<= len`).
-    pub head_rows: usize,
+    /// The drafter's own rows held (`<= len`, 0 without its own counter).
+    pub aux_rows: usize,
     /// Bytes of each positional range, in [`Engine::store_ranges`] order, at
-    /// `(len, head_rows)`.
+    /// `(len, aux_rows)`.
     sizes: Vec<usize>,
     rows: Blob,
     pub points: Vec<StorePoint>,
@@ -172,14 +173,104 @@ pub(crate) struct Restored {
 pub(crate) enum Part {
     Kv,
     Idx,
-    Head,
+    Aux,
+}
+
+/// Which drafter bank an aux bank is.  The ids are written to disk: append only.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuxId {
+    MtpKv = 1,
+    DsparkKv = 2,
+}
+
+impl AuxId {
+    pub(crate) fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::MtpKv),
+            2 => Some(Self::DsparkKv),
+            _ => None,
+        }
+    }
+
+    /// Name of the bank's KV rows in a state digest.
+    pub(crate) fn kv_part_name(self) -> &'static str {
+        match self {
+            Self::MtpKv => "aux kv mtp",
+            Self::DsparkKv => "aux kv dspark",
+        }
+    }
+
+    /// Name of the bank's pooled keys in a state digest.
+    pub(crate) fn keys_part_name(self) -> &'static str {
+        match self {
+            Self::MtpKv => "aux keys mtp",
+            Self::DsparkKv => "aux keys dspark",
+        }
+    }
+}
+
+/// How many rows of an aux bank go with `r` rows of the trunk.  The codes are
+/// written to disk.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuxRows {
+    /// Always the trunk's rows.
+    Trunk = 0,
+    /// The drafter's own row counter ([`Engine::aux_rows`]).
+    Own = 1,
+}
+
+impl AuxRows {
+    pub(crate) fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Trunk),
+            1 => Some(Self::Own),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn of(self, trunk: usize, own: usize) -> usize {
+        match self {
+            Self::Trunk => trunk,
+            Self::Own => own,
+        }
+    }
+}
+
+/// A drafter's positional rows that the store keeps and a slot copy moves
+/// beside the trunk's ([`crate::spec::DrafterOps::prefix_banks`]).
+pub(crate) struct AuxBank<'a> {
+    pub id: AuxId,
+    pub bank: &'a KvBank,
+    /// Whether the bank's pooled indexer keys go with its rows.
+    pub keys: bool,
+    pub rows: AuxRows,
+}
+
+impl AuxBank<'_> {
+    /// The bank's device ranges of `slot` next to `r` trunk rows.
+    pub(crate) fn ranges(&self, slot: usize, r: usize, own: usize) -> Vec<(*mut c_void, usize)> {
+        self.bank.positional(slot, self.rows.of(r, own), true, self.keys)
+    }
+
+    /// What the model digest hashes: id, rows rule, number of ranges and bytes per row.
+    pub(crate) fn layout(&self) -> (u32, u32, u64, u64) {
+        let per_layer = 2 + (self.keys && self.bank.idx_k.is_some()) as usize;
+        (
+            self.id as u32,
+            self.rows as u32,
+            (self.bank.kv_k.layers * per_layer) as u64,
+            (self.bank.kv_k.layers * 2 * self.bank.kv_row) as u64,
+        )
+    }
 }
 
 /// A point offered to [`Store::save`].
 pub(crate) struct NewPoint {
     pub pos: usize,
     pub kind: CachePoint,
-    pub mtp_rows: usize,
+    pub aux_rows: usize,
     pub head_next: Option<u32>,
     pub point_meta: Vec<u8>,
     pub stamp: u64,
@@ -436,7 +527,7 @@ impl Store {
             .map(|p| SpillPointDesc {
                 pos: p.pos,
                 kind: p.kind,
-                mtp_rows: p.mtp_rows,
+                aux_rows: p.aux_rows,
                 head_next: p.head_next,
                 point_meta: p.point_meta.clone(),
                 stamp: p.stamp,
@@ -447,7 +538,7 @@ impl Store {
             uid: e.uid,
             tokens: e.tokens.clone(),
             calls: e.calls.clone(),
-            head_rows: e.head_rows,
+            aux_banks: engine.disk_aux_banks(e.tokens.len(), e.aux_rows),
             snap_bytes,
             sizes: e.sizes.clone(),
             stamp: e.stamp,
@@ -651,17 +742,17 @@ impl Store {
             .sum()
     }
 
-    /// Would [`Store::save`] store an entry of `len` tokens (`head_rows` head
-    /// rows) right now, evicting every entry except `protect` and dropping
+    /// Would [`Store::save`] store an entry of `len` tokens (`aux_rows` of the
+    /// drafter's own rows) right now, evicting every entry except `protect` and dropping
     /// every point except the live end if it had to?
     /// Exact when called before `take_points` (no moved points in flight yet).
-    pub(crate) fn can_save(&self, engine: &Engine, len: usize, head_rows: usize, protect: Option<u64>) -> bool {
+    pub(crate) fn can_save(&self, engine: &Engine, len: usize, aux_rows: usize, protect: Option<u64>) -> bool {
         if self.nblocks == 0 {
             let Some(disk) = self.disk.as_ref() else {
                 return false;
             };
             let ranges_padded: u64 = engine
-                .store_ranges(0, len, head_rows)
+                .store_ranges(0, len, aux_rows)
                 .iter()
                 .map(|r| align_up_u64(r.1 as u64, DIRECT_ALIGN as u64))
                 .sum();
@@ -669,7 +760,7 @@ impl Store {
             let min_bytes = DIRECT_ALIGN as u64 + ranges_padded + snap_padded;
             return min_bytes <= disk.stats().budget_bytes;
         }
-        let sizes: usize = engine.store_ranges(0, len, head_rows).iter().map(|r| r.1).sum();
+        let sizes: usize = engine.store_ranges(0, len, aux_rows).iter().map(|r| r.1).sum();
         let rows_blocks = Self::blocks_for(sizes);
         let snap_blocks = Self::blocks_for(engine.prefix_snapshot_bytes());
         rows_blocks + snap_blocks <= self.free.len() + self.evictable_blocks(protect)
@@ -681,7 +772,7 @@ impl Store {
         self.stats.skipped += 1;
     }
 
-    /// Store `slot`'s rows `[0, len)` (the head's `[0, head_rows)`) with
+    /// Store `slot`'s rows `[0, len)` (the drafter's own `[0, aux_rows)`) with
     /// `points` (the first is its live end), as a new entry `uid`, evicting
     /// least recently used entries other than `protect` to make room.
     /// Points the room cannot hold are dropped, the oldest first (never the
@@ -695,7 +786,7 @@ impl Store {
         uid: u64,
         tokens: Vec<u32>,
         calls: Vec<usize>,
-        head_rows: usize,
+        aux_rows: usize,
         mut points: Vec<NewPoint>,
         protect: Option<u64>,
         stamp: u64,
@@ -725,7 +816,7 @@ impl Store {
                 dpts.push(DirectPointDesc {
                     pos: p.pos,
                     kind: p.kind,
-                    mtp_rows: p.mtp_rows,
+                    aux_rows: p.aux_rows,
                     head_next: p.head_next,
                     point_meta: p.point_meta,
                     stamp: p.stamp,
@@ -737,7 +828,7 @@ impl Store {
                 self.stats.skipped += 1;
                 return Ok(false);
             };
-            let ok = disk.spill_direct_from_slot(engine, slot, uid, tokens, calls, head_rows, dpts, protect, stamp)?;
+            let ok = disk.spill_direct_from_slot(engine, slot, uid, tokens, calls, aux_rows, dpts, protect, stamp)?;
             if ok {
                 self.stats.saves += 1;
                 self.stats.saved_points += n_pts;
@@ -747,7 +838,7 @@ impl Store {
             return Ok(ok);
         }
         let len = tokens.len();
-        let ranges = engine.store_ranges(slot, len, head_rows);
+        let ranges = engine.store_ranges(slot, len, aux_rows);
         let sizes: Vec<usize> = ranges.iter().map(|r| r.1).collect();
         let snap = engine.prefix_snapshot_bytes();
         let cost = |p: &NewPoint| if matches!(p.from, PointSource::Moved(_)) { 0 } else { Self::blocks_for(snap) };
@@ -850,7 +941,7 @@ impl Store {
                 stored.push(StorePoint {
                     pos: p.pos,
                     kind: p.kind,
-                    mtp_rows: p.mtp_rows,
+                    aux_rows: p.aux_rows,
                     head_next: p.head_next,
                     point_meta: p.point_meta,
                     stamp: p.stamp,
@@ -883,7 +974,7 @@ impl Store {
             uid,
             tokens,
             calls,
-            head_rows,
+            aux_rows,
             sizes,
             rows,
             points: stored,
@@ -897,11 +988,11 @@ impl Store {
         Ok(true)
     }
 
-    /// Take entry `uid`'s points at or before `upto` whose head rows lie
-    /// within `head_rows` out of it (their state blobs move with them); an
+    /// Take entry `uid`'s points at or before `upto` whose own aux rows lie
+    /// within `aux_rows` out of it (their state blobs move with them); an
     /// entry left with none is dropped.  Disk-only entries and entries
     /// currently spilling to disk stay out of `take_points` bookkeeping.
-    pub fn take_points(&mut self, uid: u64, upto: usize, head_rows: usize) -> Vec<StorePoint> {
+    pub fn take_points(&mut self, uid: u64, upto: usize, aux_rows: usize) -> Vec<StorePoint> {
         let Some(i) = self.entries.iter().position(|e| e.uid == uid) else { return Vec::new() };
         if self.entries[i].spilling {
             return Vec::new();
@@ -911,7 +1002,7 @@ impl Store {
         let mut k = 0;
         while k < e.points.len() {
             let p = &e.points[k];
-            if p.pos <= upto && p.mtp_rows.min(p.pos) <= head_rows {
+            if p.pos <= upto && p.aux_rows.min(p.pos) <= aux_rows {
                 taken.push(e.points.remove(k));
             } else {
                 k += 1;
@@ -936,7 +1027,7 @@ impl Store {
         NewPoint {
             pos: p.pos,
             kind: p.kind,
-            mtp_rows: p.mtp_rows,
+            aux_rows: p.aux_rows,
             head_next: p.head_next,
             point_meta: p.point_meta,
             stamp: p.stamp,
@@ -945,7 +1036,7 @@ impl Store {
     }
 
     /// Give `slot` entry `uid`'s state at its point at `pos`: the rows
-    /// `[0, pos)` (the head's `[0, min(mtp_rows, pos))`) and the running
+    /// `[0, pos)` (the drafter's own `[0, min(aux_rows, pos))`) and the running
     /// state, and the host bookkeeping.  `skip` leaves out parts of the rows
     /// (NaN-filled in the slot) and `skip_state` the running state:
     /// negative controls.
@@ -977,17 +1068,17 @@ impl Store {
             }
             return Err(RestoreError::Fatal("prefix store: the entry is gone".into()));
         };
-        let (mtp_rows, head_next, kind, point_meta) = {
+        let (own_rows, head_next, kind, point_meta) = {
             let p = &self.entries[i].points[k];
-            (p.mtp_rows, p.head_next, p.kind, p.point_meta.clone())
+            (p.aux_rows, p.head_next, p.kind, p.point_meta.clone())
         };
-        let head = mtp_rows.min(pos);
+        let aux = own_rows.min(pos);
         if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
-        let ranges = engine.store_ranges(slot, pos, head);
+        let ranges = engine.store_ranges(slot, pos, aux);
         let e = &self.entries[i];
-        if ranges.len() != e.sizes.len() || head > e.head_rows || pos > e.tokens.len() {
+        if ranges.len() != e.sizes.len() || aux > e.aux_rows || pos > e.tokens.len() {
             return Err(RestoreError::Fatal("prefix store: an entry that does not fit the slot".into()));
         }
         let mut at = 0usize;
@@ -1024,7 +1115,7 @@ impl Store {
         e.in_slot |= pos == e.tokens.len();
         engine.set_seq_len(slot, pos);
         engine.restore_point_meta(slot, &point_meta);
-        engine.set_head_rows(slot, mtp_rows);
+        engine.set_aux_rows(slot, own_rows);
         engine.prefix_cut(slot, pos);
         engine.runner.clear_mrope(slot);
         Ok(Restored { kind, head_next, calls, from_disk: false })
@@ -1118,8 +1209,8 @@ impl Store {
                 }
                 // the invariant itself: every entry records one size per range
                 for e in &self.entries {
-                    let expected = engine.store_ranges(0, e.tokens.len(), e.head_rows).len();
-                    if e.sizes.len() != expected || e.head_rows > e.tokens.len() {
+                    let expected = engine.store_ranges(0, e.tokens.len(), e.aux_rows).len();
+                    if e.sizes.len() != expected || e.aux_rows > e.tokens.len() {
                         return Err(format!(
                             "store/sizes-match: entry {} already records {} sizes for {expected} ranges",
                             e.uid,
@@ -1159,7 +1250,7 @@ impl Store {
                 // the invariant itself: every point fits its entry
                 for e in &self.entries {
                     for p in &e.points {
-                        if p.pos > e.tokens.len() || p.mtp_rows.min(p.pos) > e.head_rows {
+                        if p.pos > e.tokens.len() || p.aux_rows.min(p.pos) > e.aux_rows {
                             return Err(format!(
                                 "store/point-fits: entry {} already has a point at {} that does not fit {} tokens",
                                 e.uid, p.pos, e.tokens.len()
@@ -1346,13 +1437,13 @@ impl Store {
 
         // 6. sizes-match
         for e in &self.entries {
-            if e.head_rows > e.tokens.len() {
+            if e.aux_rows > e.tokens.len() {
                 return Err(format!(
-                    "store/sizes-match: entry {}: head_rows {} exceeds {} tokens",
-                    e.uid, e.head_rows, e.tokens.len()
+                    "store/sizes-match: entry {}: aux_rows {} exceeds {} tokens",
+                    e.uid, e.aux_rows, e.tokens.len()
                 ));
             }
-            let expected = engine.store_ranges(0, e.tokens.len(), e.head_rows).len();
+            let expected = engine.store_ranges(0, e.tokens.len(), e.aux_rows).len();
             if e.sizes.len() != expected {
                 return Err(format!(
                     "store/sizes-match: entry {}: {} recorded sizes, the engine has {expected} ranges",
@@ -1376,10 +1467,10 @@ impl Store {
         // 8. point-fits
         for e in &self.entries {
             for p in &e.points {
-                if p.pos > e.tokens.len() || p.mtp_rows.min(p.pos) > e.head_rows {
+                if p.pos > e.tokens.len() || p.aux_rows.min(p.pos) > e.aux_rows {
                     return Err(format!(
-                        "store/point-fits: entry {}: point at {} ({} head rows) does not fit {} tokens / {} head rows",
-                        e.uid, p.pos, p.mtp_rows, e.tokens.len(), e.head_rows
+                        "store/point-fits: entry {}: point at {} ({} aux rows) does not fit {} tokens / {} aux rows",
+                        e.uid, p.pos, p.aux_rows, e.tokens.len(), e.aux_rows
                     ));
                 }
             }
@@ -1434,16 +1525,16 @@ fn blob_slices(blob: &Blob, base: usize, mut at: usize, mut n: usize) -> Vec<Dev
 impl Engine {
     /// The positional ranges of `slot` a store entry holds, in order: the KV
     /// rows `[0, r)` of every QSA layer (k, then v), the pooled indexer keys
-    /// of the `r / ratio` complete groups per layer, and the MTP head's KV
-    /// rows and pooled keys for its first `head_rows` rows.  The count does
+    /// of the `r / ratio` complete groups per layer, and the drafter's aux
+    /// banks (`aux_rows` rows of a bank with its own counter).  The count does
     /// not depend on `r`, and each range at a smaller `r` is a prefix of the
     /// same range at a larger one.
-    pub(crate) fn store_ranges(&self, slot: usize, r: usize, head_rows: usize) -> Vec<(*mut c_void, usize, Part)> {
-        self.runner.prefix_store_ranges(slot, r, head_rows)
+    pub(crate) fn store_ranges(&self, slot: usize, r: usize, aux_rows: usize) -> Vec<(*mut c_void, usize, Part)> {
+        self.runner.prefix_store_ranges(slot, r, aux_rows)
     }
 
     /// Verification only: number of positional ranges [`Engine::store_ranges`]
-    /// returns.  Every per-layer range is one entry whatever `r`, `head_rows`
+    /// returns.  Every per-layer range is one entry whatever `r`, `aux_rows`
     /// and the slot (only the byte counts change), so this equals the number
     /// of ranges any `store_ranges` call returns.
     #[doc(hidden)]
@@ -1451,18 +1542,35 @@ impl Engine {
         self.store_ranges(0, 0, 0).len()
     }
 
-    /// Verification only: bytes the positional ranges of an entry of `len`
-    /// tokens (`head_rows` head rows) take in the prefix store.
+    /// How the disk tier frames the aux banks of an entry of `len` tokens
+    /// with `aux_rows` of the drafter's own rows.
+    pub(crate) fn disk_aux_banks(&self, len: usize, aux_rows: usize) -> Vec<DiskAuxBank> {
+        self.runner
+            .drafter()
+            .prefix_banks()
+            .iter()
+            .map(|b| DiskAuxBank { id: b.id, kind: b.rows, rows: b.rows.of(len, aux_rows) })
+            .collect()
+    }
+
+    /// Verification only: whether the drafter has a bank beside the trunk's rows.
     #[doc(hidden)]
-    pub fn store_row_bytes(&self, len: usize, head_rows: usize) -> usize {
-        self.store_ranges(0, len, head_rows).iter().map(|r| r.1).sum()
+    pub fn has_prefix_aux(&self) -> bool {
+        !self.runner.drafter().prefix_banks().is_empty()
+    }
+
+    /// Verification only: bytes the positional ranges of an entry of `len`
+    /// tokens (`aux_rows` of the drafter's own rows) take in the prefix store.
+    #[doc(hidden)]
+    pub fn store_row_bytes(&self, len: usize, aux_rows: usize) -> usize {
+        self.store_ranges(0, len, aux_rows).iter().map(|r| r.1).sum()
     }
 }
 
 impl Engine {
     /// Bytes one token's positional state takes in the prefix store (and in
     /// a copy between slots): its KV rows in every QSA layer, its share of
-    /// the pooled indexer keys, and the MTP head's.
+    /// the pooled indexer keys, and the drafter's aux banks'.
     pub fn kv_token_bytes(&self) -> usize {
         let n = 1usize << 16;
         self.store_ranges(0, n, n).iter().map(|r| r.1).sum::<usize>() / n
