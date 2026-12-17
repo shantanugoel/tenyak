@@ -18,6 +18,7 @@ pub mod dflash;
 pub mod inkling2;
 pub mod inkling2_mma;
 pub mod kernels;
+pub mod lt;
 pub mod memledger;
 pub mod ns;
 pub mod nvfp4;
@@ -599,6 +600,7 @@ impl Lt {
     }
 
     pub fn new(workspace_mb: usize) -> Option<Self> {
+        lt::ensure_pins();
         let table = Self::specs(workspace_mb)?;
         let mut cur = table.cursor().ok()?;
         let bytes = cur.next_device("workspace", None).ok()?;
@@ -889,14 +891,17 @@ pub fn sum_f32(x: *const f32, out: *mut f32, n: usize, s: &Stream) -> CudaResult
 // ---- cuBLASLt autotune picks (host only) -------------------------------
 
 /// How many cuBLASLt picks this process holds, in order (0 when tuning is
-/// off).  Loads the pick cache as the first tuned GEMM would.
+/// off).  Loads the pins and the pick cache as the first tuned GEMM would.
 pub fn lt_pick_count() -> usize {
+    lt::ensure_pins();
     let n = unsafe { ty_lt_pick_count() };
     n.max(0) as usize
 }
 
-/// Append the picks `[start, ..)` as `[m, n, k, ws_mb, idx]` rows, in order.
+/// Append the picks `[start, ..)` as `[m, n, k, ws_mb, idx]` rows, in order:
+/// the checked-in pins, then what no pin covers.
 pub fn lt_picks(start: usize, out: &mut Vec<[i32; 5]>) {
+    lt::ensure_pins();
     const CHUNK: usize = 4096;
     let mut buf = vec![0i32; CHUNK * 5];
     let mut at = start;

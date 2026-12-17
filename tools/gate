@@ -2121,7 +2121,8 @@ class Gate:
         # the fused small-T MoE, the tensor-core QSA prefill attention, the FP8 skinny GEMM (all
         # at the real shapes; the first three with a built-in negative control, skinnyfp8
         # asserting nan == 0 and diff == 0) and the host n-gram row ids
-        check("ltcheck", [f"{T}/ltcheck"], r"^ltcheck: worst exact fraction .* -> PASS$",
+        check("ltcheck", [f"{T}/ltcheck", "--pins"],
+              need_lines(r"ltcheck pins: \d+ rows, 0 outside ", end=r"ltcheck: worst exact fraction [^\n]* -> PASS$"),
               detail_re=r"^(negative control .*)$")
         check("moedcheck", [f"{T}/moedcheck", "--bench", "0"], r"^moedcheck: PASS$")
         check("qsatccheck", [f"{T}/qsatccheck", "--bench", "0"], r"^qsatccheck: PASS$")
@@ -2291,6 +2292,8 @@ class Gate:
         items.append(("unit", "unit tests", lambda: self.unit_floor_row(test_pkgs)))
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
+        # the shim's pick-table loader (#141), host only: the loaded table is process state
+        test("lt_pins tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "lt_pins"], min_passed=1)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
         # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
         test("tokenizer crosscheck",
