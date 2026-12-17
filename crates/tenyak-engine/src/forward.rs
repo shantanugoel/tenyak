@@ -44,10 +44,11 @@ use crate::options::EngineSpec;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::slots::{self, ResetScope, SlotCx, SlotOps, SlotTable};
+use crate::arch::{inkling2::runner::Inkling2Runner, qwen4::runner::Qwen4Runner};
 use crate::runner::{
-    GraphKey, GraphStats, Inkling2Runner, MropeSpan, PassRun, Qwen4Runner, Runtime,
+    GraphKey, GraphStats, MropeSpan, PassRun, Runtime,
 };
-pub use crate::runner::{
+use crate::runner::{
     DraftVocabPolicy, Group, ImageInput, ModelRunner, SlotReset, EXTRA_LOGITS_ROWS,
 };
 use crate::state::QsaState;
@@ -90,8 +91,6 @@ fn mrope_trace() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| knobs::ns::flag(Ns::Debug, "mrope-trace"))
 }
-
-pub use crate::options::PlannedStartup;
 
 pub struct Engine {
     pub(crate) rt: Runtime,

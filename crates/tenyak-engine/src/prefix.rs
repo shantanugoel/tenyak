@@ -130,7 +130,8 @@ use std::path::PathBuf;
 
 use tenyak_cuda::DeviceBuf;
 
-use crate::forward::{Engine, SlotReset};
+use crate::forward::Engine;
+use crate::runner::SlotReset;
 use crate::prefixdisk::{RestoreError, DEFAULT_TTL_SECS};
 use crate::prefixstore::{NewPoint, Part, PointSource, Store, StoreStats};
 use crate::state::copy_device_to_device;

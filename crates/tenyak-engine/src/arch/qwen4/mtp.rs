@@ -324,9 +324,6 @@ use crate::forward::Engine;
 use crate::hc::hyper_connection;
 use crate::pick::argmax;
 
-pub(crate) use crate::spec::SpecRecord;
-pub use crate::spec::{SpecSeq, SpecStep, SpecTiming};
-
 impl DrafterOps for MtpHead {
     fn caps(&self, logits_rows: usize) -> DrafterCaps {
         DrafterCaps {

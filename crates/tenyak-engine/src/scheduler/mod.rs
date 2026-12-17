@@ -126,7 +126,8 @@ pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, lookup_supported};
 
 use std::collections::VecDeque;
 
-use crate::forward::{Engine, ImageInput};
+use crate::forward::Engine;
+use crate::runner::ImageInput;
 use crate::kvfloor::{self, KvFloor};
 use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 

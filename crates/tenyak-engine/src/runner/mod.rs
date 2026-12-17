@@ -29,10 +29,8 @@ mod graph;
 pub use graph::GraphStats;
 pub(crate) use graph::{GraphKey, PassRun};
 
-pub use crate::arch::inkling2::runner as inkling2;
-pub use crate::arch::qwen4::runner as qwen4;
-pub use inkling2::Inkling2Runner;
-pub use qwen4::Qwen4Runner;
+use crate::arch::inkling2::runner::Inkling2Runner;
+use crate::arch::qwen4::runner::Qwen4Runner;
 
 /// Rows of logits per `lm_head` GEMM in [`crate::Engine::logits_of_rows`].
 ///

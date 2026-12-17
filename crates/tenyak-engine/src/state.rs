@@ -362,9 +362,6 @@ pub struct KvBank {
     pub kv_dtype: KvDtype,
 }
 
-/// Backward-compatible alias for [`KvBank`].
-pub type QsaBank = KvBank;
-
 /// The per-slice sizes a QSA bank's rows are made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsaBankSlices {
