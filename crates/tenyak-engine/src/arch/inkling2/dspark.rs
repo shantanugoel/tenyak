@@ -38,7 +38,7 @@ use crate::spec::{dspark_tau, running_products, DraftBatch, DraftDriver, Drafter
 use crate::state::KvBank;
 
 const NSPLIT: usize = 8;
-pub(crate) const SWA_RING_SLACK: usize = 32;
+pub const SWA_RING_SLACK: usize = 32;
 const SPECIAL_FIRST: usize = 199_998;
 
 use tenyak_cuda::bufspec::{

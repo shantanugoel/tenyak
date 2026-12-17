@@ -4,3 +4,4 @@
 pub mod dflash;
 pub mod mtp;
 pub mod runner;
+pub(crate) mod verify;

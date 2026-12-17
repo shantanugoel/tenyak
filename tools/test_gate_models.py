@@ -524,9 +524,10 @@ class GateModelsTest(unittest.TestCase):
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
-        # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row
+        # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row;
+        # #117 added the two tiny verifycheck rows
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 80, 4, 7])
+                         [11, 82, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -986,7 +987,7 @@ class GateModelsTest(unittest.TestCase):
             "forwardcheck tiny Inkling", "schedcheck tiny Inkling", "schedcheck tiny Inkling invariants",
             "prefixcheck tiny Inkling", "prefixcheck tiny Inkling pooled KV",
             "forkcheck tiny Inkling", "forkcheck tiny Inkling pooled KV", "kvpoolcheck tiny Inkling",
-            "graphcheck tiny Inkling", "graphcheck tiny Inkling, fp8 KV",
+            "verifycheck tiny Inkling", "graphcheck tiny Inkling", "graphcheck tiny Inkling, fp8 KV",
             "rowinv tiny Inkling T=8", "rowinv tiny Inkling T=16", "rowinv tiny Inkling T=16, fp8 KV",
             "detcheck tiny Inkling T=1", "detcheck tiny Inkling T=8", "detcheck tiny Inkling T=16",
             "detcheck tiny Inkling T=20", "detcheck tiny Inkling T=400", "detcheck tiny Inkling T=400, fp8 KV",
@@ -997,13 +998,13 @@ class GateModelsTest(unittest.TestCase):
             "memcheck forkcheck tiny Inkling", "memcheck prefixcheck tiny Inkling pooled, fp8 KV",
             "racecheck forwardcheck tiny Inkling")]
         cells, _ = self.cells(ink)
-        for rid in ("fast.tiny_forward", "fast.tiny_sched", "fast.tiny_prefix", "fast.tiny_fork",
+        for rid in ("fast.tiny_forward", "fast.tiny_sched", "fast.tiny_prefix", "fast.tiny_fork", "fast.tiny_verify",
                     "fast.tiny_pool", "fast.tiny_graph", "fast.tiny_rowinv", "fast.tiny_detcheck",
                     "fast.tiny_kv.fp8", "sanitize.memcheck_forward", "sanitize.memcheck_sched",
                     "sanitize.memcheck_fork", "sanitize.memcheck_prefix.fp8", "sanitize.racecheck_forward"):
             self.assertEqual(cells[rid]["cells"]["inkling"], gm.PASS, rid)
         # the Qwen cells of the same rows are untouched by the Inkling evidence
-        for rid in ("fast.tiny_forward", "fast.tiny_sched", "fast.tiny_prefix", "fast.tiny_fork",
+        for rid in ("fast.tiny_forward", "fast.tiny_sched", "fast.tiny_prefix", "fast.tiny_fork", "fast.tiny_verify",
                     "fast.tiny_pool", "fast.tiny_graph", "fast.tiny_rowinv", "fast.tiny_detcheck",
                     "fast.tiny_kv.fp8"):
             self.assertEqual(cells[rid]["cells"]["qwen_bf16"], gm.NOT_RUN, rid)

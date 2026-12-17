@@ -23,7 +23,7 @@ Stages
            a printed skip is rejected.
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
            pooled KV cache, prefixcheck --faults on tiny Qwen MTP and tiny Inkling,
-           kvpoolcheck; forwardcheck on both the
+           kvpoolcheck, verifycheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck capped with
            exactly its 3 known failures and decodecheck uncapped on FP32 (all layers,
            every QSA/router integer capture exact), moefp8check (FP8 expert kernels bitwise equal to
@@ -971,6 +971,7 @@ FAST_PRIO = {"serve_e2e tiny": 51, "inkmoedcheck": 53.9, "serve smoke tiny Inkli
              "inkdecodecheck tiny Inkling": 1.5, "logprobcheck tiny Inkling": 2,
              "graphcheck tiny": 1.7, "rowinv tiny T=8": 1.7, "rowinv tiny T=16": 1.7,
              "detcheck tiny T=1": 1.2, "detcheck tiny T=32": 1.2, "detcheck tiny T=400": 1.2,
+             "verifycheck tiny": 1.3, "verifycheck tiny Inkling": 1.4,
              **{f"kvpoolcheck tiny Inkling, {dt} KV": 39 for dt in INK_KV_DTYPES},
              "kvpoolcheck tiny Inkling": 21,
              **{f"schedcheck tiny Inkling, {dt} KV": 8 for dt in INK_KV_DTYPES},
@@ -997,6 +998,13 @@ L = r"[^\n]*"   # inside one line: never `.*`, which DOTALL lets cross lines
 def need_lines(*ls, end):
     """Every line in `ls` and the verdict `end` appear in the output, in any order; one pass from \\A."""
     return r"(?s)\A" + "".join(f"(?=.*^{l.lstrip('^')})" for l in ls) + f"(?=.*^{end.lstrip('^')})"
+
+
+def verify_lines(extra):
+    """verifycheck's verdict per section: the shared ones, `extra` (the drafter's own) and the control."""
+    return need_lines(*[rf"{s}: PASS \({L}\)$" for s in ("every rejection position", "stop inside a draft",
+                                                       "multi-sequence", "after a fork", extra)],
+                      r"negative control: one reference token changed -> detected$", end=r"verifycheck: PASS$")
 
 
 PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows", r"SkipRecurrent \(reply\)",
@@ -1044,6 +1052,7 @@ INK_REQUIRE = {
         rf"permutation replay: [1-9]\d* traces, [1-9]\d* calls bit-identical to eager$",
         rf"group boundary \({arch}\): {GRAPH_BOUNDARY[arch]}$",
         end=r"graphcheck: PASS$"),
+    "verifycheck": verify_lines("SWA ring wrap"),
     "rowinv": lambda t: need_lines(rf"T={t}: [1-9]\d* captures compared$", rf"T={t}: first differing capture: none$",
                                    rf"negative control: {L}-> detected$", end=r"rowinv: PASS$"),
     "detcheck": need_lines(rf"negative control: {L}-> detected$", end=r"detcheck: DETERMINISTIC$"),
@@ -1053,7 +1062,7 @@ INK_DETAIL = {"forwardcheck": r"^(\d+ checks, all passed)$", "schedcheck": r"^(s
               "prefixcheck": r"^(\d+ hits checked against cold references)$",
               "forkcheck": r"^(n=6 on 4 slots, prefix cache on: .*)$",
               "kvpoolcheck": r"^PASS (growth: the slot grew step by step: .*)$",
-              "graphcheck": r"^(graph counters: .*)$", "rowinv": r"^(T=\d+: \d+ captures compared)$",
+              "graphcheck": r"^(graph counters: .*)$", "verifycheck": r"^(SWA ring wrap: .*)$", "rowinv": r"^(T=\d+: \d+ captures compared)$",
               "detcheck": r"^(run \d+: logits 0 differ.*)$"}
 
 
@@ -2100,6 +2109,8 @@ class Gate:
               detail_re=r"^(slice fault: .*)$")
         check("forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
               detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+        check("verifycheck tiny", [f"{T}/verifycheck", mtp], verify_lines("head rewind"),
+              detail_re=r"^(head rewind: .*)$")
         check("kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",
               detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         check("prefixcheck tiny pooled KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
@@ -2174,6 +2185,7 @@ class Gate:
         ink("forkcheck tiny Inkling", "forkcheck", [f"{T}/forkcheck", I])
         ink("forkcheck tiny Inkling pooled KV", "forkcheck", [f"{T}/forkcheck", I], engine=POOLED)
         ink("kvpoolcheck tiny Inkling", "kvpoolcheck", [f"{T}/kvpoolcheck", I])
+        ink("verifycheck tiny Inkling", "verifycheck", [f"{T}/verifycheck", I])
         ink("graphcheck tiny Inkling", "graphcheck", [f"{T}/graphcheck", I])
         ink("rowinv tiny Inkling T=8", "rowinv", [f"{T}/rowinv", I, "--prompt", FIX["prompt_16k"], "--t", "8",
                                                   "--control"], t=8)

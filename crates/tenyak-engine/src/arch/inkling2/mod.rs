@@ -5,3 +5,4 @@ pub mod dspark;
 pub mod imageproc_inkling2;
 pub mod runner;
 pub mod vision_inkling2;
+pub(crate) mod verify;
