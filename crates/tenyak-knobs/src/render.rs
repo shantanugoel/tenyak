@@ -53,7 +53,7 @@ impl Group {
         match self {
             Group::Runtime => ("## Environment", "### Runtime settings"),
             Group::CheckInputs => ("## Environment", "### Check and bench inputs"),
-            Group::Tuning => ("## Engine tuning and debugging", "### Tuning, thresholds and selectors"),
+            Group::Tuning => ("## Engine tuning and debugging", "### Swept settings"),
             Group::Debug => ("## Engine tuning and debugging", "### Debug, trace and self-checks"),
             Group::BuildLauncher => ("## Engine tuning and debugging", "### Build and launcher variables"),
             Group::NotEnv => ("## Engine tuning and debugging", "### Not environment variables"),
@@ -161,7 +161,8 @@ const BLURB: &str = "Generated from `crates/tenyak-knobs/src/table.rs`: run `car
 /// the wildcard's prefix is not a registered name.
 const TUNING_INTRO: &str = concat!(
     "For benchmarks, checks and A/B measurements; the defaults are the measured\n",
-    "best. The `TENYAK_",
+    "best. A swept setting holds a value chosen by a sweep: change only through\n",
+    "`tools/ab`. The `TENYAK_",
     "CHECK=qsa-*selfcheck` checks are how the tensor-core QSA path is\n",
     "validated ([`DEVELOPING.md`](DEVELOPING.md)).",
 );

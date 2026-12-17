@@ -9,10 +9,6 @@ const DRAFT_PREFIX_MAX_SHARE_MULTI: f32 = 0.25;
 /// Weight of one token in the running share (an EMA over ~64 tokens).
 const HI_SHARE_ALPHA: f32 = 1.0 / 64.0;
 
-fn tenyak_engine_draft_env() -> Option<usize> {
-    crate::mtp::draft_vocab_env()
-}
-
 impl Live {
     pub(super) fn note_tokens(&mut self, toks: &[u32], policy: &crate::DraftVocabPolicy) {
         if policy.draft_prefix == 0 {
@@ -34,20 +30,39 @@ impl Live {
     /// The draft vocabulary for this sequence, drafting alone or (`multi`)
     /// together with other sequences.
     pub(super) fn draft_cols(&self, policy: &crate::DraftVocabPolicy, multi: bool) -> usize {
-        let vocab = policy.unpadded_vocab;
-        if policy.draft_prefix == 0 {
-            return tenyak_engine_draft_env().map_or(vocab, |n| n.min(vocab));
-        }
-        let max_share = if multi {
-            DRAFT_PREFIX_MAX_SHARE_MULTI
-        } else {
-            DRAFT_PREFIX_MAX_SHARE
-        };
-        match tenyak_engine_draft_env() {
-            Some(n) => n.min(vocab),
-            None if self.hi_share < max_share => policy.draft_prefix.min(vocab),
-            None => vocab,
-        }
+        draft_vocab_for(policy, self.hi_share, multi)
+    }
+}
+
+/// The draft length of a step: 0 when the drafter or the request drafts nothing.  A drafter with
+/// no per-step sync (DFlash2) drafts its whole block (`max_k`) unless a step limit was given
+/// explicitly (`--spec-k`); the MTP head drafts `k`, if the engine keeps a logits row beyond it.
+fn draft_len(k: usize, max_k: usize, needs_post_sync: bool, explicit: bool, logits_rows: usize) -> usize {
+    if max_k == 0 || k == 0 {
+        0
+    } else if !needs_post_sync {
+        if explicit { k.min(max_k) } else { max_k }
+    } else if logits_rows > k {
+        k.min(max_k)
+    } else {
+        0
+    }
+}
+
+/// The token ids a draft considers: the policy's prefix while `hi_share` (the sequence's share of
+/// tokens past it) is below the threshold for drafting alone or (`multi`) with others, else all.
+/// The verify scores the full vocabulary, so this changes only how often a draft is accepted.
+fn draft_vocab_for(policy: &crate::DraftVocabPolicy, hi_share: f32, multi: bool) -> usize {
+    let vocab = policy.unpadded_vocab;
+    let max_share = if multi {
+        DRAFT_PREFIX_MAX_SHARE_MULTI
+    } else {
+        DRAFT_PREFIX_MAX_SHARE
+    };
+    if policy.draft_prefix > 0 && hi_share < max_share {
+        policy.draft_prefix.min(vocab)
+    } else {
+        vocab
     }
 }
 
@@ -177,6 +192,17 @@ pub struct SpecCounts {
     pub lookup_max_rows: u64,
 }
 
+/// The longest lookup draft the bounds allow: the configured `k`, one less than
+/// the output still wanted, two less than the KV room, one less than the tokens a
+/// forward and its logits take, and one less than [`SPEC_MAX_ROWS`] (the input row).
+pub(crate) fn lookup_rows(k: usize, left: usize, room: usize, max_tokens: usize, logits_rows: usize) -> usize {
+    k.min(left.saturating_sub(1))
+        .min(room.saturating_sub(2))
+        .min(max_tokens.saturating_sub(1))
+        .min(logits_rows.saturating_sub(1))
+        .min(SPEC_MAX_ROWS - 1)
+}
+
 impl Scheduler {
     /// Speculative decoding with the checkpoint's MTP head: while exactly one
     /// sequence is live, decoding and nothing is queued, a step drafts `k`
@@ -193,44 +219,23 @@ impl Scheduler {
     /// With the DFlash2 drafter enabled ([`Engine::enable_dflash`]) the step
     /// drafts with it instead, up to its block length (any `k > 0` turns it
     /// on), and the MTP head is not kept in sync at all.
-    ///
-    /// Turning it on (a resulting draft length above 0) while a row-crossover
-    /// knob would break `speculative == plain` is refused
-    /// ([`crate::row_window`]): this panics with that message, where
-    /// [`Scheduler::try_set_speculative`] returns it.
     pub fn set_speculative(&mut self, k: usize) {
         if let Err(e) = self.try_set_speculative(k) {
             panic!("{e}");
         }
     }
 
-    /// [`Scheduler::set_speculative`] that reports a refused row-crossover knob
-    /// ([`crate::row_window::row_window_ok`]) instead of panicking; the draft
-    /// length stays as it was then.
+    /// [`Scheduler::set_speculative`] with a `Result`, for callers that propagate
+    /// errors; no draft length is refused today.
     pub fn try_set_speculative(&mut self, k: usize) -> Result<(), String> {
         let caps = self.engine.drafter_caps();
-        let new_k = if caps.max_k == 0 || k == 0 {
-            0
-        } else if !caps.needs_post_sync {
-            if self.engine.spec_k_explicit().is_some() {
-                k.min(caps.max_k)
-            } else {
-                caps.max_k
-            }
-        } else if self.engine.logits_rows() > k {
-            k.min(caps.max_k)
-        } else {
-            0
-        };
-        if new_k > 0 {
-            crate::row_window::row_window_ok(true)?;
-        }
-        self.spec_k = new_k;
+        let explicit = self.engine.spec_k_explicit().is_some();
+        self.spec_k = draft_len(k, caps.max_k, caps.needs_post_sync, explicit, self.engine.logits_rows());
         Ok(())
     }
 
     /// Prompt-lookup drafting for the requests admitted from now on (see
-    /// [`LookupCfg`]); the default is `TENYAK_LOOKUP*`.
+    /// [`LookupCfg`]); the default is [`LookupCfg::from_env`]'s.
     pub fn set_lookup(&mut self, cfg: LookupCfg) {
         self.lookup_cfg = cfg;
     }
@@ -255,14 +260,7 @@ impl Scheduler {
     fn lookup_width(&self, slot: usize, left: usize) -> usize {
         let seq_len = self.engine.seq_len(slot);
         let room = self.engine.max_len().saturating_sub(seq_len);
-        let mut k = self
-            .lookup_cfg
-            .k
-            .min(left.saturating_sub(1))
-            .min(room.saturating_sub(2))
-            .min(self.engine.max_tokens().saturating_sub(1))
-            .min(self.engine.logits_rows().saturating_sub(1))
-            .min(SPEC_MAX_ROWS - 1);
+        let mut k = lookup_rows(self.lookup_cfg.k, left, room, self.engine.max_tokens(), self.engine.logits_rows());
         if k > SPEC_MAX_K && self.engine.kv_budget().is_some() && self.engine.kv_need(slot, seq_len + k + 1) > 0 {
             k = SPEC_MAX_K;
         }
@@ -631,6 +629,40 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_dflash_block_needs_its_logits_rows() {
+        let e = crate::dflash::default_dflash_block(7).unwrap_err();
+        assert!(e.contains('8') && e.contains('7'), "{e}");
+        assert_eq!(crate::dflash::default_dflash_block(8), Ok(crate::dflash::MAX_BLOCK));
+    }
+
+    #[test]
+    fn an_explicit_step_limit_shortens_a_block_drafter_s_drafts() {
+        let block = crate::dflash::MAX_BLOCK - 1;
+        assert_eq!(draft_len(3, block, false, true, 16), 3);
+        assert_eq!(draft_len(3, block, false, false, 16), block, "not explicit");
+        assert_eq!(draft_len(20, block, false, true, 16), block);
+        assert_eq!(draft_len(0, block, false, true, 16), 0);
+        // the MTP head needs a logits row beyond its draft
+        assert_eq!(draft_len(3, 7, true, true, 4), 3);
+        assert_eq!(draft_len(3, 7, true, true, 3), 0);
+    }
+
+    #[test]
+    fn the_draft_vocabulary_narrows_below_the_high_token_share() {
+        let p = crate::DraftVocabPolicy { draft_prefix: 65536, special_first: 248044, unpadded_vocab: 248320 };
+        for (multi, cut) in [(false, DRAFT_PREFIX_MAX_SHARE), (true, DRAFT_PREFIX_MAX_SHARE_MULTI)] {
+            assert_eq!(draft_vocab_for(&p, cut - 1e-4, multi), 65536, "multi={multi}");
+            assert_eq!(draft_vocab_for(&p, cut, multi), 248320, "multi={multi}");
+        }
+        let small = crate::DraftVocabPolicy { unpadded_vocab: 1000, ..p };
+        assert_eq!(draft_vocab_for(&small, 0.0, false), 1000);
+        let whole = crate::DraftVocabPolicy { draft_prefix: 0, ..p };
+        for multi in [false, true] {
+            assert_eq!(draft_vocab_for(&whole, 0.0, multi), 248320, "no prefix");
+        }
+    }
 
     fn test_cost(t: usize) -> f64 {
         22.9 + 1.08 * 256.0 * (1.0 - (31.0f64 / 32.0).powi(t as i32))

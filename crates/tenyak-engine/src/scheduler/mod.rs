@@ -132,6 +132,8 @@ use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 
 use fork::ForkGroup;
 use spec::{spec_multi_on, spec_multi_rows};
+#[cfg(test)]
+pub(crate) use spec::lookup_rows;
 use vision_plan::{adjust_for_runs, placeholder_runs};
 
 pub(super) struct Live {
@@ -494,7 +496,6 @@ impl Scheduler {
             lookup_cfg: LookupCfg::from_env(),
         })
         .and_then(|mut sc| {
-            // a refused row-crossover knob is an error here, not a panic
             let k = sc.engine.spec_k();
             sc.try_set_speculative(k)?;
             Ok(sc)

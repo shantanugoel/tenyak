@@ -196,8 +196,7 @@ cudaError_t launch(const void *x, const void *w, float scale, void *y, int n, in
 
 // launch_m has external linkage and is instantiated explicitly, one M pair per
 // shard (tenyak_skinny_s*.cu); the kernels and launch() above stay internal to
-// each shard.  The dispatcher in tenyak_skinny.cu reads the tiling env once
-// per call and passes it in.
+// each shard.  The dispatcher in tenyak_skinny.cu passes the tiling in.
 namespace ty_skinny {
 
 // The shape picks the tiling: enough blocks to cover the SMs several times

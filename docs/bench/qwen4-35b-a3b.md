@@ -272,7 +272,7 @@ route to mostly different experts.
   [README.md](README.md#verified-maximum-context). The
   `keep_dense`/`keep_hc` figures printed by `memplan`/startup are **plan-level** figures and include the calibrated
   reserve `U` (tightest published row:
-  Qwen BF16, fp8 KV, 640k, dense ~116.51 GiB, HC ~118.17 GiB; recommended BF16/fp8 576k: ~113.74/~115.40 GiB).
+  Qwen BF16, fp8 KV, 640k, dense ~116.38 GiB, HC ~118.04 GiB; recommended BF16/fp8 576k: ~113.61/~115.27 GiB).
   The 640k config remains published and still boots, but it may run without coded weights below about 117 GiB free.
   For FP8/bf16 704k: Stays recommended. Starts near 116 GiB free have run both with and without coded weights;
   without them decode is about 15% slower.
@@ -323,7 +323,7 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/qwen4-35b-a3b
 | BF16 | fp8 | 640k (655,360) | 103.9 / 17.7 | 9.19 | published, still boots; may run without coded weights below about 117 GiB free; 541k-token prompt, 360 s |
 | BF16 | fp8 | 704k | 106.7 / 15.0 | 6.66 | absolute max, not recommended; 592k-token prompt, 427 s; may be planned dense at startup from about 115.7 GiB free, but keeping it needs about 119, so expect raw weights |
 | BF16 | fp8 | 768k | 109.5 / 12.2 | 5.88 | aborted by the watchdog while the weights warmed |
-| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up, before anything is allocated (historical guard needed 116.7 GiB + 4 GiB, `MemAvailable` was 115.7 GiB; the itemised plan now needs 119.3 GiB peak + 3.5625 GiB allowance = 122.85 GiB) |
+| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up, before anything is allocated (historical guard needed 116.7 GiB + 4 GiB, `MemAvailable` was 115.7 GiB; the itemised plan now needs 119.2 GiB peak + 3.5625 GiB allowance = 122.73 GiB) |
 
 The 576k row is the #113 re-measurement with the itemised plan; the other rows are the `96bff14` historical table.
 The 640k row remains a published config and still boots.
@@ -358,8 +358,8 @@ it, the configurations that need more than 115 GiB free and refuse at 115 GiB ar
 FP8/bf16 768k MTP row. The plan counts state, workspaces,
 drafter (MTP head rows or DFlash2), the counted `--kv-cache-gb` budget (or all slots at `--max-len`, whichever is
 smaller), vision, prefix snapshots and disk ring, staging, lazy growth, weights still to load and the selected optional
-slab/RAM. The recommended DFlash2 row (BF16, fp8 KV, 576k, vision + disk) boots from 103.48 GiB with plan-level
-dense/HC minima ~113.74/~115.40 GiB; FP8/bf16 704k boots from 105.67 GiB with plan-level ~115.93/~117.59 GiB.
+slab/RAM. The recommended DFlash2 row (BF16, fp8 KV, 576k, vision + disk) boots from 103.35 GiB with plan-level
+dense/HC minima ~113.61/~115.27 GiB; FP8/bf16 704k boots from 105.54 GiB with plan-level ~115.80/~117.46 GiB.
 Stays recommended. Starts near 116 GiB free have run both with and without coded weights; without them decode is
 about 15% slower. Keeping dense live needs the measured start values in [README.md](README.md#verified-maximum-context) (the pack-time check
 still tests live `MemAvailable` against the 8/9 GiB floors), and the 640k config remains published, still boots, and may run without coded weights

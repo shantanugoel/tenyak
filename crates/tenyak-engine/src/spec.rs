@@ -16,7 +16,7 @@ use tenyak_model::TextConfig;
 
 use crate::dflash::DflashDraft;
 use crate::forward::Engine;
-use crate::mtp::{draft_vocab, MtpHead};
+use crate::mtp::MtpHead;
 use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
 use crate::state::QsaBank;
@@ -685,7 +685,7 @@ impl Engine {
         token: u32,
         k: usize,
     ) -> Result<SpecStep, String> {
-        let cols = draft_vocab(self.unpadded_vocab_size());
+        let cols = self.unpadded_vocab_size();
         self.speculative_step_with(slot, token, k, cols, |_, row| (argmax(row), false))
     }
 

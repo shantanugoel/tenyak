@@ -670,25 +670,22 @@ impl DflashDraft {
     }
 }
 
-/// `TENYAK_DFLASH_BLOCK` (default [`MAX_BLOCK`]), checked against the engine's
-/// `logits_rows`.  Shared by [`Engine::enable_planned_dflash`] and
-/// `tenyak-serve`.
-pub fn dflash_block_from_env(logits_rows: usize) -> Result<usize, String> {
-    let block = std::env::var("TENYAK_DFLASH_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BLOCK);
-    if !(2..=MAX_BLOCK).contains(&block) || block > logits_rows {
-        return Err(format!(
-            "TENYAK_DFLASH_BLOCK={block}: must be 2..={MAX_BLOCK} and at most the {logits_rows} logits rows"
-        ));
+/// The block length an engine drafts with: [`MAX_BLOCK`] (block 8 was best with `tau` 0.3,
+/// `docs/research/README.md`), which the engine's `logits_rows` must hold.  Shared by
+/// [`Engine::enable_planned_dflash`] and `tenyak-serve`.
+pub fn default_dflash_block(logits_rows: usize) -> Result<usize, String> {
+    if MAX_BLOCK > logits_rows {
+        return Err(format!("DFlash2 drafts blocks of {MAX_BLOCK}: the engine keeps only {logits_rows} logits rows"));
     }
-    Ok(block)
+    Ok(MAX_BLOCK)
 }
 
 impl Engine {
     /// Load the DFlash2 drafter the engine was built for, if it was built for one
-    /// ([`Engine::planned_dflash`]), with the block of `TENYAK_DFLASH_BLOCK`.
+    /// ([`Engine::planned_dflash`]), with the [`default_dflash_block`].
     pub fn enable_planned_dflash(&mut self) -> Result<bool, String> {
         let Some(dir) = self.planned_dflash().map(Path::to_path_buf) else { return Ok(false) };
-        let block = dflash_block_from_env(self.logits_rows())?;
+        let block = default_dflash_block(self.logits_rows())?;
         self.enable_dflash(&dir, block)?;
         Ok(true)
     }
@@ -701,9 +698,6 @@ impl Engine {
         if !self.model_cfg().caps().supports_drafter(tenyak_model::DrafterKind::Dflash2) {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
-        // before the drafter's weights load: a drafter is about to exist, so a row-crossover knob
-        // that breaks `speculative == plain` is refused (`--spec-k 0` still allows it)
-        crate::row_window::start_check(true, self.spec_k())?;
         let slots = self.slots();
         let max_tokens = self.max_tokens();
         let vocab = self.unpadded_vocab_size();

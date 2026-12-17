@@ -480,7 +480,7 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
     // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 24, "{} rows due", due.len());
+    assert_eq!(due.len(), 2, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -488,7 +488,7 @@ fn engine_version_is_the_authority() {
         assert!(!due.iter().any(|k| k.name == name), "{name} must not expire at 0.10.0");
     }
     // every removal / migration row does
-    for name in ["TENYAK_QSA_SCORE_GPB", "TENYAK_DFLASH_FP8", "TENYAK_LOOKUP"] {
+    for name in ["TENYAK_DFLASH_FP8", "TENYAK_LOOKUP"] {
         assert!(due.iter().any(|k| k.name == name), "{name} must expire at 0.10.0");
     }
     // nothing is dated after 0.10.0
@@ -498,6 +498,20 @@ fn engine_version_is_the_authority() {
             assert_eq!(t, (0, 10, 0), "{}", k.name);
         }
     }
+}
+
+#[test]
+fn the_six_swept_rows_are_the_only_tunables() {
+    let swept: Vec<&Knob> = KNOBS.iter().filter(|k| k.class == Class::Swept).collect();
+    assert_eq!(
+        swept.iter().map(|k| k.name).collect::<Vec<_>>(),
+        ["TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_COST",
+         "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS"]
+    );
+    for k in swept {
+        assert_eq!((k.scope, k.owner, k.expires), (Scope::Engine, Owner::EngineScheduler, Expiry::Stable), "{}", k.name);
+    }
+    assert!(!KNOBS.iter().any(|k| matches!(k.class, Class::Delete | Class::Threshold | Class::Selector)));
 }
 
 fn synthetic(name: &'static str) -> Knob {
@@ -619,7 +633,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_CODED", "1"),            // an enum value that reads as the default
         ("TENYAK_DFLASH_FP8", "0"),       // `== "1"` is off, and off is the default
         ("TENYAK_SPEC_MULTI", "1"),       // `!= "0"` is on, and on is the default
-        ("TENYAK_SKINNY_MAX_M", "016"),   // the row-knob grammar reads 016 as 16
+        ("TENYAK_SPEC_ROWS", "016"),      // an equal integer
         ("TENYAK_LT_TUNE", "1"),          // `e[0] == '0'` is off, and on is the default
         ("TENYAK_LT_TUNE", "abc"),        // not starting with `0`: still on
     ] {
@@ -636,7 +650,7 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_DFLASH_FP8", "1"),
         ("TENYAK_SPEC_MULTI", "0"),
         ("TENYAK_LT_TUNE", "01"),         // a leading zero is off, whatever it parses to
-        ("TENYAK_SKINNY_MAX_M", "+16"),   // `ty_row_knob_parse` refuses it: not the default
+        ("TENYAK_SPEC_ROWS", "+16"),      // a `+` sign is never provably the default
     ] {
         let obs = classify(&pairs(&[(k, v)]));
         assert_eq!(names(&obs), [k], "{k}={v} should be an override");
@@ -668,7 +682,7 @@ fn presence_and_empty_values() {
 
 #[test]
 fn per_model_and_automatic_defaults_are_always_overrides() {
-    for k in ["TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K", "TENYAK_MTP_DRAFT_VOCAB"] {
+    for k in ["TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K"] {
         let obs = classify(&pairs(&[(k, "1")]));
         assert_eq!(names(&obs), [k], "{k} has no fixed default");
     }
@@ -676,8 +690,8 @@ fn per_model_and_automatic_defaults_are_always_overrides() {
 
 #[test]
 fn masks_and_malformed_values_are_listed() {
-    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_GDN_CHUNK", "abc"), ("TENYAK_QSA_SCORE_GPB", "0")]));
-    assert_eq!(names(&obs), [DBG, "TENYAK_GDN_CHUNK", "TENYAK_QSA_SCORE_GPB"]);
+    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_DECODE_STEPS", "abc"), ("TENYAK_SPEC_ROWS", "0")]));
+    assert_eq!(names(&obs), [DBG, "TENYAK_DECODE_STEPS", "TENYAK_SPEC_ROWS"]);
     assert_eq!(obs.overrides[1].display(), "abc");
 }
 

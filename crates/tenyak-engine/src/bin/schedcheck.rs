@@ -296,7 +296,7 @@ fn main() {
     // holds bitwise because every kernel computes a row of a verify of up to 16
     // rows exactly as it computes a 1-row call (the QSA split, the skinny GEMM,
     // the fused small-T MoE, the decode hyper-connection kernels up to
-    // `TENYAK_HC_SMALL_MAX_T` = 16; `rowinv` checks it tensor by tensor).  With
+    // 16 rows; `rowinv` checks it tensor by tensor).  With
     // `--drafter dflash2` the same comparison runs for the DFlash2 drafter.
     // The positive control is that speculative steps ran.
     if !dry {
