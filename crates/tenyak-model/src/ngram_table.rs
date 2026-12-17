@@ -118,13 +118,6 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
     (b.wrapping_add(round) >> 16) as u16
 }
 
-/// Whether `TENYAK_NGRAM_DIRECT` is set in the process environment.
-pub fn ngram_direct_env() -> bool {
-    std::env::var("TENYAK_NGRAM_DIRECT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
 /// How many threads a batched n-gram gather may use (`TENYAK_NGRAM_THREADS`, default 8).
 pub fn ngram_gather_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
@@ -146,38 +139,6 @@ fn ngram_min_rows_per_thread() -> usize {
             .unwrap_or(64)
             .max(1)
     })
-}
-
-/// A 4096-byte aligned stack buffer for `O_DIRECT` row reads (avoids heap alloc/free
-/// on every gathered row and satisfies both 512B and 4Kn block alignment).
-#[repr(C, align(4096))]
-struct DirectPage([u8; 4096]);
-
-/// Fallback 4096-byte aligned heap buffer for unexpectedly wide rows (> 3584 bytes).
-struct AlignedBuf {
-    ptr: *mut u8,
-    layout: std::alloc::Layout,
-}
-
-impl AlignedBuf {
-    fn new(bytes: usize) -> Self {
-        let layout = std::alloc::Layout::from_size_align(bytes, 4096).expect("layout");
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "aligned alloc");
-        Self { ptr, layout }
-    }
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
-    }
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr, self.layout) }
-    }
 }
 
 /// Mark every n-gram tensor's pages `MADV_RANDOM` so the kernel stops reading
@@ -228,61 +189,8 @@ pub(crate) fn gather_row(store: &ModelStore, row: usize, dst: &mut [u8]) -> Resu
         return Err(format!("n-gram row {row} out of range {}", t.total_rows));
     }
     let (tid, off) = t.locate(row);
-    if store.ngram_direct() {
-        return gather_row_direct(store, tid, off, t.src_row_bytes, &t.decode, dst);
-    }
     let src = &store.host_bytes(tid)[off..off + t.src_row_bytes];
     decode_row(src, &t.decode, dst);
-    Ok(())
-}
-
-fn gather_row_direct(
-    store: &ModelStore,
-    tid: usize,
-    off: usize,
-    src_row_bytes: usize,
-    decode: &Option<Arc<[u16; 256]>>,
-    dst: &mut [u8],
-) -> Result<(), String> {
-    const ALIGN: usize = 512;
-    let info = &store.infos[tid];
-    let fd = store.shards[info.shard].dfd;
-    if fd < 0 {
-        return Err(format!("shard {} has no O_DIRECT descriptor", info.shard));
-    }
-    let abs = info.offset as u64 + off as u64;
-    let lo = (abs / ALIGN as u64) * ALIGN as u64;
-    let skip = (abs - lo) as usize;
-    let read_len = (skip + src_row_bytes).next_multiple_of(ALIGN);
-
-    if read_len <= 4096 {
-        let mut page = std::mem::MaybeUninit::<DirectPage>::uninit();
-        let ptr = page.as_mut_ptr() as *mut u8;
-        let n = unsafe { libc::pread(fd, ptr as *mut c_void, read_len, lo as libc::off_t) };
-        if n < (skip + src_row_bytes) as isize {
-            return Err(format!(
-                "n-gram O_DIRECT read at {lo}: {n} bytes, need {} ({})",
-                skip + src_row_bytes,
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `pread` initialized `n >= skip + src_row_bytes` bytes at `ptr`.
-        let slice = unsafe { std::slice::from_raw_parts(ptr.add(skip), src_row_bytes) };
-        decode_row(slice, decode, dst);
-    } else {
-        let mut buf = AlignedBuf::new(read_len);
-        let n = unsafe {
-            libc::pread(fd, buf.as_mut_ptr() as *mut c_void, read_len, lo as libc::off_t)
-        };
-        if n < (skip + src_row_bytes) as isize {
-            return Err(format!(
-                "n-gram O_DIRECT read at {lo}: {n} bytes, need {} ({})",
-                skip + src_row_bytes,
-                std::io::Error::last_os_error()
-            ));
-        }
-        decode_row(&buf.as_slice()[skip..skip + src_row_bytes], decode, dst);
-    }
     Ok(())
 }
 
@@ -347,13 +255,9 @@ pub(crate) fn gather_rows(store: &ModelStore, rows: &[u32], dst: &mut [u8]) -> R
 
 /// Queue readahead (`madvise(WILLNEED)`) for the pages holding `rows`, and
 /// return once the requests are issued.  A hint only: rows out of range are
-/// skipped, and an `O_DIRECT` table, whose gathers never read the page cache,
-/// is left alone.
+/// skipped.
 pub(crate) fn advise_rows(store: &ModelStore, rows: &[u32]) {
     let Some(t) = store.ngram.as_ref() else { return };
-    if store.ngram_direct() {
-        return;
-    }
     let ps = page_size();
     let shard_base: Vec<usize> = t
         .tensor_ids

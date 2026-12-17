@@ -4,7 +4,6 @@
 //!
 //! ```text
 //! ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/ref [--image refdata/test-image.png]
-//! TENYAK_MROPE=0 ./target/release/mmcheck ...     # image tokens at plain positions (A/B)
 //! ./target/release/mmcheck ... --inject-vision refdata/oracle/vision   # upstream's tower stream
 //! ./target/release/mmcheck ... --spec 160          # speculative decoding after an image (below)
 //! ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/video-ref   # a video (mm_video_dump.py)

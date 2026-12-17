@@ -91,7 +91,7 @@ __device__ __forceinline__ float silu_f(float v) { return v / (1.f + expf(-v)); 
 // so a 64-row tile is almost entirely padding.  Measured at B=32/64/128 on real
 // text: 177.7 -> 191.1, 249.7 -> 252.1, 273.9 -> 326.6 tok/s.  The unpipelined
 // narrow kernel wins because the padding it removes costs more than the
-// pipelining it gives up.  `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
+// pipelining it gives up.
 #define TY_BM_NARROW_MAX_T 255
 
 // Upper bound on the number of M-tiles: each expert contributes at most
@@ -1185,13 +1185,7 @@ extern "C" int ty_moe_experts_ex_opts(const void *x, const void *weights_bf16,
     // The narrow tile exists for decode-sized calls, where a 64-row tile is
     // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
     // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.
-    // `TENYAK_MOE_NARROW_MAX_T` A/Bs it against the old cap of 8.
-    static int narrow_max_t = -1;
-    if (narrow_max_t < 0) {
-        const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
-        narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
-    }
-    const int BM = pipe ? pipe_bm : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
+    const int BM = pipe ? pipe_bm : (T <= TY_BM_NARROW_MAX_T) ? TY_BM_NARROW : TY_BM;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)H, (size_t)I);

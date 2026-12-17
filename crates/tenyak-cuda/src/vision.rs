@@ -127,17 +127,9 @@ pub mod variant {
     pub const MMA: i32 = 1;
 }
 
-/// The attention variant the plain [`attn`] wrapper uses.
-///
-/// `TENYAK_VISION_ATTN=fma|mma` overrides it; the default is the tensor-core
-/// path.  Read once, so a benchmark loop does not pay for `getenv`.
+/// The attention variant the plain [`attn`] wrapper uses: the tensor-core path.
 pub fn default_variant() -> i32 {
-    use std::sync::OnceLock;
-    static V: OnceLock<i32> = OnceLock::new();
-    *V.get_or_init(|| match std::env::var("TENYAK_VISION_ATTN").as_deref() {
-        Ok("fma") | Ok("0") => variant::FMA,
-        _ => variant::MMA,
-    })
+    variant::MMA
 }
 
 fn check(rc: c_int) -> CudaResult<()> {

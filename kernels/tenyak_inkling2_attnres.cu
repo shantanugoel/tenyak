@@ -614,7 +614,7 @@ static cudaError_t attn_res_nq(int nb, int nq, bool norm, const AttnResArgs &a, 
 // ============================================================================
 
 // mode 0: the batched kernel (the reference kernel for any shape it does not cover), 1: the
-// reference kernel (`TENYAK_INKLING_ATTN_RES=ref`, inkattncheck), 2: the negative control.
+// reference kernel (inkattncheck), 2: the negative control.
 static int attn_res_entry(int mode, const void *b0, const void *b1, const void *b2, const void *b3,
                           const void *partial, const float *queries, const void *norm_weights,
                           void *out, int T, int H, int num_blocks, int num_q, int partial_is_f32,

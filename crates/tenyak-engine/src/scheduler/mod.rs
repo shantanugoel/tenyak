@@ -407,8 +407,6 @@ pub struct Scheduler {
     /// how many have run since the last prefill step.
     decode_steps: usize,
     decode_streak: usize,
-    /// `TENYAK_NGRAM_PREFETCH` (see `prefetch_next_calls`).
-    ngram_prefetch: bool,
     /// The pooled KV cache: what made room (see [`KvCounts`]).
     pub(super) kv_counts: KvCounts,
     /// The per-slot KV floor (`--kv-slot-floor`, issue #136), when set.
@@ -490,7 +488,6 @@ impl Scheduler {
             fork_log: None,
             decode_steps: default_decode_steps(),
             decode_streak: 0,
-            ngram_prefetch: std::env::var("TENYAK_NGRAM_PREFETCH").map_or(true, |v| v != "0"),
             kv_counts: KvCounts::default(),
             kv_floor: None,
             live_wait: false,
@@ -1036,10 +1033,8 @@ impl Scheduler {
             return Ok(report);
         }
 
-        if self.ngram_prefetch {
-            let calls = [(&text_tokens, &text_plan), (&img_tokens, &img_plan)];
-            self.prefetch_next_calls(calls, chunk_cap);
-        }
+        let calls = [(&text_tokens, &text_plan), (&img_tokens, &img_plan)];
+        self.prefetch_next_calls(calls, chunk_cap);
         if !text_plan.is_empty() {
             self.run_call(&text_tokens, &text_slots, &text_plan, &[], &mut report)?;
             report.rows += text_tokens.len();
@@ -1290,8 +1285,7 @@ impl Scheduler {
     /// Before the forwards of `calls` (each: the tokens and the plan), queue
     /// readahead for the n-gram rows of every prompt's *following* chunk, so
     /// a table that is not in the page cache is read while the GPU works on
-    /// this one (`TENYAK_NGRAM_PREFETCH=0` turns it off).  A prompt's first
-    /// chunk gets nothing.
+    /// this one.  A prompt's first chunk gets nothing.
     fn prefetch_next_calls(&self, calls: [(&Vec<u32>, &Vec<(usize, usize, bool)>); 2], chunk_cap: usize) {
         let mut items: Vec<(usize, &[u32], &[u32])> = Vec::new();
         for (tokens, plan) in calls {

@@ -1225,15 +1225,10 @@ extern "C" int ty_hc_fused(const void *x, const float *inv, const void *w_norm,
                                           (const bf16 *)w_down, (const bf16 *)w_inj,
                                           (bf16 *)low, (bf16 *)inj, T, h, hc, lowr, inv_hc);
     TY_CHECK(cudaGetLastError());
-    // N tiles per block (TENYAK_HC_NTB): more than one never measured faster
+    // one N tile per block: more never measured faster
+    constexpr int ntb = 1;
     const int ntiles = h / HU_BN, mtiles = (T + HU_BM - 1) / HU_BM;
-    static int ntb_cfg = -1;
-    if (ntb_cfg < 0) {
-        const char *e = getenv("TENYAK_HC_NTB");
-        ntb_cfg = e ? atoi(e) : 1;
-    }
-    int ntb = (ntb_cfg >= 1 && ntiles % ntb_cfg == 0) ? ntb_cfg : 1;
-    dim3 g2(ntiles / ntb, mtiles);
+    dim3 g2(ntiles, mtiles);
     k_hc_up_mix<<<g2, HC_NT, HU_SMEM, st>>>((const bf16 *)low, (const bf16 *)w_up,
                                             (const bf16 *)x, inv, (const bf16 *)w_norm,
                                             (bf16 *)mixed, T, h, hc, ntb);

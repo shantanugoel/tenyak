@@ -529,21 +529,13 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
 
 // ---------------------------------------------------------------- launch
 
-static int qtc_r() {
-    static int r = -1;
-    if (r < 0) {
-        const char *e = getenv("TENYAK_QSA_RQ");
-        // 16 measured best at 64k: 160 ms/call vs 208 for 8 (real attention
-        // 506 ms with the FMA kernel).  32 does not fit: Q lives in registers.
-        r = e ? atoi(e) : 16;
-        if (r != 8 && r != 16) r = 16;
-    }
-    return r;
-}
+// Rows per tile.  16 measured best at 64k: 160 ms/call vs 208 for 8 (real attention
+// 506 ms with the FMA kernel).  32 does not fit: Q lives in registers.
+static constexpr int QTC_R = 16;
 
 extern "C" size_t ty_qsa_tc_workspace_bytes(int T, int S, int W) {
     if (T < 64 || T > 65536 || S <= 0 || W <= 0) return 0;
-    const int R = qtc_r();
+    const int R = QTC_R;
     const int maxt = T / R + 2 * S + 2;
     const size_t tiles_b = ((size_t)maxt * 2 + 4) * 4;
     const size_t cnt_b = (size_t)maxt * 4;
@@ -583,7 +575,7 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     if (D != QTC_D || Hq != Hkv * QTC_NREP || T <= 0 || T > 65536) return 0;
     if (kv_fmt != KVQ_BF16 && kv_fmt != KVQ_FP8 && kv_fmt != KVQ_NVFP4) return 0;
     const int row_bytes = kvq_row_bytes(kv_fmt, Hkv, D);
-    const int R = qtc_r();
+    const int R = QTC_R;
     const int nw_max = (max_len >> 7) + 2;
     const size_t usmem = (size_t)nw_max * 8;
     if (usmem > 96 * 1024) return 0;
@@ -634,11 +626,7 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     const size_t asmem = kv_fmt == KVQ_FP8     ? qtc_smem_bytes<KVQ_FP8>(R)
                          : kv_fmt == KVQ_NVFP4 ? qtc_smem_bytes<KVQ_NVFP4>(R)
                                                : qtc_smem_bytes<KVQ_BF16>(R);
-    static int compact = -1;
-    if (compact < 0) {
-        const char *e = getenv("TENYAK_QSA_TC_COMPACT");
-        compact = (e && e[0] == '0') ? 0 : 1;
-    }
+    constexpr int compact = 1;  // per-warp selection compaction
     const float scale_log2 = (1.0f / sqrtf((float)D)) * 1.4426950408889634f;
     dim3 grid(maxt, Hkv);
     // TENYAK_CHECK=qsa-tc-selfcheck=N: for N calls, rerun with the identity entry
@@ -651,18 +639,18 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     }
     bf16 *qcopy = nullptr;
     const size_t nq_el = (size_t)T * Hq * QTC_D;
-    if (sc_left > 0 && compact && R == 16 &&
+    if (sc_left > 0 &&
         cudaMalloc((void **)&qcopy, nq_el * sizeof(bf16)) == cudaSuccess)
         TY_CHECK(cudaMemcpyAsync(qcopy, q, nq_el * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
     {
-#define QTC_GO(RR, F)                                                                              \
-    qtc_launch<RR, F>(grid, asmem, st, (const bf16 *)q, k_cache, v_cache, slot, tiles, ntiles, upos, \
+#define QTC_GO(F)                                                                                  \
+    qtc_launch<QTC_R, F>(grid, asmem, st, (const bf16 *)q, k_cache, v_cache, slot, tiles, ntiles, upos, \
                       umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact,         \
                       (const bf16 *)gate, gate_ld, slot_bytes, row_bytes)
         int rc;
-        if (kv_fmt == KVQ_FP8) rc = R == 8 ? QTC_GO(8, KVQ_FP8) : QTC_GO(16, KVQ_FP8);
-        else if (kv_fmt == KVQ_NVFP4) rc = R == 8 ? QTC_GO(8, KVQ_NVFP4) : QTC_GO(16, KVQ_NVFP4);
-        else rc = R == 8 ? QTC_GO(8, KVQ_BF16) : QTC_GO(16, KVQ_BF16);
+        if (kv_fmt == KVQ_FP8) rc = QTC_GO(KVQ_FP8);
+        else if (kv_fmt == KVQ_NVFP4) rc = QTC_GO(KVQ_NVFP4);
+        else rc = QTC_GO(KVQ_BF16);
         if (rc != 0) return rc;
     }
     if (qcopy) {
@@ -670,13 +658,12 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
         const size_t n = nq_el;
         bf16 *ref = nullptr;
         if (cudaMalloc((void **)&ref, n * sizeof(bf16)) == cudaSuccess) {
-            const int compact0 = 0;
             {
                 const bf16 *q0 = qcopy;
-                const int compact = compact0;
+                const int compact = 0;  // the identity entry list
                 auto launch16 = [&](auto fmt_tag) {
                     constexpr int F = decltype(fmt_tag)::value;
-                    return qtc_launch<16, F>(grid, asmem, st, q0, k_cache, v_cache, slot, tiles,
+                    return qtc_launch<QTC_R, F>(grid, asmem, st, q0, k_cache, v_cache, slot, tiles,
                                              ntiles, upos, umask, ucount, ref, Hq, Hkv, max_len, W,
                                              scale_log2, compact, (const bf16 *)gate, gate_ld,
                                              slot_bytes, row_bytes);

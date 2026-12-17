@@ -240,13 +240,6 @@ pub struct OneDraft {
     pub mtp: bool,
 }
 
-impl OneDraft {
-    /// No draft (a plain decode row), as when a step skips its drafter.
-    pub fn none(mtp: bool) -> Self {
-        Self { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp }
-    }
-}
-
 /// Where one speculative step's wall clock went.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpecTiming {
@@ -298,14 +291,6 @@ pub(crate) fn running_products(conf: &[f32]) -> Vec<f64> {
 /// A sequence's MTP head drafts deeper only while its chain so far is at least
 /// this likely to be accepted.
 const MTP_CHAIN_MIN: f64 = 0.3;
-
-/// Whether a rejected draft is undone by replaying the stateful ops on the
-/// accepted rows (the default) instead of a whole trunk forward
-/// (`TENYAK_SPEC_REPLAY=forward`).
-pub(crate) fn spec_replay() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TENYAK_SPEC_REPLAY").as_deref() != Ok("forward"))
-}
 
 /// `TENYAK_DF_TAU` (default 0.3): verify a DFlash draft only while the
 /// running product of its per-token confidences stays at or above this
@@ -823,11 +808,6 @@ impl Engine {
         seqs: &[SpecSeq],
         mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<Vec<SpecStep>, String> {
-        if !spec_replay() {
-            return Err(
-                "a multi-sequence verify needs the stateful replay (TENYAK_SPEC_REPLAY)".into(),
-            );
-        }
         self.spec_verify_impl(seqs, 0.0, |j, _, row| pick(j, row))
     }
 
@@ -1020,12 +1000,6 @@ impl Engine {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let replay = spec_replay();
-        if !replay && n > 1 {
-            return Err(
-                "a multi-sequence verify needs the stateful replay (TENYAK_SPEC_REPLAY)".into(),
-            );
-        }
         let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
         let lr = self.logits_rows();
         if t > lr {
@@ -1056,7 +1030,7 @@ impl Engine {
                         &rt.stream,
                         snap_buf,
                         j * rt.snap_seg,
-                        !replay,
+                        false,
                     )?;
                 }
             }
@@ -1064,12 +1038,12 @@ impl Engine {
                 .map(|seq| q.state.ngram_ctx[seq.slot].clone())
                 .collect()
         };
-        if replay {
+        {
             let (rt, q) = self.split_qwen4_mut();
             q.ensure_spec_record(rt, t)?;
         }
         let t_verify = std::time::Instant::now();
-        self.rt.recording = replay;
+        self.rt.recording = true;
         let rows: Vec<usize> = (0..t).collect();
         let r = self.forward_rows(&toks, &slots, &rows);
         self.rt.recording = false;
@@ -1114,67 +1088,46 @@ impl Engine {
         }
 
         let t_roll = std::time::Instant::now();
-        let mut rollbacks = 0usize;
-        if replay {
-            let mut segs: Vec<crate::forward::ReplaySeg> = Vec::new();
-            {
-                let (rt, q) = self.split_qwen4();
-                for (j, seq) in seqs.iter().enumerate() {
-                    let acc = steps[j].accepted;
-                    if stopped[j] || acc == seq.drafts.len() {
-                        continue;
-                    }
-                    if let Some(snap_buf) = rt.snap_buf.as_ref() {
-                        crate::state::Qwen4StateSnapshot::restore_at(
-                            &q.state,
-                            seq.slot,
-                            &rt.stream,
-                            snap_buf,
-                            j * rt.snap_seg,
-                        )?;
-                    }
-                    segs.push(crate::forward::ReplaySeg {
-                        slot: seq.slot,
-                        pos0: lens[j],
-                        r0: offs[j],
-                        n: acc + 1,
-                    });
-                }
-            }
-            rollbacks = segs.len();
-            {
-                let (rt, q) = self.split_qwen4_mut();
-                q.replay_multi(rt, &segs)?;
-            }
+        let mut segs: Vec<crate::forward::ReplaySeg> = Vec::new();
+        {
+            let (rt, q) = self.split_qwen4();
             for (j, seq) in seqs.iter().enumerate() {
                 let acc = steps[j].accepted;
                 if stopped[j] || acc == seq.drafts.len() {
                     continue;
                 }
-                let kept = &toks[offs[j]..offs[j] + acc + 1];
-                let (rt, q) = self.split_qwen4_mut();
-                q.state.ngram_ctx[seq.slot] = q.ngram_ctx_after(&ctxs[j], kept);
-                q.state.seq_len[seq.slot] = lens[j] + acc + 1;
-                rt.last_rows[seq.slot] = acc + 1;
-            }
-        } else {
-            let seq = &seqs[0];
-            let acc = steps[0].accepted;
-            if !stopped[0] && acc < seq.drafts.len() {
-                rollbacks = 1;
-                {
-                    let (rt, q) = self.split_qwen4_mut();
-                    if let Some(snap_buf) = rt.snap_buf.as_ref() {
-                        crate::state::Qwen4StateSnapshot::restore_at(
-                            &q.state, seq.slot, &rt.stream, snap_buf, 0,
-                        )?;
-                    }
-                    q.state.ngram_ctx[seq.slot] = ctxs[0].clone();
-                    q.state.seq_len[seq.slot] = lens[0];
+                if let Some(snap_buf) = rt.snap_buf.as_ref() {
+                    crate::state::Qwen4StateSnapshot::restore_at(
+                        &q.state,
+                        seq.slot,
+                        &rt.stream,
+                        snap_buf,
+                        j * rt.snap_seg,
+                    )?;
                 }
-                let kept = &toks[..=acc];
-                self.forward(seq.slot, kept)?;
+                segs.push(crate::forward::ReplaySeg {
+                    slot: seq.slot,
+                    pos0: lens[j],
+                    r0: offs[j],
+                    n: acc + 1,
+                });
             }
+        }
+        let rollbacks = segs.len();
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            q.replay_multi(rt, &segs)?;
+        }
+        for (j, seq) in seqs.iter().enumerate() {
+            let acc = steps[j].accepted;
+            if stopped[j] || acc == seq.drafts.len() {
+                continue;
+            }
+            let kept = &toks[offs[j]..offs[j] + acc + 1];
+            let (rt, q) = self.split_qwen4_mut();
+            q.state.ngram_ctx[seq.slot] = q.ngram_ctx_after(&ctxs[j], kept);
+            q.state.seq_len[seq.slot] = lens[j] + acc + 1;
+            rt.last_rows[seq.slot] = acc + 1;
         }
         let mut head_rewinds = 0usize;
         {

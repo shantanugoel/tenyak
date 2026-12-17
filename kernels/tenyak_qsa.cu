@@ -539,9 +539,8 @@ __device__ __forceinline__ void qsa_prepare_query(const bf16 *__restrict__ qk_ra
 // on it.
 //
 // This is the oracle of every other scorer, bit for bit (`TENYAK_CHECK=qsa-selfcheck`, `qsaselcheck`),
-// the fallback for shapes without a tiled or decode instance, and what
-// `TENYAK_QSA_SCORER=old` runs; decode (T < 32) normally takes `k_qsa_score_dec`.  Do not
-// change its arithmetic: it defines the scores.
+// and the fallback for shapes without a tiled or decode instance; decode (T < 32)
+// normally takes `k_qsa_score_dec`.  Do not change its arithmetic: it defines the scores.
 __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
                             const bf16 *__restrict__ idx_k_cache,
                             const float *__restrict__ cos_tab,
@@ -1580,10 +1579,6 @@ cudaError_t qsa_select_bsearch_launch(const int *slot, const int *pos, float *sc
 // second T*max_groups buffer and a device->host copy, so it is debug-only.
 static int qsa_selfcheck_left = -1;
 
-// A/B switch for benchmarking: `TENYAK_QSA_SCORER=old` keeps the per-query
-// scoring kernel so the slope can be measured with one binary.
-static int qsa_force_old = -1;
-
 // Attribution aid: `TENYAK_DEBUG=qsa-timing` wraps the indexer's three phases in
 // cudaEvent timers and prints a running per-chunk split.  It synchronises
 // inside the entry point, so it is for attribution only, never for a headline
@@ -1664,8 +1659,8 @@ static int qsa_cg_max(int max_groups, int compress_ratio) {
 }
 
 // How many chunks to split each query's group scan into in a launch of the legacy scorer
-// `k_qsa_score` (the fallback for shapes without a decode or tiled instance, the SELFCHECK
-// reference and `TENYAK_QSA_SCORER=old`).
+// `k_qsa_score` (the fallback for shapes without a decode or tiled instance, and the SELFCHECK
+// reference).
 //
 // A decode step is T = 1, so without chunking the whole scan runs in one
 // block on a 48-SM GPU.  Aim for enough blocks to fill the machine several
@@ -1798,25 +1793,15 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     bool tiled_ok = (T >= 32) && (D_idx % 32 == 0) && (D_idx % 8 == 0) &&
                     (D_idx / 32 <= 8) && (rotary_dim <= D_idx) &&
                     (Hq_idx == 1 || Hq_idx == 2 || Hq_idx == 4 || Hq_idx == 8);
-    if (qsa_force_old < 0) {
-        const char *e = getenv("TENYAK_QSA_SCORER");
-        qsa_force_old = (e && strcmp(e, "old") == 0) ? 1 : 0;
-    }
-    if (qsa_force_old) tiled_ok = false;
     // fewer than 32 rows (decode, verify, several decoding streams): the decode scorer, unless the
-    // original is forced or the shape has no instance (then k_qsa_score, as before)
-    const bool dec_ok = !tiled_ok && !qsa_force_old && qsa_dec_shape_ok(Hq_idx, D_idx, rotary_dim);
+    // shape has no instance (then k_qsa_score)
+    const bool dec_ok = !tiled_ok && qsa_dec_shape_ok(Hq_idx, D_idx, rotary_dim);
 
     if (qsa_selfcheck_left < 0) {
         char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
         qsa_selfcheck_left = ty_ns_get("TENYAK_CHECK", "qsa-selfcheck", b, sizeof b) ? atoi(b) : 0;
     }
-    static int qsa_mma_scorer = -1;
-    if (qsa_mma_scorer < 0) {
-        const char *e = getenv("TENYAK_QSA_SCORER");
-        qsa_mma_scorer = (e && (strcmp(e, "tiled") == 0 || strcmp(e, "old") == 0)) ? 0 : 1;
-    }
-    const bool mma_ok = tiled_ok && qsa_mma_scorer && T >= QSM_BQ && Hq_idx == QSM_HQ &&
+    const bool mma_ok = tiled_ok && T >= QSM_BQ && Hq_idx == QSM_HQ &&
                         D_idx == QSM_D && rotary_dim <= D_idx;
 
     // which select: tile-max needs the mma scorer's tile maxima; multi-block is for few rows
@@ -2981,14 +2966,11 @@ __global__ void k_qsa_attn_legacy(const bf16 *__restrict__ q, const bf16 *__rest
 // 4c. launch
 // ---------------------------------------------------------------------------
 
-static int qsa_nwb_override() {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("TENYAK_QSA_NWB");
-        v = e ? atoi(e) : 0;
-    }
-    return v;
-}
+// Warps per block of the attention kernel for `qd` = D/32 dims per lane.  Half the
+// warps, each owning twice the dims of the accumulator: the PV phase then reads the
+// p tile half as often and the V load is twice as wide.  Measured on D=256: 8 warps
+// 404 ms, 4 warps 254 ms, 2 warps 309 ms per 2048-token chunk.
+static constexpr int qsa_nwb(int qd) { return (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd; }
 
 // `QD` is D/32 (dims per lane in the QK phase) and `NWB` the warps per block;
 // only pairs with NWB dividing QD are instantiated.
@@ -3048,14 +3030,12 @@ static int qsa_nwb_override() {
 
 
 // Split-K partials one call needs, before the scratch-size clamp (0 = no split).
-// `ov` is the TENYAK_QSA_NWB override, 0 for the default chunking.  constexpr so
-// the assert below evaluates the same arithmetic the runtime does.
-static constexpr size_t qsa_part_need(int T, int Hq, int Hkv, int D, int W, int ov) {
+// constexpr so the assert below evaluates the same arithmetic the runtime does.
+static constexpr size_t qsa_part_need(int T, int Hq, int Hkv, int D, int W) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || D % 32 != 0 || Hq % Hkv != 0) return 0;
     const int n_rep = Hq / Hkv;
     const int qd = D / 32;
-    int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
-    if (ov >= 1 && ov <= qd && (qd % ov) == 0) nwb = ov;
+    const int nwb = qsa_nwb(qd);
     const int want_blocks = 192;
     if ((long long)T * Hkv >= want_blocks || W <= nwb) return 0;
     const long long rows = T <= TY_ROW_INVARIANT_MAX_T ? 1 : (long long)T;
@@ -3078,12 +3058,11 @@ static constexpr size_t qsa_part_need(int T, int Hq, int Hkv, int D, int W, int 
 // window-dependent capacities have their own asserts (`tenyak_skinny.cu`,
 // `tenyak_hc.cu`, `tenyak_inkling2_head.cu`), which a window raise past 16 trips
 // even where this one still holds.
-static_assert(qsa_part_need(TY_ROW_INVARIANT_MAX_T, 16, 2, 256, 384, 0) <= QSA_PART_BYTES,
+static_assert(qsa_part_need(TY_ROW_INVARIANT_MAX_T, 16, 2, 256, 384) <= QSA_PART_BYTES,
               "QSA_PART_BYTES does not hold the row-invariant split for TY_ROW_INVARIANT_MAX_T rows");
 
-static size_t qsa_part_need_for(int T, int Hq, int Hkv, int D, int W, bool allow_nwb_override) {
-    const size_t need =
-        qsa_part_need(T, Hq, Hkv, D, W, allow_nwb_override ? qsa_nwb_override() : 0);
+static size_t qsa_part_need_for(int T, int Hq, int Hkv, int D, int W) {
+    const size_t need = qsa_part_need(T, Hq, Hkv, D, W);
     return need <= QSA_PART_BYTES ? need : 0;
 }
 
@@ -3094,14 +3073,12 @@ extern "C" size_t ty_qsa_attention_workspace_bytes(int max_T, int S, int Hq, int
                                                    int W) {
     if (max_T <= 0 || S <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || W <= 0) return 0;
     // Split-K only activates when T * Hkv < 192, so scanning t in 1..=min(max_T, 191)
-    // finds the exact peak across both default and TENYAK_QSA_NWB paths.
+    // finds the exact peak.
     size_t part = 0;
     const int t_lim = max_T < 192 ? max_T : 191;
     for (int t = 1; t <= t_lim; ++t) {
-        const size_t p0 = qsa_part_need_for(t, Hq, Hkv, D, W, false);
-        const size_t p1 = qsa_part_need_for(t, Hq, Hkv, D, W, true);
-        if (p0 > part) part = p0;
-        if (p1 > part) part = p1;
+        const size_t p = qsa_part_need_for(t, Hq, Hkv, D, W);
+        if (p > part) part = p;
     }
     const int tc_t = max_T > 65536 ? 65536 : max_T;
     const size_t tc = (D == 256 && Hq == Hkv * 8) ? ty_qsa_tc_workspace_bytes(tc_t, S, W) : 0;
@@ -3347,19 +3324,9 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     }
 
     // `qd` is forced by D: a warp's 32 lanes must cover exactly one key in the
-    // QK phase.  `nwb` is free; fewer warps means fewer redundant reads of the
-    // p tile in the PV phase and a wider V load, more warps means more
-    // latency hiding.  `TENYAK_QSA_NWB` overrides it for tuning.
+    // QK phase.  `nwb` is free: see qsa_nwb.
     const int qd = D / 32;
-    // Half the warps, each owning twice the dims of the accumulator: the PV
-    // phase then reads the p tile half as often and the V load is twice as
-    // wide.  Measured on D=256: 8 warps 404 ms, 4 warps 254 ms, 2 warps 309 ms
-    // per 2048-token chunk.
-    int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
-    if (kv_fmt == KVQ_BF16) {
-        const int v = qsa_nwb_override();
-        if (v >= 1 && v <= qd && (qd % v) == 0) nwb = v;
-    }
+    const int nwb = qsa_nwb(qd);
     const int threads = nwb * 32;
     const size_t smem = qsa_attn_smem_bytes(n_rep, D);
 

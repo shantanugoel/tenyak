@@ -87,9 +87,7 @@ pub(super) fn spec_multi_rows() -> usize {
 /// `TENYAK_SPEC_MULTI=0` keeps speculation to the one-stream case.
 pub(super) fn spec_multi_on() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *R.get_or_init(|| {
-        std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0") && crate::spec::spec_replay()
-    })
+    *R.get_or_init(|| std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0"))
 }
 
 /// `TENYAK_SPEC_CALIB` (default 1): scales a draft's predicted acceptance
@@ -325,7 +323,6 @@ impl Scheduler {
         let kl = if self.live[i].lookup.is_some() { self.lookup_width(slot, left) } else { 0 };
         let mut proposal: Option<Proposal> = None;
         let mut q = 0.0f64;
-        let mut skip = false;
         if kl > 0 {
             let seq = &mut self.live[i];
             if let Some(lk) = seq.lookup.as_mut() {
@@ -334,15 +331,10 @@ impl Scheduler {
                     proposal = lk.propose(kl, cfg.min);
                     q = lk.q() as f64;
                 }
-                skip = cfg.skip_draft && q >= 0.9 && proposal.as_ref().is_some_and(|p| p.match_len >= cfg.strong);
             }
         }
         // ---- the model's draft ------------------------------------------------
-        let model = if skip {
-            crate::spec::OneDraft::none(self.needs_head_sync())
-        } else {
-            self.engine.drafter_draft_one(slot, token, k, cols)?
-        };
+        let model = self.engine.drafter_draft_one(slot, token, k, cols)?;
         // ---- which one to verify ---------------------------------------------
         let mut drafts = model.drafts.clone();
         let mut head_valid = drafts.len();
@@ -368,7 +360,7 @@ impl Scheduler {
             } else {
                 ks[0]
             };
-            if skip || (width > 0 && (p.match_len >= cfg.strong || v_lookup > v_model)) {
+            if width > 0 && (p.match_len >= cfg.strong || v_lookup > v_model) {
                 drafts = p.toks[..width.min(p.toks.len())].to_vec();
                 head_valid = drafts.iter().zip(&model.drafts).take_while(|(a, b)| a == b).count();
                 used_lookup = true;
@@ -463,13 +455,10 @@ impl Scheduler {
             })
             .collect();
 
-        // ---- prompt lookup proposals, before the model drafts (a sure thing
-        // may skip its sequence's model draft) -----------------------------
+        // ---- prompt lookup proposals ----------------------------------------
         let cfg = self.lookup_cfg;
-        let mut kmax = kmax;
         let mut props: Vec<Option<Proposal>> = vec![None; n];
         let mut lq = vec![0.0f64; n];
-        let mut skip = vec![false; n];
         if cfg.on {
             for j in 0..n {
                 if kmax[j] == 0 {
@@ -491,10 +480,6 @@ impl Scheduler {
                     }
                     props[j] = lk.propose(kl, cfg.min);
                     lq[j] = lk.q() as f64;
-                    if cfg.skip_draft && lq[j] >= 0.9 && props[j].as_ref().is_some_and(|p| p.match_len >= cfg.strong) {
-                        skip[j] = true;
-                        kmax[j] = 0;
-                    }
                 }
             }
         }
@@ -537,13 +522,9 @@ impl Scheduler {
                 let mut cand = chains.clone();
                 cand[j] = lchain.clone();
                 let v = plan_value(&cand, cap, cost).1;
-                if skip[j] || p.match_len >= cfg.strong || v > best {
+                if p.match_len >= cfg.strong || v > best {
                     best = v;
-                    head_valid[j] = Some(if skip[j] {
-                        0
-                    } else {
-                        p.toks.iter().zip(&drafts[j]).take_while(|(a, b)| a == b).count()
-                    });
+                    head_valid[j] = Some(p.toks.iter().zip(&drafts[j]).take_while(|(a, b)| a == b).count());
                     drafts[j] = p.toks.clone();
                     chains[j] = lchain;
                     used_lookup[j] = true;

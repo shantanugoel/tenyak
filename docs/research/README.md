@@ -15,6 +15,8 @@ An **open** row with no issue is a parked idea: not planned, but not ruled out.
 Outcomes: **adopted** (in the engine), **rejected** (measured, or *analysis*
 when not worth building), **superseded** (overtaken by something else),
 **open** (not yet settled).
+`old: FILE` in a pointer marks a removed override switch (#106):
+`git show 5d471ea:FILE` reads the path it selected.
 
 The original long reports (`RESEARCH.md`, `RESEARCH-2.md`, `ADVICE.md`,
 `MTP.md`, `RESEARCH-MTP.md`, `RESEARCH-MTP-CLAIMS.md`, `RESEARCH-DFLASH2.md`)
@@ -28,7 +30,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | QSA flash-decoding attention + query-tiled indexer scoring | **adopted**: decode at 64k 76.7 → 50.8 ms; attention 37×, indexer 3.3× faster | e79af84, cd25381 |
 | Narrow (16-row) MoE decode tile instead of BM=64 | **adopted**: MoE 15.4 → 13.96 ms/token | 4f5b04e |
 | Fused small-T MoE GEMV, shared expert folded in | **adopted**: 15 → 4 launches/layer, 39.2 → 36.3 ms at 8k | caa918c |
-| Narrow MoE tile up to T=255 | **adopted**: +1.4% at 32 streams, bit-identical (the first +7.5% was a profiler artefact) | `TENYAK_MOE_NARROW_MAX_T` |
+| Narrow MoE tile up to T=255 | **adopted**: +1.4% at 32 streams, bit-identical (the first +7.5% was a profiler artefact) | old: `kernels/tenyak_moe.cu` |
 | Skinny GEMM for small M (grid under-fill) | **adopted**: dense projections 17.3 → 16.3 ms | 244b653 |
 | CUDA graph replay for decode | **adopted**: kernel gap 2.2 → 0.9 µs (an analysis had predicted ~0) | bc48edc |
 | Programmatic dependent launch | **adopted**: 33.90 → 32.97 ms at 8k; small kernels now hide under GEMV prefetch | b7e7e0d, 4d2db4b |
@@ -39,7 +41,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Rewrite GDN recurrent decode kernel (FLA-style) | **rejected** (analysis): ≤ 1.4 ms available; recurrence hidden under PDL | — |
 | Persistent decode megakernel | **open**: not pursued; Qwen4 decode is at 1.14× its bytes-actually-read floor (FP8 8k: 23.44 vs 20.56 ms at `dad706b`; 1.137× with #71's coded HC weights, 22.61 vs 19.89 ms; hyper-connections 2.42 ms with PDL on and the MoE gap are what is left) | #66 |
 | Qwen4 FP8 decode growth with context: single-block `k_qsa_select`, indexer scoring | **select adopted** (G4's multi-block select, #33): 512k select 4.98 → 0.47 ms, and 8k → 512k now adds 2.6 ms/token (23.44 → 26.06). **scoring adopted** (#130, decode scorer `k_qsa_score_dec`, bit-identical to `k_qsa_score`): 512k pool + scoring 2.33 → 1.69 ms/token (decbreak; ctxbench A/B within box noise), `k_qsa_score` 233 → 169 µs a call (floor ~143 µs), 128k 0.72 → 0.52, 1M 4.14 → 3.19 (415 → 320 µs a call); the synthetic microbench is 194 → 142 µs | #66, #33, #130 |
-| Inkling `k_attn_res` and the loop-state kernels: 23 serial block reductions from one block | **adopted** (#66, `8e9a212`): batched reductions with each value's tree kept, register-resident state; bit-identical (`inkattncheck`, `nllcheck` save files, `rowinv`, `bench/ref`); `k_attn_res` 30.1 → 7.5 µs a call, −2.4…2.7 ms/token at 32 / 64 / 8k | #66 |
+| Inkling `k_attn_res` and the loop-state kernels: 23 serial block reductions from one block | **adopted** (#66, `8e9a212`): batched reductions with each value's tree kept, register-resident state; bit-identical (`inkattncheck`, `nllcheck` save files, `rowinv`, `bench/ref`); `k_attn_res` 30.1 → 7.5 µs a call, −2.4…2.7 ms/token at 32 / 64 / 8k | #66; old: `crates/tenyak-cuda/src/inkling2.rs` |
 | Inkling expert GEMM at T ≤ 16: tensor-core GEMM with 288 live blocks at 162 GB/s | **adopted** (#66, `0fe882a`): the decode kernels `k_moed_*` by default for T ≤ 16 (198 GB/s on NVFP4); −2.4 ms/token at 32 tokens, 4 streams +12%; not bit-identical to the GEMM, so `bench/ref/inkling_multi-*` re-recorded; DSpark == plain. An exact alternative (a 3–4-stage MMA pipeline or BN = 32, bit-identical to the old path) was not built: it would have had to get within 0.5 ms of this from the same 288-block grid | #66 |
 | Fuse Inkling loop-layer message-gate chain (T=1) | **adopted** (partial win): 32 tokens 29.080 → 28.694 ms/token — Δ 0.386 against the issue's 0.600 target, 2 × A/A 0.021 (12 interleaved fresh-process runs + 8 null); 384 → 96 launches a token, PDL-on marginal 1.51 → 1.11 ms; bit-identical (`inkattncheck`, `detcheck --cmp`, `rowinv` T = 8, cross-process `nllcheck`, `bench/ref`); 8k not measured | #70, 7b92533 |
 | Inkling decode attention: fuse rel logits into qkvr_prep (#73 step 1) | **rejected** (measured, NO-GO): on `05ab1e1`, 96 steps 28.305 → 28.280 ms/token (Δ 0.025, A/A 0.051, 24 + 24 runs), 256 steps 28.536 → 28.630 (Δ −0.094, A/A 0.036), 8k 30.120 → 31.504 (Δ −1.384, A/A 0.011); bit-identical, but the 24 r warps carry the relative-logit chain where `k_rel_logits` had 96 blocks. Not pursued: one r warp per 64-wide d slice would recompute r from the raw input, exit early on `positions[t]`, skip writing r at T ≤ 16 and need neither shared memory nor a graph-key change, but is worth at most ~0.08 ms/token. | #73 |
@@ -59,19 +61,22 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 |---|---|---|
 | `MADV_RANDOM`, 8-thread gather, next-chunk `WILLNEED` | **adopted**: prefill per 2k chunk at 64k 6.3 → 2.06 s (readahead read 200× the bytes) | 7106c9d |
 | Overlap the gather with the previous step; mapped pinned rows | **adopted** | bc48edc, 827b8be |
-| `O_DIRECT` / `io_uring` reads | **rejected**: −6.5% decode, frees no page cache (prefill's `WILLNEED` fills it anyway) | 03099ca |
+| `O_DIRECT` / `io_uring` reads | **rejected**: −6.5% decode, frees no page cache (prefill's `WILLNEED` fills it anyway) | 03099ca; old: `crates/tenyak-model/src/ngram_table.rs` |
 | …the same under memory pressure (8 × 128k) | **rejected**: page cache still +3.3%: a free hot-row cache (~22% hits) | c8a75d5 |
 | Prefetch rows for draft tokens | **rejected**: −3.7% (~144 syscalls to hide a 0.154 ms gather) | f93ebc9 |
 | Wider gather fan-out (rows/8) | **rejected**: −2.5% decode when warm; default stays rows/64 | — |
-| Scheduler readahead of each prompt's next chunk | **adopted**: cold-table first token 28.0 → 17.3 s at 64k, 50.1 → 31.9 s at 128k (warm: 12.5, 26.3 s) | #67 |
+| Scheduler readahead of each prompt's next chunk | **adopted**: cold-table first token 28.0 → 17.3 s at 64k, 50.1 → 31.9 s at 128k (warm: 12.5, 26.3 s) | #67; old: `crates/tenyak-engine/src/scheduler/mod.rs` |
 | Background prewarm of the whole table | **open**: readahead leaves 3.2 s at 8k, 4.8 s at 64k (first chunk), and decoding new text with the table cold costs +1.4 ms/token; the 20 GB FP8 table reads in 2.3 s on 16 threads | #67 |
 
 ## Prefill
 
 | idea | outcome | pointer |
 |---|---|---|
-| Tile-union tensor-core QSA attention, 16-row logical tile | **adopted**: 506 → 160 ms per 4096-row call; R=16 beats R=8 (9.45 vs 14.8 ms/layer) | ed8961e, 0e31e63 |
-| Tensor-core indexer scoring | **adopted**: 8.08 → 0.82 ms/layer at 8192 rows | c47f5c5 |
+| Tile-union tensor-core QSA attention, 16-row logical tile | **adopted**: 506 → 160 ms per 4096-row call; R=16 beats R=8 (9.45 vs 14.8 ms/layer) | ed8961e, 0e31e63; old: `kernels/tenyak_qsa_tc.cu` |
+| TC attention: each warp packs the entries its tokens selected | **adopted**: 11.0 → 9.45 ms per layer per 8192-row chunk | 0e31e63; old: `kernels/tenyak_qsa_tc.cu` |
+| FMA attention: half as many warps per block as D/32 | **adopted**: 254 ms per 2048-token chunk vs 404 (8 warps) and 309 (2 warps) at D=256 | e79af84; old: `kernels/tenyak_qsa.cu` |
+| Vision tower attention on bf16 tensor cores | **adopted**: 33.2 → 9.8 ms attention at 640×480 (55.4 → 31.9 ms per image); the FMA kernel stays as `visioncheck`'s comparison | ec55e63; old: `crates/tenyak-cuda/src/vision.rs` |
+| Tensor-core indexer scoring | **adopted**: 8.08 → 0.82 ms/layer at 8192 rows | c47f5c5; old: `kernels/tenyak_qsa.cu` |
 | Indexer workspace slab-streaming | **rejected**: row-batched scores (R rows at a time) plus tile maxima shrink the workspace to 0.51 GiB with no re-scoring | #33 |
 | Exact bucket-bound pruning in the indexer (tile-max: U = k-th largest 8-group max, keep tiles with max ≥ U) | **adopted**, bit-identical: 512k prefill 155.6 → 128.6 s (last 16,384-row chunk 6714 → 4723 ms; single samples); 1M indexer workspace 16.02 → 0.51 GiB | #33 |
 | Re-score the surviving tiles instead of storing scores | **open**: would drop the score row entirely; not measured | #33 |
@@ -94,7 +99,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Sector-aware expert staging (FP8 MoE; Inkling NVFP4/MXFP8 block scales) | **rejected** (measured): loads are sector-exact; DRAM traffic 1.00–1.05× the bytes needed (FP8 gate/up 1.16×, from re-read activations: ≤ 2.5% of prefill); memory throughput 30–50% | #67 |
 | Fused hyper-connection prefill (2 kernels per mix) | **adopted**: 218 → 91 ms per 4096-row call | 3d1cc96 |
 | `hc_post` fused into the next down projection | **rejected**: 4.44 vs 2.70 + 1.92 ms, no end-to-end gain | fccb1fe |
-| HC tile sweep (BMX, stages) | **rejected**: defaults best (3.81 ms vs 3.96–4.82) | — |
+| HC tile sweep (BMX, stages) | **rejected**: defaults best (3.81 ms vs 3.96–4.82) | old: `kernels/tenyak_hc.cu` |
 | QSA TC attention: 3-stage K/V pipeline; 64-group scorer tiles | **rejected**: no gain; does not fit 99 KB smem | — |
 | Coded tensor-core GEMM for M > 16 (drop raw BF16) | **rejected** (measured, NO-GO; bar ≤ 1.02× cuBLASLt): the coded `mma.sync` GEMM takes 1.10–1.59× cuBLASLt's time at M=32 and 1.6–3.2× at M ≥ 128 on A in_proj_qkv / B in_proj_z / C out_proj (its raw twin is already 1.10–1.32× the best cuBLASLt candidate at M ≥ 1024; the T=1 layout is no faster: decode, not sectors); only `lm_head` wins, at M=32 (0.85×). Decode-to-scratch + cuBLASLt (bit-identical): +4–9% at M ≥ 8192 (prefill +1.37% at 8192, +0.66% at 16384), 1.4–1.7× at M=1024. Side result: `coded_max_m(2)` 8 → 16 pays (KS-2 coded / raw 0.87–0.94 at M=9–16) | #74, 223a75d |
 
@@ -103,11 +108,11 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | idea | outcome | pointer |
 |---|---|---|
 | MTP head, k=1, whole-forward rollback | **rejected**: 0.92× on real text; random-id prompts faked 1.64× | b729ba6 |
-| On rejection, replay only the stateful ops | **adopted**: rollback 6.0 → 0.87 ms/step, bit-exact | 9e37917 |
+| On rejection, replay only the stateful ops | **adopted**: rollback 6.0 → 0.87 ms/step, bit-exact | 9e37917; old: `crates/tenyak-engine/src/spec.rs` |
 | DeltaNet snapshot inside the kernel | **adopted**: prose k=1 26.58 → 23.48 ms/token | 827b8be |
 | Per-row DeltaNet states (vLLM) / inverting the delta rule | **superseded** by stateful replay (inversion is unstable as β → 1) | — |
 | Recurrent GDN for short verify segments | **adopted**: verify 58.22 → 54.56 ms/step | fb023fd |
-| Global `pre_fc_norm_hidden` RMS (vLLM) vs per-stream (llama.cpp) | **adopted** global: k=3 accept 1.254 vs 0.816; k=1 inside noise | DESIGN §2.3 |
+| Global `pre_fc_norm_hidden` RMS (vLLM) vs per-stream (llama.cpp) | **adopted** global: k=3 accept 1.254 vs 0.816; k=1 inside noise | DESIGN §2.3; old: `crates/tenyak-engine/src/arch/qwen4/mtp.rs` |
 | MTP k=2 default with the `1207` head | **adopted**: prose 31.9 → 43.7 tok/s BF16, 36.8 → 56.7 FP8 | f66f768 |
 | Accept a draft iff the request's sampler picks it | **adopted**: exact for greedy and sampled (greedy match under T=1 had been a bug) | a30aa25 |
 | True rejection sampling against the draft distribution | **rejected** (analysis): breaks token-exactness; zero gain for argmax MTP; DFlash2 has no `q` | #28 |
@@ -122,9 +127,9 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Second MTP draft per stream in multi-stream steps | **adopted** at ≤ 2 streams: 63.8 → 64.8 tok/s; at 4, 81.5 → 80.7 | `TENYAK_SPEC_MTP_K` |
 | Draft over a per-request 64k-id prefix | **adopted**: reads a quarter of `lm_head`; widens for e.g. Chinese | 12008dd |
 | Static 32k draft vocabulary | **rejected**: 20.38 vs 20.53 ms/token; acceptance loss offsets the read | fccb1fe |
-| DFlash2 drafter over the control-token slice | **adopted** (fixed in 4861c73); measured on the agent prompts: +3.9% geomean, but +0.3–0.8% on the long `edit`/`write` turns and +13% on the 48-token `short` turn (`spec_steps` 19 → 16); chat prompts −0.5…−0.1% | 18af23b, #58 |
-| MTP head over the control-token slice (`TENYAK_MTP_CTRL=0` turns it off) | **adopted**: +6.3% geomean on the agent prompts (`plan` 16 → 13 steps, `short` 19 → 17), +0.6% on `edit`/`write`, −0.2% `final`; `write.ids` −0.49% (516 vs 514 steps), `code.ids` 0.0%; one more 276-column GEMM per draft | #58 |
-| Prompt lookup inside the 16-row verify (`TENYAK_LOOKUP=1`) | **adopted, opt-in** (default off): token-identical to plain everywhere (`schedcheck --spec-only`, `rowinv --t 16`, `multibench --cmp`, gate sets). DFlash2, 1 stream, tok/s: Rust edit `agent-edit-rs` 64.95 → 75.35 (+16.0%, 176 → 139 steps), Python edit `agent-edit` 60.14 → 64.22 (+6.8%), `agent-write` +0.7%, unified diff `agent-diff` −4.4% (103 → 108 steps), copy-prompt geomean **+4.5%** (default `TENYAK_LOOKUP_SKIP_DRAFT=0`; with it on +5.0%, within noise) (adopt default-on needed +8%, the issue's "edits ≥ 1.5×" is not met); controls `fresh` −0.1%, `final` +1.7%, `write.ids` −0.5%, `code.ids` 0.0%. 2 agent streams +4.0% (DFlash2) / +5.9% (MTP), 4 agent streams +0.2% / +4.9%, gate 2x +0.2% / +1.8%, 4x −1.1% / −0.2%. Grid (min 4/6/8 × k 7/15 × skip-draft) on `edit`+`write`: best min 6, k 15 (+4.0% geomean, skip-draft +0.2 pt, noise) | #61 |
+| DFlash2 drafter over the control-token slice | **adopted** (fixed in 4861c73); measured on the agent prompts: +3.9% geomean, but +0.3–0.8% on the long `edit`/`write` turns and +13% on the 48-token `short` turn (`spec_steps` 19 → 16); chat prompts −0.5…−0.1% | 18af23b, #58; old: `crates/tenyak-engine/src/arch/qwen4/dflash.rs` |
+| MTP head over the control-token slice | **adopted**: +6.3% geomean on the agent prompts (`plan` 16 → 13 steps, `short` 19 → 17), +0.6% on `edit`/`write`, −0.2% `final`; `write.ids` −0.49% (516 vs 514 steps), `code.ids` 0.0%; one more 276-column GEMM per draft | #58; old: `crates/tenyak-engine/src/arch/qwen4/mtp.rs` |
+| Prompt lookup inside the 16-row verify (`TENYAK_LOOKUP=1`) | **adopted, opt-in** (default off): token-identical to plain everywhere (`schedcheck --spec-only`, `rowinv --t 16`, `multibench --cmp`, gate sets). DFlash2, 1 stream, tok/s: Rust edit `agent-edit-rs` 64.95 → 75.35 (+16.0%, 176 → 139 steps), Python edit `agent-edit` 60.14 → 64.22 (+6.8%), `agent-write` +0.7%, unified diff `agent-diff` −4.4% (103 → 108 steps), copy-prompt geomean **+4.5%** (skipping the model's draft on a strong, proven match: +5.0%, within noise; that option is removed) (adopt default-on needed +8%, the issue's "edits ≥ 1.5×" is not met); controls `fresh` −0.1%, `final` +1.7%, `write.ids` −0.5%, `code.ids` 0.0%. 2 agent streams +4.0% (DFlash2) / +5.9% (MTP), 4 agent streams +0.2% / +4.9%, gate 2x +0.2% / +1.8%, 4x −1.1% / −0.2%. Grid (min 4/6/8 × k 7/15 × skip-draft) on `edit`+`write`: best min 6, k 15 (+4.0% geomean, skip-draft +0.2 pt, noise) | #61; old: `crates/tenyak-engine/src/scheduler/spec.rs` |
 | HC small kernels up to 16 rows (row invariance) | **adopted**: required for exactness — 3+ row verifies had flipped near-ties | ec0b033, 405e9f8 |
 | DFlash2 block-diffusion drafter | **adopted** (opt-in): 18.9 ms/token over 7 chat prompts, 1.67× plain, 1.24× MTP | 115e232 |
 | DFlash2 tap = `hc.{L+1}.attn_mixed` | **adopted**: the only one of 7 candidates with sane acceptance | `dflash.rs` |
@@ -140,7 +145,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 |---|---|---|
 | Parallel weight promotion (12 threads) | **adopted**: cold 2k-prompt first token 100 → 27 s | e9c9bdb |
 | Per-expert partial residency (VMM slices) | **adopted**: cold first token ~2.4 s | 3393d1d |
-| Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16) | 7b9fb5b |
+| Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16) | 7b9fb5b; old: `crates/tenyak-model/src/store.rs` |
 | Fuse Inkling attention projections at load | **adopted**: +0.89 GiB headroom | #133 |
 | Runtime memory ledger (plan vs driver vs host) | **adopted**: names planned and driver bytes; 0.75–1.8 GiB still unattributed on long runs (#208); calibrated one reserve | #114 |
 | Per-slot KV floor inside the pooled cache | **adopted**: `--kv-slot-floor N` keeps per-slot floors under a shared budget | #136 |
@@ -161,6 +166,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 
 | idea | outcome | pointer |
 |---|---|---|
+| M-RoPE rotary rows for image tokens, separate from KV rows | **adopted**: against HF bf16 the rotary rows are exact, 48/48 greedy tokens match and the mean absolute logit difference is 0.50 (0.63 with image tokens at plain positions) | 5d24575; old: `crates/tenyak-engine/src/forward.rs` |
 | Cache the token ids of chat segments | **adopted**: encoding a 64k-token history 20 ms → 0.75 ms on the next turn | #67 |
 | Gate the latency a decoding agent feels while a 64k prompt is prefilled beside it | **adopted** (`multibench --mixed`, #105): three agent turns decode while an uncached 64k prompt arrives; per preset the agents' overlap ITL p99 526 / 390 / 602 ms (BF16 / FP8 / Inkling) against 158 / 122 / 127 ms alone, and the pasted prompt's TTFT 36.5 / 27.2 / 35.9 s. The agents' tokens equal the agents-only run, so the row cannot hide a correctness change. Feeds the latency-aware prefill/decode mix and async NVMe restore items | #105 |
 

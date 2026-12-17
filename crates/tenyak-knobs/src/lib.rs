@@ -247,8 +247,6 @@ pub enum Rule {
     Path,
     /// The reader turns it on for exactly these spellings; everything else is the default.
     Eq(&'static [&'static str]),
-    /// [`Rule::Eq`], compared case-insensitively.
-    EqCi(&'static [&'static str]),
     /// The reader turns it off for exactly these spellings; everything else is the default.
     Ne(&'static [&'static str]),
     /// The reader turns it off when the text *starts with* one of these
@@ -650,7 +648,6 @@ fn is_default(knob: &Knob, raw: &[u8]) -> bool {
         Rule::Any => false,
         Rule::Path => text.is_empty(),
         Rule::Eq(lits) => !lits.contains(&text),
-        Rule::EqCi(lits) => !lits.iter().any(|l| l.eq_ignore_ascii_case(text)),
         Rule::Ne(lits) => !lits.contains(&text),
         Rule::NePrefix(lits) => !lits.iter().any(|l| text.starts_with(l)),
         Rule::Default(lits) => lits.contains(&text),

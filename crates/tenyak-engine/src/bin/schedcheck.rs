@@ -592,7 +592,6 @@ fn main() {
                 min: 4,
                 k: 15,
                 strong: 4,
-                skip_draft: false,
                 full_width: true,
             };
             // a text that repeats itself, so that matches exist from the start; request 0
@@ -1266,7 +1265,6 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
             min: 4,
             k: 15,
             strong: 4,
-            skip_draft: false,
             full_width: true,
         };
         // prompt lookup is Qwen4-only: on any other architecture the section

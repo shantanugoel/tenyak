@@ -196,7 +196,8 @@ writes the `.json`, `bench/prompts/agent/ids.sh` tokenizes them.
 
 Greedy, `--decode 1024`, passes 2–4 of `multibench --repeat 4`, weight holder, tokens
 identical to plain (`--cmp`).  `spec_steps` are exact, tok/s spread was ≤ 0.1.
-`on` / `off` is `TENYAK_DFLASH_CTRL` (DFlash2) or `TENYAK_MTP_CTRL` (MTP head).
+`on` / `off` compares the control-token slice against a build without it
+(both drafters; the override that selected it is removed).
 
 | prompt | DFlash2 steps on/off | DFlash2 tok/s gain | MTP steps on/off | MTP tok/s gain |
 |---|---:|---:|---:|---:|
@@ -214,11 +215,11 @@ share of the output; on the 400–1000-token turns the slice is worth under 1%.
 
 ### Prompt lookup (#61)
 
-DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15` (and the default
-`TENYAK_LOOKUP_SKIP_DRAFT=0`), alternated with lookup off, 2 rounds, weight holder, tokens identical to plain.
-The control rows were measured with `TENYAK_LOOKUP_SKIP_DRAFT=1` (they hardly ever propose a lookup draft, so
-it makes no difference there); for the copy prompts that setting gave +17.0% / +7.3% / +0.9% / −4.2%
-(geomean +5.0%), within noise of the default's.
+DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15`, the model always drafting,
+alternated with lookup off, 2 rounds, weight holder, tokens identical to plain.
+The control rows were measured with a since-removed option that skipped the model's draft on a strong, proven
+match (they hardly ever propose a lookup draft, so it makes no difference there); for the copy prompts it gave
++17.0% / +7.3% / +0.9% / −4.2% (geomean +5.0%), within noise of always drafting.
 
 | prompt | steps off / on | tok/s off | tok/s on | gain |
 |---|---:|---:|---:|---:|

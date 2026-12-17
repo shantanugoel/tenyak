@@ -154,8 +154,8 @@ int ty_inkling_attn_res(const void *b0, const void *b1, const void *b2, const vo
                         const void *partial, const float *queries, const void *norm_weights,
                         void *out, int T, int H, int num_blocks, int num_q, int partial_is_f32,
                         float eps, void *stream);
-/* `_ref`: the original serial-reduction kernels, kept as the bit reference (TENYAK_INKLING_ATTN_RES=ref,
- * inkattncheck).  `_negctl`: the batched kernel with one reduction tree changed, the check's negative
+/* `_ref`: the original serial-reduction kernels, kept as the bit reference
+ * (inkattncheck).  `_negctl`: the batched kernel with one reduction tree changed, the check's negative
  * control: it returns -3 for a shape it does not cover (H > 2304, num_q not 1 or 3). */
 int ty_inkling_attn_res_ref(const void *b0, const void *b1, const void *b2, const void *b3,
                             const void *partial, const float *queries, const void *norm_weights,
