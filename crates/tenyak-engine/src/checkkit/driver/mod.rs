@@ -48,7 +48,7 @@ fn driver(arch: ModelArch) -> &'static Driver {
 
     match arch {
         ModelArch::NemoChonk => &Driver {
-            forward: None,
+            forward: Some(forwardcheck::run_nemochonk),
             multimodal: None,
             vision: None,
             graph: None,

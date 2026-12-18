@@ -20,6 +20,7 @@ pub mod inkling2_mma;
 pub mod kernels;
 pub mod lt;
 pub mod memledger;
+pub mod nemochonk;
 pub mod ns;
 pub mod nvfp4;
 pub mod ops;

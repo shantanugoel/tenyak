@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 
 use knobs::Ns;
 
+mod nemo_gdp;
+pub(super) use nemo_gdp::run as run_nemochonk;
+
 use crate::checkkit;
 use crate::golden::{qsa_covers_all, Golden};
 use tenyak_model::{Config, ModelConfig, ModelStore};

@@ -46,6 +46,19 @@ extern "C" {
 /* opaque cuBLASLt matmul handle (defined in tenyak_shim.cu, LtHandle in Rust) */
 typedef struct TyLt TyLt;
 
+/* ---- tenyak_nemochonk.cu ---- */
+int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const void *a_log,
+                       const void *dt_bias, const void *norm_weight, const int *slots,
+                       void *conv_state, const float *state_in, float *state_out, void *qkv,
+                       void *recurrent, void *out, float *g_capture, float *beta_capture,
+                       int rows, void *stream);
+
+int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight, const void *a_log,
+                        const void *dt_bias, const void *norm_weight, void *conv_state,
+                        const float *state_in, float *state_out, void *expanded, float *state_work,
+                        void *workspace, size_t workspace_bytes, void *out, float *g_capture,
+                        float *beta_capture, int rows, void *stream);
+
 /* ---- tenyak_dflash.cu ---- */
 int ty_df_tap_copy(const void *src, void *dst, int rows, int h, int ntap, int tap, void *stream);
 int ty_df_qk_norm_rope(void *qkv, int rows, int ld, const void *qw, const void *kw, int pos0,
