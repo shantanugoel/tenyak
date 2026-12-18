@@ -579,7 +579,7 @@ amplifies it, so compare such calls with `nllcheck`'s noise floor, never bit for
 bit. Check with `rowinv`, then end to end:
 
 ```bash
-tools/gpu ./target/release/rowinv M --prompt bench/prompts/math.ids --cont bench/prompts/math.sched0 --skip 148 --t 8
+tools/gpu ./target/release/rowinv models/qwen4-35b-a3b-fp8 --prompt bench/prompts/math.ids --cont bench/prompts/agent-short.ids --skip 148 --t 8
 ./target/release/schedbench M --spec-k 0 --prompt P --len N --decode 256 --save ref.txt
 ./target/release/schedbench M --drafter dflash2 --drafter-dir models/dflash2 --prompt P --len N --decode 256 --cmp ref.txt
 ```

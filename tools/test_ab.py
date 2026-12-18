@@ -39,12 +39,16 @@ SECRET_NAME = "TENYAK_" + "AB_API_" + "KEY"
 STRAY_NAME = "TENYAK_" + "AB_STRAY"
 
 
-def git_sha(rev="HEAD"):
-    return subprocess.check_output(["git", "rev-parse", rev], cwd=REAL_ROOT, text=True).strip()
+HEAD = "a" * 40
+PREV = "b" * 40
 
 
-HEAD = git_sha("HEAD")
-PREV = git_sha("HEAD^")
+def fake_git(argv, **kwargs):
+    if argv[:3] == ["git", "rev-parse", "--verify"]:
+        for sha in (HEAD, PREV):
+            if argv[3] == f"{sha}^{{commit}}":
+                return subprocess.CompletedProcess(argv, 0, stdout=sha + "\n")
+    return subprocess.CompletedProcess(argv, 1, stdout="")
 
 
 class FakeQuiet:
@@ -131,6 +135,9 @@ class AbTest(unittest.TestCase):
         tmp = os.path.join(REAL_ROOT, "tmp")
         os.makedirs(tmp, exist_ok=True)
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(dir=tmp, prefix="ab-tests-"))
+        self.enterContext(mock.patch.object(AB, "subprocess", mock.Mock(run=fake_git)))
+        self.enterContext(mock.patch.object(AB.load_gate(REAL_ROOT).gate_models, "takes_engine_flags",
+                                            return_value=True))
 
     def tearDown(self):
         os.environ.clear()
@@ -564,8 +571,7 @@ class AbTest(unittest.TestCase):
                 "--a", f"{FAKE_X}=1", "--b", f"{FAKE_X}=0", "--out", self.out_dir("sha2")]
         code, _, _, _, err = self.run_ab(argv, self.docs([100.0, 100.0], [100.0, 100.0], prov_a=pa, prov_b=pb))
         self.assertEqual(code, 3)
-        self.assertIn(HEAD, err)
-        self.assertIn(PREV, err)
+        self.assertIn(f"git_sha {HEAD} does not equal --expect-a {PREV}", err)
         # dirty tree refused without --allow-dirty, accepted and reported with it
         pa = make_prov(dirty=True)
         pb = make_prov(dirty=True)

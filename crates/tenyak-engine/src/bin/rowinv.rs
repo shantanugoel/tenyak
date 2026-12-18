@@ -29,7 +29,11 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn ids(p: &str) -> Vec<u32> {
-    std::fs::read_to_string(p).expect("ids").split_whitespace().map(|s| s.parse().unwrap()).collect()
+    let text = std::fs::read_to_string(p).unwrap_or_else(|err| {
+        eprintln!("rowinv: cannot read {p}: {err}");
+        std::process::exit(1);
+    });
+    text.split_whitespace().map(|s| s.parse().unwrap()).collect()
 }
 
 fn main() {
@@ -49,8 +53,12 @@ fn main() {
         Some(c) => {
             let c: Vec<u32> = ids(&c).iter().map(|&i| fold_into_vocab(i, vocab)).collect();
             let skip: usize = arg(&args, "--skip").map(|v| v.parse().unwrap()).unwrap_or(0);
+            let Some(toks) = c.get(skip..).and_then(|rest| rest.get(..t)) else {
+                eprintln!("rowinv: --skip {skip} with --t {t} exceeds the continuation's {} tokens", c.len());
+                std::process::exit(1);
+            };
             prefix.extend_from_slice(&c[..skip]);
-            c[skip..skip + t].to_vec()
+            toks.to_vec()
         }
         None => prefix.split_off(prefix.len() - t),
     };
