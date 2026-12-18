@@ -1,0 +1,29 @@
+# NemoChonk loader fixture
+
+Run these commands from the repository root with the oracle's PyTorch and
+safetensors environment. The generator writes the tiny consolidated checkpoint
+and forward goldens under `refdata/nemochonk/tiny`.
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py
+tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/load_reference.py \
+    refdata/nemochonk/tiny tmp/nemo-tiny-reference
+tools/gpu --exclusive target/release/storecheck refdata/nemochonk/tiny \
+    --reference tmp/nemo-tiny-reference
+```
+
+For the published checkpoint, the reference script reads a sample straight
+from the consolidated shards. It covers each loaded tensor role, including
+both expert projections and their scales, and all three BF16 stacks.
+`storecheck` promotes the whole trunk before comparing the sample.
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/load_reference.py \
+    models/nemochonk-nano-95b-a7b tmp/nemo-real-reference --sample
+tools/gpu --exclusive --needs-gib 70 target/release/storecheck \
+    models/nemochonk-nano-95b-a7b --reference tmp/nemo-real-reference --sample
+target/release/memplan models/nemochonk-nano-95b-a7b --slots 4 --len 1048576
+```
+
+The plan covers trunk weights and state. Its checkpoint inventory also reports
+deferred MTP and vision weights. Forward workspace sizing comes with the runner.

@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 use tenyak_model::store::{PromoteFault, StoreOptions, StorePolicy};
 use tenyak_model::{ModelConfig, ModelStore};
 
+#[path = "storecheck/nemochonk.rs"]
+mod nemochonk;
+
 fn main() {
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
@@ -31,6 +34,19 @@ fn main() {
         return;
     }
     let dir = Path::new(&args[1]);
+    if dir.join("params.json").exists() && !dir.join("config.json").exists() {
+        let reference = args.iter().position(|a| a == "--reference")
+            .and_then(|i| args.get(i + 1)).map(Path::new);
+        let result = match reference {
+            Some(reference) => nemochonk::run(dir, reference, args.iter().any(|a| a == "--sample")),
+            None => Err("NemoChonk requires --reference DIR from tools/oracle/nemochonk/load_reference.py".into()),
+        };
+        if let Err(e) = result {
+            eprintln!("storecheck: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let store = if dir.join("config.json").exists() {
         let cfg = ModelConfig::from_dir(dir).expect("config");
         let policy = StorePolicy::from_config(&cfg, true);

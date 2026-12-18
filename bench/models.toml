@@ -99,6 +99,11 @@ tokenizer = "tools/oracle/tiny-inkling2-tokenizer"
 "sanitize.memcheck_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); Inkling's stage tensors are compared one by one by forwardcheck tiny Inkling (94 checks)."
 "sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; Inkling's kernels are racechecked by racecheck forwardcheck tiny Inkling, inkattncheck and inkmoedcheck."
 
+# Generate with tools/oracle/nemochonk/tiny.py. Checkpoint and goldens live in refdata.
+[tiny.nemochonk]
+paths = { default = "refdata/nemochonk/tiny" }
+goldens = { fp32 = "refdata/nemochonk/tiny/goldens/fp32", served = "refdata/nemochonk/tiny/goldens/served" }
+
 # real-checkpoint oracle directories
 [oracles.qwen]
 forward = "refdata/oracle/real-bf16"
