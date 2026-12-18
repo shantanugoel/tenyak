@@ -27,7 +27,7 @@ fn download_f32(buf: &DeviceBuf, size: usize) -> Vec<f32> {
     result
 }
 
-fn relative_l2(got: &[f32], want: &[f32]) -> f64 {
+pub(super) fn relative_l2(got: &[f32], want: &[f32]) -> f64 {
     assert_eq!(got.len(), want.len());
     let (mut error, mut norm) = (0.0, 0.0);
     for (&a, &b) in got.iter().zip(want) {
@@ -107,6 +107,7 @@ pub(in crate::checkkit::driver) fn run(
         real(cfg_nemo, &store, golden_dir);
         return;
     }
+    super::nemo_residual::run(cfg_nemo, &store, golden_dir);
     let forward =
         Golden::open(&golden_dir.join("forward.safetensors")).expect("served forward goldens");
     let decode =

@@ -59,6 +59,11 @@ int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight, const v
                         void *workspace, size_t workspace_bytes, void *out, float *g_capture,
                         float *beta_capture, int rows, void *stream);
 
+int ty_nemo_residual(void *streams, const void *write_logit, const void *retention_logit,
+                      const void *update, const void *extra, const void *read_logit,
+                      const void *weight, void *out, float *mix, const void *read2_logit,
+                      const void *weight2, void *out2, float *mix2, int rows, int h, void *stream);
+
 /* ---- tenyak_dflash.cu ---- */
 int ty_df_tap_copy(const void *src, void *dst, int rows, int h, int ntap, int tap, void *stream);
 int ty_df_qk_norm_rope(void *qkv, int rows, int ld, const void *qw, const void *kw, int pos0,

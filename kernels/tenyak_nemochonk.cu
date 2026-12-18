@@ -222,6 +222,92 @@ __global__ void gdp_transpose_state(const float *src, float *dst) {
     #pragma unroll
     for (int r = y; r < Side; r += 8) dst[head + (x0 + r) * Height + y0 + x] = tile[x][r];
 }
+constexpr int Streams = 3;
+constexpr int ResidualThreads = 256;
+
+struct ResidualRead {
+    const bf16 *logit, *weight;
+    bf16 *out;
+    float *mix;
+};
+
+__device__ __forceinline__ float residual_mix(const bf16 *x, const float (&read)[Streams], int h) {
+    float value = 0.f;
+    #pragma unroll
+    for (int s = 0; s < Streams; ++s) value = __fadd_rn(value, __fmul_rn(read[s], ty_to_f(x[s * h])));
+    return value;
+}
+
+// One row owns its three streams. Write first so both readers see the same
+// bf16 residual, including when the next reads are mixer and MoE shortcut.
+template <bool Write, bool Read2>
+__global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16 *retention_logit,
+                             const bf16 *update, const bf16 *extra, ResidualRead first,
+                             ResidualRead second, int h) {
+    constexpr int Warps = ResidualThreads / 32;
+    __shared__ float sums[2][Warps];
+    const size_t row = (size_t)blockIdx.x * h;
+    bf16 *x = streams + row * Streams;
+    const int tid = threadIdx.x;
+    float a[Streams], b[Streams], write[Streams], retain[Streams];
+    #pragma unroll
+    for (int s = 0; s < Streams; ++s) {
+        a[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(first.logit[s]))));
+        if constexpr (Read2) b[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(second.logit[s]))));
+        if constexpr (Write) {
+            write[s] = 2.f * sigmoid(ty_to_f(write_logit[s]));
+            retain[s] = fmaf(sigmoid(-ty_to_f(retention_logit[s])), -.1f, 1.f);
+        }
+    }
+    float sum_a = 0.f, sum_b = 0.f;
+    for (int i = tid; i < h; i += ResidualThreads) {
+        if constexpr (Write) {
+            float u = ty_to_f(update[row + i]);
+            if (extra) u += ty_to_f(extra[row + i]);
+            #pragma unroll
+            for (int s = 0; s < Streams; ++s) {
+                bf16 &v = x[s * h + i];
+                v = ty_to_b(fmaf(u, write[s], ty_to_f(v) * retain[s]));
+            }
+        }
+        const float av = residual_mix(x + i, a, h);
+        if (first.mix) first.mix[row + i] = av;
+        const bf16 ar = ty_to_b(av);
+        first.out[row + i] = ar;
+        sum_a = fmaf(ty_to_f(ar), ty_to_f(ar), sum_a);
+        if constexpr (Read2) {
+            const float bv = residual_mix(x + i, b, h);
+            if (second.mix) second.mix[row + i] = bv;
+            const bf16 br = ty_to_b(bv);
+            second.out[row + i] = br;
+            sum_b = fmaf(ty_to_f(br), ty_to_f(br), sum_b);
+        }
+    }
+    sum_a = ty_warp_sum(sum_a);
+    if constexpr (Read2) sum_b = ty_warp_sum(sum_b);
+    if (tid % 32 == 0) {
+        sums[0][tid / 32] = sum_a;
+        if constexpr (Read2) sums[1][tid / 32] = sum_b;
+    }
+    __syncthreads();
+    // Mix is rounded at the RMS input boundary, as in the served reference.
+    sum_a = 0.f;
+    sum_b = 0.f;
+    #pragma unroll
+    for (int w = 0; w < Warps; ++w) {
+        sum_a += sums[0][w];
+        if constexpr (Read2) sum_b += sums[1][w];
+    }
+    const float ra = rsqrtf(sum_a / h + 1e-5f);
+    const float rb = Read2 ? rsqrtf(sum_b / h + 1e-5f) : 0.f;
+    for (int i = tid; i < h; i += ResidualThreads) {
+        first.out[row + i] = ty_to_b(ty_to_f(first.out[row + i]) * ra * ty_to_f(first.weight[i]));
+        if constexpr (Read2) {
+            second.out[row + i] = ty_to_b(ty_to_f(second.out[row + i]) * rb * ty_to_f(second.weight[i]));
+        }
+    }
+}
+
 } // namespace
 
 extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weight,
@@ -287,5 +373,28 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
         state_work, state_out);
     TY_CHECK(cudaGetLastError());
     gdp_update_history<<<Tiles, Threads, 0, s>>>((const bf16 *)projection, (bf16 *)conv_state, rows);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_residual(void *streams, const void *write_logit, const void *retention_logit,
+                                 const void *update, const void *extra, const void *read_logit,
+                                 const void *weight, void *out, float *mix, const void *read2_logit,
+                                 const void *weight2, void *out2, float *mix2, int rows, int h,
+                                 void *stream) {
+    if (rows <= 0 || h <= 0) return -1;
+    const ResidualRead first = {(const bf16 *)read_logit, (const bf16 *)weight, (bf16 *)out, mix};
+    const ResidualRead second = {(const bf16 *)read2_logit, (const bf16 *)weight2, (bf16 *)out2, mix2};
+    const auto s = (cudaStream_t)stream;
+    auto launch = [&](auto kernel) {
+        kernel<<<rows, ResidualThreads, 0, s>>>((bf16 *)streams, (const bf16 *)write_logit,
+            (const bf16 *)retention_logit, (const bf16 *)update, (const bf16 *)extra, first, second, h);
+    };
+    if (update) {
+        if (out2) launch(nemo_residual<true, true>);
+        else launch(nemo_residual<true, false>);
+    } else {
+        if (out2) launch(nemo_residual<false, true>);
+        else launch(nemo_residual<false, false>);
+    }
     return (int)cudaGetLastError();
 }
