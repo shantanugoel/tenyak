@@ -24,13 +24,10 @@ use tenyak_engine::checkkit;
 use tenyak_engine::golden::Golden;
 use tenyak_model::Config;
 
-/// Largest elementwise disagreement between two equally shaped tensors.
-fn spread(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
-}
+#[path = "oracle_bounds/mod.rs"]
+#[allow(dead_code)]
+mod oracle_bounds;
+use oracle_bounds::{compare_terms, spread};
 
 /// Write the goldens' own discrete decisions in the engine's injection format.
 ///
@@ -61,56 +58,6 @@ fn write_injections(g: &Golden, dir: &Path) {
         i32_bytes(g.ints("qsa.mtp.topk_indices").expect("indexer selection")),
     )
     .expect("write indexer selection");
-}
-
-/// Compare one tensor across both runs.
-///
-/// `got` is the engine choosing for itself, `want` the golden.  `flip` is
-/// `|own - injected|`, measured by running the same input twice, and `inj` is
-/// the injected run's own distance from the golden.
-///
-/// The bound is `drift + flip`, which is exact rather than estimated: the
-/// injected run made the reference's choices, so
-/// `|own - want| <= |own - inj| + |inj - want| <= flip + drift`.  `inj <=
-/// drift` is checked separately and is what keeps the bound honest.
-fn compare_terms(
-    name: &str,
-    got: &[f32],
-    want: &[f32],
-    drift: f32,
-    flip: Option<f32>,
-    inj: Option<f32>,
-) -> bool {
-    assert_eq!(got.len(), want.len(), "{name}: length mismatch");
-    let own = spread(got, want);
-    let scale = want.iter().fold(0f32, |m, w| m.max(w.abs()));
-    let strict = own <= (0.02 * scale).max(1e-6);
-    let flip = flip.unwrap_or(0.0);
-    let bound = drift + flip;
-    let own_ok = own <= bound.max(1e-6);
-    let inj_ok = inj.is_none_or(|a| a <= drift.max(1e-6));
-    let ok = own_ok && inj_ok;
-    let verdict = match (own_ok, inj_ok, strict) {
-        (false, _, _) => "FAIL",
-        (_, false, _) => "FAIL (injected)",
-        (true, true, true) => "ok",
-        (true, true, false) if flip > 0.0 => "ok (selection flip)",
-        (true, true, false) => "ok (drift)",
-    };
-    println!(
-        "{:<40} own {:>9.3e} inj {:>9.3e} max|ref| {:>9.3e} {:<19} \
-         [bound {:.3e} = drift {:.3e} + flip {:.3e}; strict 2%: {}]",
-        name,
-        own,
-        inj.unwrap_or(f32::NAN),
-        scale,
-        verdict,
-        bound,
-        drift,
-        flip,
-        if strict { "ok" } else { "over" }
-    );
-    ok
 }
 
 fn main() {
@@ -239,7 +186,7 @@ fn main() {
                 _ => (None, None),
             }
         };
-        ok &= compare_terms(name, got, &golden, drift, flip, inj);
+        ok &= compare_terms(name, got, &golden, drift, flip, inj, None);
         checked += 1;
     }
 
@@ -266,17 +213,14 @@ fn main() {
             };
             let e = gold_lg.len() / t;
             let k = golden.len() / t;
-            let tol = mine_lg
-                .iter()
-                .zip(&gold_lg)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let tol = spread(mine_lg, &gold_lg);
             let ulp = gold_lg.iter().fold(0f32, |m, x| m.max(x.abs())) * 2f32.powi(-8);
             let mut n_diff = 0usize;
             let mut n_tok_diff = 0usize;
             let mut worst_deficit = 0f32;
             let mut worst_own = f32::NEG_INFINITY;
-            let mut bad = false;
+            // no deficit exceeds an infinite logit error
+            let mut bad = !tol.is_finite();
             for tok in 0..t {
                 let my_row = &mine_lg[tok * e..(tok + 1) * e];
                 let g_row = &gold_lg[tok * e..(tok + 1) * e];

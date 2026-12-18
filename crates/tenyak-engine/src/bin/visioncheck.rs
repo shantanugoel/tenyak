@@ -55,6 +55,7 @@ use std::time::Instant;
 
 use knobs::Ns;
 
+use tenyak_cuda::testutil::{diff, worse};
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
 use tenyak_engine::runner::ImageInput;
 use tenyak_engine::golden::Golden;
@@ -64,12 +65,10 @@ use tenyak_model::{
     Config, ModelArch, ModelConfig, ModelStore, StoreOptions, StorePolicy, VisionArchConfig,
 };
 
-/// Largest elementwise disagreement between two equally shaped tensors.
+/// Largest elementwise disagreement between two equally shaped tensors; NaN, which fails every
+/// bound and every control, when a value is not finite.
 fn spread(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
+    diff(a, b).max_abs
 }
 
 /// Exact equality for the integer stages (patch order, attention segments).
@@ -552,7 +551,8 @@ fn main() {
         let stage_ok = if let Some(e) = exact_ok {
             e
         } else {
-            inj <= drift && own <= drift + flip
+            // `own` and `flip` can both overflow to +inf, and `inf <= inf` passes
+            [inj, own, flip].iter().all(|e| e.is_finite()) && inj <= drift && own <= drift + flip
         };
         if exact_ok.is_some() {
             n_exact += 1;
@@ -596,18 +596,7 @@ fn main() {
             s.rule()
         );
         if !s.ok && s.exact_ok.is_none() {
-            let worst = s
-                .got_own
-                .iter()
-                .zip(&s.want)
-                .enumerate()
-                .max_by(|a, b| {
-                    let x = (a.1 .0 - a.1 .1).abs();
-                    let u = (b.1 .0 - b.1 .1).abs();
-                    x.partial_cmp(&u).unwrap()
-                })
-                .map(|(i, _)| i)
-                .unwrap();
+            let worst = diff(&s.got_own, &s.want).worst;
             println!(
                 "    worst at flat index {worst}: own {:e} inj {:e} want {:e}",
                 s.got_own[worst], s.got_inj[worst], s.want[worst]
@@ -641,7 +630,7 @@ fn main() {
             .collect();
         rows.sort_by(|a, b| {
             let (x, y) = (a.1 / a.3.max(1e-30), b.1 / b.3.max(1e-30));
-            y.partial_cmp(&x).unwrap()
+            y.total_cmp(&x)
         });
         for (name, r, o, scale) in rows.iter().take(8) {
             println!(
@@ -664,7 +653,7 @@ fn main() {
             .collect();
         rows.sort_by(|a, b| {
             let (x, y) = (a.1 / a.2.max(1e-30), b.1 / b.2.max(1e-30));
-            y.partial_cmp(&x).unwrap()
+            y.total_cmp(&x)
         });
         for (name, e, scale) in rows.iter().take(8) {
             println!(
@@ -812,7 +801,7 @@ fn main() {
                 let d = spread(&got.1, &want_stage.want);
                 let ulp = want_stage.scale * 2f32.powi(-8);
                 let u = d / ulp.max(1e-30);
-                if u > worst_ulp {
+                if worse(u, worst_ulp) {
                     worst_ulp = u;
                     worst_name = want_stage.name.clone();
                 }

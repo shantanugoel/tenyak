@@ -1,28 +1,13 @@
-//! Shared oracle comparison bounds for the Inkling-2 check binaries
-//! (`forwardcheck` and `inkdecodecheck`).
+//! Shared oracle comparison bounds for `forwardcheck`, `inkdecodecheck` and `mtpcheck`.
 
 /// Largest elementwise disagreement between two equally shaped tensors.
 ///
-/// A `NaN` on either side, or an infinity on one side only, is not a
-/// disagreement that can be bounded: it returns `+inf`, so every comparison
-/// that uses it fails.  The callers also test the result for finiteness,
-/// because `+inf <= +inf` would otherwise pass.  A matching pair of
-/// infinities scores 0.  Finite inputs give exactly what they gave before.
+/// A non-finite value on either side gives `+inf`, not the NaN of `testutil::diff`: callers put
+/// the result into bounds (`floor_s > 0.0`), where a NaN would read as "no floor".  They also
+/// test it for finiteness, because `+inf <= +inf` passes.
 pub fn spread(a: &[f32], b: &[f32]) -> f32 {
-    let mut m = 0f32;
-    for (x, y) in a.iter().zip(b) {
-        if x.is_nan() || y.is_nan() {
-            return f32::INFINITY;
-        }
-        if x.is_infinite() || y.is_infinite() {
-            if x != y {
-                return f32::INFINITY;
-            }
-            continue;
-        }
-        m = m.max((x - y).abs());
-    }
-    m
+    let m = tenyak_cuda::testutil::diff(a, b).max_abs;
+    if m.is_nan() { f32::INFINITY } else { m }
 }
 
 /// Compare one tensor across both runs.

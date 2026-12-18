@@ -920,11 +920,7 @@ impl Engine {
         let b = self.forward(slot, &[first])?;
         let b = &b[b.len() - v..];
 
-        let mut worst = 0f32;
-        for (x, y) in a.iter().zip(b) {
-            worst = worst.max((x - y).abs());
-        }
-        Ok(worst)
+        Ok(tenyak_cuda::testutil::diff(&a, b).max_abs)
     }
 }
 

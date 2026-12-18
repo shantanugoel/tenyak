@@ -25,6 +25,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use tenyak_cuda::testutil::worse;
 use tenyak_engine::checkkit;
 use tenyak_engine::Engine;
 use tenyak_model::Config;
@@ -343,7 +344,9 @@ fn main() {
                  forward 1 token again -> max |logit difference| {d:.3e}",
                 toks.len() - 1
             );
-            worst = worst.max(d);
+            if worse(d, worst) {
+                worst = d;
+            }
         }
         println!(
             "  rollback self-test: {}",
