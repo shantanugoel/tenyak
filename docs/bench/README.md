@@ -91,6 +91,16 @@ buffers the old plan left out), and are kept as dated observations, not as curre
 GPU-free now: `memplan` reads configs, weight headers and `/proc/meminfo`, never CUDA or weight payloads.
 Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#verified-maximum-context-4-slots) and [`inkling-2-mini.md`](inkling-2-mini.md#verified-maximum-context-4-slots).
 
+## Release report
+
+`tools/release report --version X.Y.Z --gate-run DIR --maxctx DIR... [--prev vA.B.C] [--write]`
+renders the per-preset release report from one full gate run and the `tools/maxctx` runs on the same
+tree. Exit 2 refuses an unusable input (dirty, incomplete, another tree, a bad summary); exit 1 names
+every unmet criterion (quality, perf, max context, headline max context) under its preset or "gate".
+Regressions against the previous release, headroom drift and `context_policy` mismatches are only
+listed. `--write` replaces only the block between the `release-table` markers in
+`docs/releases/vX.Y.Z.md`; the prose stays hand-written.
+
 ## One long context and short slots
 
 `--kv-slot-floor N` gives every slot a floor of `N` rows inside a pooled KV

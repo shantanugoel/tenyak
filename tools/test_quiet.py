@@ -21,6 +21,8 @@ and its `--update-baseline` reference decision) and `SasscmpTest`
 tool's provenance rules, verdicts, lease refusals and results schema.
 `ReadmeNumbersTest` (tools/test_readme_numbers.py, issue #104) is imported the
 same way: the README headline renderer, source anchors and check/write modes.
+`ReleaseTest` (tools/test_release.py, issue #129) is imported the same way: the
+release report's verdicts, refusals and table writer.
 """
 
 import contextlib
@@ -56,6 +58,7 @@ from test_numerics_epoch import NumericsEpochTest  # noqa: E402,F401  the gate's
 from test_sasscmp import SasscmpTest  # noqa: E402,F401  sasscmp's KERNEL_ID modes (#99)
 from test_ab import AbTest  # noqa: E402,F401  tools/ab's provenance and verdict tests (#103)
 from test_readme_numbers import ReadmeNumbersTest  # noqa: E402,F401  README headline tests (#104)
+from test_release import ReleaseTest  # noqa: E402,F401  the release report suite (#129)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""
