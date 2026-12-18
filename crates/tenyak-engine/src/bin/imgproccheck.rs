@@ -33,9 +33,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tenyak_engine::arch::nemochonk_imgproc::{
+    patch_positions, process_image as process_nemochonk_image,
+    process_image_with as process_nemochonk_with, NemoChonkImageProcConfig,
+};
 use tenyak_engine::imageproc::{
-    decode_png, process_image, process_image_with, process_rgb, resize_bicubic, smart_resize,
-    ImageProcConfig, RgbImage, CHANNELS,
+    decode_png, process_image, process_image_with, process_rgb, resize_area_rgb_f32,
+    resize_bicubic, smart_resize, ImageProcConfig, RgbImage, CHANNELS,
 };
 
 // ---------------------------------------------------------------------------
@@ -465,7 +469,7 @@ fn main() {
         eprintln!(
             "usage: imgproccheck <ref-dir> [--oracle-golden <raw-f32>] \
              [--oracle-grid <raw-i64>] [--oracle-manifest <manifest.json>] \
-             [--neg-control] [--bench] [--verbose]"
+             [--nemochonk <fixture-dir>] [--neg-control] [--bench] [--verbose]"
         );
         std::process::exit(2);
     }
@@ -482,6 +486,7 @@ fn main() {
     let oracle_golden = opt("--oracle-golden");
     let oracle_grid = opt("--oracle-grid");
     let oracle_manifest = opt("--oracle-manifest");
+    let nemochonk_dir = opt("--nemochonk");
 
     let cfg = ImageProcConfig::default();
     println!("image processor configuration under test");
@@ -947,6 +952,11 @@ fn main() {
         println!();
     }
 
+    if let Some(dir) = &nemochonk_dir {
+        check_nemochonk(Path::new(dir), neg, &mut checks, &mut failures);
+        println!();
+    }
+
     println!("=== summary ===");
     println!("checks run : {checks}");
     println!("failures   : {failures}");
@@ -1002,5 +1012,259 @@ fn main() {
     } else {
         println!("RESULT: FAIL");
         std::process::exit(1);
+    }
+}
+
+
+/// NemoChonk's committed reference fixture: eight images (small, large, very
+/// wide, very tall, odd, greyscale, palette, transparent) checked against
+/// `mistral-common==2.0.0rc1` / OpenCV `INTER_AREA`, plus tiny direct resizer
+/// cases. The bound is zero (bit-exact), the same as Qwen4 and Inkling.
+fn check_nemochonk(dir: &Path, neg: bool, checks: &mut usize, failures: &mut usize) {
+    let manifest_path = dir.join("manifest.json");
+    let text = match std::fs::read_to_string(&manifest_path) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("NemoChonk fixture: cannot read {}: {e}", manifest_path.display());
+            *failures += 1;
+            return;
+        }
+    };
+    let manifest: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("NemoChonk fixture: bad JSON {}: {e}", manifest_path.display());
+            *failures += 1;
+            return;
+        }
+    };
+    let cfg = NemoChonkImageProcConfig::default();
+    println!("=== NemoChonk image processor (committed fixture) ===");
+    println!(
+        "fixture: {}  patch {}  merge {}  max_side {}  mean {:?}  std {:?}",
+        dir.display(),
+        cfg.patch_size,
+        cfg.spatial_merge_size,
+        cfg.max_image_size,
+        cfg.image_mean,
+        cfg.image_std
+    );
+    println!(
+        "{:<22} {:>12} {:>12} {:>12} {:>12} {:>10}",
+        "case", "grid", "positions", "values", "max_abs", "verdict"
+    );
+
+    let mut case_count = 0usize;
+    let mut max_abs_all = 0.0f64;
+    for case in manifest["cases"].as_array().expect("manifest cases") {
+        let name = case["name"].as_str().unwrap_or("?");
+        let grid_want: Vec<u32> = case["grid"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let want_grid = [grid_want[0], grid_want[1], grid_want[2]];
+        let png = match fs::read(dir.join(case["png"].as_str().unwrap())) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("{name:<22} FAIL cannot read image: {e}");
+                *failures += 1;
+                continue;
+            }
+        };
+        let (got, grid) = match process_nemochonk_image(&png) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("{name:<22} FAIL process: {e}");
+                *failures += 1;
+                continue;
+            }
+        };
+        let grid_ok = grid == want_grid;
+        let want_positions: Vec<[u32; 2]> = case["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let a = p.as_array().unwrap();
+                [a[0].as_u64().unwrap() as u32, a[1].as_u64().unwrap() as u32]
+            })
+            .collect();
+        let got_positions = patch_positions(grid);
+        let positions_ok = got_positions == want_positions;
+
+        let want_len = case["pv_values"].as_u64().unwrap() as usize;
+        let pv_png = match fs::read(dir.join(case["pv_png"].as_str().unwrap())) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("{name:<22} FAIL cannot read pv.png: {e}");
+                *failures += 1;
+                continue;
+            }
+        };
+        let pv_bytes = match decode_png(&pv_png) {
+            Ok(img) => img.data,
+            Err(e) => {
+                println!("{name:<22} FAIL decode pv.png: {e}");
+                *failures += 1;
+                continue;
+            }
+        };
+        if pv_bytes.len() < want_len * 4 || got.len() != want_len {
+            println!(
+                "{name:<22} FAIL shape: got {} values, reference {want_len}, pv.png holds {} bytes",
+                got.len(),
+                pv_bytes.len()
+            );
+            *failures += 1;
+            continue;
+        }
+        let want: Vec<f32> = pv_bytes[..want_len * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let e = Err::of(&got, &want);
+        max_abs_all = max_abs_all.max(e.max_abs);
+        // Strict bit-exact bound (0), printed beside the verdict.
+        let pv_ok = e.n == 0;
+        let ok = grid_ok && positions_ok && pv_ok;
+        *checks += 3;
+        if !ok {
+            *failures += 1;
+        }
+        case_count += 1;
+        println!(
+            "{name:<22} {:>12} {:>12} {:>12} {:>12.3e} {:>10}",
+            if grid_ok {
+                format!("{}x{}", grid[1], grid[2])
+            } else {
+                format!("want {}x{}", want_grid[1], want_grid[2])
+            },
+            if positions_ok { "ok".to_string() } else { "MISMATCH".to_string() },
+            if pv_ok {
+                format!("{} exact", want_len)
+            } else {
+                format!("{} diff/{}", e.n, want_len)
+            },
+            e.max_abs,
+            if ok { "PASS" } else { "FAIL" },
+        );
+    }
+    println!(
+        "pixel error bound: 0.0 (bit-exact; Qwen4 and Inkling also require 0.0), max_abs observed {max_abs_all:.3e} over {case_count} cases"
+    );
+
+    // Direct resizer cases: the shared OpenCV INTER_AREA port.
+    let mut resize_count = 0usize;
+    let mut resize_ok_count = 0usize;
+    for r in manifest["resize"].as_array().expect("manifest resize") {
+        let name = r["name"].as_str().unwrap_or("?");
+        let sw = r["width"].as_u64().unwrap() as u32;
+        let sh = r["height"].as_u64().unwrap() as u32;
+        let dw = r["new_w"].as_u64().unwrap() as u32;
+        let dh = r["new_h"].as_u64().unwrap() as u32;
+        let input = read_f32(&dir.join(r["input"].as_str().unwrap())).unwrap();
+        let want = read_f32(&dir.join(r["expected"].as_str().unwrap())).unwrap();
+        let got = resize_area_rgb_f32(&input, sw, sh, dw, dh);
+        let e = Err::of(&got, &want);
+        let ok = e.n == 0;
+        *checks += 1;
+        resize_count += 1;
+        if ok {
+            resize_ok_count += 1;
+        } else {
+            *failures += 1;
+        }
+        println!(
+            "resize {:<28} {}x{} -> {}x{}  {}  max_abs {:.3e}  {}",
+            name,
+            sw,
+            sh,
+            dw,
+            dh,
+            if ok { format!("{} exact", got.len()) } else { format!("{} diff", e.n) },
+            e.max_abs,
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    println!("resizer cases: {resize_ok_count}/{resize_count} bit-exact");
+
+    if neg {
+        println!("=== NemoChonk negative controls (each must FAIL) ===");
+        let mut control_failures = 0usize;
+        // Wrong normalisation statistics: Qwen's 0.5/0.5 must not match CLIP.
+        if let Some(case) = manifest["cases"].as_array().unwrap().first() {
+            let name = case["name"].as_str().unwrap();
+            let png = fs::read(dir.join(case["png"].as_str().unwrap())).unwrap();
+            let mut bad = cfg;
+            bad.image_mean = [0.5, 0.5, 0.5];
+            bad.image_std = [0.5, 0.5, 0.5];
+            let (got, _) = process_nemochonk_with(&png, &bad).unwrap();
+            let pv = decode_png(&fs::read(dir.join(case["pv_png"].as_str().unwrap())).unwrap()).unwrap();
+            let want_len = case["pv_values"].as_u64().unwrap() as usize;
+            let want: Vec<f32> = pv.data[..want_len * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let e = Err::of(&got, &want);
+            let rejected = e.n > 0;
+            if !rejected {
+                control_failures += 1;
+            }
+            println!(
+                "  [control] Qwen 0.5/0.5 normalisation on {name:<22} {} differing values, max abs {:.6} -> {}",
+                e.n,
+                e.max_abs,
+                if rejected { "REJECTED (good)" } else { "NOT REJECTED (BAD)" }
+            );
+        }
+        // Wrong resize rule (max side 1400 instead of 1540) on the large case.
+        if let Some(case) = manifest["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"].as_str() == Some("large_1600x29"))
+        {
+            let name = case["name"].as_str().unwrap();
+            let png = fs::read(dir.join(case["png"].as_str().unwrap())).unwrap();
+            let mut bad = cfg;
+            bad.max_image_size = 1400;
+            let got = process_nemochonk_with(&png, &bad);
+            let rejected = match got {
+                Ok((got, grid)) => {
+                    let grid_want = &case["grid"];
+                    let grid_diff = grid[1] as u64 != grid_want[1].as_u64().unwrap()
+                        || grid[2] as u64 != grid_want[2].as_u64().unwrap();
+                    let pv = decode_png(&fs::read(dir.join(case["pv_png"].as_str().unwrap())).unwrap()).unwrap();
+                    let want_len = case["pv_values"].as_u64().unwrap() as usize;
+                    let want: Vec<f32> = pv.data[..want_len * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    grid_diff || got.len() != want.len() || Err::of(&got, &want).n > 0
+                }
+                Err(_) => true,
+            };
+            if !rejected {
+                control_failures += 1;
+            }
+            println!(
+                "  [control] max_side 1400 instead of 1540 on {name:<15} -> {}",
+                if rejected { "REJECTED (good)" } else { "NOT REJECTED (BAD)" }
+            );
+        }
+        if control_failures > 0 {
+            println!("{} NemoChonk negative control(s) were NOT rejected", control_failures);
+            *failures += control_failures;
+        } else {
+            println!("all NemoChonk negative controls were rejected");
+        }
     }
 }

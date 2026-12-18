@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use tenyak_model::{ModelArch, ModelConfig};
 
 use crate::arch::inkling2::imageproc_inkling2::{ImageProcessor, Inkling2ImageProcConfig};
+use crate::arch::nemochonk_imgproc::NemoChonkImageProcConfig;
 use crate::imageproc::ImageProcConfig;
 
 pub mod forwardcheck;
@@ -53,7 +54,7 @@ fn driver(arch: ModelArch) -> &'static Driver {
             vision: None,
             graph: None,
             verify_window: None,
-            image_processor: None,
+            image_processor: Some(nemochonk_image_processor),
         },
         ModelArch::Qwen4Moe => &Driver {
             forward: Some(forwardcheck::run_qwen4),
@@ -113,6 +114,15 @@ fn qwen4_image_processor(dir: &Path, max_patches: usize) -> Result<(ImageProcess
     let cfg = ImageProcConfig::from_model_dir(dir, max_patches)?;
     let desc = format!("PNG/JPEG, {}..{} pixels, patch {}", cfg.min_pixels, cfg.max_pixels, cfg.patch_size);
     Ok((ImageProcessor::Qwen4(cfg), desc))
+}
+
+fn nemochonk_image_processor(dir: &Path, max_patches: usize) -> Result<(ImageProcessor, String), String> {
+    let cfg = NemoChonkImageProcConfig::from_model_dir(dir, max_patches)?;
+    let desc = format!(
+        "PNG/JPEG, OpenCV INTER_AREA, patch {} (merge {}), max side {}",
+        cfg.patch_size, cfg.spatial_merge_size, cfg.max_image_size
+    );
+    Ok((ImageProcessor::NemoChonk(cfg), desc))
 }
 
 fn inkling2_image_processor(dir: &Path, max_patches: usize) -> Result<(ImageProcessor, String), String> {

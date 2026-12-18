@@ -35,6 +35,10 @@ use std::fmt;
 use std::path::Path;
 
 use tenyak_engine::runner::ImageInput;
+use tenyak_engine::arch::nemochonk_imgproc::{
+    decode_image as decode_nemochonk_image, process_rgb as process_nemochonk_rgb,
+    NemoChonkImageProcConfig,
+};
 use tenyak_engine::imageproc::{decode_image, process_rgb, ImageProcConfig};
 use tenyak_engine::arch::inkling2::imageproc_inkling2::{
     decode_image as decode_inkling2_image, process_rgb as process_inkling2_rgb,
@@ -215,11 +219,36 @@ impl ImageProcessor for InklingImageProcessor {
     }
 }
 
+/// NemoChonk image processor: Mistral Common's decode, resize, normalise and
+/// patch packing (`tenyak_engine::arch::nemochonk_imgproc`).
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkImageProcessor {
+    pub cfg: NemoChonkImageProcConfig,
+}
+
+impl NemoChonkImageProcessor {
+    /// Read `vision_encoder` geometry from `<dir>/params.json` (defaults when
+    /// missing) and cap the patch count at `max_patches`.
+    pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
+        Ok(Self { cfg: NemoChonkImageProcConfig::from_model_dir(dir, max_patches)? })
+    }
+}
+
+impl ImageProcessor for NemoChonkImageProcessor {
+    fn process(&self, image: &ImageRequest) -> Result<ImageInput, ImageError> {
+        let rgb = decode_checked(&image.bytes, decode_nemochonk_image)?;
+        let (pixel_values, grid) =
+            process_nemochonk_rgb(&rgb, &self.cfg).map_err(ImageError::Failed)?;
+        Ok(ImageInput { pixel_values, grid })
+    }
+}
+
 impl ImageProcessor for ArchImageProcessor {
     fn process(&self, image: &ImageRequest) -> Result<ImageInput, ImageError> {
         match self {
             ArchImageProcessor::Qwen4(cfg) => QwenImageProcessor { cfg: *cfg }.process(image),
             ArchImageProcessor::Inkling2(cfg) => InklingImageProcessor { cfg: *cfg }.process(image),
+            ArchImageProcessor::NemoChonk(cfg) => NemoChonkImageProcessor { cfg: *cfg }.process(image),
         }
     }
 }
