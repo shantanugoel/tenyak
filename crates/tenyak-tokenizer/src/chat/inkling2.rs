@@ -535,6 +535,7 @@ pub(crate) fn parse_response_ids(tok: &CoreBpe, ids: &[u32]) -> Result<ParsedRes
                 }
             };
             tool_calls.push(ParsedToolCall {
+                id: None,
                 name,
                 arguments,
                 raw_arguments: Vec::new(),

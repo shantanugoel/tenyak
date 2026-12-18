@@ -391,6 +391,13 @@ enum ChatStreamState {
         parse_tools: bool,
         phase: InklingPhase,
     },
+    Mistral {
+        think_open: u32,
+        think_close: u32,
+        tool_calls: Option<u32>,
+        in_reasoning: bool,
+        in_tool_call: bool,
+    },
 }
 
 impl ChatStreamState {
@@ -451,6 +458,21 @@ impl ChatStreamState {
                     _ => ChatStreamState::Plain,
                 }
             }
+            StreamProtocol::ThinkArgsTags => {
+                let fmt = tok.chat_format();
+                let (think_o, think_c) = fmt.reasoning_delimiters();
+                let sp = |name: &str| tok.special_token_id(name);
+                match (sp(think_o), sp(think_c)) {
+                    (Some(think_open), Some(think_close)) => ChatStreamState::Mistral {
+                        think_open,
+                        think_close,
+                        tool_calls: if parse_tools { sp(fmt.tool_delimiters().0) } else { None },
+                        in_reasoning: false,
+                        in_tool_call: false,
+                    },
+                    _ => ChatStreamState::Plain,
+                }
+            }
             StreamProtocol::Unsupported => ChatStreamState::Plain,
         }
     }
@@ -460,6 +482,7 @@ impl ChatStreamState {
             ChatStreamState::Plain => false,
             ChatStreamState::Qwen4 { in_reasoning, .. } => *in_reasoning,
             ChatStreamState::Inkling2 { phase, .. } => *phase == InklingPhase::InThinking,
+            ChatStreamState::Mistral { in_reasoning, .. } => *in_reasoning,
         }
     }
 
@@ -468,6 +491,7 @@ impl ChatStreamState {
             ChatStreamState::Plain => false,
             ChatStreamState::Qwen4 { in_tool_call, .. } => *in_tool_call,
             ChatStreamState::Inkling2 { phase, .. } => *phase == InklingPhase::InToolJson,
+            ChatStreamState::Mistral { in_tool_call, .. } => *in_tool_call,
         }
     }
 
@@ -479,7 +503,9 @@ impl ChatStreamState {
     fn grammar_active(&self) -> bool {
         match self {
             ChatStreamState::Qwen4 { in_reasoning, .. } => !*in_reasoning,
-            ChatStreamState::Plain | ChatStreamState::Inkling2 { .. } => true,
+            ChatStreamState::Plain
+            | ChatStreamState::Inkling2 { .. }
+            | ChatStreamState::Mistral { .. } => true,
         }
     }
 }
@@ -887,78 +913,127 @@ impl RequestHooks for ServeHooks {
             self.finish = Some(Finish::Stop);
             return true;
         }
-        match &mut self.stream_state {
-            ChatStreamState::Plain => {}
-            ChatStreamState::Qwen4 {
-                think_open,
-                think_close,
-                tool_call_open,
-                in_reasoning,
-                in_tool_call,
-            } => {
-                if Some(token) == *think_close {
-                    *in_reasoning = false;
-                    return false;
-                }
-                if Some(token) == *think_open {
-                    *in_reasoning = true;
-                    return false;
-                }
-                if !*in_reasoning && Some(token) == *tool_call_open {
-                    *in_tool_call = true;
-                }
-            }
-            ChatStreamState::Inkling2 {
-                message_model,
-                content_thinking,
-                content_text,
-                content_tool_error,
-                content_invoke_tool_text,
-                content_invoke_tool_json,
-                end_message,
-                parse_tools,
-                phase,
-            } => {
-                let (mm, ct, cx, ce, ctt, ctj, em, pt) = (
-                    *message_model,
-                    *content_thinking,
-                    *content_text,
-                    *content_tool_error,
-                    *content_invoke_tool_text,
-                    *content_invoke_tool_json,
-                    *end_message,
-                    *parse_tools,
-                );
-                let next_phase = if token == mm {
-                    Some(InklingPhase::InHeader)
-                } else if token == ct {
-                    Some(InklingPhase::InThinking)
-                } else if token == cx || token == ce || token == ctt {
-                    Some(InklingPhase::InText)
-                } else if token == ctj {
-                    Some(if pt {
-                        InklingPhase::InToolJson
-                    } else {
-                        InklingPhase::InText
-                    })
-                } else if token == em {
-                    Some(InklingPhase::Idle)
-                } else {
-                    None
+        if matches!(self.stream_state, ChatStreamState::Mistral { .. }) {
+            let (think_open, think_close, tool_calls, mut in_reasoning, mut in_tool_call) =
+                match &self.stream_state {
+                    ChatStreamState::Mistral {
+                        think_open,
+                        think_close,
+                        tool_calls,
+                        in_reasoning,
+                        in_tool_call,
+                    } => (*think_open, *think_close, *tool_calls, *in_reasoning, *in_tool_call),
+                    _ => unreachable!(),
                 };
-                if let Some(next) = next_phase {
+            let mut handled = false;
+            let mut hung = false;
+            if token == think_open {
+                if !in_reasoning {
                     let tail = self.decoder.flush_segment();
-                    if self.emit_delta(tail, token) {
-                        return true;
-                    }
-                    if let ChatStreamState::Inkling2 { phase, .. } = &mut self.stream_state {
-                        *phase = next;
-                    }
-                    return false;
+                    hung = self.emit_delta(tail, token);
+                    in_reasoning = true;
                 }
-                if matches!(phase, InklingPhase::Idle | InklingPhase::InHeader) {
-                    return false;
+                handled = true;
+            } else if token == think_close {
+                if in_reasoning {
+                    let tail = self.decoder.flush_segment();
+                    hung = self.emit_delta(tail, token);
+                    in_reasoning = false;
                 }
+                handled = true;
+            } else if Some(token) == tool_calls && !in_tool_call {
+                let tail = self.decoder.flush_segment();
+                hung = self.emit_delta(tail, token);
+                in_reasoning = false;
+                in_tool_call = true;
+            }
+            if let ChatStreamState::Mistral { in_reasoning: r, in_tool_call: t, .. } =
+                &mut self.stream_state
+            {
+                *r = in_reasoning;
+                *t = in_tool_call;
+            }
+            if hung {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+        } else {
+            match &mut self.stream_state {
+                ChatStreamState::Plain => {}
+                ChatStreamState::Qwen4 {
+                    think_open,
+                    think_close,
+                    tool_call_open,
+                    in_reasoning,
+                    in_tool_call,
+                } => {
+                    if Some(token) == *think_close {
+                        *in_reasoning = false;
+                        return false;
+                    }
+                    if Some(token) == *think_open {
+                        *in_reasoning = true;
+                        return false;
+                    }
+                    if !*in_reasoning && Some(token) == *tool_call_open {
+                        *in_tool_call = true;
+                    }
+                }
+                ChatStreamState::Inkling2 {
+                    message_model,
+                    content_thinking,
+                    content_text,
+                    content_tool_error,
+                    content_invoke_tool_text,
+                    content_invoke_tool_json,
+                    end_message,
+                    parse_tools,
+                    phase,
+                } => {
+                    let (mm, ct, cx, ce, ctt, ctj, em, pt) = (
+                        *message_model,
+                        *content_thinking,
+                        *content_text,
+                        *content_tool_error,
+                        *content_invoke_tool_text,
+                        *content_invoke_tool_json,
+                        *end_message,
+                        *parse_tools,
+                    );
+                    let next_phase = if token == mm {
+                        Some(InklingPhase::InHeader)
+                    } else if token == ct {
+                        Some(InklingPhase::InThinking)
+                    } else if token == cx || token == ce || token == ctt {
+                        Some(InklingPhase::InText)
+                    } else if token == ctj {
+                        Some(if pt {
+                            InklingPhase::InToolJson
+                        } else {
+                            InklingPhase::InText
+                        })
+                    } else if token == em {
+                        Some(InklingPhase::Idle)
+                    } else {
+                        None
+                    };
+                    if let Some(next) = next_phase {
+                        let tail = self.decoder.flush_segment();
+                        if self.emit_delta(tail, token) {
+                            return true;
+                        }
+                        if let ChatStreamState::Inkling2 { phase, .. } = &mut self.stream_state {
+                            *phase = next;
+                        }
+                        return false;
+                    }
+                    if matches!(phase, InklingPhase::Idle | InklingPhase::InHeader) {
+                        return false;
+                    }
+                }
+                ChatStreamState::Mistral { .. } => {}
             }
         }
 
@@ -1266,6 +1341,91 @@ mod tests {
         assert!(stop.is_none(), "stop string must not match across segment boundaries");
         assert_eq!(reasoning, "ST");
         assert_eq!(content, "OP");
+    }
+
+    #[test]
+    fn mistral_streaming_routes_thinking_text_tool_calls_and_keeps_grammar_synced() {
+        let tok = crate::test_tok::mistral();
+        let eos = tok.special_token_id("</s>").unwrap();
+        let seq = tok.encode(
+            "[THINK]plan[/THINK]Hi! [TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>",
+        );
+        let (deltas, done) = drive(tok.clone(), &seq, true, false, true, vec![eos], None);
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(streamed_reasoning, "plan");
+        assert_eq!(streamed_content, "Hi! ");
+        let GenEvent::Done { finish, reasoning, tool_text, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(reasoning, "plan");
+        assert!(tool_text.starts_with("[TOOL_CALLS]get_weather[ARGS]"), "{tool_text:?}");
+        assert!(tool_text.ends_with("{\"city\":\"Paris\"}"), "{tool_text:?}");
+
+        // Grammar stays active across the thinking block and the tool call.
+        let grammars = Grammars::new(tok.clone(), 262_144, eos);
+        let toks = ToolTokens {
+            open: tok.special_token_id("[TOOL_CALLS]").unwrap(),
+            close: tok.special_token_id("[ARGS]").unwrap(),
+        };
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let lark = build_lark(
+            ChatFormat::Mistral,
+            &Spec {
+                json: None,
+                tools: vec![crate::grammar::ToolDef {
+                    name: "get_weather".into(),
+                    parameters: Some(schema),
+                    strict: true,
+                }],
+                choice: ToolChoice::Required,
+                parallel: true,
+            },
+            Some(toks),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let matcher = grammars.compile(&lark).unwrap();
+        let g_seq = tok.encode(
+            "[THINK]hmm[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>",
+        );
+        let (tx, rx) = channel();
+        let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
+        req.chat_stream = true;
+        req.parse_tools = true;
+        req.stop_tokens = vec![eos];
+        let mut hooks = ServeHooks::new(tok.clone(), &req, Arc::new(WorkerStats::new(128)), Arc::default())
+            .with_grammar(Some(matcher));
+        let mut row = vec![0.0f32; 262_144];
+        for &t in &g_seq {
+            row.fill(0.0);
+            let _ = hooks.sample(&mut row);
+            assert!(row[t as usize].is_finite(), "token {t} ({:?}) was masked out", tok.decode(&[t]));
+            let stop = hooks.on_token(t);
+            if t == eos {
+                assert!(stop);
+            } else {
+                assert!(!stop);
+            }
+        }
+        hooks.on_finish(&g_seq, FinishReason::Eos);
+        let mut got_done = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let GenEvent::Done { content, reasoning, finish, .. } = ev {
+                assert_eq!(finish, Finish::Stop);
+                assert_eq!(reasoning, "hmm");
+                assert!(content.starts_with("[TOOL_CALLS]get_weather[ARGS]"), "{content:?}");
+                got_done = true;
+            }
+        }
+        assert!(got_done);
     }
 
     #[test]

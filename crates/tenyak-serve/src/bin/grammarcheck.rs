@@ -101,6 +101,7 @@ fn cases(fmt: ChatFormat) -> Vec<Case> {
     match fmt.caps().grammar {
         GrammarDialect::ToolCallXml => qwen4_cases(nested, good),
         GrammarDialect::MessageBlocks => inkling2_cases(nested, good),
+        GrammarDialect::ToolCallArgs => mistral_cases(nested, good),
         GrammarDialect::Unsupported => Vec::new(),
     }
 }
@@ -280,6 +281,66 @@ fn inkling2_cases(nested: Value, good: &str) -> Vec<Case> {
             thinking: false,
             good: txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
             bad: think("Let me think.") + &txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
+        },
+    ]
+}
+
+fn mistral_cases(nested: Value, good: &str) -> Vec<Case> {
+    let think = |body: &str| format!("[THINK]{body}[/THINK]");
+    let tc = |name: &str, args: &str| format!("[TOOL_CALLS]{name}[ARGS]{args}");
+    vec![
+        Case {
+            name: "json_schema: nested object, enum, array, $ref, anyOf, pattern",
+            spec: schema_spec(nested.clone()),
+            thinking: true,
+            good: good.into(),
+            bad: good.replace("\"admin\"", "\"root\""),
+        },
+        Case {
+            name: "json_schema: optional thinking block before JSON",
+            spec: schema_spec(nested.clone()),
+            thinking: true,
+            good: think("Let me construct the JSON.") + good,
+            bad: think("Let me construct the JSON.") + &good.replace("\"admin\"", "\"root\""),
+        },
+        Case {
+            name: "json_object",
+            spec: schema_spec(json!({"type": "object"})),
+            thinking: true,
+            good: "{\n  \"anything\": [1, 2.5, null, {\"x\": true}]\n}".into(),
+            bad: "[1, 2]".into(),
+        },
+        Case {
+            name: "tool_choice required: one call, string, enum, integer",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            thinking: true,
+            good: tc("get_weather", r#"{"city":"Paris, France","unit":"celsius","days":3}"#),
+            bad: tc("get_weather", r#"{"city":"Paris","unit":"kelvin"}"#),
+        },
+        Case {
+            name: "tool_choice required: thinking + parallel calls, $ref'd object parameter",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: true },
+            thinking: true,
+            good: think("Calling search then weather.")
+                + &tc("search", r#"{"query":"rust llguidance","filters":{"site":"github.com"}}"#)
+                + &tc("get_weather", r#"{"city":"Oslo","days":1}"#),
+            bad: tc("search", r#"{"query":"x","filters":{"host":"github.com"}}"#),
+        },
+        Case {
+            name: "tool_choice named: only that function",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Named("search".into()), parallel: true },
+            thinking: true,
+            good: tc("search", r#"{"query":"a\nmulti-line query"}"#),
+            bad: tc("get_weather", r#"{"city":"Paris","days":3}"#),
+        },
+        Case {
+            name: "strict tool under auto: text, then a constrained call",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            thinking: true,
+            good: "Let me look that up.".to_string()
+                + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
+            bad: "Let me look that up.".to_string()
+                + &tc("get_weather", r#"{"city":"Rome","days":20}"#),
         },
     ]
 }

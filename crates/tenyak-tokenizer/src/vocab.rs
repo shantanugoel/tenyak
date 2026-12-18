@@ -50,6 +50,25 @@ pub const CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 pub const CONTENT_INVOKE_TOOL_TEXT: &str = "<|content_invoke_tool_text|>";
 pub const INKLING_IMAGE_TOKEN: &str = "<|unused_200054|>";
 
+/// Special tokens that the Mistral v15 chat protocol relies on.
+pub const MISTRAL_BOS: &str = "<s>";
+pub const MISTRAL_EOS: &str = "</s>";
+pub const MISTRAL_INST_O: &str = "[INST]";
+pub const MISTRAL_INST_C: &str = "[/INST]";
+pub const MISTRAL_SYSTEM_O: &str = "[SYSTEM_PROMPT]";
+pub const MISTRAL_SYSTEM_C: &str = "[/SYSTEM_PROMPT]";
+pub const MISTRAL_TOOLS_O: &str = "[AVAILABLE_TOOLS]";
+pub const MISTRAL_TOOLS_C: &str = "[/AVAILABLE_TOOLS]";
+pub const MISTRAL_TOOL_RESULTS_O: &str = "[TOOL_RESULTS]";
+pub const MISTRAL_TOOL_RESULTS_C: &str = "[/TOOL_RESULTS]";
+pub const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS]";
+pub const MISTRAL_ARGS: &str = "[ARGS]";
+pub const MISTRAL_CALL_ID: &str = "[CALL_ID]";
+pub const MISTRAL_THINK_O: &str = "[THINK]";
+pub const MISTRAL_THINK_C: &str = "[/THINK]";
+pub const MISTRAL_SETTINGS_O: &str = "[MODEL_SETTINGS]";
+pub const MISTRAL_SETTINGS_C: &str = "[/MODEL_SETTINGS]";
+
 /// The special tokens that `tokenizer_config.json` lists explicitly.
 ///
 /// Used as a fallback when the config file is not available next to the

@@ -93,4 +93,13 @@ pub(crate) mod test_tok {
             &["tokenizer.json", "tiktoken/tokenizer.model", "tokenizer_config.json"],
         )
     }
+
+    /// `refdata/nemochonk/hf` (the Mistral v15 `tekken.json`).
+    pub fn mistral() -> Arc<Tokenizer> {
+        load(
+            &checkpoint("../../refdata/nemochonk/hf"),
+            ChatFormat::Mistral,
+            &["tekken.json"],
+        )
+    }
 }

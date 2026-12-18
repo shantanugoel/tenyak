@@ -1,5 +1,4 @@
-//! Chat encoding protocols for Qwen4 and Inkling-2-Mini (Mistral's template is
-//! not implemented yet and refuses to render).
+//! Chat encoding protocols for Qwen4, Inkling-2-Mini and Mistral v15 (Tekken).
 //!
 //! Each protocol renders a conversation into a list of [`Segment`]s; every
 //! segment carries an `allow_special` flag that decides whether control
@@ -8,6 +7,7 @@
 //! control-token strings in user text from becoming special token IDs.
 
 mod inkling2;
+mod mistral;
 mod qwen4;
 
 use std::collections::HashMap;
@@ -40,6 +40,8 @@ pub enum GrammarDialect {
     ToolCallXml,
     /// Responses are message/content special-token blocks.
     MessageBlocks,
+    /// Tool calls are `[TOOL_CALLS]name[ARGS]json` blocks (Mistral v15).
+    ToolCallArgs,
     /// No grammar builder for this format (yet).
     Unsupported,
 }
@@ -51,6 +53,8 @@ pub enum StreamProtocol {
     ThinkToolTags,
     /// `message_model` / content-phase special-token messages.
     MessagePhases,
+    /// `[THINK]`/`[/THINK]` and `[TOOL_CALLS]` / `[ARGS]` markers.
+    ThinkArgsTags,
     /// No streaming parser for this format (yet).
     Unsupported,
 }
@@ -95,6 +99,8 @@ pub struct ChatFormatCaps {
     /// Whether the grammar's tool-call rules use the tool delimiters' control
     /// tokens (resolved by the caller into [`crate::ChatFormat`]-specific ids).
     pub grammar_tool_tokens: bool,
+    /// Whether a tool-call opener implicitly ends an open reasoning block.
+    pub tool_ends_reasoning: bool,
     pub stream: StreamProtocol,
     pub image_placeholders: ImagePlaceholders,
 }
@@ -119,6 +125,7 @@ static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
     role_start: RoleStartMarkers { prefixes: &[crate::vocab::IM_START], exact: &[] },
     grammar: GrammarDialect::ToolCallXml,
     grammar_tool_tokens: true,
+    tool_ends_reasoning: false,
     stream: StreamProtocol::ThinkToolTags,
     image_placeholders: ImagePlaceholders::SpatialMerge,
 };
@@ -149,24 +156,45 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
     },
     grammar: GrammarDialect::MessageBlocks,
     grammar_tool_tokens: false,
+    tool_ends_reasoning: false,
     stream: StreamProtocol::MessagePhases,
     image_placeholders: ImagePlaceholders::GridCells,
 };
 
 static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
     name: "mistral",
-    markers: &["<s>", "</s>", "[INST]", "[/INST]"],
-    end_of_turn_token: "</s>",
-    stop_token_names: &["</s>"],
-    reasoning_delimiters: ("[THINK]", "[/THINK]"),
+    markers: &[
+        crate::vocab::MISTRAL_BOS,
+        crate::vocab::MISTRAL_EOS,
+        crate::vocab::MISTRAL_INST_O,
+        crate::vocab::MISTRAL_INST_C,
+        crate::vocab::MISTRAL_SYSTEM_O,
+        crate::vocab::MISTRAL_SYSTEM_C,
+        crate::vocab::MISTRAL_TOOLS_O,
+        crate::vocab::MISTRAL_TOOLS_C,
+        crate::vocab::MISTRAL_TOOL_RESULTS_O,
+        crate::vocab::MISTRAL_TOOL_RESULTS_C,
+        crate::vocab::MISTRAL_TOOL_CALLS,
+        crate::vocab::MISTRAL_ARGS,
+        crate::vocab::MISTRAL_THINK_O,
+        crate::vocab::MISTRAL_THINK_C,
+        crate::vocab::MISTRAL_SETTINGS_O,
+        crate::vocab::MISTRAL_SETTINGS_C,
+    ],
+    end_of_turn_token: crate::vocab::MISTRAL_EOS,
+    stop_token_names: &[crate::vocab::MISTRAL_EOS],
+    reasoning_delimiters: (crate::vocab::MISTRAL_THINK_O, crate::vocab::MISTRAL_THINK_C),
     opens_thinking_in_prompt: false,
-    tool_delimiters: ("[TOOL_CALLS]", "</s>"),
+    // For Mistral the delimiters are the tool-call opener and its `[ARGS]`
+    // separator; the call itself ends at the end-of-turn token.
+    tool_delimiters: (crate::vocab::MISTRAL_TOOL_CALLS, crate::vocab::MISTRAL_ARGS),
     image_token_name: Some("[IMG]"),
     vision_end_token: Some("[IMG_END]"),
     role_start: RoleStartMarkers { prefixes: &["[INST]"], exact: &[] },
-    grammar: GrammarDialect::Unsupported,
-    grammar_tool_tokens: false,
-    stream: StreamProtocol::Unsupported,
+    grammar: GrammarDialect::ToolCallArgs,
+    grammar_tool_tokens: true,
+    tool_ends_reasoning: true,
+    stream: StreamProtocol::ThinkArgsTags,
     image_placeholders: ImagePlaceholders::GridCells,
 };
 
@@ -475,6 +503,9 @@ impl ChatOptions {
 /// A tool call parsed out of a generated response.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ParsedToolCall {
+    /// Tool-call id when the protocol carries one (Mistral `[CALL_ID]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub arguments: Map<String, Value>,
     /// Each parameter's text as written, before the JSON-or-string reading
@@ -545,10 +576,7 @@ impl ChatEncoder {
         match self.format {
             ChatFormat::Qwen4 => qwen4::encode(messages, opts),
             ChatFormat::Inkling2 => inkling2::encode(messages, opts),
-            ChatFormat::Mistral => chat_err(format!(
-                "the {} chat template is not implemented yet",
-                self.format.name()
-            )),
+            ChatFormat::Mistral => mistral::encode(messages, opts),
         }
     }
 
@@ -765,10 +793,7 @@ pub fn parse_assistant_response_ids_with_format(
     match format {
         ChatFormat::Qwen4 => qwen4::parse_response_ids(tok, ids),
         ChatFormat::Inkling2 => inkling2::parse_response_ids(tok, ids),
-        ChatFormat::Mistral => chat_err(format!(
-            "{} response parsing is not implemented yet",
-            format.name()
-        )),
+        ChatFormat::Mistral => mistral::parse_response_ids(tok, ids),
     }
 }
 
@@ -1008,6 +1033,7 @@ mod tests {
         let request = serde_json::json!({
             "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
             "messages": [
+                {"role": "system", "content": "be brief"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "reasoning_content": "hm", "content": "ok",
                  "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": {"a": 1}}}]},
@@ -1016,14 +1042,6 @@ mod tests {
         });
         let (messages, opts) = crate::chat_request_from_json(&request).unwrap();
         for format in ChatFormat::ALL {
-            if format == ChatFormat::Mistral {
-                let e = ChatEncoder::with_format(format)
-                    .encode(&messages, &opts)
-                    .expect_err("no mistral template yet")
-                    .to_string();
-                assert!(e.contains("mistral chat template is not implemented"), "{e}");
-                continue;
-            }
             let f = Fixture::new("markers", format.name());
             let tok = crate::Tokenizer::load(&f.0).unwrap();
             let ids = tok.apply_chat_template(&messages, &opts).unwrap();
