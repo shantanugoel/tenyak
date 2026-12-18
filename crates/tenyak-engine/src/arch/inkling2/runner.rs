@@ -1928,6 +1928,7 @@ impl Inkling2Runner {
                         state.max_len,
                         max_tokens,
                         paged,
+                        kv_dtype,
                         stream,
                         lt,
                     )?)

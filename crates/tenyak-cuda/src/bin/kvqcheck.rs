@@ -46,7 +46,8 @@ use std::os::raw::c_void;
 
 use tenyak_cuda::kernels::{self, KvDtype, QsaAttnMode, QsaAttnOpts, QsaCombine, QsaRan};
 use tenyak_cuda::nvfp4::{e2m1_code, e2m1_value, e4m3_to_f32, f32_to_e4m3};
-use tenyak_cuda::{bf16_to_f32, f32_to_bf16, inkling2, DeviceBuf, Stream};
+use tenyak_cuda::testutil::{diff, download};
+use tenyak_cuda::{bf16_to_f32, dflash, f32_to_bf16, inkling2, DeviceBuf, Stream};
 
 struct Rng(u64);
 impl Rng {
@@ -626,6 +627,140 @@ fn inkling_arm(s: &Stream, ctx_arg: usize) -> (usize, usize) {
     (fails, controls)
 }
 
+// The two deployed DSpark shapes exercise the specialised and generic
+// readers. Slot 1 has a padded stride, as it can in a paged bank.
+fn dspark_arm(s: &Stream) -> (usize, usize) {
+    fn upload<T: Copy>(values: &[T]) -> DeviceBuf {
+        let buf = DeviceBuf::new(std::mem::size_of_val(values)).unwrap();
+        buf.copy_from_host(values).unwrap();
+        buf
+    }
+
+    let mut failures = 0;
+    let mut controls = 0;
+    let (ctx, rows, splits) = (41, 5, 3);
+    for (nq, nkv, hd) in [(24, 8, 128), (4, 2, 64)] {
+        let kv_dim = nkv * hd;
+        let ld = (nq + 2 * nkv) * hd;
+        let row_bytes = KvDtype::Fp8.row_bytes(nkv, hd).unwrap();
+        let slot_bytes = (ctx + 7) * row_bytes + 32;
+        let mut rng = Rng(nq as u64);
+        let context: Vec<_> = (0..2 * ctx * kv_dim).map(|_| f32_to_bf16(rng.unit())).collect();
+        let qkv: Vec<_> = (0..rows * ld).map(|_| f32_to_bf16(rng.unit())).collect();
+        let context_dev = upload(&context);
+        let qkv_dev = upload(&qkv);
+        let kw = upload(&vec![f32_to_bf16(1.0); hd]);
+        let pos = upload(&(0..ctx as i32).collect::<Vec<_>>());
+        let slot = upload(&vec![1i32; ctx]);
+        let slot_zero = upload(&vec![0i32; ctx]);
+        let kv_len = upload(&[0i32, 0]);
+        let k_raw = DeviceBuf::new(ctx * kv_dim * 2).unwrap();
+        let v_raw = DeviceBuf::new(ctx * kv_dim * 2).unwrap();
+        let k_fp8 = upload(&vec![0u8; 2 * slot_bytes]);
+        let v_fp8 = upload(&vec![0u8; 2 * slot_bytes]);
+        let k_trunk = upload(&vec![0u8; 2 * slot_bytes]);
+        let v_trunk = upload(&vec![0u8; 2 * slot_bytes]);
+        dflash::ctx_write_ex(
+            s, context_dev.as_ptr(), std::ptr::null(), ctx, kw.as_ptr(),
+            pos.as_ptr().cast(), slot_zero.as_ptr().cast(), k_raw.as_ptr(), v_raw.as_ptr(),
+            false, ctx * kv_dim, ctx * kv_dim, 0, nkv, hd, 2 * kv_dim, 10_000.0, 1e-6,
+        ).unwrap();
+        kernels::qsa_kv_write(
+            s, k_raw.as_ptr(), v_raw.as_ptr(), k_trunk.as_ptr(), v_trunk.as_ptr(),
+            slot.as_ptr().cast(), pos.as_ptr().cast(), kv_len.as_ptr().cast(), ctx, nkv, hd,
+            ctx + 7, KvDtype::Fp8, slot_bytes,
+        ).unwrap();
+        dflash::ctx_write_kvq(
+            s, context_dev.as_ptr(), ctx, kw.as_ptr(), pos.as_ptr().cast(), slot.as_ptr().cast(),
+            k_fp8.as_ptr(), v_fp8.as_ptr(), slot_bytes, nkv, hd, 10_000.0, 1e-6,
+        ).unwrap();
+        s.sync().unwrap();
+        let read_bytes = |buf: &DeviceBuf| {
+            let mut bytes = vec![0u8; 2 * slot_bytes];
+            buf.copy_to_host(&mut bytes).unwrap();
+            bytes
+        };
+        let kb = read_bytes(&k_fp8);
+        let mut vb = read_bytes(&v_fp8);
+        let write_ok = kb == read_bytes(&k_trunk) && vb == read_bytes(&v_trunk);
+        if !write_ok {
+            failures += 1;
+        }
+        println!("dspark {nq}x{nkv}x{hd} writer: {}", if write_ok { "identical bytes" } else { "FAIL" });
+
+        let dequantise = |cache: &[u8]| {
+            cache[slot_bytes..slot_bytes + ctx * row_bytes]
+                .chunks_exact(row_bytes)
+                .flat_map(|row| dequantise_row(KvDtype::Fp8, row, nkv, hd))
+                .collect::<Vec<_>>()
+        };
+        let key = dequantise(&kb);
+        let value = dequantise(&vb);
+        let mut reference = Vec::with_capacity(rows * nq * hd);
+        for qrow in qkv.chunks_exact(ld) {
+            for (h, q) in qrow[..nq * hd].chunks_exact(hd).enumerate() {
+                let kv_h = h / (nq / nkv);
+                let ctx_keys = key.chunks_exact(kv_dim).map(|r| &r[kv_h * hd..][..hd]);
+                let ctx_values = value.chunks_exact(kv_dim).map(|r| &r[kv_h * hd..][..hd]);
+                let block = |offset| {
+                    qkv.chunks_exact(ld)
+                        .map(move |r| r[offset..][..hd].iter().map(|&x| bf16_to_f32(x)).collect::<Vec<_>>())
+                };
+                let block_keys: Vec<_> = block(nq * hd + kv_h * hd).collect();
+                let block_values: Vec<_> = block((nq + nkv) * hd + kv_h * hd).collect();
+                let scores: Vec<_> = ctx_keys.chain(block_keys.iter().map(Vec::as_slice)).map(|k| {
+                    q.iter().zip(k)
+                        .map(|(&q, &k)| f64::from(bf16_to_f32(q)) * f64::from(k))
+                        .sum::<f64>() / (hd as f64).sqrt()
+                }).collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<_> = scores.iter().map(|x| (x - max).exp()).collect();
+                let normalise = weights.iter().sum::<f64>();
+                let mut out = vec![0.0; hd];
+                for (w, v) in weights.iter().zip(ctx_values.chain(block_values.iter().map(Vec::as_slice))) {
+                    for (o, &x) in out.iter_mut().zip(v) {
+                        *o += w * f64::from(x);
+                    }
+                }
+                reference.extend(out.into_iter().map(|x| rb((x / normalise) as f32)));
+            }
+        }
+        let ml = DeviceBuf::new(rows * nq * splits * 2 * 4).unwrap();
+        let acc = DeviceBuf::new(rows * nq * splits * hd * 4).unwrap();
+        let out = DeviceBuf::new(rows * nq * hd * 2).unwrap();
+        let attend = || {
+            let ptr = |b: &DeviceBuf| unsafe { b.as_ptr().cast::<u8>().add(slot_bytes).cast() };
+            dflash::attn_kvq(
+                s, qkv_dev.as_ptr(), ld, ptr(&k_fp8), ptr(&v_fp8), row_bytes, ctx, rows, nq, nkv, hd,
+                splits, ml.as_ptr(), acc.as_ptr(), out.as_ptr(),
+            ).unwrap();
+            s.sync().unwrap();
+            diff(&download(&out, rows * nq * hd), &reference).max_abs
+        };
+        // The output rounds to BF16. This covers one BF16 rounding step for
+        // the tested output range, plus the split softmax's FP32 rounding.
+        let tolerance = 0.004;
+        let max_diff = attend();
+        if !max_diff.is_finite() || max_diff > tolerance {
+            failures += 1;
+        }
+        println!("dspark {nq}x{nkv}x{hd} attention: max diff {max_diff:.6} (limit {tolerance})");
+
+        let scale = slot_bytes + (ctx / 2) * row_bytes + kv_dim;
+        let value_scale = f32::from_le_bytes(vb[scale..scale + 4].try_into().unwrap());
+        vb[scale..scale + 4].copy_from_slice(&(value_scale * 64.0).to_le_bytes());
+        v_fp8.copy_from_host(&vb).unwrap();
+        let mutated_diff = attend();
+        if mutated_diff > tolerance {
+            controls += 1;
+        } else {
+            failures += 1;
+        }
+        println!("dspark {nq}x{nkv}x{hd} CONTROL: scale x64 max diff {mutated_diff:.6}");
+    }
+    (failures, controls)
+}
+
 fn main() {
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
@@ -956,9 +1091,10 @@ fn main() {
             }
         }
     }
-    let (f, c) = inkling_arm(&s, ctx);
-    fails += f;
-    controls += c;
+    for (f, c) in [inkling_arm(&s, ctx), dspark_arm(&s)] {
+        fails += f;
+        controls += c;
+    }
     println!(
         "kvq path tally: tc={} fma_single={} fma_split={} unexpected={}; fallback(4/2/64 without TC)={}",
         paths.tc,

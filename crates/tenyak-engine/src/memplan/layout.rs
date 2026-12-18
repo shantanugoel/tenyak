@@ -1045,7 +1045,12 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let dspark = inputs.mtp_built() && mtp_cfg.is_some() && iinfo.has_fuse;
     let dspark_plan = if dspark {
         let m = mtp_cfg.unwrap();
-        Some(crate::arch::inkling2::dspark::plan_state_with_granularity(m, slots, state_plan.max_len, paged, g))
+        Some(
+            crate::arch::inkling2::dspark::plan_state_with_granularity(
+                m, slots, state_plan.max_len, paged, g, inputs.kv_dtype,
+            )
+            .map_err(PlanError::Invalid)?,
+        )
     } else {
         None
     };

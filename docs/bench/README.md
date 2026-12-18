@@ -68,7 +68,7 @@ implementation notes (largest counted `R_boot` 3,540,713,800 B, giving 3.5625 Gi
 rule, and U is never lowered). The runtime ledger is diagnostic only and never feeds `U`; its remaining unattributed
 gap on long runs (0.75–1.8 GiB) is tracked in #208. Optional features (the dense/HC coded copy and the prefix store RAM) are held to an **8 GiB floor** of
 live `MemAvailable` (HC to 9 GiB, its 1 GiB live drift). Qwen BF16/fp8 768k with MTP, and bare Qwen FP8/bf16 768k
-with MTP, refuse at 115 GiB under this reserve. Inkling fp8 1M: **Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k.** `memplan` and the server startup log print the minimum `MemAvailable` to boot, the **plan-level** figures to
+with MTP, refuse at 115 GiB under this reserve. See [Inkling memory](inkling-2-mini.md#memory) for the 1M startup minimum. `memplan` and the server startup log print the minimum `MemAvailable` to boot, the **plan-level** figures to
 keep dense and to keep HC (`T + U + floor`; the startup forecast `S − (T + U)` with `S` the snapshot's starting
 `MemAvailable`, or `total − HOST_BASELINE` without a live sample, is informational and not a veto — the startup live
 check and the pack-time re-check decide the effective choice), plus one line per automatic downgrade. Those printed

@@ -90,6 +90,7 @@ pub fn verify_dspark_case(model_dir: &Path, ref_path: &Path, label: &str) {
         t_len + 64,
         t_len.max(64),
         false,
+        tenyak_cuda::kernels::KvDtype::Bf16,
         &stream,
     )
     .expect("load DsparkDrafter");

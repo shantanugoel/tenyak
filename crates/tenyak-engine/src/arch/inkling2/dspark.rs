@@ -312,6 +312,7 @@ pub struct DsparkDrafter {
     vocab_padded: usize,
     vocab_unpadded: usize,
     draft_vocab_limit: Option<usize>,
+    kv_fmt: KvDtype,
     window: usize,
     eps: f32,
     theta: f32,
@@ -330,6 +331,7 @@ pub struct DsparkStatePlan {
     pub paged: bool,
     pub num_full: usize,
     pub num_swa: usize,
+    pub kv_fmt: KvDtype,
     /// Bytes of one full-attention layer's K (or V) row.
     pub kv_row: usize,
     /// Bytes of one `(layer, slot)` slice of the full-attention K (or V) rows.
@@ -395,14 +397,18 @@ pub fn plan_state_with_granularity(
     max_len: usize,
     paged: bool,
     g: usize,
-) -> DsparkStatePlan {
+    kv_dtype: KvDtype,
+) -> Result<DsparkStatePlan, String> {
     let nl = mtp_cfg.num_hidden_layers;
     let num_swa = (0..nl).filter(|l| mtp_cfg.local_layer_ids.contains(l)).count();
     let num_full = nl - num_swa;
     let nkv = mtp_cfg.num_key_value_heads;
     let hd = mtp_cfg.head_dim;
     let kv_dim = nkv * hd;
-    let kv_row = nkv * hd * 2;
+    // Only FP8 changes DSpark's full-attention bank. The SWA ring and
+    // the drafter paired with an NVFP4 trunk keep the BF16 layout.
+    let kv_fmt = if kv_dtype == KvDtype::Fp8 { KvDtype::Fp8 } else { KvDtype::Bf16 };
+    let kv_row = crate::state::kv_row_bytes(nkv, hd, kv_fmt)?;
     let (max_len, kv_slice, kv_len_bytes) = if num_full > 0 {
         let len = if paged { KvBank::paged_max_len_g(nkv, hd, max_len, g) } else { max_len };
         (len, crate::state::kv_slice_bytes_g(len, kv_row, paged, g), num_full * slots * 4)
@@ -411,12 +417,13 @@ pub fn plan_state_with_granularity(
     };
     let ring_cap = mtp_cfg.sliding_window_size + SWA_RING_SLACK;
     let swa_bytes = if num_swa > 0 { (slots * num_swa * ring_cap * 2 * kv_dim * 2).max(16) } else { 0 };
-    DsparkStatePlan {
+    Ok(DsparkStatePlan {
         slots,
         max_len,
         paged,
         num_full,
         num_swa,
+        kv_fmt,
         kv_row,
         kv_slice,
         kv_len_bytes,
@@ -424,7 +431,7 @@ pub fn plan_state_with_granularity(
         swa_bytes,
         f_rnn_bytes: (slots * mtp_cfg.hidden_size * 2).max(16),
         granularity: g,
-    }
+    })
 }
 
 /// The initial ingest capacity and sequence capacity for `slots` and
@@ -623,15 +630,17 @@ pub(crate) fn dspark_workspace_rows(s: &DsparkWorkspaceSizes) -> BufTable {
     rows
 }
 
-/// The drafter's per-sequence state as `load_with_lt` allocates it, computed
-/// without allocating: `(committed, kv)`, where `committed` is what `load`
-/// backs up front and `kv` the bytes of its full-attention layers' K/V rows at
-/// `max_len` for every slot (in `committed` unless `paged`).  At 4 x 512k the
-/// rows alone are 8 GiB, which `memplan` used to leave out (issue #55).
-pub fn plan_state_bytes(mtp_cfg: &Inkling2MtpConfig, slots: usize, max_len: usize, paged: bool) -> (usize, usize) {
+/// Committed and reachable full-attention state bytes for the selected KV dtype.
+pub fn plan_state_bytes(
+    mtp_cfg: &Inkling2MtpConfig,
+    slots: usize,
+    max_len: usize,
+    paged: bool,
+    kv_dtype: KvDtype,
+) -> Result<(usize, usize), String> {
     let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
-    let plan = plan_state_with_granularity(mtp_cfg, slots, max_len, paged, g);
-    (plan.committed(), plan.kv_bytes())
+    let plan = plan_state_with_granularity(mtp_cfg, slots, max_len, paged, g, kv_dtype)?;
+    Ok((plan.committed(), plan.kv_bytes()))
 }
 
 impl DsparkDrafter {
@@ -644,11 +653,12 @@ impl DsparkDrafter {
         max_len: usize,
         max_tokens: usize,
         paged: bool,
+        kv_dtype: KvDtype,
         stream: &Stream,
     ) -> Result<Self, String> {
         let lt = Rc::new(Lt::new(32).ok_or("dspark: cuBLASLt init failed")?);
         Self::load_with_lt(
-            store, text_cfg, mtp_cfg, slots, max_len, max_tokens, paged, stream, lt,
+            store, text_cfg, mtp_cfg, slots, max_len, max_tokens, paged, kv_dtype, stream, lt,
         )
     }
 
@@ -661,6 +671,7 @@ impl DsparkDrafter {
         max_len: usize,
         max_tokens: usize,
         paged: bool,
+        kv_dtype: KvDtype,
         stream: &Stream,
         lt: Rc<Lt>,
     ) -> Result<Self, String> {
@@ -946,7 +957,8 @@ impl DsparkDrafter {
             max_len,
             paged,
             if paged { tenyak_cuda::VmmRange::granularity() } else { 1 },
-        );
+            kv_dtype,
+        )?;
         let state_table = BufTable::from_rows("dspark state", state_plan.specs());
         let mut state_cur = state_table.cursor().map_err(|e| e.to_string())?;
         let full_kv = if num_full > 0 {
@@ -958,7 +970,7 @@ impl DsparkDrafter {
                 state_plan.max_len,
                 state_plan.kv_row,
                 paged,
-                KvDtype::Bf16,
+                state_plan.kv_fmt,
             )?)
         } else {
             None
@@ -990,7 +1002,7 @@ impl DsparkDrafter {
             swa_slot_elems,
             swa_slot_bytes,
         };
-        let planned = plan_state_bytes(mtp_cfg, slots, max_len, paged).0;
+        let planned = plan_state_bytes(mtp_cfg, slots, max_len, paged, kv_dtype)?.0;
         if state.device_bytes() != planned {
             return Err(format!(
                 "dspark state plan drifted: planned {planned} B, allocated {} B",
@@ -1095,6 +1107,7 @@ impl DsparkDrafter {
             vocab_padded,
             vocab_unpadded,
             draft_vocab_limit: DEFAULT_DRAFT_VOCAB_LIMIT,
+            kv_fmt: state_plan.kv_fmt,
             window: mtp_cfg.sliding_window_size,
             eps: mtp_cfg.rms_norm_eps,
             theta: mtp_cfg.rope_theta as f32,
@@ -1494,28 +1507,46 @@ impl DsparkDrafter {
                         .full_kv
                         .as_ref()
                         .ok_or("dspark: full_kv missing")?;
-                    let slot_stride = bank.kv_slot_bytes() / 2;
-                    dk::ctx_write_ex(
-                        stream,
-                        self.ws.ctx_kv.as_ptr(),
-                        std::ptr::null(),
-                        rows,
-                        layer.k_norm_ctx,
-                        pos_dev,
-                        slot_dev,
-                        bank.kv_k_layer(full_idx),
-                        bank.kv_v_layer(full_idx),
-                        false,
-                        slot_stride,
-                        slot_stride,
-                        0,
-                        self.nkv,
-                        self.hd,
-                        2 * kv_dim,
-                        self.theta,
-                        self.eps,
-                    )
-                    .map_err(e("ctx_write_full"))?;
+                    let write = if self.kv_fmt == KvDtype::Fp8 {
+                        dk::ctx_write_kvq(
+                            stream,
+                            self.ws.ctx_kv.as_ptr(),
+                            rows,
+                            layer.k_norm_ctx,
+                            pos_dev,
+                            slot_dev,
+                            bank.kv_k_layer(full_idx),
+                            bank.kv_v_layer(full_idx),
+                            bank.kv_slot_bytes(),
+                            self.nkv,
+                            self.hd,
+                            self.theta,
+                            self.eps,
+                        )
+                    } else {
+                        let slot_stride = bank.kv_slot_bytes() / 2;
+                        dk::ctx_write_ex(
+                            stream,
+                            self.ws.ctx_kv.as_ptr(),
+                            std::ptr::null(),
+                            rows,
+                            layer.k_norm_ctx,
+                            pos_dev,
+                            slot_dev,
+                            bank.kv_k_layer(full_idx),
+                            bank.kv_v_layer(full_idx),
+                            false,
+                            slot_stride,
+                            slot_stride,
+                            0,
+                            self.nkv,
+                            self.hd,
+                            2 * kv_dim,
+                            self.theta,
+                            self.eps,
+                        )
+                    };
+                    write.map_err(e("ctx_write_full"))?;
                 }
             }
         }
@@ -1891,28 +1922,48 @@ impl DsparkDrafter {
                     let cache_v = unsafe {
                         (bank.kv_v_layer(full_idx) as *const u8).add(slot_off) as *const c_void
                     };
-                    dk::attn_ex(
-                        stream,
-                        qkv_j as *const c_void,
-                        qkv_dim,
-                        cache_k,
-                        cache_v,
-                        false,
-                        0,
-                        anchor_pos,
-                        b,
-                        0,
-                        false,
-                        false,
-                        self.nq,
-                        self.nkv,
-                        self.hd,
-                        NSPLIT,
-                        self.ws.ml.as_ptr(),
-                        self.ws.acc.as_ptr(),
-                        att_j,
-                    )
-                    .map_err(e("attn_full"))?;
+                    let attend = if self.kv_fmt == KvDtype::Fp8 {
+                        dk::attn_kvq(
+                            stream,
+                            qkv_j as *const c_void,
+                            qkv_dim,
+                            cache_k,
+                            cache_v,
+                            bank.kv_row,
+                            anchor_pos,
+                            b,
+                            self.nq,
+                            self.nkv,
+                            self.hd,
+                            NSPLIT,
+                            self.ws.ml.as_ptr(),
+                            self.ws.acc.as_ptr(),
+                            att_j,
+                        )
+                    } else {
+                        dk::attn_ex(
+                            stream,
+                            qkv_j as *const c_void,
+                            qkv_dim,
+                            cache_k,
+                            cache_v,
+                            false,
+                            0,
+                            anchor_pos,
+                            b,
+                            0,
+                            false,
+                            false,
+                            self.nq,
+                            self.nkv,
+                            self.hd,
+                            NSPLIT,
+                            self.ws.ml.as_ptr(),
+                            self.ws.acc.as_ptr(),
+                            att_j,
+                        )
+                    };
+                    attend.map_err(e("attn_full"))?;
                 }
             }
         }
@@ -2454,7 +2505,7 @@ impl DraftDriver for DsparkDriver {
 mod tests {
     use super::{
         dspark_workspace_rows, ingest_cap_specs, plan_state_with_granularity, DsparkStatePlan,
-        DsparkWorkspaceSizes,
+        DsparkWorkspaceSizes, KvDtype,
     };
     use tenyak_cuda::bufspec::{BufBacking, BufTable};
 
@@ -2490,6 +2541,20 @@ mod tests {
             .expect("the tiny checkpoint has a DSpark drafter")
     }
 
+    #[test]
+    fn dspark_full_attention_follows_fp8_only() {
+        let mut mtp = tiny_mtp();
+        mtp.num_key_value_heads = 8;
+        mtp.head_dim = 128;
+        let plan = |dtype| plan_state_with_granularity(&mtp, 4, 32768, false, 1, dtype).unwrap();
+        let bf16 = plan(KvDtype::Bf16);
+        let fp8 = plan(KvDtype::Fp8);
+        assert_eq!(bf16.kv_row, 2048);
+        assert_eq!(fp8.kv_row, 1056);
+        assert_eq!(fp8.swa_bytes, bf16.swa_bytes);
+        assert_eq!(plan(KvDtype::Nvfp4), bf16);
+    }
+
     /// The drafter's state plan is pure: its table's committed bytes are the
     /// plan's own arithmetic, only the full-attention rows can be a
     /// reservation, and `kv_fresh` rounds like the bank does.
@@ -2510,7 +2575,7 @@ mod tests {
             (0, 64, false, 1),
         ] {
             let ctx = format!("{label} {slots}x{len} paged={paged} g={g}");
-            let plan: DsparkStatePlan = plan_state_with_granularity(&mtp, slots, len, paged, g);
+            let plan: DsparkStatePlan = plan_state_with_granularity(&mtp, slots, len, paged, g, KvDtype::Bf16).unwrap();
             let table = BufTable::from_rows("dspark state", plan.specs());
             table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
             let r = table.rows();

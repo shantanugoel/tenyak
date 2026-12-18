@@ -52,8 +52,7 @@ costs 0.00 ms: short-conv snapshots are batched, so nothing replays.
 **`--kv-cache-dtype fp8`** (issue #62, opt-in; the default stays bf16). The 8
 global-attention visits read an E4M3 cache with one fp32 scale per (token, kv
 head), the same format as Qwen4's: 1,056 B per token and layer instead of 2,048
-(16.5 KiB per token across the 8 visits, not 32). The SWA rings and the DSpark
-drafter's KV stay bf16. `ctxbench --slots 1 --len L --chunk C --decode 256
+(16.5 KiB per token across the 8 visits, not 32). The SWA rings stay BF16. DSpark also uses FP8 in its full-attention bank (#132). `ctxbench --slots 1 --len L --chunk C --decode 256
 --repeat 2 --wait-resident`, pass 2, `--spec-k 0`, one bf16/fp8 pair after
 the other under `tools/gpu --exclusive` (a second 8k pair reproduced the first
 to 0.04 ms):
@@ -225,21 +224,21 @@ and MTP (DSpark) on. Times are TTFT.
 | config | KV / state | notes |
 |---|---|---|
 | per sequence | 168.7 MiB fixed + 32.0 KiB/token | bf16 KV; only the 8 global visits grow |
-| per sequence, `--kv-cache-dtype fp8` | 168.7 MiB fixed + 16.5 KiB/token | the 8 global visits only: 1,056 B per token and layer (1,024 E4M3 + 8 × fp32 scales, 0 B padding); 51,150 tokens per GiB against 29,127 including the 4.0 KiB/token drafter |
+| per sequence, `--kv-cache-dtype fp8` | 168.7 MiB fixed + 16.5 KiB/token | the 8 global visits only: 1,056 B per token and layer (1,024 E4M3 + 8 × fp32 scales, 0 B padding); see DSpark costs below |
 | 4 × 393,216 | 48.7 GiB + 6.0 GiB drafter | the daily-server setting; `memplan`: 81.0 GiB planned, 31.3 GiB `MemAvailable` headroom |
 | 4 × 512k | 64.7 GiB + 8.0 GiB drafter | `memplan`: 99.0 GiB planned, about 13 GiB headroom; a live server left 13.7 GiB `MemAvailable` |
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
-| 4 × 393,216, fp8 | 25.4 GiB + 6.0 GiB drafter | `memplan`: 57.7 GiB planned (bf16 81.0), 64.0 GiB headroom against the device total |
-| 4 × 512k, fp8 | 33.7 GiB + 8.0 GiB drafter | `memplan`: 68.0 GiB planned (bf16 99.0) |
-| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device; under the calibrated 3.5625 GiB startup reserve (#114): Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k |
+| 4 × 393,216, fp8 | 25.4 GiB + 3.09 GiB drafter | `memplan`: 57.0 GiB required peak |
+| 4 × 512k, fp8 | 33.7 GiB + 4.13 GiB drafter | `memplan`: 66.3 GiB required peak |
+| 4 × 1M, fp8 | 66.7 GiB + 8.25 GiB drafter | `memplan`: 103.4 GiB required peak with vision, 18.2 GiB below device total |
 
-With fp8 KV a token costs 16.5 + 4.0 KiB (global KV + the drafter's bf16 KV)
-instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` prints
+With FP8 KV a token costs 16.5 + 2.06 KiB across the trunk's global KV and the
+drafter's full-attention KV. BF16 uses 32.0 + 4.0 KiB. `memplan` prints
 the table for every format. The paged pool rounds each slot's slice up to a
 whole page (at most 32 MiB per slot), so small contexts save a little less.
 
 `memplan` plans Inkling arithmetically and allocates nothing, GPU-free like Qwen4 (no CUDA, no holder import).
-It counts the DSpark drafter's state (one full-attention layer, 4 KiB/token), its workspace and derived copies,
+It counts the DSpark drafter's state, its workspace and derived copies,
 the vision tower, the workspace, the prefix-cache snapshot pool and rollback, and applies the same one plan as
 Qwen4: the calibrated 3.5625 GiB (3648 MiB = 3,825,205,248 B, #114) startup allowance above the required peak,
 and an 8 GiB optional floor (HC 9 GiB where applicable). Those printed minima include the calibrated reserve `U`; the
@@ -247,8 +246,8 @@ pack-time live check still tests `MemAvailable` directly, so actual runs can var
 needs and the published refusal list are in [README.md](README.md#verified-maximum-context)). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
 promoting weights. A configuration that does not fit fails at startup with its itemised rows instead of being
 OOM-killed (`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the drafter's 8 GiB and
-the snapshot pool. With the itemised plan and the calibrated 3.5625 GiB reserve the bare and prefix-only fp8 1M variants fit at
-115 GiB; for the attached variants: **Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k.**
+the snapshot pool. The current startup minimum at 4 × 1M with FP8 KV is 107.25 GiB
+including vision and the disk tier. Use the measured maxima below for long-context serving.
 
 ### Verified maximum context (4 slots)
 
@@ -279,7 +278,7 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-min
 | fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
 | fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
 | fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s (startup check passes from about 109.88 GiB since #133; not re-run) |
-| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (historical; under the calibrated 3.5625 GiB reserve: Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k) |
+| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | historical BF16-drafter KV run, stopped by the boot watchdog |
 
 Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
