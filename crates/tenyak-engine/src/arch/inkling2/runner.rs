@@ -33,7 +33,8 @@ const ATTN_DEC_MAX_SPLITS: usize = 48;
 const SMALL_T_THRESHOLD: usize = crate::ROW_INVARIANT_MAX_T;
 
 /// The KV formats Inkling2's global-attention cache can hold: bf16 and fp8 (issue #62).
-/// The SWA rings and the DSpark drafter's KV are always bf16.  NVFP4 is refused: its
+/// The SWA rings stay bf16. DSpark also uses fp8 in its full-attention bank.
+/// NVFP4 is refused: its
 /// 16-element block amax does not fit the fused writer's lane-strided rows, and its quality
 /// on Inkling is unmeasured.  Called at every entry (engine options, the memory plan, the
 /// runner) so the refusal comes before any weights are opened.

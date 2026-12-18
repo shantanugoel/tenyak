@@ -420,7 +420,7 @@ fn six_recommended_maxima_boot_at_110_gib() {
         ("F", "bf16", 655360, "dflash2", 106_071_733_944 + BOOT_DELTA),
         ("F", "fp8", 1048576, "dflash2", 97893887672 + BOOT_DELTA),
         ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA),
-        ("I", "fp8", 917504, "dspark", 105_196_922_740),
+        ("I", "fp8", 1048576, "dspark", 115_162_589_044),
     ];
     for (model, dtype, len, drafter, expected_new) in maxima {
         let inputs = builder_for(model, dtype, len, drafter).build();

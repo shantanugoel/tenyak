@@ -230,7 +230,7 @@ and MTP (DSpark) on. Times are TTFT.
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
 | 4 × 393,216, fp8 | 25.4 GiB + 3.09 GiB drafter | `memplan`: 57.0 GiB required peak |
 | 4 × 512k, fp8 | 33.7 GiB + 4.13 GiB drafter | `memplan`: 66.3 GiB required peak |
-| 4 × 1M, fp8 | 66.7 GiB + 8.25 GiB drafter | `memplan`: 103.4 GiB required peak with vision, 18.2 GiB below device total |
+| 4 × 1M, fp8 | 66.7 GiB + 8.25 GiB drafter | `memplan`: 103.4 GiB required peak with vision and no disk tier, 18.2 GiB below device total |
 
 With FP8 KV a token costs 16.5 + 2.06 KiB across the trunk's global KV and the
 drafter's full-attention KV. BF16 uses 32.0 + 4.0 KiB. `memplan` prints
@@ -254,14 +254,14 @@ including vision and the disk tier. Use the measured maxima below for long-conte
 ### #114 re-verification (2026-12-16)
 
 New `tools/maxctx` long runs at the recommended contexts (1 × long prompt plus three short streams, with `--ledger`);
-the table below is the 2026-12-13 historical record.
+the tables below are historical records except the 1M row, which is #132's own run on 2026-12-18.
 
 | KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | long prompt / s |
 |---|---:|---|---:|---:|---:|---|---:|
 | bf16 | 512k (524,288) | 501ee7e | 115.66 | **11.56** / long | 2,847,910,028 | n/a | 367,141 / 386 |
 | fp8 | 896k (917,504) | 501ee7e | 115.55 | **11.90** / long | 2,643,007,628 | n/a | 646,291 / 973 |
 
-Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`.
+Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`, except the 1M row (#132, 2026-12-18).
 Method: [`README.md`](README.md#verified-maximum-context). "Recommended" keeps at least 8 GiB of `MemAvailable` at the
 minimum; "absolute max" ran with less.
 
@@ -276,16 +276,17 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-min
 | bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94** | **recommended max**; 484k-token prompt, 610 s |
 | bf16 | 576k | 108.0 / 13.7 | 5.94 | aborted by the 6 GiB watchdog while booting |
 | fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
-| fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
-| fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s (startup check passes from about 109.88 GiB since #133; not re-run) |
-| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | historical BF16-drafter KV run, stopped by the boot watchdog |
+| fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | pass; 840k-token prompt, 1,559 s |
+| fp8 | 960k | 103.8 / 17.8 | 7.91 | passed with under 8 GiB free, with the old BF16 drafter KV; 897k-token prompt, 1,720 s (startup check passes from about 102.61 GiB since #132; not re-run) |
+| fp8 | 1M (model max) | 103.7 / 18.0 | **11.13** | **recommended max**; #132 long run (2026-12-18, FP8 DSpark KV), 740,902-token prompt, 1,218 s; the old BF16-drafter KV run stopped by the boot watchdog |
 
 Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
 384k run's long answer was empty: the 64-token cap ended inside Inkling's reasoning. The memory numbers stand; the re-run
 at 512k and the fp8 runs allowed 1,500 tokens.) `memplan`'s headroom overstated the real minimum by 9.5–10.1 GiB in every run
-that completed, so about 18 GiB of old plan headroom is what 8 GiB of real `MemAvailable` took. The rows are historical
-and the `memplan` columns are the old plan's arithmetic, not a measurement:
+that completed, so about 18 GiB of old plan headroom is what 8 GiB of real `MemAvailable` took. The rows before #132 are historical
+and their `memplan` columns are the old plan's arithmetic, not a measurement; the #132 row is the current
+plan and a measured long run:
 [`README.md`](README.md#verified-maximum-context) describes the itemised plan and its calibrated allowances.
 
 ## Boot

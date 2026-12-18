@@ -161,7 +161,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Managed memory + `cudaMemAdvise` | **rejected** (analysis): ~165 vs 241 GB/s device | — |
 | Prefix caching on the fixed-size recurrent state | **adopted**: 64k next-turn TTFT 13.4 → 0.30 s | 85fa1d9 |
 | fp8 / nvfp4 KV cache | **adopted**: fp8 within bf16 noise at 1.89× tokens; nvfp4 3.14×, ~2 points lower agreement (experimental) | v0.6.0 |
-| DSpark full-attention KV follows FP8 | **adopted**: the drafter saves 7.75 GiB at 4 × 1M; the SWA ring stays BF16 | #132 |
+| DSpark full-attention KV follows FP8 | **adopted**. Saves 7.75 GiB at 4 × 1M. The 740,902-token maxctx run kept 11.13 GiB free with zero errors. Greedy draft acceptance at 128k was 62.10% → 60.21% over 413 generated tokens per arm and at 512k was 51.71% → 51.88% over 274. | #132 |
 | Quantised indexer pooled keys | **open**: 3% more tokens; changes selections | — |
 | GDN state in bf16 | **open**: halves 61.6 MiB/stream; a numerics change | — |
 | Prefix snapshot-pool fairness; live-end resume from a busy slot | **open** | #59 |
