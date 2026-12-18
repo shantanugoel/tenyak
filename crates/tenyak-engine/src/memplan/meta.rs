@@ -181,6 +181,7 @@ pub fn collect_inputs(
                         file_len,
                         packed_len,
                         fp8: req.dflash_fp8,
+                        include_mtp: req.include_mtp,
                     }),
                     None => DrafterInfo::Off,
                 }
