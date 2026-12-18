@@ -554,6 +554,15 @@ impl Scheduler {
                 sq
             })
             .collect();
+        let trace = spec_trace();
+        let verify_before = if trace {
+            if self.engine.spec_timing().is_none() {
+                self.engine.reset_spec_timing();
+            }
+            self.engine.spec_timing().map_or(0.0, |timing| timing.verify_s)
+        } else {
+            0.0
+        };
         let live = &mut self.live;
         let mut emitted: Vec<Vec<u32>> = vec![Vec::new(); n];
         let steps = self.engine.spec_verify_multi(&seqs, |j, row| {
@@ -563,7 +572,8 @@ impl Scheduler {
         })?;
         let drafted: usize = seqs.iter().map(|q| q.drafts.len()).sum();
         let accepted: usize = steps.iter().map(|s| s.accepted).sum();
-        if spec_trace() {
+        if trace {
+            let verify_ms = 1000.0 * (self.engine.spec_timing().map_or(0.0, |timing| timing.verify_s) - verify_before);
             let ks: Vec<usize> = seqs.iter().map(|q| q.drafts.len()).collect();
             let acc: Vec<usize> = steps.iter().map(|s| s.accepted).collect();
             let p: Vec<String> = chains
@@ -576,7 +586,7 @@ impl Scheduler {
                 })
                 .collect();
             eprintln!(
-                "[spec] rows {} drafts {ks:?} accepted {acc:?} p {p:?}",
+                "[spec] rows {} drafts {ks:?} accepted {acc:?} p {p:?} verify_ms={verify_ms:.6}",
                 n + drafted
             );
         }

@@ -224,6 +224,9 @@ and MTP (DSpark) on. Times are TTFT.
   from NVMe. The store is still 28× faster than a cold prefill.
 - The shared-prompt runs use `prefixbench --shared S --reps 2`.
 
+`TENYAK_DEBUG=spec-trace` logs each speculative verify's row count and measured
+`verify_ms` for fitting the scheduler's cost model.
+
 ## Memory
 
 | config | KV / state | notes |

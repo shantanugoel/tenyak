@@ -129,6 +129,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | An acceptance bug in our head | **rejected**: α₁ 0.68, flat over context, matches published real-text figures | 315a0ba |
 | Batched speculation, one verify for all streams | **adopted**: 4 chat streams 67.9 → 81.5 (MTP) / 87.8 (DFlash2) tok/s | 405e9f8 |
 | Second MTP draft per stream in multi-stream steps | **adopted** at ≤ 2 streams: 63.8 → 64.8 tok/s; at 4, 81.5 → 80.7 | `TENYAK_SPEC_MTP_K` |
+| Inkling speculative cost model refit | **rejected** (measured): after #69, DSpark is faster than plain at 4x (+0.9%) and 1x (+3.8%) but 10.7% slower at ctx8k4x (64.7 → 57.8 tok/s); the 428-sample verify trace fits A 15.64 ms, B 1.043 ms, which was no difference from 18.0,1.1 in all three cells (≤0.1%), and the committed fit still confirmed 10.5% slower at ctx8k4x; defaults stay 18.0,1.1. The `verify_ms` trace ships. | #135 |
 | Draft over a per-request 64k-id prefix | **adopted**: reads a quarter of `lm_head`; widens for e.g. Chinese | 12008dd |
 | Static 32k draft vocabulary | **rejected**: 20.38 vs 20.53 ms/token; acceptance loss offsets the read | fccb1fe |
 | DFlash2 drafter over the control-token slice | **adopted** (fixed in 4861c73); measured on the agent prompts: +3.9% geomean, but +0.3–0.8% on the long `edit`/`write` turns and +13% on the 48-token `short` turn (`spec_steps` 19 → 16); chat prompts −0.5…−0.1% | 18af23b, #58; old: `crates/tenyak-engine/src/arch/qwen4/dflash.rs` |
