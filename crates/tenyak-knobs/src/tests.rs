@@ -441,13 +441,13 @@ fn policy_projection_is_minimal() {
         "\"own_kernels\": \"TENYAK_KERNEL_DIR\"",
         "\"dropped\": [\"TENYAK_HOLD\"]",
         "\"secret\": [\"TENYAK_API_KEY\"]",
-        "\"earliest_expiry\": {\"release\": [0, 10, 0]",
+        "\"earliest_expiry\": null",
     ] {
         assert!(json.contains(needle), "missing {needle} in\n{json}");
     }
     // no inventory, no values, no docs: every name in it is one the gate needs
     let names = json.matches("TENYAK_").count();
-    assert_eq!(names, 7, "{json}");
+    assert_eq!(names, 6, "{json}");
 }
 
 // ---- expiry -------------------------------------------------------------
@@ -474,29 +474,43 @@ fn parse_version_for_test(s: &str) -> Option<(u16, u16, u16)> {
 fn engine_version_is_the_authority() {
     let v = render::engine_version(&root()).expect("crates/tenyak-engine/Cargo.toml");
     assert!(validate_expiry(v).is_ok(), "{}", validate_expiry(v).unwrap_err());
-    // a release that has not been cut yet fails closed, and says how many rows are due
-    let err = validate_expiry((0, 10, 0)).unwrap_err();
-    assert!(err.contains("expired at 0.10.0"), "{err}");
-    assert!(err.contains("owner "), "{err}");
-    let due = expired((0, 10, 0));
-    // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 1, "{} rows due", due.len());
+    // no row expires at 0.10.0 or later: the registry is all permanent
+    for at in [(0, 10, 0), (0, 11, 0), (1, 0, 0)] {
+        assert!(validate_expiry(at).is_ok(), "{at:?}: {}", validate_expiry(at).unwrap_err());
+        assert!(expired(at).is_empty(), "{at:?}");
+    }
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
                  "TENYAK_API_KEY", "TENYAK_CODED", "TENYAK_NVCC_JOBS", "TENYAK_GATE_INNER",
-                 "TENYAK_DFLASH_FP8"] {
-        assert!(!due.iter().any(|k| k.name == name), "{name} must not expire at 0.10.0");
+                 "TENYAK_DFLASH_FP8", "TENYAK_LOOKUP"] {
+        let k = find(name).unwrap_or_else(|| panic!("{name} must stay registered"));
+        assert_eq!(k.expires, Expiry::Stable, "{name} must not expire");
     }
-    // the one expiring row is a removal / migration row
-    assert_eq!(due[0].name, "TENYAK_LOOKUP");
-    // nothing is dated after 0.10.0
-    assert_eq!(expired((0, 11, 0)).len(), due.len());
+    let lookup = find("TENYAK_LOOKUP").expect("TENYAK_LOOKUP is registered");
+    assert_eq!(lookup.expires, Expiry::Stable);
+    assert_eq!((lookup.class, lookup.scope, lookup.owner), (Class::Config, Scope::Engine, Owner::EngineScheduler));
+    assert!(!lookup.experimental && lookup.tracking.is_empty());
+    assert!(lookup.doc.contains("Opt-in") && lookup.doc.contains("Qwen4 only"), "{}", lookup.doc);
     for k in KNOBS {
-        if let Some(t) = k.expires.tuple() {
-            assert_eq!(t, (0, 10, 0), "{}", k.name);
-        }
+        assert_eq!(k.expires, Expiry::Stable, "{}", k.name);
     }
+}
+
+#[test]
+fn an_expired_synthetic_row_is_still_caught() {
+    let mut row = synthetic(synth("EXP"));
+    row.expires = Expiry::Release(0, 10, 0);
+    let row: &'static Knob = Box::leak(Box::new(row));
+    assert!(validate_expiry_of(&[row], (0, 9, 99)).is_ok());
+    let err = validate_expiry_of(&[row], (0, 10, 0)).unwrap_err();
+    assert!(err.contains("1 knob(s) expired at 0.10.0"), "{err}");
+    assert!(err.contains(row.name), "{err}");
+    assert!(err.contains("owner engine/core"), "{err}");
+    assert!(validate_expiry_of(&[row], (1, 0, 0)).is_err());
+    let json = render::policy_json_of(&[row]);
+    assert!(json.contains("\"earliest_expiry\": {\"release\": [0, 10, 0]"), "{json}");
+    assert!(json.contains(&format!("\"name\": \"{}\"", row.name)), "{json}");
 }
 
 #[test]

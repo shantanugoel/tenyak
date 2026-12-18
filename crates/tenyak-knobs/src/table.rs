@@ -18,7 +18,6 @@
 
 use crate::{Class, Expiry, Gate, Kind, Knob, Owner, Rule, Scope, Source, REDACTED};
 
-const V010: Expiry = Expiry::Release(0, 10, 0);
 const STABLE: Expiry = Expiry::Stable;
 
 /// `var() != Ok("0")`: on unless the text is exactly `0`.
@@ -127,9 +126,9 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_KVQ_FAULT", Integer, "0", Rule::Any, Build, Build, CudaBuild, STABLE,
         "compile-time fault injection for the KV quantiser's end-to-end quality gate: build with `-DTENYAK_KVQ_FAULT=n` (`1`, `2` and `3` each corrupt the scale or the split differently); it is not an environment variable",
         values = "0 (off), 1, 2, 3", source = Source::Define, affects_numerics = true),
-    knob!("TENYAK_LOOKUP", Switch, "off", OFF_UNLESS_NONZERO, Config, Engine, EngineScheduler, V010,
-        "prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes, from a match of 6 tokens, up to 15 tokens (7 with `--kv-cache-gb` unless the rows' KV pages are already there) that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Opt-in: +16% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat (see `docs/research/README.md`). Qwen4 only",
-        values = "0 (off) or anything else (on)", experimental = true, tracking = "#61"),
+    knob!("TENYAK_LOOKUP", Switch, "off", OFF_UNLESS_NONZERO, Config, Engine, EngineScheduler, STABLE,
+        "prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes, from a match of 6 tokens, up to 15 tokens (7 with `--kv-cache-gb` unless the rows' KV pages are already there) that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Opt-in: +16% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat; Qwen4 MTP controls: agent4x +1.1%, agent1x −2.0% (see `docs/research/README.md`). Qwen4 only",
+        values = "0 (off) or anything else (on)"),
     knob!("TENYAK_LT_CACHE", Path, "automatic (`$XDG_CACHE_HOME/tenyak`, else `~/.cache/tenyak`)", Rule::Any, Numerics, Engine,
         CudaShim, STABLE,
         "the cuBLASLt plan cache, for shapes the checked-in pick table (`crates/tenyak-cuda/ltpicks/`) does not pin: `off` disables the file (the pins still apply), a path overrides where those picks persist (per GPU and cuBLASLt version), so results are reproducible on a machine",

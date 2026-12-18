@@ -132,27 +132,32 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(p["own_kernels"], "TENYAK_KERNEL_DIR")
         self.assertEqual(sorted(p["dropped"]), ["TENYAK_HOLD"])
         self.assertEqual(sorted(p["secret"]), [SECRET])
-        self.assertEqual(p["earliest"]["release"], [0, 10, 0])
-        # the one experimental row due at 0.10.0
-        self.assertEqual(p["earliest"]["count"], 1)
-        self.assertTrue(p["earliest"]["name"].startswith("TENYAK_"))
+        # no row expires any more (TENYAK_LOOKUP is permanent)
+        self.assertIsNone(p["earliest"])
         # the file is a projection, not a second inventory
         raw = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())
         self.assertEqual(sorted(raw), ["dropped", "earliest_expiry", "launcher", "own_kernels", "schema", "secret"])
+        self.assertIsNone(raw["earliest_expiry"])
 
     def test_policy_fails_closed(self):
         mod = gate_module()
         good = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())
+        earliest = {"release": [0, 10, 0], "name": "TENYAK_LOOKUP", "owner": "engine/scheduler", "count": 1}
+
+        def with_earliest(**changes):
+            return lambda p: p.update(earliest_expiry={**earliest, **changes})
+
         for name, mutate in [
             ("not json", None),
             ("wrong schema", lambda p: p.update(schema=2)),            ("empty launcher", lambda p: p.update(launcher=[])),
             ("a name that is not TENYAK_*", lambda p: p.update(dropped=["HOLD"])),
             ("overlapping sets", lambda p: p.update(dropped=p["launcher"])),
             ("no own kernel directory", lambda p: p.update(own_kernels="")),
-            ("a malformed release", lambda p: p["earliest_expiry"].update(release=[0, 10])),
-            ("a non-integer release", lambda p: p["earliest_expiry"].update(release=["0", 10, 0])),
-            ("no representative name", lambda p: p["earliest_expiry"].update(name="nope")),
-            ("no count", lambda p: p["earliest_expiry"].update(count=0)),
+            ("a malformed release", with_earliest(release=[0, 10])),
+            ("a non-integer release", with_earliest(release=["0", 10, 0])),
+            ("no representative name", with_earliest(name="nope")),
+            ("no count", with_earliest(count=0)),
+            ("a non-object expiry", lambda p: p.update(earliest_expiry="soon")),
         ]:
             with self.subTest(name):
                 root = os.path.join(self.base, re.sub(r"\W+", "-", name))
@@ -182,18 +187,22 @@ class KnobPolicyTest(unittest.TestCase):
 
     def test_expiry_is_numeric(self):
         mod = gate_module()
+        # the real policy has no finite expiry: null means nothing to refuse at any version
         p = mod.load_knob_policy(REAL_ROOT)
+        self.assertIsNone(p["earliest"])
+        for v in ((0, 9, 0), (0, 9, 99), (0, 10, 0), (1, 0, 0), (9, 9, 9)):
+            self.assertIsNone(mod.check_knob_expiry(p, v), v)
+        # a finite expiry is still refused from its release onward
+        p = {**p, "earliest": {"release": [0, 10, 0], "name": "TENYAK_LOOKUP",
+                               "owner": "engine/scheduler", "count": 1}}
         self.assertIsNone(mod.check_knob_expiry(p, (0, 9, 0)))
         self.assertIsNone(mod.check_knob_expiry(p, (0, 9, 99)))
         why = mod.check_knob_expiry(p, (0, 10, 0))
         self.assertIn("expired at 0.10.0", why)
-        self.assertIn(str(p["earliest"]["count"]), why)
-        self.assertIn(p["earliest"]["name"], why)
+        self.assertIn("1 knob(s)", why)
+        self.assertIn("TENYAK_LOOKUP", why)
         self.assertIn("owner", why)
         self.assertIsNotNone(mod.check_knob_expiry(p, (1, 0, 0)))
-        # no finite expiry at all: nothing to refuse
-        p["earliest"] = None
-        self.assertIsNone(mod.check_knob_expiry(p, (9, 9, 9)))
 
     def test_engine_version_is_the_authority(self):
         mod = gate_module()
@@ -277,12 +286,23 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertIn("usage:", out)
 
     def test_expired_release_refuses(self):
-        root = self.root(engine_version="0.10.0", name="expired")
+        raw = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())
+        raw["earliest_expiry"] = {"release": [0, 10, 0], "name": "TENYAK_LOOKUP",
+                                  "owner": "engine/scheduler", "count": 1}
+        root = self.root(policy=json.dumps(raw), engine_version="0.10.0", name="expired")
         rc, out = self.run_gate(root, ["unit"])
         self.assertEqual(rc, 1)
         self.assertIn("refusing to run", out)
         self.assertIn("expired at 0.10.0", out)
         self.assertFalse(os.path.isdir(os.path.join(root, "tmp", "gate")))
+
+    def test_null_expiry_does_not_refuse(self):
+        root = self.root(engine_version="0.10.0", name="no-expiry")
+        rc, out = self.run_gate(root, ["unit"])
+        # the preflight passes and the run stops only for this root's missing reference data
+        self.assertEqual(rc, 2)
+        self.assertIn("missing reference data", out)
+        self.assertNotIn("expired", out)
 
     def test_stray_environment_refuses_before_the_run_directory(self):
         root = self.root(name="stray")
