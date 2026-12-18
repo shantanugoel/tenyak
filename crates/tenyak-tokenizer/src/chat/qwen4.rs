@@ -466,6 +466,7 @@ pub(crate) fn parse_response_ids(tok: &CoreBpe, ids: &[u32]) -> Result<ParsedRes
         let body = caps.name("body").map(|m| m.as_str()).unwrap_or("");
         let raw_arguments = parameters_raw(body);
         result.tool_calls.push(ParsedToolCall {
+            id: None,
             name,
             arguments: parse_parameters(&raw_arguments),
             raw_arguments,

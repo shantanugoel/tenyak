@@ -408,7 +408,7 @@ impl Api {
                                 }
                             }
                         }
-                        Call { name: tc.name.clone(), arguments }
+                        Call { id: tc.id.clone(), name: tc.name.clone(), arguments }
                     })
                     .collect();
                 let mut content = p.content.unwrap_or_default();
@@ -435,9 +435,13 @@ impl Api {
             .iter()
             .enumerate()
             .map(|(i, c)| {
+                let id = match &c.id {
+                    Some(id) => id.clone(),
+                    None => format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
+                };
                 json!({
                     "index": i,
-                    "id": format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
+                    "id": id,
                     "type": "function",
                     "function": {"name": c.name, "arguments": c.arguments_json()},
                 })
@@ -459,9 +463,18 @@ impl Api {
         if close.is_none() {
             return 0;
         }
+        let tool_open = if fmt.caps().tool_ends_reasoning {
+            self.tok.special_token_id(fmt.tool_delimiters().0)
+        } else {
+            None
+        };
         let (mut n, mut inside) = (0usize, opened && fmt.opens_thinking_in_prompt());
         for &t in ids {
             if inside {
+                if Some(t) == tool_open {
+                    inside = false;
+                    continue;
+                }
                 n += 1;
                 inside = Some(t) != close;
             } else if Some(t) == open {
@@ -940,6 +953,8 @@ fn part_video_options(obj: &Map<String, Value>, base: VideoOptions) -> Result<Vi
 /// A tool call parsed out of a chat response.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Call {
+    /// The model's own call id when it supplied one (Mistral `[CALL_ID]`).
+    pub id: Option<String>,
     pub name: String,
     pub arguments: Map<String, Value>,
 }
@@ -1446,6 +1461,99 @@ mod tests {
             assert!(consumes(grammar(switches.clone()), &answer), "the JSON message alone: {switches}");
             assert_eq!(consumes(grammar(switches.clone()), &thought), thinking, "a thinking message first: {switches}");
         }
+    }
+
+    #[test]
+    fn mistral_parse_chat_reasoning_tokens_stops_and_tool_ids() {
+        let tok = crate::test_tok::mistral();
+        let api = test_api(tok.clone());
+
+        let stops = api.stop_tokens(&[]);
+        assert!(stops.contains(&tok.special_token_id("</s>").unwrap()));
+
+        let ids = tok.encode(
+            "[THINK]plan[/THINK]Hi [TOOL_CALLS]get_weather[CALL_ID]abc123XYZ[ARGS]{\"city\":\"Paris\"}\
+             [TOOL_CALLS]add[ARGS]{\"a\":1}</s>",
+        );
+        let req = ChatRequest { thinking_opened: false, ..Default::default() };
+        let (content, reasoning, calls) =
+            api.parse_chat(ids.clone(), String::new(), String::new(), None, &req);
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "Hi ");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.as_deref(), Some("abc123XYZ"));
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+        assert_eq!(calls[1].id, None);
+        assert_eq!(calls[1].name, "add");
+        assert_eq!(calls[1].arguments["a"], 1);
+
+        let expected_rt = tok.encode("[THINK]plan[/THINK]").len();
+        assert_eq!(api.reasoning_tokens(&ids, false), expected_rt);
+
+        // [TOOL_CALLS] implicitly ends an unclosed reasoning block.
+        let ids2 = tok.encode("[THINK]plan[TOOL_CALLS]add[ARGS]{\"a\":1}</s>");
+        assert_eq!(api.reasoning_tokens(&ids2, false), tok.encode("[THINK]plan").len());
+        let (content2, reasoning2, calls2) =
+            api.parse_chat(ids2, String::new(), String::new(), None, &req);
+        assert_eq!(reasoning2, "plan");
+        assert_eq!(content2, "");
+        assert_eq!(calls2.len(), 1);
+    }
+
+    #[test]
+    fn mistral_request_fields_map_onto_reasoning_effort() {
+        let tok = crate::test_tok::mistral();
+        let api = test_api(tok.clone());
+        let rendered = |body: Value, defaults: ChatDefaults| -> String {
+            let parsed: ChatRequest = serde_json::from_value(body).unwrap();
+            let thinking = parsed.thinking(&defaults).unwrap();
+            let prompt = api.chat_prompt(&parsed, &thinking, true).unwrap();
+            tok.decode(&prompt.tokens)
+        };
+        let base = |extra: Value| {
+            let mut v = json!({"messages": [{"role": "user", "content": "hi"}]});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let none = ChatDefaults::default();
+        assert!(rendered(base(json!({})), none).contains(r#"{"reasoning_effort": "high"}"#));
+        for (asked, want) in [
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+            ("medium", "high"),
+            ("minimal", "low"),
+            ("off", "low"),
+            ("none", "low"),
+        ] {
+            let text = rendered(base(json!({"reasoning_effort": asked})), none);
+            assert!(
+                text.contains(&format!(r#"{{"reasoning_effort": "{want}"}}"#)),
+                "{asked}: {text}"
+            );
+        }
+        assert!(rendered(base(json!({"enable_thinking": false})), none)
+            .contains(r#"{"reasoning_effort": "low"}"#));
+        assert!(rendered(
+            base(json!({"reasoning": {"effort": "max"}})),
+            none
+        )
+        .contains(r#"{"reasoning_effort": "max"}"#));
+        assert!(rendered(
+            base(json!({"chat_template_kwargs": {"reasoning_effort": "low"}})),
+            none
+        )
+        .contains(r#"{"reasoning_effort": "low"}"#));
+        let low = ChatDefaults { reasoning_effort: Some(ReasoningEffort::Low), preserve_thinking: None };
+        assert!(rendered(base(json!({})), low).contains(r#"{"reasoning_effort": "low"}"#));
+        let off = ChatDefaults { reasoning_effort: Some(ReasoningEffort::Off), preserve_thinking: None };
+        assert!(rendered(base(json!({})), off).contains(r#"{"reasoning_effort": "low"}"#));
+        assert!(rendered(base(json!({"reasoning_effort": "max"})), off)
+            .contains(r#"{"reasoning_effort": "max"}"#));
+        assert!(chat(json!({"messages": [], "enable_thinking": false, "reasoning_effort": "high"}))
+            .thinking(&none)
+            .is_err());
     }
 
     #[test]

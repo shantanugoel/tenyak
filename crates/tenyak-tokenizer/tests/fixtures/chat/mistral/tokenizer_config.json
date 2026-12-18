@@ -1,0 +1,68 @@
+{
+  "added_tokens_decoder": {
+    "256": {
+      "content": "<s>",
+      "special": true
+    },
+    "257": {
+      "content": "</s>",
+      "special": true
+    },
+    "258": {
+      "content": "[INST]",
+      "special": true
+    },
+    "259": {
+      "content": "[/INST]",
+      "special": true
+    },
+    "260": {
+      "content": "[SYSTEM_PROMPT]",
+      "special": true
+    },
+    "261": {
+      "content": "[/SYSTEM_PROMPT]",
+      "special": true
+    },
+    "262": {
+      "content": "[AVAILABLE_TOOLS]",
+      "special": true
+    },
+    "263": {
+      "content": "[/AVAILABLE_TOOLS]",
+      "special": true
+    },
+    "264": {
+      "content": "[TOOL_RESULTS]",
+      "special": true
+    },
+    "265": {
+      "content": "[/TOOL_RESULTS]",
+      "special": true
+    },
+    "266": {
+      "content": "[TOOL_CALLS]",
+      "special": true
+    },
+    "267": {
+      "content": "[ARGS]",
+      "special": true
+    },
+    "268": {
+      "content": "[THINK]",
+      "special": true
+    },
+    "269": {
+      "content": "[/THINK]",
+      "special": true
+    },
+    "270": {
+      "content": "[MODEL_SETTINGS]",
+      "special": true
+    },
+    "271": {
+      "content": "[/MODEL_SETTINGS]",
+      "special": true
+    }
+  }
+}
