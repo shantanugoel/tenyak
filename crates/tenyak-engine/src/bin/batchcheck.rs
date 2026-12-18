@@ -37,6 +37,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use tenyak_cuda::testutil::{diff, same_bits, worse, Diff};
 use tenyak_engine::checkkit;
 use tenyak_engine::{Engine, ROW_INVARIANT_MAX_T};
 
@@ -251,14 +252,14 @@ fn main() {
                     if slot != 0 {
                         continue;
                     }
-                    let (m, scale) = diff(got, want);
+                    let Diff { max_abs: m, scale, .. } = diff(got, want);
                     note(&mut ok, &mut checked, &mut worst, name, bi, slot, m, scale);
                     continue;
                 }
                 let per = got.len() / total_rows;
                 assert_eq!(per * total_rows, got.len(), "{name}: not row-divisible");
                 let g = &got[start * per..(start + len) * per];
-                let (m, scale) = diff(g, want);
+                let Diff { max_abs: m, scale, .. } = diff(g, want);
                 note(&mut ok, &mut checked, &mut worst, name, bi, slot, m, scale);
             }
 
@@ -281,7 +282,7 @@ fn main() {
             if !call.logits.is_empty() && !seq.logits.is_empty() {
                 let g = &call.logits[slot * vocab..(slot + 1) * vocab];
                 let w = &seq.logits[seq.logits.len() - vocab..];
-                let (m, scale) = diff(g, w);
+                let Diff { max_abs: m, scale, .. } = diff(g, w);
                 note(&mut ok, &mut checked, &mut worst, "logits", bi, slot, m, scale);
                 checked += 1;
                 if argmax(g) != argmax(w) {
@@ -327,7 +328,7 @@ fn main() {
             let (start, len) = ccall.groups[1];
             let per = got.len() / lens.iter().sum::<usize>();
             let g = &got[start * per..(start + len) * per];
-            let (m, scale) = diff(g, want);
+            let Diff { max_abs: m, scale, .. } = diff(g, want);
             if over_bound(rel_err(m, scale)) {
                 control_differ += 1;
             }
@@ -397,20 +398,6 @@ fn main() {
     }
 }
 
-fn diff(got: &[f32], want: &[f32]) -> (f32, f32) {
-    assert_eq!(got.len(), want.len(), "length mismatch");
-    let mut m = 0f32;
-    let mut scale = 0f32;
-    let mut nan = false;
-    for (a, b) in got.iter().zip(want) {
-        let d = (a - b).abs();
-        nan |= d.is_nan();
-        m = m.max(d);
-        scale = scale.max(b.abs());
-    }
-    (if nan { f32::NAN } else { m }, scale)
-}
-
 fn note(
     ok: &mut bool,
     checked: &mut usize,
@@ -423,7 +410,7 @@ fn note(
 ) {
     let rel = rel_err(m, scale);
     *checked += 1;
-    if worse_than(worst.0, rel) {
+    if worse(rel, worst.0) {
         *worst = (rel, m, format!("{name} call {call} slot {slot}"));
     }
     if over_bound(rel) {
@@ -434,16 +421,7 @@ fn note(
     }
 }
 
-/// Any element whose bits differ, or either side is NaN (a NaN is always a failure).
-/// `diff` cannot say for -0.0 against 0.0: it reads 0.
-fn bits_differ(a: &[f32], b: &[f32]) -> bool {
-    a.len() != b.len()
-        || a.iter()
-            .zip(b)
-            .any(|(x, y)| x.is_nan() || y.is_nan() || x.to_bits() != y.to_bits())
-}
-
-/// Relative error for `diff`'s output; a NaN difference (either side) or `inf / inf` is NaN.
+/// Relative error for `diff`'s output; NaN when a value was not finite.
 fn rel_err(m: f32, scale: f32) -> f32 {
     m / scale.max(1e-6)
 }
@@ -451,11 +429,6 @@ fn rel_err(m: f32, scale: f32) -> f32 {
 /// The 2 % bound: a NaN relative error fails, and so does anything above 2 %.
 fn over_bound(rel: f32) -> bool {
     rel.is_nan() || rel > 0.02
-}
-
-/// Whether `rel` replaces `worst`; a NaN worst sticks against later finite values.
-fn worse_than(worst: f32, rel: f32) -> bool {
-    (!worst.is_nan() && rel.is_nan()) || rel > worst
 }
 
 /// Print, for the prefill call, the first float capture (in forward order) of `slot` that differs
@@ -476,10 +449,10 @@ fn first_difference(call: &Call, seq: &Call, slot: usize) {
             let per = got.len() / total;
             &got[start * per..(start + len) * per]
         };
-        if !bits_differ(g, want) {
+        if same_bits(g, want) {
             continue;
         }
-        let (m, scale) = diff(g, want);
+        let Diff { max_abs: m, scale, .. } = diff(g, want);
         let rel = rel_err(m, scale); // as `note`
         if first.is_none() {
             first = Some(format!("{name} (max_abs {m:.3e}, rel {rel:.2e})"));
@@ -554,7 +527,7 @@ fn isolation(engine: &mut Engine, vocab: usize, eos: u64) -> bool {
                 let mut found: Vec<(&str, Option<String>)> = Vec::new();
                 let float = |x: Option<&[f32]>, y: Option<&[f32]>| match (x, y) {
                     (Some(x), Some(y)) if x.len() == y.len() => {
-                        bits_differ(x, y).then(|| format!("max_abs {:.3e}", diff(x, y).0))
+                        (!same_bits(x, y)).then(|| format!("max_abs {:.3e}", diff(x, y).max_abs))
                     }
                     _ => Some("missing or length mismatch".to_string()),
                 };
@@ -607,34 +580,4 @@ fn isolation(engine: &mut Engine, vocab: usize, eos: u64) -> bool {
         ok &= detected;
     }
     ok
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn exceeds(got: &[f32], want: &[f32]) -> bool {
-        let (m, scale) = diff(got, want);
-        over_bound(rel_err(m, scale))
-    }
-
-    #[test]
-    fn nan_and_infinite_differences_fail_the_bound() {
-        assert!(exceeds(&[f32::NAN], &[0.0]), "pure NaN");
-        assert!(exceeds(&[f32::NAN], &[f32::NAN]), "NaN on both sides");
-        assert!(exceeds(&[f32::NAN, 10.0], &[0.0, 1.0]), "NaN plus over 2 %");
-        assert!(exceeds(&[1.0], &[f32::INFINITY]), "finite against infinity");
-        assert!(exceeds(&[f32::INFINITY], &[1.0]), "infinity against finite");
-        assert!(!exceeds(&[1.0, 2.0], &[1.0, 2.0]), "clean tensor");
-        assert!(bits_differ(&[f32::NAN], &[f32::NAN]), "NaN always differs");
-    }
-
-    #[test]
-    fn nan_worst_sticks() {
-        assert!(worse_than(0.0, f32::NAN));
-        assert!(!worse_than(f32::NAN, 0.5));
-        assert!(!worse_than(f32::NAN, f32::NAN));
-        assert!(!worse_than(0.02, 0.02));
-        assert!(worse_than(0.01, 0.03));
-    }
 }

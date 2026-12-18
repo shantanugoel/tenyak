@@ -29,6 +29,7 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::coded::{self, CodedMat, CodedPacker, PackItem, PackRule};
+use tenyak_cuda::testutil::{diff, Diff};
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, legacy_sync, memcpy_async, ops, DeviceBuf, Lt, Stream, MEMCPY_DEVICE_TO_DEVICE};
 
 struct Rng(u64);
@@ -65,16 +66,8 @@ fn down_bf(b: &DeviceBuf, n: usize) -> Vec<f32> {
     bits.into_iter().map(bf16_to_f32).collect()
 }
 fn cmp(a: &[f32], b: &[f32]) -> (f64, usize) {
-    let mut m = 0f64;
-    let mut n = 0usize;
-    for (x, y) in a.iter().zip(b) {
-        let d = (x - y).abs() as f64;
-        if d > 0.0 {
-            n += 1;
-        }
-        m = m.max(d);
-    }
-    (m, n)
+    let d = diff(a, b);
+    (d.max_abs as f64, d.differ)
 }
 
 fn main() {
@@ -198,8 +191,7 @@ fn main() {
     // fp64 reference with upstream's roundings on sampled rows
     let mut rows: Vec<usize> = vec![0usize, 1, t / 3, t / 2, t - 1].into_iter().filter(|&r| r < t).collect();
     rows.dedup();
-    let (mut el, mut em, mut ei) = ([0f64; 2], [0f64; 2], [0f64; 2]);
-    let (mut ml, mut mm) = (0f64, 0f64);
+    let (mut d_low, mut d_mix, mut d_inj) = ([Diff::new(); 2], [Diff::new(); 2], [Diff::new(); 2]);
     for &r in &rows {
         let xr = &x[r * hd..(r + 1) * hd];
         let mut nv = vec![0f64; hd];
@@ -216,9 +208,8 @@ fn main() {
             let a: f64 = (0..hd).map(|k| nv[k] * wdn[n * hd + k] as f64).sum();
             let v = rbd(a) / hc as f64;
             lv[n] = rbd(v / (1.0 + (-v).exp()));
-            ml = ml.max(lv[n].abs());
-            el[0] = el[0].max((lo[r * low + n] as f64 - lv[n]).abs());
-            el[1] = el[1].max((ln[r * low + n] as f64 - lv[n]).abs());
+            d_low[0].push(lo[r * low + n] as f64, lv[n]);
+            d_low[1].push(ln[r * low + n] as f64, lv[n]);
         }
         for n in 0..h {
             let mut acc = 0f64;
@@ -229,22 +220,25 @@ fn main() {
                 acc += rbd(g * nv[q]);
             }
             let o = rbd(acc / hc as f64);
-            mm = mm.max(o.abs());
-            em[0] = em[0].max((mo[r * h + n] as f64 - o).abs());
-            em[1] = em[1].max((mn[r * h + n] as f64 - o).abs());
+            d_mix[0].push(mo[r * h + n] as f64, o);
+            d_mix[1].push(mn[r * h + n] as f64, o);
         }
         for j in 0..hc {
             let a: f64 = (0..hd).map(|k| nv[k] * winj[j * hd + k] as f64).sum();
             let sc = rbd(rbd(a) / hc as f64);
             let o = rbd(2.0 * rbd(1.0 / (1.0 + (-sc).exp())));
-            ei[0] = ei[0].max((io[r * hc + j] as f64 - o).abs());
-            ei[1] = ei[1].max((inn[r * hc + j] as f64 - o).abs());
+            d_inj[0].push(io[r * hc + j] as f64, o);
+            d_inj[1].push(inn[r * hc + j] as f64, o);
         }
     }
+    let (el, em, ei) = (d_low.map(|d| d.max_abs), d_mix.map(|d| d.max_abs), d_inj.map(|d| d.max_abs));
+    let (ml, mm) = (d_low[0].scale, d_mix[0].scale);
     let (ul, um, ui) = (ml * 2f64.powi(-8), mm * 2f64.powi(-8), 2.0 * 2f64.powi(-8));
     println!("vs fp64 ref ({} rows): low old {:.3e} new {:.3e} (ulp {ul:.3e})  mixed old {:.3e} new {:.3e} (ulp {um:.3e})  inj old {:.3e} new {:.3e} (ulp {ui:.3e})",
         rows.len(), el[0], el[1], em[0], em[1], ei[0], ei[1]);
-    let mut ok = el[1] <= 2.0 * ul.max(el[0]) && em[1] <= 2.0 * um.max(em[0]) && ei[1] <= 2.0 * ui.max(ei[0]);
+    // no bound over all rows, but a non-finite value fails; `u.max(e[0])` would drop a NaN `e[0]`
+    let finite = [dl, dm, di, el[0], em[0], ei[0]].iter().all(|e| e.is_finite());
+    let mut ok = finite && el[1] <= 2.0 * ul.max(el[0]) && em[1] <= 2.0 * um.max(em[0]) && ei[1] <= 2.0 * ui.max(ei[0]);
 
     // hc_post_stats vs hc_post (+ hc_stats)
     ops::hc_post(&s, p(&xd), p(&blkd), p(&inj_o), post_o.as_ptr(), t, h, hc).unwrap();
@@ -267,7 +261,8 @@ fn main() {
     fused(&xd, &wbd, true);
     s.sync().unwrap();
     let mb = down_bf(&mixed_n, t * h);
-    let d1 = (0..t).map(|r| (mb[r * h + 77] - mn[r * h + 77]).abs()).fold(0f32, f32::max) as f64;
+    let col = |m: &[f32]| m.iter().skip(77).step_by(h).copied().collect::<Vec<_>>();
+    let (d1, _) = cmp(&col(&mb), &col(&mn));
     let mut xbad = x.clone();
     for k in 0..64 {
         xbad[(t / 2) * hd + h + k] = rb(xbad[(t / 2) * hd + h + k] + 2.0);
@@ -277,8 +272,9 @@ fn main() {
     s.sync().unwrap();
     let mb2 = down_bf(&mixed_n, t * h);
     let ib2 = down_bf(&inj_n, t * hc);
-    let d2 = (0..h).map(|n| (mb2[(t / 2) * h + n] - mn[(t / 2) * h + n]).abs()).fold(0f32, f32::max) as f64;
-    let d3 = (0..hc).map(|j| (ib2[(t / 2) * hc + j] - inn[(t / 2) * hc + j]).abs()).fold(0f32, f32::max) as f64;
+    let row = |m: &[f32], w: usize| m[(t / 2) * w..(t / 2 + 1) * w].to_vec();
+    let (d2, _) = cmp(&row(&mb2, h), &row(&mn, h));
+    let (d3, _) = cmp(&row(&ib2, hc), &row(&inn, hc));
     let n1 = d1 > 4.0 * um;
     let n2 = d2 > 4.0 * um && d3 > 0.0;
     println!(

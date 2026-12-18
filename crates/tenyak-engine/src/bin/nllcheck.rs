@@ -36,6 +36,7 @@
 use std::path::Path;
 
 use serde_json::Value;
+use tenyak_cuda::testutil::worse;
 use tenyak_engine::checkkit;
 use tenyak_engine::benchstate::{self, BenchState};
 use tenyak_engine::provenance::{self, PathArg, Run};
@@ -230,7 +231,7 @@ fn main() {
         let agree = (0..m).filter(|&i| r[i].0 == out[i].0).count();
         let d: Vec<f64> = (0..m).map(|i| out[i].1 - r[i].1).collect();
         let mad = d.iter().map(|x| x.abs()).sum::<f64>() / m as f64;
-        let maxd = d.iter().fold(0f64, |a, x| a.max(x.abs()));
+        let maxd = d.iter().fold(0f64, |a, x| if worse(x.abs(), a) { x.abs() } else { a });
         let rmean = r[..m].iter().map(|o| o.1).sum::<f64>() / m as f64;
         let mean_dnll = mean - rmean;
         println!(

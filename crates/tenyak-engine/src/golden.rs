@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use tenyak_cuda::testutil::{diff, Diff};
 use tenyak_model::safetensors::{Dtype, ShardHeader};
 
 pub struct Golden {
@@ -160,23 +161,18 @@ pub fn compare_chained(name: &str, got: &[f32], want: &[f32], stages: usize) -> 
     ok
 }
 
-/// `(max_abs, max_rel, scale, worst_index)` of `got` against `want`.
+/// `(max_abs, max_rel, scale, worst_index)` of `got` against `want`; both errors are NaN when a
+/// value on either side is not finite.
 fn measure(got: &[f32], want: &[f32]) -> (f32, f32, f32, usize) {
-    let mut max_abs = 0f32;
-    let mut max_rel = 0f32;
-    let mut scale = 0f32;
-    let mut worst = 0usize;
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let d = (g - w).abs();
-        if d > max_abs {
-            max_abs = d;
-            worst = i;
-        }
-        scale = scale.max(w.abs());
-        if w.abs() > 1e-3 {
-            max_rel = max_rel.max(d / w.abs());
-        }
-    }
+    let Diff { max_abs, scale, worst, non_finite, .. } = diff(got, want);
+    let max_rel = if non_finite > 0 {
+        f32::NAN
+    } else {
+        got.iter()
+            .zip(want)
+            .filter(|(_, w)| w.abs() > 1e-3)
+            .fold(0f32, |m, (g, w)| m.max((g - w).abs() / w.abs()))
+    };
     (max_abs, max_rel, scale, worst)
 }
 
@@ -258,7 +254,18 @@ pub fn qsa_row(got: &[i64], want: &[i64], pos: usize, group: usize) -> QsaRow {
 
 #[cfg(test)]
 mod qsa_tests {
-    use super::{qsa_covers_all, qsa_row, QsaRow};
+    use super::{compare, compare_chained, qsa_covers_all, qsa_row, QsaRow};
+
+    #[test]
+    fn compare_rejects_a_non_finite_value() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        assert!(compare("clean", &[1.0, 2.0], &[1.0, 2.0]));
+        assert!(compare("zeros", &[0.0; 2], &[0.0; 2]));
+        for (got, want) in [([1.0, nan], [1.0, 2.0]), ([1.0, 2.0], [1.0, nan]), ([1.0, nan], [1.0, nan]), ([1.0, inf], [1.0, inf])] {
+            assert!(!compare("non-finite", &got, &want), "{got:?} {want:?}");
+            assert!(!compare_chained("non-finite, chained", &got, &want, 3), "{got:?} {want:?}");
+        }
+    }
 
     /// `groups` whole groups of 4, padded with -1 to 32 entries, then the 3-entry `tail`.
     fn row(groups: &[i64], tail: [i64; 3]) -> Vec<i64> {

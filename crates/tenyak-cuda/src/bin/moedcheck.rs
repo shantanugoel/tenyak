@@ -15,6 +15,7 @@
 use std::os::raw::c_void;
 use std::time::Instant;
 
+use tenyak_cuda::testutil::Diff;
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, kernels, ops, DeviceBuf, Lt, Stream};
 
 struct Rng(u64);
@@ -182,16 +183,11 @@ fn main() {
         }
     }
     let stats = |o: &[f32], refv: &[f64]| {
-        let mut maxe = 0f64;
-        let mut exact = 0usize;
+        let mut d = Diff::new();
         for (a, b) in o.iter().zip(refv) {
-            let d = (*a as f64 - b).abs();
-            maxe = maxe.max(d);
-            if d == 0.0 {
-                exact += 1;
-            }
+            d.push(*a as f64, *b);
         }
-        (maxe, exact as f64 / o.len() as f64)
+        (d.max_abs, (o.len() - d.differ) as f64 / o.len() as f64)
     };
     let mref = r_out.iter().fold(0f64, |m, v| m.max(v.abs()));
     let ulp = mref * 2f64.powi(-8);
@@ -226,7 +222,9 @@ fn main() {
     let (eb, _) = stats(&o_bad, &r_out);
     let neg = eb > 4.0 * eo_old.max(ulp);
     println!("negative control (routing weight changed): max err {eb:.3e} -> {}", if neg { "rejected" } else { "NOT DETECTED" });
-    let ok = det && neg && eo_new <= 2.0 * eo_old.max(ulp) && ee_new <= 2.0 * ee_old.max(ulp) && xo_new >= 0.9 * xo_old;
+    // `old.max(ulp)` would drop a NaN `old`
+    let old_finite = eo_old.is_finite() && ee_old.is_finite();
+    let ok = det && neg && old_finite && eo_new <= 2.0 * eo_old.max(ulp) && ee_new <= 2.0 * ee_old.max(ulp) && xo_new >= 0.9 * xo_old;
     println!("{}", if ok { "moedcheck: PASS" } else { "moedcheck: FAIL" });
     if !ok {
         std::process::exit(1);

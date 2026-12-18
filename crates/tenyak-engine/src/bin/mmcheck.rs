@@ -38,12 +38,22 @@
 
 use std::path::Path;
 
+use tenyak_cuda::testutil::diff;
 use tenyak_engine::checkkit;
 use tenyak_engine::runner::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::Scheduler;
 use tenyak_model::{Config, ModelArch, ModelConfig};
+
+/// The verdicts compare argmaxes, which skip a NaN, so non-finite logits are their own failure.
+fn non_finite(what: &str, logits: &[f32]) -> bool {
+    let n = logits.iter().filter(|x| !x.is_finite()).count();
+    if n > 0 {
+        println!("FAIL: {what}: {n} non-finite logits");
+    }
+    n > 0
+}
 
 fn argmax(v: &[f32]) -> usize {
     let mut b = 0;
@@ -178,6 +188,7 @@ fn main() {
     bad |= text_bad + img_bad > 0;
 
     // ---- prefill logits ----------------------------------------------------
+    bad |= non_finite("prefill", &logits);
     let agree = (0..t).filter(|&r| argmax(&logits[r * vocab..(r + 1) * vocab]) as i64 == pam[r]).count();
     let agree_txt = (0..t)
         .filter(|&r| ids[r] != image_token)
@@ -189,7 +200,7 @@ fn main() {
         let r = t - k_last + j;
         let ours = &logits[r * vocab..(r + 1) * vocab];
         let want = &last[j * vocab..(j + 1) * vocab];
-        let maxd = ours.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let maxd = diff(ours, want).max_abs;
         let mean = ours.iter().zip(want).map(|(a, b)| (a - b).abs()).sum::<f32>() / vocab as f32;
         sum_mean += mean as f64;
         sum_max += maxd as f64;
@@ -234,6 +245,7 @@ fn main() {
         }
         let feed = if forced.is_some() { gen[i - 1] } else { tok };
         let l = e.forward(0, &[feed]).expect("decode");
+        bad |= non_finite(&format!("decode step {i}"), &l[..vocab]);
         tok = argmax(&l[..vocab]) as u32;
         gaps.push(gap(&l[..vocab], i));
         if forced.is_some() && tok != gen[i] {
@@ -430,6 +442,8 @@ fn run_inkling2(dir: &Path, ref_dir: &Path, mcfg: &ModelConfig, args: &[String])
         t0.elapsed().as_secs_f64() * 1e3
     );
 
+    bad |= non_finite("prefill", &logits);
+
     let image_token = placeholder as u32;
     let mut n_img = 0usize;
     let mut agree = 0usize;
@@ -453,11 +467,7 @@ fn run_inkling2(dir: &Path, ref_dir: &Path, mcfg: &ModelConfig, args: &[String])
 
     let last_ours = &logits[(t - 1) * vocab..t * vocab];
     let last_want = &oracle_logits[(t - 1) * vocab..t * vocab];
-    let last_maxd = last_ours
-        .iter()
-        .zip(last_want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let last_maxd = diff(last_ours, last_want).max_abs;
     let last_mean = last_ours
         .iter()
         .zip(last_want)
@@ -480,11 +490,8 @@ fn run_inkling2(dir: &Path, ref_dir: &Path, mcfg: &ModelConfig, args: &[String])
         let want_s = dg
             .f32s(&format!("step.{s}.logits"))
             .expect("step.s.logits");
-        let maxd = ours_s
-            .iter()
-            .zip(&want_s)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        bad |= non_finite(&format!("decode step {s}"), ours_s);
+        let maxd = diff(ours_s, &want_s).max_abs;
         let mean = ours_s
             .iter()
             .zip(&want_s)

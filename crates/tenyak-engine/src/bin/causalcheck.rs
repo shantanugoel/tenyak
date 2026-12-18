@@ -3,7 +3,8 @@
 //! call each; every capture's first `n1` rows are compared.  Different `T`
 //! picks different GEMM tilings, so small rounding differences are expected;
 //! a leak shows up as a jump in the relative difference at the stage that
-//! reads future rows.
+//! reads future rows.  A non-finite value in a compared capture or in the logits
+//! exits 1; in the KV slot state (`qsa.*.keys`, `qsa.*.values`) it is only a note.
 //!
 //! ```text
 //! causalcheck <model> --ids FILE [--n1 1024] [--n2 2048] [--all]
@@ -11,6 +12,7 @@
 
 use std::path::Path;
 
+use tenyak_cuda::testutil::diff;
 use tenyak_engine::checkkit;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -39,6 +41,7 @@ fn main() {
     let (ca, _) = e.take_captures();
     let lb = e.forward(b, &ids[..n2]).unwrap();
     let (cb, _) = e.take_captures();
+    let mut non_finite = 0usize;
     for (n, x) in &ca {
         let Some((_, y)) = cb.iter().find(|(m, _)| m == n) else { continue };
         if x.len() % n1 != 0 || y.len() % n2 != 0 || x.len() / n1 != y.len() / n2 {
@@ -46,6 +49,17 @@ fn main() {
         }
         let w = x.len() / n1;
         let y = &y[..n1 * w];
+        let bad = diff(x, y).non_finite;
+        if bad > 0 {
+            // sized by committed rows, not by `t`: rows past the sequence can be unwritten memory
+            if n.starts_with("qsa.") && (n.ends_with(".keys") || n.ends_with(".values")) {
+                println!("note {n}: {bad} non-finite values in slot state (rows past the sequence may be unwritten)");
+            } else {
+                println!("FAIL {n}: {bad} non-finite values");
+                non_finite += bad;
+            }
+            continue;
+        }
         let (mut num, mut den, mut worst, mut wrow) = (0f64, 0f64, 0f64, 0usize);
         for r in 0..n1 {
             let (mut rn, mut rd) = (0f64, 0f64);
@@ -73,7 +87,13 @@ fn main() {
         let y = &lb[r * v..(r + 1) * v];
         let am = |z: &[f32]| z.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &q)| if q > m.1 { (i, q) } else { m }).0;
         agree += (am(x) == am(y)) as usize;
-        dl += x.iter().zip(y).map(|(p, q)| (p - q).abs() as f64).fold(0f64, f64::max);
+        let d = diff(x, y);
+        non_finite += d.non_finite;
+        dl += d.max_abs as f64;
     }
     println!("logits rows 0..{n1}: argmax agree {agree}/{n1}, mean max|dlogit| {:.3}", dl / n1 as f64);
+    if non_finite > 0 {
+        println!("FAIL: {non_finite} non-finite values");
+        std::process::exit(1);
+    }
 }

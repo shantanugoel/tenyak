@@ -16,6 +16,7 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::kernels::{self, MoeOpts, MoeRan};
+use tenyak_cuda::testutil::{diff, same_bits, Diff};
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
 struct Rng(u64);
@@ -208,8 +209,8 @@ fn main() {
     for ran in [ran_def255, ran_exp255, ran_def256, ran_exp256, ran_grp256] {
         tally(&mut paths, ran);
     }
-    let eq255 = pdef255.iter().zip(&pexp255).all(|(a, b)| a.to_bits() == b.to_bits());
-    let eq256 = pdef256.iter().zip(&pexp256).all(|(a, b)| a.to_bits() == b.to_bits());
+    let eq255 = same_bits(&pdef255, &pexp255);
+    let eq256 = same_bits(&pdef256, &pexp256);
     let probe_ok = ran_def255 == want_model_bm16()
         && ran_exp255 == want_model_bm16()
         && ran_def256 == want_pipe
@@ -223,9 +224,7 @@ fn main() {
     );
 
     // fp64 reference with upstream's bf16 roundings, sampled tokens (main t buffers)
-    let mut e_old = 0f64;
-    let mut e_new = 0f64;
-    let mut mref = 0f64;
+    let (mut d_old, mut d_new) = (Diff::new(), Diff::new());
     for &r in &[0usize, 1, t / 3, t / 2, t - 1] {
         let mut accv = vec![0f64; h];
         for j in 0..k {
@@ -250,20 +249,13 @@ fn main() {
             }
         }
         for n in 0..h {
-            mref = mref.max(accv[n].abs());
-            e_old = e_old.max((o_old[r * h + n] as f64 - accv[n]).abs());
-            e_new = e_new.max((o_new[r * h + n] as f64 - accv[n]).abs());
+            d_old.push(o_old[r * h + n] as f64, accv[n]);
+            d_new.push(o_new[r * h + n] as f64, accv[n]);
         }
     }
-    let mut ab = 0f64;
-    let mut ndiff = 0usize;
-    for q in 0..o_old.len() {
-        let d = (o_old[q] - o_new[q]).abs() as f64;
-        if d > 0.0 {
-            ndiff += 1;
-        }
-        ab = ab.max(d);
-    }
+    let (e_old, e_new, mref) = (d_old.max_abs, d_new.max_abs, d_old.scale);
+    // every token, not only the sampled ones: no bound, but a non-finite value fails
+    let Diff { max_abs: ab, differ: ndiff, .. } = diff(&o_old, &o_new);
     let ulp = mref * 2f64.powi(-8);
     println!("vs fp64 ref (5 tokens): old {e_old:.3e} pipe {e_new:.3e} max|ref| {mref:.3e} ulp {ulp:.3e}");
     println!("old vs pipe: max abs {ab:.3e}, {ndiff} of {} outputs differ (fp32 atomic order)", o_old.len());
@@ -278,7 +270,8 @@ fn main() {
     let (o_bad, _, ran_bad) = run_on(&xd, &bd, &wtd, &out, &ws, wsb, t, opts_pipe, 1);
     tally(&mut paths, ran_bad);
     arms_ok &= ran_bad == want_pipe;
-    let rowdiff = (0..h).map(|n| (o_bad[(t / 2) * h + n] - o_new[(t / 2) * h + n]).abs()).fold(0f32, f32::max);
+    let row = (t / 2) * h..(t / 2 + 1) * h;
+    let rowdiff = diff(&o_bad[row.clone()], &o_new[row]).max_abs;
     let neg = rowdiff as f64 > 4.0 * ulp;
     println!("negative control (token {} rerouted): row diff {rowdiff:.3e} -> {}", t / 2, if neg { "rejected" } else { "NOT DETECTED" });
 
@@ -303,7 +296,8 @@ fn main() {
     );
 
     let tally_ok = paths.unexpected == 0 && paths.bm16 > 0 && paths.bm64 > 0 && paths.bm128_pipe > 0;
-    let fp64_ok = e_new <= 2.0 * ulp.max(e_old);
+    // `ulp.max(e_old)` would drop a NaN `e_old`
+    let fp64_ok = ab.is_finite() && e_old.is_finite() && e_new <= 2.0 * ulp.max(e_old);
     let pair_verdict = verify_pipe_pair(ran_old, ran_new, fp64_ok);
     let ok = arms_ok && tally_ok && verifier_ok && neg && fp64_ok && pair_verdict;
     println!("{}", if ok { "moecheck: PASS" } else { "moecheck: FAIL" });

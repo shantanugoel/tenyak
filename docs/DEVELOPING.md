@@ -497,6 +497,9 @@ points to it, and a line in the PR — never a silent one. There are none now.
   invalid: `TENYAK_CHECK=moe-zero` (leaves stale descriptors without a prior
   shape) and rolling the tiny model's indexer selection (its budget covers all
   12 groups, so the set never changes).
+* Compare floats with `tenyak_cuda::testutil` (`diff`, `same_bits`, `worse`),
+  not a hand-written fold: `f32::max` drops a NaN and `NaN > bound` is false, so
+  a NaN passes. There one non-finite value on either side fails the comparison.
 * The two-run pattern (`forwardcheck`, `mtpcheck`, `visioncheck`): one run
   replays the goldens' discrete decisions, one chooses for itself; bound the
   second by `drift + |own − injected|` (an exact triangle inequality). The
