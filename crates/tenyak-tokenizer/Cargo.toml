@@ -19,9 +19,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 name = "tenyak_tokenizer"
 path = "src/lib.rs"
 
-[[bin]]
-name = "tenyak-tokenize"
-path = "src/bin/tenyak-tokenize.rs"
-
 [lints]
 workspace = true

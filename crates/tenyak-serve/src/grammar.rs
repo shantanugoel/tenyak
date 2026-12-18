@@ -50,7 +50,7 @@ use tenyak_tokenizer::vocab::{
     CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
     CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL,
 };
-use tenyak_tokenizer::{ChatFormat, Tokenizer};
+use tenyak_tokenizer::{ChatFormat, GrammarDialect, Tokenizer};
 
 /// tenyak's tokenizer as llguidance's `TokenizerEnv`.
 pub struct GrammarEnv {
@@ -239,11 +239,30 @@ pub fn build_lark(
     if !forced && spec.json.is_none() && !any_strict {
         return Ok(None);
     }
-    let g = match format {
-        ChatFormat::Qwen4 => build_lark_qwen4(spec, toks, forced, any_strict)?,
-        ChatFormat::Inkling2 => build_lark_inkling2(spec, forced, any_strict, thinking)?,
+    let g = match format.caps().grammar {
+        GrammarDialect::ToolCallXml => build_lark_qwen4(spec, toks, forced, any_strict)?,
+        GrammarDialect::MessageBlocks => build_lark_inkling2(spec, forced, any_strict, thinking)?,
+        GrammarDialect::Unsupported => {
+            return Err(format!("chat grammars are not implemented for {}", format.name()))
+        }
     };
     Ok(Some(g))
+}
+
+/// A grammar that admits any token stream in `format` (the `structbench`
+/// `any` arm).
+pub fn free_lark(format: ChatFormat) -> Result<String, String> {
+    match format.caps().grammar {
+        GrammarDialect::ToolCallXml => Ok("start: /(?s:.*)/\n".to_string()),
+        GrammarDialect::MessageBlocks => Ok(format!(
+            "FREE: /(?s:.*)/\n\
+             block: {MESSAGE_MODEL} FREE? ({CONTENT_THINKING} | {CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT} | {CONTENT_INVOKE_TOOL_JSON}) FREE {END_MESSAGE}\n\
+             start: block*\n"
+        )),
+        GrammarDialect::Unsupported => {
+            Err(format!("chat grammars are not implemented for {}", format.name()))
+        }
+    }
 }
 
 fn build_lark_qwen4(

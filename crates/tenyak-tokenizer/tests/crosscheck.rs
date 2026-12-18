@@ -403,3 +403,109 @@ fn inkling2_loads_from_tokenizer_json_without_tiktoken() {
     assert_eq!(hf_tok.encode(sample), tk_tok.encode(sample));
     assert_eq!(hf_tok.encode_ordinary(sample), tk_tok.encode_ordinary(sample));
 }
+
+/// Mistral `tekken.json` (NemoChonk) against mistral-common==2.0.0rc1.
+///
+/// The fixture covers prompt text, prose, languages, digit grouping, source
+/// code, emoji, combining marks, whitespace, empty/one-byte strings and
+/// literal special-token text.  Tekken puts the 1000 special tokens at ids
+/// 0..999 and offsets every mergeable rank by 1000; the negative control
+/// builds the same vocabulary with offset 999 and must mismatch.
+#[test]
+fn tekken_matches_mistral_common_and_rejects_offset_999() {
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("tekken_reference.json");
+    let fixture: Value = serde_json::from_slice(
+        &std::fs::read(&fixture_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", fixture_path.display())),
+    )
+    .expect("tekken fixture is valid JSON");
+    let dir = repo_root().join("refdata").join("nemochonk").join("hf");
+    let tekken = dir.join("tekken.json");
+    assert!(
+        tekken.is_file(),
+        "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+        tekken.display()
+    );
+    let tok = Tokenizer::load(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    assert_eq!(tok.chat_format(), ChatFormat::Mistral);
+
+    let meta = &fixture["meta"];
+    assert_eq!(tok.vocab_size() as u64, meta["vocab_size"].as_u64().unwrap());
+    assert_eq!(tok.num_base_tokens() as u64, meta["num_base_tokens"].as_u64().unwrap());
+    assert_eq!(meta["num_special_tokens"].as_u64().unwrap(), 1000);
+    assert_eq!(tok.eos_id(), Some(2), "</s>");
+    assert_eq!(tok.bos_id(), Some(1), "<s>");
+    assert_eq!(tok.pad_id(), Some(11), "<pad>");
+    assert_eq!(tok.special_token_id("<unk>"), Some(0));
+    assert_eq!(tok.special_token_id("<s>"), Some(1));
+    assert_eq!(tok.special_token_id("</s>"), Some(2));
+    assert_eq!(tok.special_token_id("[INST]"), Some(3));
+    assert_eq!(tok.special_token_id("[THINK]"), Some(34));
+    assert_eq!(tok.special_tokens().len(), 1000);
+    // Control tokens are real special ids when scaffolding asks for them.
+    assert_eq!(tok.encode("<s>[INST]"), vec![1, 3]);
+
+    let cases = fixture["texts"].as_array().expect("fixture texts");
+    let mut ids_total = 0usize;
+    let mut mismatches = 0usize;
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let text = case["text"].as_str().unwrap();
+        let want = ids_of(&case["ids"]);
+        ids_total += want.len();
+        let got = tok.encode_ordinary(text);
+        if got != want {
+            mismatches += 1;
+            eprintln!(
+                "tekken mismatch {name}: got {got:?}, want {want:?} (text {text:?})"
+            );
+        }
+        assert_eq!(tok.decode(&want), text, "decode roundtrip of {name}");
+        // Message content is encoded without control-token recognition: no id
+        // may land in the 0..999 special range, even for literal special text.
+        assert!(
+            got.iter().all(|&id| id >= 1000),
+            "{name}: ordinary encoding produced a control token {got:?}"
+        );
+        assert_eq!(tok.encode_ordinary(text), tok.tokenize_segment(text, false), "{name}");
+    }
+    assert_eq!(mismatches, 0, "tekken fixture mismatches");
+
+    // Rendering refuses clearly until the Mistral chat template lands.
+    let messages = [Message::new("user", "hello")];
+    let refused = tok
+        .apply_chat_template(&messages, &ChatOptions::new())
+        .expect_err("no Mistral chat template yet")
+        .to_string();
+    assert!(refused.contains("mistral chat template is not implemented"), "{refused}");
+
+    // Negative control: the same vocabulary read at offset 999 (off by one)
+    // must fail the fixture comparison.
+    let loaded = tenyak_tokenizer::vocab::load_vocab_and_config(&dir).expect("tekken vocab");
+    let wrong = tenyak_tokenizer::CoreBpe::with_pattern_at(
+        loaded.mergeable,
+        loaded.specials,
+        &loaded.pattern,
+        loaded.base_id - 1,
+    )
+    .expect("wrong-offset bpe builds");
+    let wrong_mismatches = cases
+        .iter()
+        .filter(|case| {
+            let text = case["text"].as_str().unwrap();
+            wrong.encode_ordinary(text) != ids_of(&case["ids"])
+        })
+        .count();
+    assert!(
+        wrong_mismatches > 0,
+        "negative control offset 999 must mismatch the reference ids"
+    );
+    println!(
+        "tekken crosscheck: {} strings, {} ids, 0 mismatches; negative control (offset 999): {wrong_mismatches} strings mismatched",
+        cases.len(),
+        ids_total
+    );
+}
