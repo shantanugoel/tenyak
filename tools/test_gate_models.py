@@ -2582,6 +2582,20 @@ class GateModelsTest(unittest.TestCase):
         items[at][2]()
         self.assertFalse(g.checks[-1][2])
 
+    def test_mmcheck_video_rejects_non_finite_logits(self):
+        """#243: the row accepts exit 1 for its known greedy tie, but not for a non-finite logit."""
+        mod = gate_module()
+        tie = ("rotary rows: 40 text rows, 0 off upstream's position; 60 image rows, 0 whose cos/sin differ\n"
+               "last 8 rows: mean |dlogit| 0.1000, mean of row max |dlogit| 0.500, argmax agree 8/8\n"
+               "greedy: DIFFERS at token 3 of 8: ours 1 HF 2 (our logit for ours - for HF's: 0.0100)\n")
+        for out, want in ((tie, True), ("FAIL: decode step 2: 1 non-finite logits\n" + tie, False)):
+            g, items = self._gate(mod, stages=("correct",)), []
+            g.run_items = lambda its, **kw: items.extend(its)
+            g.stage_correct()
+            g.run = lambda name, cmd, **kw: (1, out)
+            next(fn for _, label, fn in items if label == "mmcheck video rotary rows")()
+            self.assertEqual([c[2] for c in g.checks], [want, want], out)
+
     def test_batchcheck_tiny_inkling_row(self):
         """#190: the row's exact argv, and a pattern that needs the control, all four isolation lines
         and the PASS line, and no FAIL line."""
