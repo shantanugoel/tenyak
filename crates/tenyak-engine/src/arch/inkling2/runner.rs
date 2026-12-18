@@ -18,7 +18,7 @@ use tenyak_model::{
     QuantScheme, TensorId, VisionArchConfig, WeightMatrix,
 };
 
-use crate::arch::inkling2::dspark::DsparkDrafter;
+use crate::arch::inkling2::dspark::{DsparkDrafter, SWA_RING_SLACK};
 use crate::spec::ActiveDrafter;
 use crate::forward::Engine;
 use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, PassRun, Runtime, EXTRA_LOGITS_ROWS};
@@ -797,7 +797,7 @@ impl Inkling2StatePlan {
         let swa_kv_dim = cfg.swa_num_key_value_heads * cfg.swa_head_dim;
         let kv_row = crate::state::kv_row_bytes(glob_nkv, glob_hd, kv_dtype)?;
         let max_len = if paged { KvBank::paged_max_len_g(glob_nkv, glob_hd, max_len, g) } else { max_len };
-        let ring_cap = cfg.sliding_window_size + 32;
+        let ring_cap = cfg.sliding_window_size + SWA_RING_SLACK;
         let conv_hist = cfg.sconv_kernel_size.saturating_sub(1);
         Ok(Self {
             slots,

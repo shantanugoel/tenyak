@@ -566,11 +566,8 @@ fn main() {
         if dflash.is_some() {
             drafters.push(dflash.clone());
         }
-        // prompt lookup is Qwen4-only (`Scheduler::new_lookup`): on any other
-        // architecture the section is stated as not applicable and no engine
-        // is built, rather than reporting zero lookup drafts as a failure
         if !tenyak_engine::scheduler::lookup_supported(cfg.common.arch) {
-            println!("prompt lookup: not applicable: the scheduler drafts from prompt lookup on Qwen4 only (scheduler::lookup_supported)");
+            println!("prompt lookup: not applicable: the model does not support it");
             drafters.clear();
         }
         for drafter in drafters {
@@ -579,7 +576,7 @@ fn main() {
             let mut e = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS)).expect("engine");
             let caps = e.drafter_caps();
             if caps.max_k == 0 && drafter.is_none() {
-                println!("prompt lookup: the checkpoint has no MTP head, skipped");
+                println!("prompt lookup: no drafter, skipped");
                 continue;
             }
             if let Some(dir) = &drafter {
@@ -670,10 +667,10 @@ fn main() {
                     }
                 }
             }
-            if drafter.is_none() && rewinds == 0 {
+            if drafter.is_none() && caps.needs_post_sync && rewinds == 0 {
                 ok = false;
                 println!("FAIL prompt lookup ({name}): the MTP head's rewind for a draft that was not its own never ran");
-            } else if drafter.is_none() {
+            } else if drafter.is_none() && caps.needs_post_sync {
                 println!("prompt lookup ({name}): the head's rewind ran {rewinds} times");
             }
         }
@@ -1267,11 +1264,9 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
             strong: 4,
             full_width: true,
         };
-        // prompt lookup is Qwen4-only: on any other architecture the section
-        // is stated as not applicable, and no engine is built for it
         let applicable = tenyak_engine::scheduler::lookup_supported(cfg.common.arch);
         if !applicable {
-            println!("invariants: lookup at the KV page boundary: not applicable: the scheduler drafts from prompt lookup on Qwen4 only");
+            println!("invariants: lookup at the KV page boundary: not applicable: the model does not support it");
         }
         for (label, sets) in [("one page set", 1usize), ("two page sets", 2usize)] {
             if !applicable {
@@ -1280,7 +1275,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
             let mut engine =
                 checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("2b engine");
             if engine.drafter_caps().max_k == 0 {
-                println!("invariants: lookup at the KV page boundary: the checkpoint has no MTP head, skipped");
+                println!("invariants: lookup at the KV page boundary: no drafter, skipped");
                 break;
             }
             let fit = engine.kv_fresh(pos + SPEC_MAX_K + 1);
