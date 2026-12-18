@@ -15,7 +15,7 @@ use crate::memplan::model::{
     MemorySnapshot, PlanError, PlanInputs, PlanArch, PrefixInfo, QwenInfo, VisionInfo, WeightInfo,
     normalize_prefix_ram,
 };
-use crate::memplan::plan::RowKind;
+use crate::memplan::plan::{Lifetime, PhaseKind, PlanBacking, RowKind};
 use crate::memplan::PLAN_VMM_GRANULARITY;
 
 const GIB: u64 = 1 << 30;
@@ -150,6 +150,7 @@ struct Builder {
     checkpoints: usize,
     weights_delta: i64,
     dflash_file_delta: i64,
+    dflash_fp8: bool,
     coded_requested: bool,
 }
 
@@ -170,6 +171,7 @@ impl Builder {
             checkpoints: 4,
             weights_delta: 0,
             dflash_file_delta: 0,
+            dflash_fp8: false,
             coded_requested: true,
         }
     }
@@ -189,6 +191,7 @@ impl Builder {
             checkpoints: 4,
             weights_delta: 0,
             dflash_file_delta: 0,
+            dflash_fp8: false,
             coded_requested: false,
         }
     }
@@ -241,7 +244,7 @@ impl Builder {
             (true, "dflash2") => DrafterInfo::Dflash2(DflashInfo {
                 file_len: (DF_FILE as i64 + self.dflash_file_delta) as u64,
                 packed_len: DF_PACKED,
-                fp8: false,
+                fp8: self.dflash_fp8,
                 include_mtp: false,
             }),
             (true, "mtp") => DrafterInfo::CheckpointOwn,
@@ -790,6 +793,7 @@ impl CloneBuilder for Builder {
             checkpoints: self.checkpoints,
             weights_delta: self.weights_delta,
             dflash_file_delta: self.dflash_file_delta,
+            dflash_fp8: self.dflash_fp8,
             coded_requested: self.coded_requested,
         }
     }
@@ -1627,6 +1631,45 @@ fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
         plan.layout.warm_claim_without_slab,
         state_plan.device_bytes() as u64 + with_head + ws_device + (8u64 << 30)
     );
+}
+
+#[test]
+fn dflash_fp8_option_plans_packed_weights_head_and_host_uploads() {
+    let off = raw_plan(
+        &builder_for("F", "bf16", 720896, "dflash2").build(),
+        Some(TOTAL_DEFAULT),
+        None,
+    );
+    let mut b = builder_for("F", "bf16", 720896, "dflash2");
+    b.dflash_fp8 = true;
+    let on = raw_plan(&b.build(), Some(TOTAL_DEFAULT), None);
+    assert_eq!(on.required_peak, off.required_peak + 381_157_376);
+    let upload = on
+        .phase(PhaseKind::Boot)
+        .substeps
+        .iter()
+        .find(|s| s.name == "dflash upload")
+        .expect("dflash upload substep");
+    for (name, bytes) in [("packed_fp8_host", 246_939_648u64), ("packed_head_host", 134_217_728)] {
+        let r = upload
+            .rows
+            .iter()
+            .map(|&id| &on.rows[id])
+            .find(|r| r.owner == "dflash upload" && r.name == name)
+            .unwrap_or_else(|| panic!("{name} in the dflash upload substep"));
+        assert_eq!(r.bytes, bytes, "{name}");
+        assert_eq!(r.backing, PlanBacking::Host, "{name}");
+        assert_eq!(r.lifetime, Lifetime::Boot, "{name}");
+        assert!(r.transient, "{name}");
+    }
+    assert_eq!(choice_label(&on, true), "R");
+    assert_eq!(choice_label(&off, true), "D");
+    for name in ["packed_fp8_host", "packed_head_host"] {
+        assert!(
+            off.rows.iter().all(|r| !(r.owner == "dflash upload" && r.name == name)),
+            "off has no {name} row"
+        );
+    }
 }
 
 #[test]

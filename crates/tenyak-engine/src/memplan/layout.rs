@@ -565,6 +565,26 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         });
         upload_host_ids.push(file_id);
         upload_host_ids.push(host_id);
+        if df.fp8 {
+            // Both packed host copies coexist while quantise_all fills them.
+            for (device_name, name) in [("wq", "packed_fp8_host"), ("head_q", "packed_head_host")] {
+                let bytes = table.rows().iter().find(|r| r.spec.name == device_name).unwrap().spec.bytes;
+                upload_host_ids.push(ledger.push(PlannedRow {
+                    owner: "dflash upload",
+                    name,
+                    index: None,
+                    backing: PlanBacking::Host,
+                    alias_of: None,
+                    bytes: bytes as u64,
+                    count: 1,
+                    stride_bytes: 0,
+                    lifetime: Lifetime::Boot,
+                    kind: RowKind::Required,
+                    transient: true,
+                    confidence: Confidence::Exact,
+                }));
+            }
+        }
     } else if mtp {
         let mrows = mtp_rows(max_tokens);
         let slices = state_plan.qsa_slices();

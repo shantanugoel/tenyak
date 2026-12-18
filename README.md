@@ -39,8 +39,7 @@ The context rows are the largest multiple of 64k per slot that ran on the real m
 were measured earlier, at the preset contexts below (FP8 512k, BF16 128k, Inkling 384k), and not re-measured at these maxima.
 
 The best drafter is DFlash2 for Qwen4 and the built-in DSpark MTP head for
-Inkling. On code (pre-#60, before coded dense weights), Qwen4 FP8 reaches 72
-tok/s with its own MTP head and 91 tok/s with the FP8 DFlash2 drafter.
+Inkling.
 
 Speculative decoding is exact: every decoding request's output is
 token-for-token identical to plain decoding, at any number of concurrent
@@ -79,10 +78,7 @@ how each number was taken.
   [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)). Configurations that need more
   than 115 GiB free under the calibrated reserve (listed there) refuse at startup; the
   recommended contexts above still boot at 110 GiB.
-- **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
-  `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both
-  numbers predate the coded weights (#60) and were not re-measured, so they do
-  not compare with the table above.
+- **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter.
 - **Many users:** Qwen4 FP8 with `--slots 32 --max-len 131072 --kv-cache-gb 8
   --prefix-checkpoints 1`, for about 134 tok/s in total. Snapshots are charged
   separately from the KV budget as slots × checkpoints × the aligned snapshot size

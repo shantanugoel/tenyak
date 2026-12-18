@@ -480,17 +480,16 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
     // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 2, "{} rows due", due.len());
+    assert_eq!(due.len(), 1, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
-                 "TENYAK_API_KEY", "TENYAK_CODED", "TENYAK_NVCC_JOBS", "TENYAK_GATE_INNER"] {
+                 "TENYAK_API_KEY", "TENYAK_CODED", "TENYAK_NVCC_JOBS", "TENYAK_GATE_INNER",
+                 "TENYAK_DFLASH_FP8"] {
         assert!(!due.iter().any(|k| k.name == name), "{name} must not expire at 0.10.0");
     }
-    // every removal / migration row does
-    for name in ["TENYAK_DFLASH_FP8", "TENYAK_LOOKUP"] {
-        assert!(due.iter().any(|k| k.name == name), "{name} must expire at 0.10.0");
-    }
+    // the one expiring row is a removal / migration row
+    assert_eq!(due[0].name, "TENYAK_LOOKUP");
     // nothing is dated after 0.10.0
     assert_eq!(expired((0, 11, 0)).len(), due.len());
     for k in KNOBS {
