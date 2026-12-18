@@ -90,7 +90,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertIn("14.4 / 20.4 GiB", readme)
         self.assertIn("9.0 / 9.18 GiB", readme)
         self.assertIn("**0.21 s** (cold: 13.3 s)", readme)
-        self.assertIn("_Baseline `96bff14af` recorded 2026-12-16; per-metric commits:", readme)
+        self.assertIn("_Baseline `96bff14af` recorded 2026-12-18; per-metric commits:", readme)
 
     def test_rounding_is_half_up(self):
         self.assertEqual(RN.fmt_num(5426.5, 0, True), "5,427")
