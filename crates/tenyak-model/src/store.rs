@@ -2040,9 +2040,9 @@ impl ModelStore {
             let host = stage.buf[b].host_ptr() as *mut u8;
             let output = unsafe { std::slice::from_raw_parts_mut(host, len) };
             let result = match conversion {
-                Conversion::Exponent => raw[off * 4..(off + len) * 4].chunks_exact(4)
+                Conversion::Exponent => raw[off * 4..(off + len) * 4].as_chunks::<4>().0.iter()
                     .zip(output).try_for_each(|(scale, byte)| {
-                        *byte = nemo_layout::exponent(scale)?;
+                        *byte = nemo_layout::exponent(*scale)?;
                         Ok(())
                     }),
                 Conversion::Fp8 { scale } => nemo_layout::quantize(

@@ -364,8 +364,8 @@ pub(crate) fn adapt(
     ))
 }
 
-pub(crate) fn exponent(scale: &[u8]) -> Result<u8, &'static str> {
-    let bits = u32::from_le_bytes(scale.try_into().unwrap());
+pub(crate) fn exponent(scale: [u8; 4]) -> Result<u8, &'static str> {
+    let bits = u32::from_le_bytes(scale);
     // E8M0 code zero represents 2^-127, a subnormal in FP32.
     if bits == 0x0040_0000 {
         return Ok(0);
@@ -381,14 +381,16 @@ pub(crate) fn exponent(scale: &[u8]) -> Result<u8, &'static str> {
 
 pub(crate) fn quantize(bf16: &[u8], scales: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
     for ((input, scale), output) in bf16
-        .chunks_exact(64)
-        .zip(scales.chunks_exact(4))
-        .zip(out.chunks_exact_mut(32))
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(scales.as_chunks::<4>().0)
+        .zip(out.as_chunks_mut::<32>().0)
     {
-        let exp = exponent(scale)?;
+        let exp = exponent(*scale)?;
         let reciprocal = f64::from_bits(u64::from(1150 - u16::from(exp)) << 52);
-        for (raw, result) in input.chunks_exact(2).zip(output) {
-            let source = u16::from_le_bytes(raw.try_into().unwrap());
+        for (raw, result) in input.as_chunks::<2>().0.iter().zip(output) {
+            let source = u16::from_le_bytes(*raw);
             if source & 0x7f80 == 0x7f80 {
                 return Err("non-finite BF16 weight in MXFP8 matrix");
             }
@@ -429,7 +431,7 @@ mod tests {
             0.0146484375,
         ];
         let mut bf16 = [0u8; 64];
-        for (dst, w) in bf16.chunks_exact_mut(2).zip(weights) {
+        for (dst, w) in bf16.as_chunks_mut::<2>().0.iter_mut().zip(weights) {
             dst.copy_from_slice(&((w.to_bits() >> 16) as u16).to_le_bytes());
         }
         let mut codes = [0u8; 32];
@@ -439,7 +441,7 @@ mod tests {
             [0x38, 0x3a, 0xb8, 0xba, 0, 0x80, 2, 0x7e, 0xfe, 0x80, 8]
         );
         assert!(quantize(&bf16, &3.0f32.to_le_bytes(), &mut codes).is_err());
-        assert!(exponent(&0.0f32.to_le_bytes()).is_err());
-        assert_eq!(exponent(&0x0040_0000u32.to_le_bytes()), Ok(0));
+        assert!(exponent(0.0f32.to_le_bytes()).is_err());
+        assert_eq!(exponent(0x0040_0000u32.to_le_bytes()), Ok(0));
     }
 }
