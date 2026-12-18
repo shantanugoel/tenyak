@@ -76,7 +76,7 @@ extern "C" {
         count: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_codec_zero_trailers(cw: *mut c_void, nblocks: usize, stream: *mut c_void) -> c_int;
+    fn ty_codec_zero_trailers(cw: *mut c_void, nblocks: usize, k: c_int, stream: *mut c_void) -> c_int;
 }
 
 /// Bytes per coded block (1,024 weights).
@@ -117,10 +117,9 @@ pub fn skinny_ks_with_opts(n: usize, k: usize, opts: SkinnyOpts) -> Option<Skinn
 /// and, unless `force`, the shapes where coding wins:
 /// * `n >= 768` and every K slice at least 128 chunks (1,024 * KS columns), where the microbench
 ///   measured a win (a KS = 4 slice is half padding: 1.34-1.45x slower);
-/// * coded rows strictly smaller than raw, `coded_row_bytes(k, ks) < 2 * k`: a slice is whole 1,024-weight
-///   blocks, so a K that leaves a block mostly padding (K = 2,304 at KS = 1 is 3 blocks for 2.25) makes
-///   the coded copy *bigger* than the bf16 one and the GEMM read more, not less.  Equal bytes lose too,
-///   to the decode work.  The K split comes from the row count `n`, so the rule is keyed on (rows, K) -> KS -> slice.
+/// * coded rows strictly smaller than raw: `coded_row_bytes(k, ks) < 2 * k`.
+///   The row count determines the K split, and K determines the block size.
+///   The final block in each slice includes its padding in this comparison.
 ///
 /// `force` (the test modes: the tiny models are far below every threshold) lifts both rules.
 pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
@@ -152,16 +151,33 @@ pub fn plan_hc_up(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32
     crate::ops::hc_small_coded_ok(h, hc, lowr).then_some((hc * h * lowr / 1024, 1024, 1))
 }
 
+// Keep the layout in step with tenyak_coded_fmt.h. All consumers select
+// the same layout from K, including row views and the scratch benchmark.
+const fn chunks_per_lane(k: usize) -> usize {
+    match k {
+        2304 | 3072 => 3,
+        _ => 4,
+    }
+}
+
+pub const fn block_bytes(k: usize) -> usize {
+    32 * chunks_per_lane(k) * 12 + 16
+}
+
+pub const fn raw_block_bytes(k: usize) -> usize {
+    32 * chunks_per_lane(k) * 16
+}
+
 /// Blocks per (row, K slice) for a `k`-column matrix split `ks` ways.
 pub fn nblk_for(k: usize, ks: usize) -> usize {
     let chunks = k / 8;
-    chunks.div_ceil(ks).div_ceil(BLK_CHUNKS)
+    chunks.div_ceil(ks).div_ceil(32 * chunks_per_lane(k))
 }
 
 /// Bytes one coded row takes (raw table excluded): a row is `ks` K slices of `ceil(k / 8 / ks)` chunks,
-/// each `nblk_for(k, ks)` blocks of [`BLK`] bytes.  A raw row is `2 * k`.
+/// each `nblk_for(k, ks)` blocks of [`block_bytes`] bytes.  A raw row is `2 * k`.
 pub fn coded_row_bytes(k: usize, ks: usize) -> usize {
-    ks * nblk_for(k, ks) * BLK
+    ks * nblk_for(k, ks) * block_bytes(k)
 }
 
 /// A packed matrix: views into the slab, valid for the slab's lifetime.
@@ -182,9 +198,9 @@ unsafe impl Sync for CodedMat {}
 
 impl CodedMat {
     /// Rows `r0 .. r0 + n` of this matrix as a matrix of their own, for a reader that wants a slice of
-    /// one packed matrix (`kv_w`'s K and V halves).  `None` for an empty or out-of-range slice.
+    /// one packed matrix.  `None` for an empty or out-of-range slice.
     ///
-    /// * A row is `ks * nblk * BLK` bytes and `BLK` is a multiple of 16, so the view's `cw` stays 16-byte aligned.
+    /// * A row consists of `ks * nblk` blocks, all a multiple of 16 bytes, so the view's `cw` stays 16-byte aligned.
     /// * A raw block's trailer indexes the **whole** matrix's raw table in block order (`reference_pack`:
     ///   `tr[4..8]` = the running raw-block count), so the view keeps the parent's `rawtab` and `base`.
     /// * The coded GEMM serves a view only when the call's own `(n, k)` has the K split the matrix was packed
@@ -195,7 +211,7 @@ impl CodedMat {
         if n == 0 || end > self.n || self.ks < 1 || self.nblk < 1 {
             return None;
         }
-        let off = (self.ks as usize).checked_mul(self.nblk as usize)?.checked_mul(BLK)?.checked_mul(r0)?;
+        let off = (self.ks as usize).checked_mul(self.nblk as usize)?.checked_mul(block_bytes(self.k))?.checked_mul(r0)?;
         // wrapping_add: `cw` is a device address, not a Rust allocation, so no in-bounds claim is made
         let cw = (self.cw as *const u8).wrapping_add(off) as *const c_void;
         Some(CodedMat { cw, n, ..*self })
@@ -302,12 +318,12 @@ impl SlabLayout {
             let blocks = n * ks * nblk;
             off = off.next_multiple_of(ALIGN);
             items.push(ItemLayout { nblk, blocks, cw_off: off, raw_off: 0, raw_cap: blocks.div_ceil(divs[i].max(1)) });
-            off += blocks * BLK;
+            off += blocks * block_bytes(k);
         }
         off = off.next_multiple_of(ALIGN);
-        for it in &mut items {
+        for (it, &(_, k, _)) in items.iter_mut().zip(shapes) {
             it.raw_off = off;
-            off += (it.raw_cap * RAW_BLK_BYTES).next_multiple_of(256);
+            off += (it.raw_cap * raw_block_bytes(k)).next_multiple_of(256);
         }
         Self { items, bytes: off.next_multiple_of(ALIGN) }
     }
@@ -685,7 +701,7 @@ impl CodedPacker {
                         if r.accepted {
                             let lay = self.layout.items[i];
                             let cw = unsafe { (self.slab.as_ptr() as *mut u8).add(lay.cw_off) } as *mut c_void;
-                            let rc = unsafe { ty_codec_zero_trailers(cw, lay.blocks, self.stream.as_ptr()) };
+                            let rc = unsafe { ty_codec_zero_trailers(cw, lay.blocks, r.k as c_int, self.stream.as_ptr()) };
                             if rc != 0 {
                                 return Err(format!("ty_codec_zero_trailers: {rc}"));
                             }
@@ -755,7 +771,11 @@ pub fn reference_pack(w: &[u16], n: usize, k: usize, ks_n: usize) -> (Vec<u8>, V
     let chunks = k / 8;
     let per = chunks.div_ceil(ks_n);
     let nblk = nblk_for(k, ks_n);
-    let mut cw = vec![0u8; n * ks_n * nblk * BLK];
+    let lane_chunks = chunks_per_lane(k);
+    let weights = 32 * lane_chunks * 8;
+    let block = block_bytes(k);
+    let trailer = block - 16;
+    let mut cw = vec![0u8; n * ks_n * nblk * block];
     let mut raw: Vec<u16> = Vec::new();
     let mut stats = [0u64; 3];
     for row in 0..n {
@@ -763,24 +783,24 @@ pub fn reference_pack(w: &[u16], n: usize, k: usize, ks_n: usize) -> (Vec<u8>, V
             let c0 = ks * per;
             let c1 = chunks.min(c0 + per);
             for b in 0..nblk {
-                let blk = &mut cw[((row * ks_n + ks) * nblk + b) * BLK..][..BLK];
+                let blk = &mut cw[((row * ks_n + ks) * nblk + b) * block..][..block];
                 let mut ents: Vec<u32> = Vec::new();
-                let mut rawb = vec![0u16; 1024];
+                let mut rawb = vec![0u16; weights];
                 for lane in 0..32usize {
-                    for t in 0..4usize {
-                        let c = c0 + lane + 32 * (4 * b + t);
+                    for t in 0..lane_chunks {
+                        let c = c0 + lane + 32 * (lane_chunks * b + t);
                         if c >= c1 {
                             continue;
                         }
                         for e in 0..8usize {
                             let v = w[row * k + c * 8 + e];
-                            rawb[lane * 32 + t * 8 + e] = v;
+                            rawb[lane * lane_chunks * 8 + t * 8 + e] = v;
                             let hb = (v >> 8) as i32;
                             let (s, e7) = (hb >> 7, hb & 0x7f);
                             let o = e7 - base;
                             let nib = ((s << 3) | o.clamp(0, 7)) as u8;
-                            blk[lane * 32 + t * 8 + e] = (v & 0xff) as u8;
-                            blk[1024 + lane * 16 + t * 4 + (e & 3)] |= nib << (4 * (e >> 2));
+                            blk[lane * lane_chunks * 8 + t * 8 + e] = (v & 0xff) as u8;
+                            blk[weights + lane * lane_chunks * 4 + t * 4 + (e & 3)] |= nib << (4 * (e >> 2));
                             if !(0..=7).contains(&o) {
                                 ents.push((((lane << 5) | (t << 3) | e) as u32) << 8 | hb as u32);
                             }
@@ -791,7 +811,7 @@ pub fn reference_pack(w: &[u16], n: usize, k: usize, ks_n: usize) -> (Vec<u8>, V
                 if !ents.is_empty() {
                     stats[1] += 1;
                 }
-                let tr = &mut blk[1536..1552];
+                let tr = &mut blk[trailer..block];
                 if ents.len() > MAX_ESC {
                     tr[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
                     tr[4..8].copy_from_slice(&(stats[2] as u32).to_le_bytes());
@@ -814,28 +834,32 @@ pub fn reference_unpack(cw: &[u8], raw: &[u16], base: i32, n: usize, k: usize, k
     let chunks = k / 8;
     let per = chunks.div_ceil(ks_n);
     let nblk = nblk_for(k, ks_n);
+    let lane_chunks = chunks_per_lane(k);
+    let weights = 32 * lane_chunks * 8;
+    let block = block_bytes(k);
+    let trailer = block - 16;
     let mut out = vec![0u16; n * k];
     for row in 0..n {
         for ks in 0..ks_n {
             let c0 = ks * per;
             let c1 = chunks.min(c0 + per);
             for b in 0..nblk {
-                let blk = &cw[((row * ks_n + ks) * nblk + b) * BLK..][..BLK];
-                let tr: Vec<u32> = (0..4).map(|j| u32::from_le_bytes(blk[1536 + 4 * j..1540 + 4 * j].try_into().unwrap())).collect();
+                let blk = &cw[((row * ks_n + ks) * nblk + b) * block..][..block];
+                let tr: Vec<u32> = (0..4).map(|j| u32::from_le_bytes(blk[trailer + 4 * j..trailer + 4 * (j + 1)].try_into().unwrap())).collect();
                 for lane in 0..32usize {
-                    for t in 0..4usize {
-                        let c = c0 + lane + 32 * (4 * b + t);
+                    for t in 0..lane_chunks {
+                        let c = c0 + lane + 32 * (lane_chunks * b + t);
                         if c >= c1 {
                             continue;
                         }
                         for e in 0..8usize {
                             let dst = row * k + c * 8 + e;
                             if tr[0] == u32::MAX {
-                                out[dst] = raw[tr[1] as usize * 1024 + lane * 32 + t * 8 + e];
+                                out[dst] = raw[tr[1] as usize * weights + lane * lane_chunks * 8 + t * 8 + e];
                                 continue;
                             }
-                            let lo = blk[lane * 32 + t * 8 + e] as u16;
-                            let nw = blk[1024 + lane * 16 + t * 4 + (e & 3)];
+                            let lo = blk[lane * lane_chunks * 8 + t * 8 + e] as u16;
+                            let nw = blk[weights + lane * lane_chunks * 4 + t * 4 + (e & 3)];
                             let nib = ((nw >> (4 * (e >> 2))) & 15) as i32;
                             let mut hb = (((nib & 7) + base) | ((nib >> 3) << 7)) as u16;
                             for j in 0..tr[0] as usize {
@@ -952,12 +976,9 @@ mod tests {
         assert_eq!(skinny_ks(512, 128), 2);
     }
 
-    /// (name, rows, K, KS) of the five Inkling matrices #69 would code (`models/inkling-2-mini`): all of them
-    /// grow under 1,024-weight blocks.
-    const INKLING: [(&str, usize, usize, i32); 5] = [
+    /// (name, rows, K, KS) of the Inkling matrices (`models/inkling-2-mini`).
+    const INKLING: [(&str, usize, usize, i32); 3] = [
         ("qrg_sink_w", 6552, 2304, 1),
-        ("kv_w", 2048, 2304, 2),
-        ("kv_w half", 1024, 2304, 2),
         ("wo_ud", 2304, 3072, 2),
         ("lm_head", 200058, 2304, 1),
     ];
@@ -969,13 +990,12 @@ mod tests {
     const TINY: [(usize, usize); 6] = [(64, 128), (128, 64), (128, 128), (128, 256), (256, 128), (512, 128)];
 
     #[test]
-    fn plan_ks_refuses_the_inkling_shapes() {
+    fn plan_ks_uses_small_blocks_for_inkling_shapes() {
         default_split();
         for (name, n, k, ks) in INKLING {
             assert_eq!(skinny_ks(n, k), ks, "{name}: K split");
-            assert!(coded_row_bytes(k, ks as usize) >= 2 * k, "{name}: {} coded B/row vs {} raw", coded_row_bytes(k, ks as usize), 2 * k);
-            assert_eq!(plan_ks(n, k, false), None, "{name}: the default mode must not code a matrix that grows");
-            // `force` (tests) lifts the byte rule with the shape thresholds
+            assert!(coded_row_bytes(k, ks as usize) < 2 * k, "{name}");
+            assert_eq!(plan_ks(n, k, false), Some(ks), "{name}");
             assert_eq!(plan_ks(n, k, true), Some(ks), "{name}: force");
         }
     }
@@ -998,9 +1018,11 @@ mod tests {
         assert_eq!(plan_ks(4096, 2048, false), Some(1));
         assert_eq!(plan_ks(4096, 2056, false), None);
         assert_eq!(plan_ks(4096, 1032, false), None);
-        // KS 2: 4096 columns are 2 blocks per slice (6208 B vs 8192 B); 2304 are 1152 columns per slice, still 2 blocks (6208 B vs 4608 B)
+        // KS 2: 4096 columns use 6208 B vs 8192 B raw. The 1152-column K/V slices
+        // require two 768-weight blocks each: 4672 B per row vs 4608 B raw.
         assert_eq!(plan_ks(2048, 4096, false), Some(2));
         assert_eq!(plan_ks(2048, 2304, false), None);
+        assert_eq!(plan_ks(1024, 2304, false), None);
         // the comparison is strict: a coded row of exactly the raw bytes loses to the decode work
         assert_eq!(coded_row_bytes(776, 1), 1552);
         assert_eq!(coded_row_bytes(776, 1), 2 * 776);
@@ -1011,8 +1033,9 @@ mod tests {
         // a pure helper
         assert_eq!(coded_row_bytes(2048, 1), 2 * BLK);
         assert_eq!(coded_row_bytes(4096, 2), 4 * BLK);
-        assert_eq!(coded_row_bytes(2304, 2), 4 * BLK);
-        assert_eq!(coded_row_bytes(2304, 1), 3 * BLK);
+        assert_eq!(block_bytes(2304), 1168);
+        assert_eq!(coded_row_bytes(2304, 1), 3 * 1168);
+        assert_eq!(coded_row_bytes(3072, 2), 4 * 1168);
     }
 
     /// The gate's tiny coded rows (`decodecheck coded`, `forwardcheck tiny, coded`, fast and sanitize) run under

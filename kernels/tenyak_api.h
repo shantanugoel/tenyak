@@ -246,6 +246,8 @@ int ty_inkling_router_topk(const float *logits, const float *bias, float *weight
                            int T, int E, int top_k, float route_scale, void *stream);
 int ty_inkling_moe_combine(const void *expert_out, const float *router_w, void *out, int T,
                            int top_k, int H, void *stream);
+int ty_inkling_lm_head_f32_coded(const void *x, const void *cw, const void *rawtab, int base,
+                                 int ks, int nblk, float *out, int m, int n, int k, float cap, void *stream);
 int ty_inkling_lm_head_f32_softcap(const void *x, const void *w, float *out, int T, int V_unpad,
                                    int H, float cap, void *stream);
 int ty_inkling_softcap_f32(float *x, size_t n, float cap, void *stream);
@@ -661,7 +663,7 @@ int ty_codec_encode(const void *w, int n, int k, int ks, int nblk, int base, voi
                     unsigned long long *stats, int *ovf_list, int ovf_cap, void *stream);
 int ty_codec_raw_fill(const void *w, int n, int k, int ks, int nblk, void *cw, void *rawtab,
                       const int *ovf_sorted, int count, void *stream);
-int ty_codec_zero_trailers(void *cw, size_t nblocks, void *stream);
+int ty_codec_zero_trailers(void *cw, size_t nblocks, int k, void *stream);
 
 /* ---- tenyak_vision.cu ---- */
 int ty_vision_layernorm(const void *x, const void *w, const void *b, void *out, int rows, int dim,

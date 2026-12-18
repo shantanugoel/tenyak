@@ -156,7 +156,7 @@ The other three presets fit on paper, not run.
   that ran eagerly shows `eager_miss` where a graphed one shows `hit`.
 - **Floors:** `tools/prof/floor.py MODEL` gives the bytes read per decode token
   from the checkpoint headers, and their time at 235 GB/s. For a checkpoint whose dense matrices
-  are coded (#60) it prints two: the raw one, and the bytes the coded kernel actually fetches when
+  are coded (#60, Qwen4 only) it prints two: the raw one, and the bytes the coded kernel actually fetches when
   given the engine's `[coded]` line (`--coded-log CTXBENCH.log`, or `--coded-raw R --coded-read C`;
   both count the matrices a plain decode token reads, MTP heads excluded).
 - **Regression gate:** `tools/gate perf` compares against

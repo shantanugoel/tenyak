@@ -129,7 +129,7 @@ class ReleaseTest(unittest.TestCase):
             for kv, max_len in preset["max_context_tokens"].items():
                 d = f"maxctx-{pid}-{kv}"
                 os.makedirs(os.path.join(root, "runs", d), exist_ok=True)
-                coding = "n/a" if pid == "inkling" else ("dense+hc" if pid == "qwen_fp8" else "dense")
+                coding = "dense+hc" if pid == "qwen_fp8" else "dense"
                 min_gib = float(hl["nongate"][f"headroom_{pid}_{kv}"]["value"])
                 s = {
                     "model": model, "kv_cache_dtype": kv, "max_len": max_len, "mode": "long", "slots": 4,

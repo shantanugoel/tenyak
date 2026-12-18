@@ -5,6 +5,8 @@
 #include "tenyak_api.h"
 #include "tenyak_inkling2.cuh"
 #include "ty_stream.cuh"
+#include "tenyak_skinny_coded_blocks.cuh"
+#include "tenyak_skinny_coded_launch.h"
 
 namespace {
 
@@ -386,6 +388,50 @@ extern "C" int ty_inkling_moe_combine(const void *expert_out, const float *route
     TY_CHECK(launch_pdl(k_moe_combine, dim3(T), dim3(threads), 0, (cudaStream_t)stream,
                         (const bf16 *)expert_out, router_w, (bf16 *)out, T, top_k, H));
     return 0;
+}
+
+template <int M>
+static cudaError_t launch_lm_coded(const void *x, const void *cw, const void *rawtab,
+                                   int base, int ks, int nblk, float *out, int n, int k,
+                                   float cap, cudaStream_t s) {
+    constexpr int R = M > 8 ? 2 : 4;
+    constexpr int small = ty_coded::chunks_per_lane(2304);
+    if (ty_coded::chunks_per_lane(k) == 4) {
+        if (ks == 1) return launch_coded_blocks<M, R, 1, 4, true>(x, cw, rawtab, base, out, n, k, nblk, cap, s);
+        return launch_coded_blocks<M, 2, 2, 4, true>(x, cw, rawtab, base, out, n, k, nblk, cap, s);
+    }
+    if constexpr (M <= ty_skinny::coded_inkling_max_m(1)) {
+        if (ks == 1) return launch_coded_blocks<M, R, 1, small, true>(x, cw, rawtab, base, out, n, k, nblk, cap, s);
+    }
+    if constexpr (M <= ty_skinny::coded_inkling_max_m(2)) {
+        if (ks == 2) return launch_coded_blocks<M, 2, 2, small, true>(x, cw, rawtab, base, out, n, k, nblk, cap, s);
+    }
+    return cudaErrorInvalidValue;
+}
+
+extern "C" int ty_inkling_lm_head_f32_coded(const void *x, const void *cw, const void *rawtab,
+                                            int base, int ks, int nblk, float *out, int m, int n,
+                                            int k, float cap, void *stream) {
+    if (m < 1 || m > TY_ROW_INVARIANT_MAX_T || n < 1 || k < 8 || (k & 7) != 0) return 1;
+    if (ks != (n >= 3072 ? 1 : 2) || base < 0 || base > 120) return 1;
+    if (ty_coded::chunks_per_lane(k) == 3 && m > ty_skinny::coded_inkling_max_m(ks)) return 1;
+    if ((((uintptr_t)x) | ((uintptr_t)cw) | ((uintptr_t)rawtab)) & 15) return 1;
+    int per = ((k >> 3) + ks - 1) / ks;
+    int block_chunks = 32 * ty_coded::chunks_per_lane(k);
+    if (nblk != (per + block_chunks - 1) / block_chunks) return 1;
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaError_t err;
+    switch (m) {
+#define TY_CODED_HEAD_CASE(M) \
+    case M: err = launch_lm_coded<M>(x, cw, rawtab, base, ks, nblk, out, n, k, cap, s); break;
+        TY_CODED_HEAD_CASE(1) TY_CODED_HEAD_CASE(2) TY_CODED_HEAD_CASE(3) TY_CODED_HEAD_CASE(4)
+        TY_CODED_HEAD_CASE(5) TY_CODED_HEAD_CASE(6) TY_CODED_HEAD_CASE(7) TY_CODED_HEAD_CASE(8)
+        TY_CODED_HEAD_CASE(9) TY_CODED_HEAD_CASE(10) TY_CODED_HEAD_CASE(11) TY_CODED_HEAD_CASE(12)
+        TY_CODED_HEAD_CASE(13) TY_CODED_HEAD_CASE(14) TY_CODED_HEAD_CASE(15)
+        default: err = launch_lm_coded<16>(x, cw, rawtab, base, ks, nblk, out, n, k, cap, s); break;
+#undef TY_CODED_HEAD_CASE
+    }
+    return err == cudaSuccess ? 0 : -(int)err;
 }
 
 extern "C" int ty_inkling_lm_head_f32_softcap(const void *x, const void *w, float *out, int T,

@@ -213,22 +213,22 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(rows[2]["bytes"], -7)
 
     def test_coding_parsing(self):
-        q = maxctx.parse_coding([(1.0, "[coded] 12/20 matrices coded (hc 3/4), slab 1.0 GiB")], True)
+        q = maxctx.parse_coding([(1.0, "[coded] 12/20 matrices coded (hc 3/4), slab 1.0 GiB")])
         self.assertEqual(q["coding"], "dense+hc")
         self.assertFalse(q["pack_unreliable"])
-        q = maxctx.parse_coding([(1.0, "[coded] 12/20 matrices coded, slab 1.0 GiB")], True)
+        q = maxctx.parse_coding([(1.0, "[coded] 12/20 matrices coded, slab 1.0 GiB")])
         self.assertEqual(q["coding"], "dense")
-        q = maxctx.parse_coding([(1.0, "[coded] 0/20 matrices coded")], True)
+        q = maxctx.parse_coding([(1.0, "[coded] 0/20 matrices coded")])
         self.assertEqual(q["coding"], "raw")
         self.assertTrue(q["pack_unreliable"])
-        q = maxctx.parse_coding([(1.0, "[coded] off: some failure")], True)
+        q = maxctx.parse_coding([(1.0, "[coded] off: some failure")])
         self.assertEqual(q["coding"], "raw")
         self.assertTrue(q["pack_unreliable"])
-        q = maxctx.parse_coding([(1.0, "[coded] off for this run: requested=dense")], True)
+        q = maxctx.parse_coding([(1.0, "[coded] off for this run: requested=dense")])
         self.assertEqual(q["coding"], "raw")
         self.assertFalse(q["pack_unreliable"])
-        q = maxctx.parse_coding([(1.0, "[coded] 5/5 matrices coded")], False)
-        self.assertEqual(q["coding"], "n/a")
+        inkling = maxctx.parse_coding([(1.0, "[coded] 5/5 matrices coded")])
+        self.assertEqual(inkling["coding"], "dense")
 
 
 class TestWarm(unittest.TestCase):
@@ -259,12 +259,23 @@ class TestWarm(unittest.TestCase):
         self.assertEqual(s["slab_bytes"], 2048)
         self.assertIsNone(s["abort"])
 
-    def test_inkling_needs_no_slab_line(self):
-        rc, s, _out, tmp = run_fake({"FAKE_WARM_STATE": "resident", "FAKE_SLAB": None}, model_name="inkling-fake")
+    def test_inkling_resident_waits_for_coding(self):
+        rc, s, _out, _tmp = run_fake(
+            {"FAKE_WARM_STATE": "resident", "FAKE_SLAB": None}, model_name="inkling-fake"
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(s["abort"], "warm_timeout")
+
+    def test_inkling_resident_with_slab_completes(self):
+        rc, s, _out, _tmp = run_fake(
+            {"FAKE_WARM_STATE": "resident", "FAKE_SLAB": "2048"}, model_name="inkling-fake"
+        )
         self.assertEqual(rc, 0)
         self.assertIsNone(s["abort"])
-        self.assertEqual(s["slab_at_min_bytes"], 0)
-        self.assertEqual(s["coding"], "n/a")
+        self.assertEqual(s["slab_bytes"], 2048)
+
+    def test_explicit_coded_off_settles(self):
+        self.assertTrue(maxctx.coding_settled([(1.0, "[coded] off for this run: requested=dense")]))
 
     def test_fake_warm_timeout_is_reported(self):
         maxctx.WARM_TIMEOUT_S = 0.001

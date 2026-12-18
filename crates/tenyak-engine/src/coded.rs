@@ -29,6 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
+use std::sync::Arc;
 use std::time::Instant;
 
 use knobs::Ns;
@@ -56,7 +57,7 @@ pub enum CodedMode {
 /// that there is nothing to pack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CodedPhase {
-    /// the model has no coded copy (Inkling, until #69): nothing to wait for
+    /// the model has no coded copy: nothing to wait for
     Absent,
     /// not coding this run
     Off,
@@ -85,10 +86,13 @@ pub enum CodedSource {
     /// A store tensor: planned only when the store warms it and it is 2-D, BF16 and contiguous; its device
     /// pointer is read when the pack starts.
     Store(usize),
+    /// A row view of a warmed BF16 store tensor. The store concatenates fused
+    /// pieces on the device. Views of one tensor pack the hull of their rows.
+    StoreRows { id: usize, n: usize, k: usize, row_offset: usize },
     /// Rows `row_offset .. row_offset + n` of a runner-owned row-major `[*, k]` BF16 device buffer that starts
     /// at `ptr` (the buffer's start, not the rows').  Buffer sources with the same `ptr` and `k` are packed
-    /// once, over the hull of their rows, and each gets a row view: `kv_w`, its K half and its V half share
-    /// one packed matrix.  The buffer must stay allocated and unchanged while the state lives, because the
+    /// once, over the hull of their rows, and each gets a row view.
+    /// The buffer must stay allocated and unchanged while the state lives, because the
     /// packer's side stream reads it: declare the `CodedState` field before the buffers in the owner, so it
     /// drops first.  `ptr` must be 16-byte aligned (a null or misaligned buffer is not planned).
     Buffer { ptr: *const c_void, n: usize, k: usize, row_offset: usize },
@@ -106,6 +110,7 @@ pub struct CodedLabel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ItemSrc {
     Store(usize),
+    StoreView { id: usize, offset: usize },
     /// the device pointer of the item's first row (already offset to the hull's first row)
     Ptr(*const c_void),
 }
@@ -138,7 +143,13 @@ struct LabelView {
 #[derive(Clone, Copy, Debug)]
 enum Entry {
     Store { id: usize, n: usize, k: usize },
-    Buffer { ptr: *const c_void, n: usize, k: usize, row_offset: usize },
+    View { backing: Backing, n: usize, k: usize, row_offset: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backing {
+    Store(usize),
+    Buffer(*const c_void),
 }
 
 struct Member {
@@ -147,9 +158,9 @@ struct Member {
     row_offset: usize,
 }
 
-/// Buffer sources over one device buffer and K.
+/// Row views over one device buffer or store tensor and K.
 struct Group {
-    ptr: *const c_void,
+    backing: Backing,
     k: usize,
     members: Vec<Member>,
 }
@@ -176,12 +187,12 @@ fn plan_entries(entries: Vec<(CodedLabel, Entry)>, force: bool) -> (Vec<PlanItem
     for (label, e) in entries {
         match e {
             Entry::Store { id, n, k } => slots.push(Slot::Store(label, id, n, k)),
-            Entry::Buffer { ptr, n, k, row_offset } => {
+            Entry::View { backing, n, k, row_offset } => {
                 let m = Member { label, n, row_offset };
-                match groups.iter().position(|g| g.ptr == ptr && g.k == k) {
+                match groups.iter().position(|g| g.backing == backing && g.k == k) {
                     Some(i) => groups[i].members.push(m),
                     None => {
-                        groups.push(Group { ptr, k, members: vec![m] });
+                        groups.push(Group { backing, k, members: vec![m] });
                         slots.push(Slot::Group(groups.len() - 1));
                     }
                 }
@@ -212,10 +223,6 @@ fn plan_entries(entries: Vec<(CodedLabel, Entry)>, force: bool) -> (Vec<PlanItem
 /// the members that stay.  (`plan_ks`'s K split never rises with the row count, so the tighter hull keeps it.)
 fn plan_group(g: &Group, force: bool, items: &mut Vec<PlanItem>, views: &mut Vec<LabelView>) {
     let k = g.k;
-    // a null or misaligned buffer cannot feed the packer (16-byte vector loads)
-    if g.ptr.is_null() || !(g.ptr as usize).is_multiple_of(16) {
-        return;
-    }
     fn hull(ms: &[&Member]) -> Option<(usize, usize)> {
         let lo = ms.iter().map(|m| m.row_offset).min()?;
         let hi = ms.iter().map(|m| m.row_offset + m.n).max()?;
@@ -232,10 +239,17 @@ fn plan_group(g: &Group, force: bool, items: &mut Vec<PlanItem>, views: &mut Vec
     }
     // the hull's byte range must be a real address range
     let (Some(off), Some(end)) = (lo.checked_mul(k).and_then(|e| e.checked_mul(2)), hi.checked_mul(k).and_then(|e| e.checked_mul(2))) else { return };
-    if (g.ptr as usize).checked_add(end).is_none() {
-        return;
-    }
-    let src = ItemSrc::Ptr((g.ptr as *const u8).wrapping_add(off) as *const c_void);
+    let src = match g.backing {
+        Backing::Store(id) => ItemSrc::StoreView { id, offset: off },
+        Backing::Buffer(ptr) => {
+            if ptr.is_null() || !(ptr as usize).is_multiple_of(16)
+                || (ptr as usize).checked_add(end).is_none()
+            {
+                return;
+            }
+            ItemSrc::Ptr(ptr.cast::<u8>().wrapping_add(off).cast())
+        }
+    };
     let item = items.len();
     items.push(PlanItem {
         key: kept[0].label.key,
@@ -260,10 +274,20 @@ enum Kind {
     HcUp,
 }
 
+/// While packing, drain the CUDA stream (field 0) before releasing the store
+/// that owns the weights it reads (field 1). Tuple fields drop in order.
+struct DrainBefore<P, S>(P, S);
+
+impl<P, S> DrainBefore<P, S> {
+    fn new(packer: P, store: S) -> Self {
+        Self(packer, store)
+    }
+}
+
 enum Phase {
     /// waiting for the first forward to finish and the weights to be resident
     Pending,
-    Packing(Box<CodedPacker>),
+    Packing(DrainBefore<Box<CodedPacker>, Arc<ModelStore>>),
     /// `mats`: label key -> its coded matrix (a row view of a packed one)
     Ready { set: CodedSet, mats: HashMap<usize, CodedMat> },
     /// not coding this run: the reason, logged once
@@ -283,20 +307,20 @@ pub struct CodedState {
     /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
     blocked_s: f64,
     pub ready_after_s: Option<f64>,
-    /// `[memory] coded_slab_bytes=` reporting: off until a live Qwen build arms it
+    /// `[memory] coded_slab_bytes=` reporting: off until a live engine build arms it
     /// (memplan's GPU-free `CodedState::new` never prints), and printed at most once.
     report_slab: bool,
     slab_reported: bool,
 }
 
 /// The short-lived context a late packing check borrows: the retained plan
-/// (mutably, for recorded downgrades), the store, and the disjoint Qwen state
-/// and drafter fields for the live committed-page sum (issue #113 C5).
+/// (mutably, for recorded downgrades), the store, and the live sum of
+/// committed pages across the trunk and drafter KV banks.
 pub(crate) struct LateCtx<'a> {
     pub plan: &'a mut crate::memplan::MemoryPlan,
-    pub store: &'a ModelStore,
-    pub state: &'a crate::state::Qwen4StatePool,
-    pub drafter: &'a crate::spec::ActiveDrafter,
+    pub store: &'a Arc<ModelStore>,
+    pub trunk_bank: &'a crate::state::KvBank,
+    pub drafter_bank: Option<&'a crate::state::KvBank>,
     pub slots: usize,
 }
 
@@ -356,7 +380,19 @@ impl CodedState {
                         }
                         entries.push((label, Entry::Store { id, n: i.shape[0], k: i.shape[1] }));
                     }
-                    CodedSource::Buffer { ptr, n, k, row_offset } => entries.push((label, Entry::Buffer { ptr, n, k, row_offset })),
+                    CodedSource::StoreRows { id, n, k, row_offset } => {
+                        let i = &infos[id];
+                        if !store.should_warm(i) || i.dtype != Dtype::BF16
+                            || i.shape.len() != 2 || i.shape[1] != k
+                            || row_offset.checked_add(n).is_none_or(|end| end > i.shape[0])
+                        {
+                            continue;
+                        }
+                        entries.push((label, Entry::View { backing: Backing::Store(id), n, k, row_offset }));
+                    }
+                    CodedSource::Buffer { ptr, n, k, row_offset } => {
+                        entries.push((label, Entry::View { backing: Backing::Buffer(ptr), n, k, row_offset }));
+                    }
                 }
             }
         }
@@ -557,7 +593,10 @@ impl CodedState {
                 } else {
                     match self.start(ctx) {
                         // the test modes pack synchronously: a check must run on coded weights from its second forward on
-                        Ok(Some(mut p)) if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer) => match p.wait() {
+                        Ok(Some(mut p))
+                            if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer)
+                                && !knobs::ns::flag(Ns::Check, "coded-async") =>
+                        match p.wait() {
                             Ok(()) => self.finish(p),
                             Err(e) => {
                                 eprintln!("[coded] off: {e}");
@@ -567,7 +606,7 @@ impl CodedState {
                                 Phase::Off
                             }
                         },
-                        Ok(Some(p)) => Phase::Packing(Box::new(p)),
+                        Ok(Some(p)) => Phase::Packing(DrainBefore::new(Box::new(p), Arc::clone(ctx.store))),
                         // the late check dropped the last planned items: nothing to pack, and `drop_hc`
                         // already logged why and left the state off
                         Ok(None) => Phase::Off,
@@ -581,9 +620,9 @@ impl CodedState {
                     }
                 }
             }
-            Phase::Packing(mut p) => match p.poll() {
+            Phase::Packing(mut p) => match p.0.poll() {
                 Ok(false) => Phase::Packing(p),
-                Ok(true) => self.finish(*p),
+                Ok(true) => self.finish(*p.0),
                 Err(e) => {
                     eprintln!("[coded] off: {e}");
                     if let Err(plan_err) = ctx.plan.record_runtime_coded_off() {
@@ -624,7 +663,7 @@ impl CodedState {
         }
     }
 
-    /// Arm the one `[memory] coded_slab_bytes=` line for this live Qwen run.
+    /// Arm the one `[memory] coded_slab_bytes=` line for this live run.
     /// Prints `0 since_ms=0` at once when the plan or `TENYAK_CODED=0` left the
     /// state `Off`.
     pub(crate) fn arm_slab_report(&mut self) {
@@ -642,7 +681,7 @@ impl CodedState {
         let t0 = Instant::now();
         while !self.settled() {
             if let Phase::Packing(p) = &mut self.phase {
-                let _ = p.wait();
+                let _ = p.0.wait();
             }
             self.advance(ctx);
             if matches!(self.phase, Phase::Pending) {
@@ -723,7 +762,13 @@ impl CodedState {
         // the still-unallocated lazy rows and the pending slab + scratch.
         let skip = memguard::skip_requested();
         let avail = if skip { None } else { memguard::mem_available() };
-        let mapped = crate::kvpool::qwen_bank_committed(ctx.state, ctx.drafter, ctx.slots) as u64;
+        let mapped = if !ctx.trunk_bank.paged {
+            0
+        } else if let Some(drafter) = ctx.drafter_bank {
+            crate::kvpool::bank_committed_slots(&[ctx.trunk_bank, drafter], ctx.slots) as u64
+        } else {
+            crate::kvpool::bank_committed_slots(&[ctx.trunk_bank], ctx.slots) as u64
+        };
         let pending = ctx.store.pending_warm_bytes();
         let outstanding = ctx.plan.layout.lazy_extra_bytes;
         let drops = ctx
@@ -748,6 +793,10 @@ impl CodedState {
         for p in self.plan.iter().chain(&self.hc_plan) {
             let w = match p.src {
                 ItemSrc::Store(id) => ctx.store.device_ptr(id)? as *const c_void,
+                ItemSrc::StoreView { id, offset } => {
+                    let base = ctx.store.device_ptr(id)? as *const u8;
+                    base.wrapping_add(offset).cast()
+                }
                 ItemSrc::Ptr(ptr) => ptr,
             };
             items.push(PackItem { key: p.key, w, n: p.n, k: p.k, ks: p.ks, raw_pct: p.raw_pct });
@@ -766,8 +815,9 @@ impl CodedState {
         let raw_blocks: u64 = set.report.iter().map(|r| r.raw_blocks).sum();
         let esc: u64 = set.report.iter().map(|r| r.escapes).sum();
         let weights: u64 = set.report.iter().map(|r| (r.n * r.k) as u64).sum();
-        // what a plain decode token reads of the accepted matrices, exact: a coded matrix streams
-        // `blocks` x 1552 B plus 2048 B per raw-flagged block (the kernel fetches the block first,
+        // bytes for one read of each accepted plain-decode matrix. Inkling's loop layers are read
+        // once per pass. A coded matrix streams
+        // the coded blocks plus the raw bytes of every raw-flagged block (the kernel fetches the block first,
         // then branches to the raw table), against `n * k * 2` B of bf16.  `set.bytes` is the slab
         // (2 MiB-aligned items, a raw-table reserve per item), not bytes read.  MTP-head matrices
         // are left out: plain decode does not read them.
@@ -778,11 +828,11 @@ impl CodedState {
         let off_plain: HashSet<usize> = items.iter().filter(|p| !p.plain_decode).map(|p| p.key).collect();
         for r in set.report.iter().filter(|r| r.accepted && !off_plain.contains(&r.key)) {
             raw_replaced += (r.n * r.k * 2) as u64;
-            coded_read += r.blocks * coded::BLK as u64 + r.raw_blocks * coded::RAW_BLK_BYTES as u64;
+            coded_read += r.blocks * coded::block_bytes(r.k) as u64 + r.raw_blocks * coded::raw_block_bytes(r.k) as u64;
             counted += 1;
         }
         eprintln!(
-            "[coded] {accepted}/{} matrices coded{}, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it); plain decode reads: {counted} matrices, raw_replaced_bytes={raw_replaced} coded_read_bytes={coded_read}",
+            "[coded] {accepted}/{} matrices coded{}, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it); one read of each plain-decode matrix: {counted} matrices, raw_replaced_bytes={raw_replaced} coded_read_bytes={coded_read}",
             set.report.len(),
             if self.hc_plan.is_empty() { String::new() } else { format!(" (hc {hc_accepted}/{})", self.hc_plan.len()) },
             set.bytes as f64 / (1u64 << 30) as f64,
@@ -809,6 +859,22 @@ impl CodedState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coded_side_stream_drains_before_store_drops() {
+        use std::cell::RefCell;
+
+        struct Probe<'a>(&'static str, &'a RefCell<Vec<&'static str>>);
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+
+        let events = RefCell::new(Vec::new());
+        drop(super::DrainBefore::new(Probe("packer", &events), Probe("store", &events)));
+        assert_eq!(*events.borrow(), ["packer", "store"]);
+    }
+
     use super::*;
 
     /// Both projections come from the one shared layout walk, and an empty plan
@@ -884,7 +950,7 @@ mod tests {
         Entry::Store { id, n, k }
     }
     fn buf(ptr: usize, n: usize, k: usize, row_offset: usize) -> Entry {
-        Entry::Buffer { ptr: ptr as *const c_void, n, k, row_offset }
+        Entry::View { backing: Backing::Buffer(ptr as *const c_void), n, k, row_offset }
     }
     fn at(ptr: usize, byte_off: usize) -> ItemSrc {
         ItemSrc::Ptr((ptr + byte_off) as *const c_void)
@@ -953,9 +1019,10 @@ mod tests {
         assert_eq!(items.len(), 3);
     }
 
-    /// The five matrices #69 would code (`models/inkling-2-mini`) all grow under 1,024-weight blocks: nothing is planned.
+    /// Inkling codes the query projection, output projection and head. Padded
+    /// K/V blocks only fit under the force test mode.
     #[test]
-    fn inkling_shapes_plan_nothing() {
+    fn inkling_shapes_plan_with_small_blocks() {
         default_split();
         let ptr = 0x2000_0000;
         let entries = || {
@@ -969,12 +1036,10 @@ mod tests {
             ]
         };
         let (items, views) = plan_entries(entries(), false);
-        assert!(items.is_empty() && views.is_empty(), "{items:?}");
-        // the test modes lift the byte rule: kv_w and its halves are one item, then qrg_sink_w, wo_ud and lm_head
-        let (items, views) = plan_entries(entries(), true);
         let shapes: Vec<_> = items.iter().map(|i| (i.key, i.n, i.k, i.ks)).collect();
-        assert_eq!(shapes, vec![(1, 2048, 2304, 2), (4, 6552, 2304, 1), (5, 2304, 3072, 2), (6, 200058, 2304, 1)]);
-        assert_eq!(views.len(), 6);
+        assert_eq!(shapes, vec![(4, 6552, 2304, 1), (5, 2304, 3072, 2), (6, 200058, 2304, 1)]);
+        assert_eq!(views.len(), 3);
+        assert_eq!(plan_entries(entries(), true).0.len(), 4);
     }
 
     /// The tiny test models' shapes (K <= 256) can never save bytes, so the gate's tiny coded rows run on `force`

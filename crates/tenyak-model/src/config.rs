@@ -621,7 +621,7 @@ impl ModelArch {
                 quant_methods: &["inkling2"],
                 chat_format: ChatFormat::Inkling2,
                 prompt_lookup: false,
-                coded_weights: false,
+                coded_weights: true,
                 qsa_indexer: false,
                 drafters: INKLING2_DRAFTERS,
                 vision: true,
@@ -2149,7 +2149,7 @@ mod tests {
         assert_eq!(c.quant_methods, &["inkling2"]);
         assert_eq!(c.chat_format, ChatFormat::Inkling2);
         assert!(!c.prompt_lookup, "Inkling lookup stays disabled until #134");
-        assert!(!c.coded_weights);
+        assert!(c.coded_weights);
         assert!(!c.qsa_indexer);
         assert_eq!(c.drafters, &[DrafterKind::Dspark]);
         assert!(!c.supports_drafter(DrafterKind::Mtp));

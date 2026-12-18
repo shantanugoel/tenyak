@@ -600,7 +600,7 @@ class GateModelsTest(unittest.TestCase):
             self.assertEqual(p["max_context_tokens"], {"bf16": bf16, "fp8": fp8})
         self.assertEqual(c["presets"]["qwen_bf16"]["context_policy"], {"bf16": "coded", "fp8": "coded"})
         self.assertEqual(c["presets"]["qwen_fp8"]["context_policy"], {"bf16": "coded", "fp8": "coded"})
-        self.assertEqual(c["presets"]["inkling"]["context_policy"], {"bf16": "none", "fp8": "none"})
+        self.assertEqual(c["presets"]["inkling"]["context_policy"], {"bf16": "coded", "fp8": "coded"})
 
     def test_manifest_metrics_are_exactly_the_baseline_keys(self):
         """43 declared speed metrics plus the 9 boot metrics perf measures: the whole

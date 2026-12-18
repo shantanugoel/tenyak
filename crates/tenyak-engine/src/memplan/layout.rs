@@ -1543,6 +1543,8 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 true));
         }
     }
+    let (_dense_pack_ids, dense_slab_bytes, dense_pack_bytes) =
+        add_packer_rows(&mut ledger, &inputs.coded.dense_rows).map_err(PlanError::Invalid)?;
     let ram_requested = crate::memplan::model::normalize_prefix_ram(
         inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested),
     )?;
@@ -1743,11 +1745,11 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         required_peak,
         pack_base_bytes,
         ram_base_bytes,
-        dense_slab_bytes: 0,
-        dense_pack_bytes: 0,
+        dense_slab_bytes,
+        dense_pack_bytes,
         lazy_extra_bytes,
-        both_slab_bytes: 0,
-        both_pack_bytes: 0,
+        both_slab_bytes: dense_slab_bytes,
+        both_pack_bytes: dense_pack_bytes,
         prefix_snapshot_seg: pre_seg,
         prefix_snapshot_bytes: pre_bytes,
         disk_ring_bytes: ring_bytes,

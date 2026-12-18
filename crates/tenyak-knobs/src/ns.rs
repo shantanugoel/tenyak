@@ -285,6 +285,10 @@ pub fn resolve(pairs: &[(OsString, OsString)]) -> Resolved {
             }
         }
     }
+    if present("coded-async") && !present("coded-force") {
+        out.errors.push("TENYAK_CHECK: coded-async requires coded-force".to_string());
+        out.bad_vars.push(Ns::Check);
+    }
     // either coded key with TENYAK_CODED switched off
     let coded_off = get("TENYAK_CODED").is_some_and(|raw| matches!(raw, b"0" | b"off" | b"false"));
     if coded_off && (present("coded-force") || present("coded-zero-trailer")) {

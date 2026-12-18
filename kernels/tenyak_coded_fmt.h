@@ -29,6 +29,17 @@ constexpr int BLK_CHUNKS = 128;         // 16-byte chunks per block
 constexpr int BLK_WEIGHTS = 1024;
 constexpr int TRAILER_OFF = 1536;
 constexpr int RAW_BLK_BYTES = 2048;     // one raw block in rawtab
+// Inkling's K sizes use three chunks per lane (768 weights, 1,168 B).
+// The remaining shapes keep the original four-chunk format.
+constexpr int chunks_per_lane(int k) {
+    return k == 2304 || k == 3072 ? 3 : 4;
+}
+template <int T> struct BlockFormat {
+    static constexpr int Chunks = 32 * T;
+    static constexpr int Weights = Chunks * 8;
+    static constexpr int Trailer = Weights * 3 / 2;
+    static constexpr int Bytes = Trailer + 16;
+};
 constexpr unsigned RAW_FLAG = 0xffffffffu;
 constexpr int MAX_ESC = 3;              // escapes a trailer can patch
 }  // namespace ty_coded

@@ -18,6 +18,8 @@ cudaError_t launch_coded_m(const void *x, const void *cw, const void *rawtab, in
 // (#74, #140).  Above it the dispatcher returns 1 and the caller streams the raw
 // copy.  Header-only so the dispatcher and the shards agree.
 constexpr int coded_max_m(int /*ks*/) { return 16; }
+// Benchmarked limits for the Inkling 768-weight format (#69).
+constexpr int coded_inkling_max_m(int ks) { return ks == 1 ? 13 : 8; }
 // PIPE (block b+1's loads issued before block b's math): wins at small M on
 // the 8k-row shapes, loses badly (registers) above.  Measured: skinnycoded --bench.
 constexpr int coded_pipe(int m, int ks) { return ks == 1 && m <= 3 ? 1 : 0; }
