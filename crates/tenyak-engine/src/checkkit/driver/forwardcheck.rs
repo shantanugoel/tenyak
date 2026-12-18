@@ -21,6 +21,7 @@ use knobs::Ns;
 mod nemo_ffn;
 mod nemo_gdp;
 mod nemo_residual;
+mod nemo_sparse;
 pub(super) use nemo_gdp::run as run_nemochonk;
 
 use crate::checkkit;

@@ -186,8 +186,12 @@ impl Layout<'_> {
                         self.bf16(format!("{p}{norm}.{suffix}"), &[width])?;
                     }
                 }
-                self.bf16(format!("{p}wk.weight"), &[C::INDEX_DIM, h])?;
-                self.bf16(format!("{p}weights_proj.weight"), &[C::INDEX_HEADS, h])?;
+                self.stack(
+                    format!("{p}wk_weights.weight"),
+                    &p,
+                    &[("wk", C::INDEX_DIM), ("weights_proj", C::INDEX_HEADS)],
+                    h,
+                )?;
                 self.fp8(&format!("{p}wq_b"), C::INDEX_HEADS * C::INDEX_DIM, h)?;
             }
         }

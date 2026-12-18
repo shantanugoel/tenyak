@@ -113,6 +113,7 @@ pub(in crate::checkkit::driver) fn run(
     }
     super::nemo_residual::run(cfg_nemo, &store, golden_dir);
     let tiny_ffn_ok = super::nemo_ffn::run_tiny(cfg_nemo, &store, golden_dir);
+    let tiny_sparse_ok = super::nemo_sparse::run_tiny(cfg_nemo, &store, golden_dir);
     let forward =
         Golden::open(&golden_dir.join("forward.safetensors")).expect("served forward goldens");
     let decode =
@@ -381,7 +382,7 @@ pub(in crate::checkkit::driver) fn run(
         ok &= negative.is_finite() && negative > 6e-3;
         println!("block {layer} reset history negative control mixer_out rel L2 {negative:.3e}");
     }
-    ok &= tiny_ffn_ok;
+    ok &= tiny_ffn_ok && tiny_sparse_ok;
     println!(
         "NemoChonk GDP forwardcheck: {}",
         if ok { "PASS" } else { "FAIL" }

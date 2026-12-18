@@ -205,6 +205,87 @@ extern "C" {
         max_tiles: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_bf16_linear_kahan(
+        x: *const c_void,
+        w: *const c_void,
+        out: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_layer_norm(
+        x: *const c_void,
+        weight: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        width: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_indexer_prep(
+        q_lin: *const c_void,
+        kw_lin: *const c_void,
+        k_norm_w: *const c_void,
+        k_norm_b: *const c_void,
+        q_fp8: *mut c_void,
+        q_scale: *mut c_void,
+        scaled_w: *mut c_void,
+        index_rows: *mut c_void,
+        rows: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_sparse_cache_write(
+        k: *const c_void,
+        v: *const c_void,
+        index_rows: *const c_void,
+        kv: *mut c_void,
+        k_bank: *mut c_void,
+        v_bank: *mut c_void,
+        indexer: *mut c_void,
+        slots: *const i32,
+        positions: *const i32,
+        rows: c_int,
+        slot0: c_int,
+        pos0: c_int,
+        kv_slot_bytes: i64,
+        index_slot_bytes: i64,
+        fp8_kv: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_score_decode(
+        q_fp8: *const c_void,
+        scaled_w: *const f32,
+        index_layer: *const c_void,
+        index_slot_bytes: i64,
+        slots: *const i32,
+        positions: *const i32,
+        scores: *mut f32,
+        tmax: *mut i32,
+        score_stride: c_int,
+        ntile_max: c_int,
+        rows: c_int,
+        topk: c_int,
+        max_vis: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_select_rows(
+        scores: *const f32,
+        tmax: *const i32,
+        positions: *const i32,
+        out: *mut i32,
+        rows: c_int,
+        score_stride: c_int,
+        ntile_max: c_int,
+        topk: c_int,
+        idx_width: c_int,
+        tile: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_fp8_prefill_gemm(
         xq: *const c_void,
         xs: *const c_void,
@@ -749,6 +830,198 @@ pub fn fp8_prefill_gemm(
             xs,
             wq,
             ws,
+            out,
+            m as c_int,
+            n as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm(
+    stream: &Stream,
+    x: *const c_void,
+    weight: *const c_void,
+    bias: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    width: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_layer_norm(
+            x,
+            weight,
+            bias,
+            out,
+            rows as c_int,
+            width as c_int,
+            eps,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn indexer_prep(
+    stream: &Stream,
+    q_lin: *const c_void,
+    kw_lin: *const c_void,
+    k_norm_w: *const c_void,
+    k_norm_b: *const c_void,
+    q_fp8: *mut c_void,
+    q_scale: *mut c_void,
+    scaled_w: *mut c_void,
+    index_rows: *mut c_void,
+    rows: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_indexer_prep(
+            q_lin,
+            kw_lin,
+            k_norm_w,
+            k_norm_b,
+            q_fp8,
+            q_scale,
+            scaled_w,
+            index_rows,
+            rows as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_cache_write(
+    stream: &Stream,
+    k: *const c_void,
+    v: *const c_void,
+    index_rows: *const c_void,
+    kv: *mut c_void,
+    k_bank: *mut c_void,
+    v_bank: *mut c_void,
+    indexer: *mut c_void,
+    slots: *const i32,
+    positions: *const i32,
+    rows: usize,
+    slot0: i32,
+    pos0: i32,
+    kv_slot_bytes: usize,
+    index_slot_bytes: usize,
+    fp8_kv: bool,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_sparse_cache_write(
+            k,
+            v,
+            index_rows,
+            kv,
+            k_bank,
+            v_bank,
+            indexer,
+            slots,
+            positions,
+            rows as c_int,
+            slot0,
+            pos0,
+            kv_slot_bytes as i64,
+            index_slot_bytes as i64,
+            fp8_kv as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score_decode(
+    stream: &Stream,
+    q_fp8: *const c_void,
+    scaled_w: *const f32,
+    index_layer: *const c_void,
+    index_slot_bytes: usize,
+    slots: *const i32,
+    positions: *const i32,
+    scores: *mut f32,
+    tmax: *mut i32,
+    score_stride: usize,
+    ntile_max: usize,
+    rows: usize,
+    topk: usize,
+    max_vis: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_score_decode(
+            q_fp8,
+            scaled_w,
+            index_layer,
+            index_slot_bytes as i64,
+            slots,
+            positions,
+            scores,
+            tmax,
+            score_stride as c_int,
+            ntile_max as c_int,
+            rows as c_int,
+            topk as c_int,
+            max_vis as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_rows(
+    stream: &Stream,
+    scores: *const f32,
+    tmax: *const i32,
+    positions: *const i32,
+    out: *mut i32,
+    rows: usize,
+    score_stride: usize,
+    ntile_max: usize,
+    topk: usize,
+    idx_width: usize,
+    tile: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_select_rows(
+            scores,
+            tmax,
+            positions,
+            out,
+            rows as c_int,
+            score_stride as c_int,
+            ntile_max as c_int,
+            topk as c_int,
+            idx_width as c_int,
+            tile as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_linear_kahan(
+    stream: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    out: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_bf16_linear_kahan(
+            x,
+            w,
             out,
             m as c_int,
             n as c_int,

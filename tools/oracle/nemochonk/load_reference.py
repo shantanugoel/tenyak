@@ -28,6 +28,7 @@ def reference(model: Path, sample: bool) -> dict[str, torch.Tensor]:
             "attention.input": ["attention." + s for s in ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta")],
             "attention.conv1d": [f"attention.{q}_conv1d" for q in "qkv"],
             "moe_input": ["gate", "routed_expert_down_proj"],
+            "attention.indexer.wk_weights": ["attention.indexer.wk", "attention.indexer.weights_proj"],
         }
         stack_parts = set()
         for dst, parts in stacks.items():

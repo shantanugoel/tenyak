@@ -90,6 +90,27 @@ int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *t
                              const void *norm_w, float *latent_sum, void *normed, int rows,
                              int topk, int latent, void *stream);
 
+/* ---- tenyak_nemochonk_sparse.cu ---- */
+int ty_nemo_bf16_linear_kahan(const void *x, const void *w, void *out, int M, int N, int K,
+                              void *stream);
+int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void *out, int rows,
+                       int width, float eps, void *stream);
+int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const void *k_norm_w,
+                         const void *k_norm_b, void *q_fp8, void *q_scale, void *scaled_w,
+                         void *index_rows, int rows, void *stream);
+int ty_nemo_sparse_cache_write(const void *k, const void *v, const void *index_rows, void *kv,
+                               void *k_bank, void *v_bank, void *indexer, const int *slots,
+                               const int *positions, int rows, int slot0, int pos0,
+                               long long kv_slot_bytes, long long index_slot_bytes, int fp8_kv,
+                               void *stream);
+int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w, const void *index_layer,
+                         long long index_slot_bytes, const int *slots, const int *positions,
+                         float *scores, int *tmax, int score_stride, int ntile_max,
+                         int rows, int topk, int max_vis, void *stream);
+int ty_nemo_select_rows(const float *scores, const int *tmax, const int *positions, int *out,
+                        int rows, int score_stride, int ntile_max, int topk, int idx_width,
+                        int tile, void *stream);
+
 /* ---- tenyak_nemochonk_mma.cu ---- */
 int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const void *table,
                             const int *tile_expert, const int *tile_start,

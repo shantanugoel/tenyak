@@ -1785,12 +1785,15 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     {
         return Err(invalid("NemoChonk vision and prefix stores are unavailable in Batch 1".into()));
     }
-    let state = NemoStatePlan {
-        max_len: inputs.max_len,
-        sparse_layers: cfg.attention_layers().count(),
-        dtype: inputs.kv_dtype,
-        granularity: if paged { inputs.granularity as usize } else { 1 },
-    };
+    let state = NemoStatePlan::with_granularity(
+        cfg,
+        inputs.slots,
+        inputs.max_len,
+        paged,
+        inputs.kv_dtype,
+        if paged { inputs.granularity as usize } else { 1 },
+    )
+    .map_err(invalid)?;
     let kv_slot = paged.then_some(KvSlotModel::NemoChonk(state));
     let kv_counted = inputs.kv_pool.unwrap_or(0).min(
         checked_mul(state.bytes_at(inputs.max_len) as u64, inputs.slots as u64, "NemoChonk KV")
