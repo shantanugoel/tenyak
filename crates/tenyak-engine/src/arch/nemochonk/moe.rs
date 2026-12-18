@@ -1,0 +1,670 @@
+//! NemoChonk latent-shortcut routed experts: stacked router/latent matrix,
+//! sigmoid+bias top-k, MXFP4 experts with MXFP8 inputs, deterministic weighted
+//! sum, the latent RMS norm, and the BF16 up projection.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use tenyak_cuda::bufspec::{BufRow, BufTable};
+use tenyak_cuda::{inkling2, inkling2_mma, kernels, nemochonk, DeviceBuf, Lt, Stream};
+use tenyak_model::nemochonk::NemoConfig as C;
+use tenyak_model::ModelStore;
+
+const DECODE_BM: usize = 16;
+const PREFILL_BM: usize = 64;
+const ROUTED_SCALE: f32 = 3.16;
+
+pub(crate) struct MoeWeights<'a> {
+    pub(crate) store: &'a ModelStore,
+    pub(crate) input: usize,
+    pub(crate) bias: usize,
+    pub(crate) routed_norm: usize,
+    pub(crate) up: usize,
+    pub(crate) w1_q: usize,
+    pub(crate) w1_s: usize,
+    pub(crate) w2_q: usize,
+    pub(crate) w2_s: usize,
+    pub hidden: usize,
+    pub experts: usize,
+    pub topk: usize,
+    pub inter: usize,
+    pub latent: usize,
+}
+
+impl<'a> MoeWeights<'a> {
+    pub(crate) fn resolve(store: &'a ModelStore, layer: usize, cfg: &C) -> Result<Self, String> {
+        let id = |name: &str| {
+            store
+                .require(&format!("layers.{layer}.{name}"))
+                .map(|t| t.id)
+        };
+        Ok(Self {
+            store,
+            input: id("moe_input.weight")?,
+            bias: id("router_biases")?,
+            routed_norm: id("routed_expert_norm.weight")?,
+            up: id("routed_expert_up_proj.weight")?,
+            w1_q: id("experts.w1.weight")?,
+            w1_s: id("experts.w1.weight_scale")?,
+            w2_q: id("experts.w2.weight")?,
+            w2_s: id("experts.w2.weight_scale")?,
+            hidden: cfg.hidden,
+            experts: cfg.experts,
+            topk: cfg.expert_topk,
+            inter: cfg.expert_hidden,
+            latent: cfg.expert_latent,
+        })
+    }
+}
+
+pub(crate) struct MoeWorkspace {
+    pub(crate) capacity: usize,
+    pub(crate) hidden: usize,
+    pub(crate) experts: usize,
+    pub(crate) topk: usize,
+    pub(crate) inter: usize,
+    pub(crate) latent: usize,
+    pub(crate) table: DeviceBuf,
+    pub(crate) router_logits: DeviceBuf,
+    pub(crate) stacked_tmp: DeviceBuf,
+    pub(crate) latent_in: DeviceBuf,
+    pub(crate) xq: DeviceBuf,
+    pub(crate) xs: DeviceBuf,
+    pub(crate) topk_ids: DeviceBuf,
+    pub(crate) topk_weights: DeviceBuf,
+    pub(crate) dst2src: DeviceBuf,
+    pub(crate) src2dst: DeviceBuf,
+    pub(crate) pair_token: DeviceBuf,
+    pub(crate) expert_count: DeviceBuf,
+    pub(crate) expert_offset: DeviceBuf,
+    pub(crate) tile_expert: DeviceBuf,
+    pub(crate) tile_start: DeviceBuf,
+    pub(crate) tile_count: DeviceBuf,
+    pub(crate) expert_list: DeviceBuf,
+    pub(crate) used_count: DeviceBuf,
+    pub(crate) mid_q: DeviceBuf,
+    pub(crate) mid_s: DeviceBuf,
+    pub(crate) y2: DeviceBuf,
+    pub(crate) latent_sum: DeviceBuf,
+    pub(crate) normed: DeviceBuf,
+    pub(crate) routed_out: DeviceBuf,
+}
+
+impl MoeWorkspace {
+    pub(crate) fn specs(cfg: &C, capacity: usize) -> BufTable {
+        assert!(capacity >= 1);
+        let (h, e, k, i, l) = (
+            cfg.hidden,
+            cfg.experts,
+            cfg.expert_topk,
+            cfg.expert_hidden,
+            cfg.expert_latent,
+        );
+        let p = capacity * k;
+        let dec = capacity.min(crate::ROW_INVARIANT_MAX_T);
+        let p_dec = dec * k;
+        let tiles = (e + p.div_ceil(PREFILL_BM)).max(e + p_dec.div_ceil(DECODE_BM)).max(1);
+        let list_len = 3 * p_dec.max(1);
+        BufTable::from_rows(
+            "nemochonk MoE",
+            [
+                BufRow::device("expert_table", e * 4 * 8),
+                BufRow::device("router_logits", capacity * e * 4),
+                BufRow::device("stacked_tmp", capacity * (e + l) * 4),
+                BufRow::device("latent_in", capacity * l * 2),
+                BufRow::device("xq", capacity * l),
+                BufRow::device("xs", capacity * (l / 32)),
+                BufRow::device("topk_ids", p * 4),
+                BufRow::device("topk_weights", p * 4),
+                BufRow::device("dst2src", p * 4),
+                BufRow::device("src2dst", p * 4),
+                BufRow::device("pair_token", p * 4),
+                BufRow::device("expert_count", e * 4),
+                BufRow::device("expert_offset", (e + 1) * 4),
+                BufRow::device("tile_expert", tiles * 4),
+                BufRow::device("tile_start", tiles * 4),
+                BufRow::device("tile_count", tiles * 4),
+                BufRow::device("expert_list", list_len * 4),
+                BufRow::device("used_count", 4),
+                BufRow::device("mid_q", p * i),
+                BufRow::device("mid_s", p * (i / 32)),
+                BufRow::device("y2", p * l * 4),
+                BufRow::device("latent_sum", capacity * l * 4),
+                BufRow::device("normed", capacity * l * 2),
+                BufRow::device("routed_out", capacity * h * 2),
+            ],
+        )
+    }
+
+    pub(crate) fn new(cfg: &C, capacity: usize) -> Result<Self, String> {
+        let table = Self::specs(cfg, capacity);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        macro_rules! alloc {
+            ($name:literal) => {
+                cur.alloc_device($name, None).map_err(|e| e.to_string())?
+            };
+        }
+        let table_buf = alloc!("expert_table");
+        let router_logits = alloc!("router_logits");
+        let stacked_tmp = alloc!("stacked_tmp");
+        let latent_in = alloc!("latent_in");
+        let xq = alloc!("xq");
+        let xs = alloc!("xs");
+        let topk_ids = alloc!("topk_ids");
+        let topk_weights = alloc!("topk_weights");
+        let dst2src = alloc!("dst2src");
+        let src2dst = alloc!("src2dst");
+        let pair_token = alloc!("pair_token");
+        let expert_count = alloc!("expert_count");
+        let expert_offset = alloc!("expert_offset");
+        let tile_expert = alloc!("tile_expert");
+        let tile_start = alloc!("tile_start");
+        let tile_count = alloc!("tile_count");
+        let expert_list = alloc!("expert_list");
+        let used_count = alloc!("used_count");
+        let mid_q = alloc!("mid_q");
+        let mid_s = alloc!("mid_s");
+        let y2 = alloc!("y2");
+        let latent_sum = alloc!("latent_sum");
+        let normed = alloc!("normed");
+        let routed_out = alloc!("routed_out");
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(Self {
+            capacity,
+            hidden: cfg.hidden,
+            experts: cfg.experts,
+            topk: cfg.expert_topk,
+            inter: cfg.expert_hidden,
+            latent: cfg.expert_latent,
+            table: table_buf,
+            router_logits,
+            stacked_tmp,
+            latent_in,
+            xq,
+            xs,
+            topk_ids,
+            topk_weights,
+            dst2src,
+            src2dst,
+            pair_token,
+            expert_count,
+            expert_offset,
+            tile_expert,
+            tile_start,
+            tile_count,
+            expert_list,
+            used_count,
+            mid_q,
+            mid_s,
+            y2,
+            latent_sum,
+            normed,
+            routed_out,
+        })
+    }
+
+    fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
+        result.map_err(|e| format!("NemoChonk MoE {op}: CUDA error {e}"))
+    }
+
+    fn w(weights: &MoeWeights<'_>, id: usize) -> Result<*mut c_void, String> {
+        weights.store.device_ptr(id)
+    }
+
+    fn check(&self, weights: &MoeWeights<'_>, rows: usize, max_rows: usize) {
+        assert!(self.capacity >= max_rows);
+        assert!(rows >= 1 && rows <= max_rows);
+        assert_eq!(weights.hidden, self.hidden);
+        assert_eq!(weights.experts, self.experts);
+        assert_eq!(weights.topk, self.topk);
+        assert_eq!(weights.inter, self.inter);
+        assert_eq!(weights.latent, self.latent);
+    }
+
+    pub(crate) fn fill_table(&self, weights: &MoeWeights<'_>) -> Result<(), String> {
+        let base = |id: usize| -> Result<u64, String> {
+            Ok(weights.store.device_ptr(id)? as usize as u64)
+        };
+        let (w1q, w1s, w2q, w2s) = (
+            base(weights.w1_q)?,
+            base(weights.w1_s)?,
+            base(weights.w2_q)?,
+            base(weights.w2_s)?,
+        );
+        let s1q = (weights.inter * (weights.latent / 2)) as u64;
+        let s1s = (weights.inter * (weights.latent / 32)) as u64;
+        let s2q = (weights.latent * (weights.inter / 2)) as u64;
+        let s2s = (weights.latent * (weights.inter / 32)) as u64;
+        let mut ptrs = Vec::with_capacity(4 * weights.experts);
+        for e in 0..weights.experts as u64 {
+            ptrs.push(w1q + e * s1q);
+            ptrs.push(w1s + e * s1s);
+            ptrs.push(w2q + e * s2q);
+            ptrs.push(w2s + e * s2s);
+        }
+        self.table.copy_from_host(&ptrs).map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn router_latent_decode(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        shortcut: *const c_void,
+        router_out: *mut f32,
+        latent_out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.check(
+            weights,
+            rows,
+            self.capacity.min(crate::ROW_INVARIANT_MAX_T),
+        );
+        Self::cuda(
+            "router/latent decode",
+            nemochonk::stacked_decode(
+                stream,
+                shortcut,
+                Self::w(weights, weights.input)?,
+                router_out,
+                latent_out,
+                rows,
+                self.experts,
+                self.latent,
+                self.hidden,
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn router_latent_prefill(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &MoeWeights<'_>,
+        shortcut: *const c_void,
+        router_out: *mut f32,
+        latent_out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.check(weights, rows, self.capacity);
+        lt.gemm_bf16_f32(
+            stream,
+            shortcut,
+            Self::w(weights, weights.input)?,
+            self.stacked_tmp.as_ptr() as *mut f32,
+            rows,
+            self.experts + self.latent,
+            self.hidden,
+        )
+        .map_err(|e| format!("NemoChonk MoE prefill router GEMM: CUDA error {e}"))?;
+        Self::cuda(
+            "stacked split",
+            nemochonk::stacked_split(
+                stream,
+                self.stacked_tmp.as_ptr() as *const f32,
+                router_out,
+                latent_out,
+                rows,
+                self.experts,
+                self.latent,
+            ),
+        )
+    }
+
+    pub(crate) fn route(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        router_logits: *const f32,
+        ids: *mut i32,
+        wts: *mut f32,
+        rows: usize,
+    ) -> Result<(), String> {
+        let bias = Self::w(weights, weights.bias)? as *const f32;
+        Self::cuda(
+            "route",
+            inkling2::router_topk(
+                stream,
+                router_logits,
+                bias,
+                wts,
+                ids,
+                rows,
+                self.experts,
+                self.topk,
+                ROUTED_SCALE,
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn experts_decode(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        latent_input: *const c_void,
+        ids: *const i32,
+        wts: *const f32,
+        latent_sum_out: *mut f32,
+        normed_out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.check(
+            weights,
+            rows,
+            self.capacity.min(crate::ROW_INVARIANT_MAX_T),
+        );
+        let p = rows * self.topk;
+        Self::cuda(
+            "expert decode quantize",
+            nemochonk::mxfp8_quant(
+                stream,
+                latent_input,
+                self.xq.as_ptr(),
+                self.xs.as_ptr(),
+                rows,
+                self.latent,
+            ),
+        )?;
+        Self::cuda(
+            "expert group",
+            nemochonk::decode_group(
+                stream,
+                ids,
+                self.dst2src.as_ptr() as *mut i32,
+                self.pair_token.as_ptr() as *mut i32,
+                self.expert_list.as_ptr() as *mut i32,
+                self.used_count.as_ptr() as *mut i32,
+                rows,
+                self.topk,
+                self.experts,
+            ),
+        )?;
+        Self::cuda(
+            "expert decode w1",
+            nemochonk::experts_decode_w1(
+                stream,
+                self.xq.as_ptr(),
+                self.xs.as_ptr(),
+                self.table.as_ptr(),
+                self.dst2src.as_ptr() as *const i32,
+                self.pair_token.as_ptr() as *const i32,
+                self.expert_list.as_ptr() as *const i32,
+                self.used_count.as_ptr() as *const i32,
+                self.mid_q.as_ptr(),
+                self.mid_s.as_ptr(),
+                self.inter,
+                self.latent,
+                p,
+            ),
+        )?;
+        Self::cuda(
+            "expert decode w2",
+            nemochonk::experts_decode_w2(
+                stream,
+                self.mid_q.as_ptr(),
+                self.mid_s.as_ptr(),
+                self.table.as_ptr(),
+                self.dst2src.as_ptr() as *const i32,
+                self.expert_list.as_ptr() as *const i32,
+                self.used_count.as_ptr() as *const i32,
+                self.y2.as_ptr() as *mut f32,
+                self.latent,
+                self.inter,
+                p,
+            ),
+        )?;
+        let norm_w = Self::w(weights, weights.routed_norm)?;
+        Self::cuda(
+            "combine/norm",
+            nemochonk::moe_combine_norm(
+                stream,
+                self.y2.as_ptr() as *const f32,
+                ptr::null(),
+                wts,
+                norm_w,
+                latent_sum_out,
+                normed_out,
+                rows,
+                self.topk,
+                self.latent,
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn experts_prefill(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        latent_input: *const c_void,
+        ids: *const i32,
+        wts: *const f32,
+        latent_sum_out: *mut f32,
+        normed_out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.check(weights, rows, self.capacity);
+        Self::cuda(
+            "expert prefill quantize",
+            nemochonk::mxfp8_quant(
+                stream,
+                latent_input,
+                self.xq.as_ptr(),
+                self.xs.as_ptr(),
+                rows,
+                self.latent,
+            ),
+        )?;
+        let max_tiles = inkling2_mma::moe_max_tiles(rows, self.experts, self.topk, PREFILL_BM);
+        assert!(max_tiles <= self.tile_expert.bytes() / 4);
+        unsafe {
+            inkling2_mma::moe_sort(
+                stream,
+                ids,
+                self.dst2src.as_ptr() as *mut i32,
+                self.src2dst.as_ptr() as *mut i32,
+                self.pair_token.as_ptr() as *mut i32,
+                self.expert_count.as_ptr() as *mut i32,
+                self.expert_offset.as_ptr() as *mut i32,
+                self.tile_expert.as_ptr() as *mut i32,
+                self.tile_start.as_ptr() as *mut i32,
+                self.tile_count.as_ptr() as *mut i32,
+                rows,
+                self.experts,
+                self.topk,
+                PREFILL_BM,
+            )
+            .map_err(|e| format!("NemoChonk MoE prefill sort: CUDA error {e}"))?;
+        }
+        Self::cuda(
+            "expert prefill w1",
+            nemochonk::expert_w1_mxfp4(
+                stream,
+                self.xq.as_ptr(),
+                self.xs.as_ptr(),
+                self.table.as_ptr(),
+                self.tile_expert.as_ptr() as *const i32,
+                self.tile_start.as_ptr() as *const i32,
+                self.tile_count.as_ptr() as *const i32,
+                self.pair_token.as_ptr() as *const i32,
+                self.mid_q.as_ptr(),
+                self.mid_s.as_ptr(),
+                self.inter,
+                self.latent,
+                max_tiles,
+            ),
+        )?;
+        Self::cuda(
+            "expert prefill w2",
+            nemochonk::expert_w2_mxfp4(
+                stream,
+                self.mid_q.as_ptr(),
+                self.mid_s.as_ptr(),
+                self.table.as_ptr(),
+                self.tile_expert.as_ptr() as *const i32,
+                self.tile_start.as_ptr() as *const i32,
+                self.tile_count.as_ptr() as *const i32,
+                self.y2.as_ptr() as *mut f32,
+                self.latent,
+                self.inter,
+                max_tiles,
+            ),
+        )?;
+        let norm_w = Self::w(weights, weights.routed_norm)?;
+        Self::cuda(
+            "combine/norm",
+            nemochonk::moe_combine_norm(
+                stream,
+                self.y2.as_ptr() as *const f32,
+                self.src2dst.as_ptr() as *const i32,
+                wts,
+                norm_w,
+                latent_sum_out,
+                normed_out,
+                rows,
+                self.topk,
+                self.latent,
+            ),
+        )
+    }
+
+    pub(crate) fn up_decode(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        normed: *const c_void,
+        out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.check(
+            weights,
+            rows,
+            self.capacity.min(crate::ROW_INVARIANT_MAX_T),
+        );
+        Self::cuda(
+            "up decode",
+            kernels::skinny_gemm(
+                stream,
+                normed,
+                Self::w(weights, weights.up)?,
+                out,
+                rows,
+                self.hidden,
+                self.latent,
+            ),
+        )
+    }
+
+    pub(crate) fn up_prefill(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &MoeWeights<'_>,
+        normed: *const c_void,
+        out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.check(weights, rows, self.capacity);
+        lt.gemm_bf16_raw(
+            stream,
+            normed,
+            Self::w(weights, weights.up)?,
+            out,
+            rows,
+            self.hidden,
+            self.latent,
+        )
+        .map_err(|e| format!("NemoChonk MoE up prefill: CUDA error {e}"))
+    }
+
+    pub(crate) fn routed_decode(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        shortcut: *const c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.fill_table(weights)?;
+        self.router_latent_decode(
+            stream,
+            weights,
+            shortcut,
+            self.router_logits.as_ptr() as *mut f32,
+            self.latent_in.as_ptr(),
+            rows,
+        )?;
+        self.route(
+            stream,
+            weights,
+            self.router_logits.as_ptr() as *const f32,
+            self.topk_ids.as_ptr() as *mut i32,
+            self.topk_weights.as_ptr() as *mut f32,
+            rows,
+        )?;
+        self.experts_decode(
+            stream,
+            weights,
+            self.latent_in.as_ptr(),
+            self.topk_ids.as_ptr() as *const i32,
+            self.topk_weights.as_ptr() as *const f32,
+            self.latent_sum.as_ptr() as *mut f32,
+            self.normed.as_ptr(),
+            rows,
+        )?;
+        self.up_decode(
+            stream,
+            weights,
+            self.normed.as_ptr(),
+            self.routed_out.as_ptr(),
+            rows,
+        )
+    }
+
+    pub(crate) fn routed_prefill(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &MoeWeights<'_>,
+        shortcut: *const c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.fill_table(weights)?;
+        self.router_latent_prefill(
+            stream,
+            lt,
+            weights,
+            shortcut,
+            self.router_logits.as_ptr() as *mut f32,
+            self.latent_in.as_ptr(),
+            rows,
+        )?;
+        self.route(
+            stream,
+            weights,
+            self.router_logits.as_ptr() as *const f32,
+            self.topk_ids.as_ptr() as *mut i32,
+            self.topk_weights.as_ptr() as *mut f32,
+            rows,
+        )?;
+        self.experts_prefill(
+            stream,
+            weights,
+            self.latent_in.as_ptr(),
+            self.topk_ids.as_ptr() as *const i32,
+            self.topk_weights.as_ptr() as *const f32,
+            self.latent_sum.as_ptr() as *mut f32,
+            self.normed.as_ptr(),
+            rows,
+        )?;
+        self.up_prefill(
+            stream,
+            lt,
+            weights,
+            self.normed.as_ptr(),
+            self.routed_out.as_ptr(),
+            rows,
+        )
+    }
+}

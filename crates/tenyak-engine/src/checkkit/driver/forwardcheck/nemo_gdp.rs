@@ -104,10 +104,15 @@ pub(in crate::checkkit::driver) fn run(
         ModelStore::open_with_policy(model_dir, StorePolicy::from_config(cfg, false), options)
             .expect("open checkpoint");
     if golden_dir.join("text600.safetensors").is_file() {
+        let ffn_ok = super::nemo_ffn::run_real(cfg_nemo, &store, golden_dir);
         real(cfg_nemo, &store, golden_dir);
+        if !ffn_ok {
+            std::process::exit(1);
+        }
         return;
     }
     super::nemo_residual::run(cfg_nemo, &store, golden_dir);
+    let tiny_ffn_ok = super::nemo_ffn::run_tiny(cfg_nemo, &store, golden_dir);
     let forward =
         Golden::open(&golden_dir.join("forward.safetensors")).expect("served forward goldens");
     let decode =
@@ -376,6 +381,7 @@ pub(in crate::checkkit::driver) fn run(
         ok &= negative.is_finite() && negative > 6e-3;
         println!("block {layer} reset history negative control mixer_out rel L2 {negative:.3e}");
     }
+    ok &= tiny_ffn_ok;
     println!(
         "NemoChonk GDP forwardcheck: {}",
         if ok { "PASS" } else { "FAIL" }

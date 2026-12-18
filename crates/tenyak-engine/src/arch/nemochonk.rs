@@ -5,7 +5,10 @@ use tenyak_model::nemochonk::{NemoConfig, NemoMixer};
 
 use crate::KvDtype;
 
+pub(crate) mod ffn;
 pub(crate) mod gdp;
+pub(crate) mod head;
+pub(crate) mod moe;
 
 pub(crate) const FORWARD_PENDING: &str = "NemoChonk forward pass is not implemented yet";
 
