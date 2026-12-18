@@ -58,6 +58,9 @@ pub struct DflashInfo {
     /// Length of the packed device weight vector (`DflashDraft::load`'s walk).
     pub packed_len: u64,
     pub fp8: bool,
+    /// The checkpoint's own MTP head is kept beside DFlash2 (`--mtp-head`), so
+    /// the MTP aux rows count in the pooled reach.
+    pub include_mtp: bool,
 }
 
 /// Prefix-cache configuration relevant to memory.
@@ -212,7 +215,11 @@ impl PlanInputs {
                 PlanArch::Qwen4Moe => self.qwen.as_ref().is_some_and(|q| q.has_mtp),
                 PlanArch::Inkling2Loop => self.inkling.as_ref().is_some_and(|i| i.mtp.is_some() && i.has_fuse),
             },
-            _ => false,
+            DrafterInfo::Dflash2(d) => match self.arch {
+                PlanArch::Qwen4Moe => d.include_mtp && self.qwen.as_ref().is_some_and(|q| q.has_mtp),
+                PlanArch::Inkling2Loop => false,
+            },
+            DrafterInfo::Off => false,
         }
     }
     pub fn dflash(&self) -> Option<&DflashInfo> {

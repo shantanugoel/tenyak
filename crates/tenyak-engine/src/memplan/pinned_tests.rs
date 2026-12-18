@@ -242,6 +242,7 @@ impl Builder {
                 file_len: (DF_FILE as i64 + self.dflash_file_delta) as u64,
                 packed_len: DF_PACKED,
                 fp8: false,
+                include_mtp: false,
             }),
             (true, "mtp") => DrafterInfo::CheckpointOwn,
             (false, "dspark") => DrafterInfo::CheckpointOwn,
@@ -1627,3 +1628,4 @@ fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
         state_plan.device_bytes() as u64 + with_head + ws_device + (8u64 << 30)
     );
 }
+
