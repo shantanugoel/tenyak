@@ -95,22 +95,6 @@ pub(crate) fn bank_committed_slots(banks: &[&crate::state::KvBank], slots: usize
         .sum()
 }
 
-/// Qwen4's banks: the trunk QSA bank plus the optional MTP head's QSA bank; 0
-/// for a dense pool (its rows are charged in the state device bytes).
-pub(crate) fn qwen_bank_committed(
-    state: &crate::state::Qwen4StatePool,
-    drafter: &crate::spec::ActiveDrafter,
-    slots: usize,
-) -> usize {
-    if !state.paged {
-        return 0;
-    }
-    match drafter.kv_bank() {
-        Some(h) => bank_committed_slots(&[&state.qsa, h], slots),
-        None => bank_committed_slots(&[&state.qsa], slots),
-    }
-}
-
 impl crate::runner::Runtime {
     pub(crate) fn kv_quiesce(&self) -> Result<(), String> {
         self.stream

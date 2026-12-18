@@ -395,6 +395,20 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_inkling_lm_head_f32_coded(
+        x: *const c_void,
+        cw: *const c_void,
+        rawtab: *const c_void,
+        base: c_int,
+        ks: c_int,
+        nblk: c_int,
+        out: *mut f32,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        cap: f32,
+        s: *mut c_void,
+    ) -> c_int;
     fn ty_inkling_lm_head_f32_softcap(
         x: *const c_void,
         w: *const c_void,
@@ -1219,6 +1233,34 @@ pub fn moe_combine(
             s.as_ptr(),
         )
     })
+}
+
+/// Return true when the coded kernel handles this LM head shape.
+#[allow(clippy::too_many_arguments)]
+pub fn lm_head_f32_coded(
+    s: &Stream,
+    x: *const c_void,
+    head: &crate::coded::CodedMat,
+    out: *mut f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    cap: f32,
+) -> Result<bool, i32> {
+    if n > head.n || k != head.k {
+        return Ok(false);
+    }
+    let rc = unsafe {
+        ty_inkling_lm_head_f32_coded(
+            x, head.cw, head.rawtab, head.base, head.ks, head.nblk, out,
+            m as c_int, n as c_int, k as c_int, cap, s.as_ptr(),
+        )
+    };
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        other => Err(other),
+    }
 }
 
 /// BF16xBF16->FP32 LM-head `[T, H] @ [V_unpad, H]^T` with fused `cap * tanh(acc / cap)`.

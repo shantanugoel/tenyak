@@ -382,8 +382,8 @@ and the memory/RSS breakdown.
   FP8 at 8k), where the step measures 22.61 ms — 1.137× of the new floor. Kernels use
   programmatic dependent launch, so small kernels hide under the next GEMV's
   weight prefetch, and decode graphs are replayed up to 64 rows: a pass is captured
-  on its key's second sighting, once the weights are resident (and, on Qwen4, the
-  coded copy has settled), and the cache holds 64 graphs and is flushed whole when
+  on its key's second sighting, once the weights are resident and the coded copy
+  has settled, and the cache holds 64 graphs and is flushed whole when
   full (`tenyak:graph_*` in `crates/tenyak-serve/README.md` measures this policy).
   One driver, `Runtime::graph_pass` (`runner/graph.rs`), does this for every model:
   a runner supplies its key, its exclusions and `capture_ready`.

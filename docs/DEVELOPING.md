@@ -62,7 +62,7 @@ prefix, since any one of them alone fails at link time.
 `tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
 are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
 a skinny file does not rebuild one 35 s unit. The lossless coded-weight GEMM (`tenyak_skinny_coded.cuh`, #60)
-is 24 kernels in 4 more shards (`tenyak_skinny_coded_s0..s3.cu`, ≈ 3 s each); they include `tenyak_skinny.cuh`
+is compiled in 4 more shards (`tenyak_skinny_coded_s0..s3.cu`, ≈ 3 s each); they include `tenyak_skinny.cuh`
 but leave the raw shards' machine code untouched (`tools/sasscmp` prints IDENTICAL for `tenyak_skinny_s*.o`). The coded decode helpers
 (`coded_decode8`, `coded_patch`) live in `tenyak_coded_dec.cuh`, shared with the coded hyper-connection kernels in `tenyak_hc.cu` (#71). A kernel edit now costs the
 build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
@@ -136,7 +136,7 @@ ignored): add explicit paths.
   exit 2 if that state changes while they time. A run whose weights can never
   become resident (`TENYAK_WARM=0`, or a pooled KV cache that leaves the warm
   budget too small) therefore fails at pass 2: `--repeat 1` times the cold pass
-  alone. Inkling has no coded copy yet (#69): its phase reads `none`.
+  alone. Inkling's copy is 1.47 GiB (`qrg_sink_w`, `wo_ud`, `lm_head`).
 * **Two processes cannot both load the BF16 checkpoint**, and any timing taken
   while another process is on the GPU is worthless.
 * **A PR that adds memory resident through Steady** must add its rows to

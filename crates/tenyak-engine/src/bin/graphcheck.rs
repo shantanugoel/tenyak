@@ -421,6 +421,25 @@ fn longest_slot(groups_per_call: &[&[usize]]) -> usize {
     lens.into_iter().max().unwrap_or(0) + 1
 }
 
+// Run with the tiny Inkling checkpoint and --drafter off so Runtime owns the
+// only store reference before packing. A DSpark clone would mask this path.
+fn drop_mid_pack(model: &Path, token: u32) {
+    let mut engine = checkkit::build(checkkit::options(model, 16, 1, 64, 16)).expect("engine");
+    let slot = engine.new_sequence().expect("drop-mid-pack slot");
+    assert_eq!(std::sync::Arc::strong_count(engine.store()), 1, "store owners before packing");
+    for _ in 0..16 {
+        if engine.coded_phase() != CodedPhase::Pending {
+            break;
+        }
+        engine.forward(slot, &[token]).expect("drop-mid-pack forward");
+    }
+    assert_eq!(engine.coded_phase(), CodedPhase::Packing);
+    assert_eq!(std::sync::Arc::strong_count(engine.store()), 2, "store owners during packing");
+    drop(engine);
+    tenyak_cuda::legacy_sync().expect("drop-mid-pack device sync");
+    println!("drop-mid-pack: PASS");
+}
+
 fn main() {
     knobs::scan();
     let mut args: Vec<String> = std::env::args().collect();
@@ -431,6 +450,10 @@ fn main() {
     // the synthetic prompt is Qwen4-sized; fold it into this checkpoint's
     // vocabulary (ids inside it come back unchanged)
     let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
+    if args.iter().any(|arg| arg == "--drop-mid-pack") {
+        drop_mid_pack(model, fold_into_vocab(13, vocab));
+        return;
+    }
     let prompt: Vec<u32> = (0..plen).map(|i| fold_into_vocab(((i * 7919 + 13) % 150000) as u32, vocab)).collect();
 
     // The permutation cases (T, A, B, C) and the two boundary shapes.

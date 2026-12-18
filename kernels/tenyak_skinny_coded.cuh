@@ -17,6 +17,7 @@
 #include "tenyak_coded_dec.cuh"
 #include "tenyak_coded_fmt.h"
 #include "tenyak_skinny_coded_launch.h"
+#include "tenyak_skinny_coded_blocks.cuh"
 
 namespace {
 
@@ -181,6 +182,16 @@ template <int M>
 cudaError_t launch_coded_m(const void *x, const void *cw, const void *rawtab, int base, int ks,
                            int nblk, void *y, int n, int k, cudaStream_t s) {
     constexpr int RB = M > 8 ? 2 : 4;  // the raw kernel's R at KS = 1; any R gives the same bits
+    constexpr int small = ty_coded::chunks_per_lane(2304);
+    if (ty_coded::chunks_per_lane(k) != 4) {
+        if constexpr (M <= coded_inkling_max_m(1)) {
+            if (ks == 1) return ::launch_coded_blocks<M, RB, 1, small, false>(x, cw, rawtab, base, y, n, k, nblk, 0.f, s);
+        }
+        if constexpr (M <= coded_inkling_max_m(2)) {
+            if (ks == 2) return ::launch_coded_blocks<M, 2, 2, small, false>(x, cw, rawtab, base, y, n, k, nblk, 0.f, s);
+        }
+        return cudaErrorInvalidValue;
+    }
     if (ks == 1) return ::launch_coded<M, RB, 1>(x, cw, rawtab, base, y, n, k, nblk, s);
     if constexpr (M <= coded_max_m(2)) {
         if (ks == 2) return ::launch_coded<M, 2, 2>(x, cw, rawtab, base, y, n, k, nblk, s);

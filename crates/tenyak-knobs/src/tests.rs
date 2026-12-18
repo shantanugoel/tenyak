@@ -1015,6 +1015,7 @@ fn ns_conflicts() {
     // (pairs): every case must leave an error and resolve no value at all
     let cases: &[&[(&str, &str)]] = &[
         &[(DBG, "nopdl,pdl=1")],
+        &[(CHK, "coded-async")],
         &[(CHK, "coded-force,coded-zero-trailer")],
         &[("TENYAK_CODED", "0"), (CHK, "coded-force")],
         &[("TENYAK_CODED", "off"), (CHK, "coded-force")],

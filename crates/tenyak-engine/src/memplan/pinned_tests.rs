@@ -135,6 +135,25 @@ fn coded_info(mtp: bool) -> CodedInfo {
     CodedInfo { dense_rows: mk(dense_slab, dense_pack), both_rows: mk(both_slab, both_pack), requested: true }
 }
 
+fn inkling_coded_info() -> CodedInfo {
+    use tenyak_cuda::coded::{plan_ks, SlabLayout};
+    let (cfg, _, _) = inkling_cfg();
+    let h = cfg.hidden_size;
+    let mut shapes = vec![(cfg.vocab_size, h, plan_ks(cfg.vocab_size, h, false).unwrap())];
+    for l in 0..cfg.num_hidden_layers {
+        let (nq, hd) = if cfg.is_global_layer(l) {
+            (cfg.num_attention_heads, cfg.head_dim)
+        } else {
+            (cfg.swa_num_attention_heads, cfg.swa_head_dim)
+        };
+        for (n, k) in [(2 * nq * hd + nq * cfg.d_rel + nq, h), (h, nq * hd)] {
+            shapes.push((n, k, plan_ks(n, k, false).unwrap()));
+        }
+    }
+    let dense_rows = SlabLayout::new(&shapes).packer_rows();
+    CodedInfo { both_rows: dense_rows.clone(), dense_rows, requested: true }
+}
+
 struct Builder {
     arch: PlanArch,
     dtype: KvDtype,
@@ -251,10 +270,12 @@ impl Builder {
             (false, "dspark") => DrafterInfo::CheckpointOwn,
             _ => DrafterInfo::Off,
         };
-        let coded = if qwen && self.coded_requested {
+        let coded = if !self.coded_requested {
+            CodedInfo::none()
+        } else if qwen {
             coded_info(self.drafter == "mtp")
         } else {
-            CodedInfo::none()
+            inkling_coded_info()
         };
         let paged = self.cap.is_some();
         PlanInputs {
@@ -334,18 +355,22 @@ const PUBLISHED: &[(&str, &str, usize, &str, u64, &str, &str, bool)] = &[
     ("F", "bf16", 720896, "dflash2", 111641769144 + BOOT_DELTA, "D", "H", true),
     ("F", "bf16", 786432, "dflash2", 117202367160 + BOOT_DELTA, "R", "R", true),
     ("F", "fp8", 1048576, "dflash2", 97893887672 + BOOT_DELTA, "H", "H", true),
-    ("I", "bf16", 393216, "dspark", 92692686708 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
-    ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
-    ("I", "bf16", 589824, "dspark", 121683715956 - INKLING_ATTN_COPY + BOOT_DELTA, "-", "-", true),
-    ("I", "fp8", 786432, "dspark", 95_231_256_436, "-", "-", true),
-    ("I", "fp8", 917504, "dspark", 105_196_922_740, "-", "-", true),
-    ("I", "fp8", 983040, "dspark", 110_179_755_892, "-", "-", true),
-    ("I", "fp8", 1048576, "dspark", 115_162_589_044, "-", "-", true),
+    ("I", "bf16", 393216, "dspark", 93_419_317_108, "D", "D", true),
+    ("I", "bf16", 524288, "dspark", 112_746_669_940, "D", "D", true),
+    ("I", "bf16", 589824, "dspark", 122_410_346_356, "R", "R", true),
+    ("I", "fp8", 786432, "dspark", 95_231_256_436, "D", "D", true),
+    ("I", "fp8", 917504, "dspark", 105_196_922_740, "D", "D", true),
+    ("I", "fp8", 983040, "dspark", 110_179_755_892, "D", "D", true),
+    ("I", "fp8", 1048576, "dspark", 115_162_589_044, "R", "D", true),
 ];
 
 fn builder_for(model: &str, dtype: &str, len: usize, drafter: &'static str) -> Builder {
     let mut b = match model {
-        "I" => Builder::inkling(dtype, len, drafter),
+        "I" => {
+            let mut inkling = Builder::inkling(dtype, len, drafter);
+            inkling.coded_requested = true;
+            inkling
+        }
         _ => Builder::qwen(dtype, len, drafter),
     };
     // FP8 checkpoint has its own warmable weights; the fixture shares the same

@@ -12,7 +12,7 @@
 //! against the host reference packer (`coded::reference_pack`) and the host round trip, then runs the coded
 //! GEMM and `ty_skinny_gemm` at M = 1..16 and compares every output bit (so also `Inf` and `NaN` weights, `+-0`,
 //! subnormals, escapes in a chunk, raw blocks, `k` tails that leave a block partly padding, a row prefix, and a row view
-//! of the packed matrix (`CodedMat::rows`, `kv_w`'s K / V halves) against the raw kernel on the same rows).
+//! of the packed matrix (`CodedMat::rows`) against the raw kernel on the same rows).
 //! A coded call the dispatcher declines (M above the limit for the K split) must return "raw", never a result.
 //! The K split is taken from `ty_skinny_ks` at the `--big-n N` threshold (default 3072), so the same list
 //! serves threshold variants; a coded kernel summing in a different order than the raw kernel would differ
@@ -84,6 +84,15 @@ fn parse_big_n(args: &[String]) -> Result<Option<u32>, String> {
         }
     }
     Ok(found)
+}
+
+// Pin the dispatch limits from tenyak_skinny_coded_launch.h in the check.
+fn expected_coded_max_m(k: usize, ks: i32) -> usize {
+    match (k, ks) {
+        (2304 | 3072, 1) => 13,
+        (2304 | 3072, 2) => 8,
+        _ => 16,
+    }
 }
 
 #[derive(Default)]
@@ -231,7 +240,7 @@ fn selftest_case(
         let dev_cw: Vec<u8> = d2h(mat.cw, cw.len());
         if dev_cw != cw {
             let at = dev_cw.iter().zip(&cw).position(|(a, b)| a != b).unwrap();
-            return Err(format!("{}: device packed bytes differ from the host packer at byte {at} (block {}, offset {})", c.name, at / coded::BLK, at % coded::BLK));
+            return Err(format!("{}: device packed bytes differ from the host packer at byte {at} (block {}, offset {})", c.name, at / coded::block_bytes(c.k), at % coded::block_bytes(c.k)));
         }
         let dev_raw: Vec<u16> = d2h(mat.rawtab, raw.len());
         if dev_raw != raw {
@@ -280,7 +289,7 @@ fn selftest_case(
             let served = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &cm, y1.as_ptr(), m, n_call, opts)
                 .map_err(|e| format!("coded gemm: cuda {e}"))?;
             s.sync().map_err(|e| format!("sync: cuda {e}"))?;
-            let want_served = m <= 16;
+            let want_served = m <= expected_coded_max_m(c.k, ks_code);
             if served.is_some() != want_served {
                 return Err(format!("{}: M={m} n={n_call}: dispatcher served={served:?}, expected {want_served}", c.name));
             }
@@ -425,6 +434,60 @@ fn paired_probe(s: &Stream, counts: &mut KsCounts) -> Result<(), String> {
     Ok(())
 }
 
+fn selftest_coded_head(s: &Stream, small: bool, zero_trailer: bool) -> Result<(usize, usize), String> {
+    let mut shapes = vec![(128, 128, 2)];
+    if !small {
+        shapes.push((200_058, 2304, 1));
+    }
+    let (mut total, mut diffs) = (0, 0);
+    for (n, k, ks) in shapes {
+        let c = Case { name: "Inkling head", n, k, esc: 0.0005, special: false, prefix: 0, view: (0, 0) };
+        let mut w = gen_weights(&c, 121);
+        // Force both an escape trailer and a raw block, without special NaNs
+        // obscuring the signed FP32 softcap comparison.
+        w[0] = 0x7180;
+        w[k..k + 8].fill(0x7180);
+        let dw = upload(s, &w);
+        drop(w);
+        let pk = pack(dw.as_ptr(), n, k, ks, zero_trailer)?;
+        let head = pk.set.get(pk.key).ok_or("coded Inkling head refused")?;
+        let report = pk.set.report_of(pk.key).ok_or("missing coded Inkling head report")?;
+        if report.esc_blocks <= report.raw_blocks || report.raw_blocks == 0 {
+            return Err("coded Inkling head did not exercise both escapes and raw blocks".into());
+        }
+        let mut rng = Rng(253);
+        let x: Vec<u16> = (0..16 * k).map(|_| bf16(rng.normal())).collect();
+        let dx = upload(s, &x);
+        let raw = DeviceBuf::new(16 * n * 4).unwrap();
+        let coded = DeviceBuf::new(16 * n * 4).unwrap();
+        let mut shape_diffs = 0;
+        for cap in [0.0, 30.0] {
+            for m in 1..=16 {
+                tenyak_cuda::inkling2::lm_head_f32_softcap(s, dx.as_ptr(), dw.as_ptr(), raw.as_ptr().cast(), m, n, k, cap)
+                    .map_err(|e| format!("raw head: {e}"))?;
+                let ran = tenyak_cuda::inkling2::lm_head_f32_coded(
+                    s, dx.as_ptr(), head, coded.as_ptr().cast(), m, n, k, cap,
+                ).map_err(|e| format!("coded head: {e}"))?;
+                let expected = m <= expected_coded_max_m(k, ks);
+                if ran != expected {
+                    return Err(format!("coded head {m}x{n}x{k}: served={ran}, expected {expected}"));
+                }
+                s.sync().map_err(|e| format!("head sync: {e}"))?;
+                if !ran {
+                    continue;
+                }
+                let a: Vec<u32> = d2h(raw.as_ptr(), m * n);
+                let b: Vec<u32> = d2h(coded.as_ptr(), m * n);
+                shape_diffs += a.iter().zip(&b).filter(|(a, b)| a != b).count();
+                total += m * n;
+            }
+        }
+        println!("Inkling coded head {n}x{k}: {shape_diffs} differing FP32 logits");
+        diffs += shape_diffs;
+    }
+    Ok((total, diffs))
+}
+
 fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
     let s = Stream::new().expect("stream");
     let ms_all: Vec<usize> = (1..=16).collect();
@@ -437,6 +500,7 @@ fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
             case("ks2 k=2056 tail", 1024, 2056, 0.002, false, 0).with_view(256, 768),
             case("ks2 forced raw blocks", 768, 2048, 0.02, true, 0),
             case("tiny ks2 k=128", 256, 128, 0.0, true, 0),
+            case("Inkling qrg_sink_w", 6552, 2304, 0.001, true, 0),
         ]
     } else {
         vec![
@@ -455,6 +519,8 @@ fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
             case("ks2 forced raw blocks", 768, 2048, 0.02, true, 0),
             case("ks2 raw blocks 10%", 1024, 4096, 0.2, false, 0).with_view(256, 768),
             case("tiny ks2 k=128", 256, 128, 0.0, true, 0),
+            case("Inkling qrg_sink_w", 6552, 2304, 0.001, true, 0),
+            case("Inkling wo_ud", 2304, 3072, 0.001, true, 0),
             case("tiny ks2 k=64 n=128", 128, 64, 0.001, true, 0),
         ]
     };
@@ -478,6 +544,16 @@ fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
                 eprintln!("  ERROR {e}");
                 errors += 1;
             }
+        }
+    }
+    match selftest_coded_head(&s, small, zero_trailer) {
+        Ok((t, d)) => {
+            total += t;
+            diffs += d;
+        }
+        Err(e) => {
+            eprintln!("  ERROR {e}");
+            errors += 1;
         }
     }
     let mut verifier_ok = true;
@@ -574,9 +650,9 @@ fn bench(args: &[String], opts: SkinnyOpts) -> i32 {
         let pk = pack(dw0.as_ptr(), n, k, ks_code, false).expect("pack");
         let mat = *pk.set.get(pk.key).expect("matrix accepted");
         let rep = *pk.set.report_of(pk.key).unwrap();
-        let cw_bytes = n * ks_code as usize * mat.nblk as usize * coded::BLK;
-        let raw_tab = (rep.raw_blocks as usize).max(1) * coded::RAW_BLK_BYTES;
-        let stored = (cw_bytes + rep.raw_blocks as usize * coded::RAW_BLK_BYTES) as f64;
+        let cw_bytes = n * ks_code as usize * mat.nblk as usize * coded::block_bytes(k);
+        let raw_tab = (rep.raw_blocks as usize).max(1) * coded::raw_block_bytes(k);
+        let stored = (cw_bytes + rep.raw_blocks as usize * coded::raw_block_bytes(k)) as f64;
         println!(
             "{file} n={n} k={k} KS={ks_code} base={} escapes={} ({:.4}%) raw_blocks={} stored/raw bytes={:.4} ncopy={ncopy} passes={passes}",
             mat.base,
@@ -607,7 +683,7 @@ fn bench(args: &[String], opts: SkinnyOpts) -> i32 {
         s.sync().unwrap();
         let reps = if n > 100_000 { 16 } else { 100 };
         for &m in &ms {
-            let max_m = 16;
+            let max_m = expected_coded_max_m(k, ks.code());
             if m > max_m {
                 println!("  M={m:2}: above the coded limit ({max_m}), served raw");
                 continue;

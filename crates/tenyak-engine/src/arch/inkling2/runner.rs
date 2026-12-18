@@ -1823,8 +1823,37 @@ impl VerifySconvRec {
     }
 }
 
+/// Plan from the store's fused tensor metadata without resolving device weights.
+pub(crate) fn plan_coded(store: &ModelStore, cfg: &Inkling2TextConfig, mode: crate::coded::CodedMode) -> crate::coded::CodedState {
+    use crate::coded::{CodedLabel, CodedMode, CodedSource, CodedState};
+
+    let mut sources = Vec::new();
+    let label = |key| CodedLabel { key, plain_decode: true };
+    if mode != CodedMode::Off {
+        if let Some(head) = store.tensor("model.llm.unembed.weight") {
+            sources.push((label(head.id), CodedSource::Store(head.id)));
+        }
+        for l in 0..cfg.num_hidden_layers {
+            let prefix = format!("model.llm.layers.{l}.attn");
+            if let Some(info) = store.tensor(&format!("{prefix}.qrg_sink_w")) {
+                if let [n, k] = info.shape.as_slice() {
+                    sources.push((
+                        label(info.id),
+                        CodedSource::StoreRows { id: info.id, n: *n, k: *k, row_offset: 0 },
+                    ));
+                }
+            }
+            if let Some(info) = store.tensor(&format!("{prefix}.wo_ud.weight")) {
+                sources.push((label(info.id), CodedSource::Store(info.id)));
+            }
+        }
+    }
+    CodedState::from_sources(sources, store, mode)
+}
+
 pub struct Inkling2Runner {
     pub cfg: Inkling2TextConfig,
+    pub(crate) coded: crate::coded::CodedState,
     pub w: Inkling2Weights,
     pub ws: Inkling2Workspace,
     pub state: Inkling2StatePool,
@@ -1943,6 +1972,12 @@ impl Inkling2Runner {
             None
         };
 
+        let mut coded = plan_coded(store, &cfg, crate::coded::coded_mode());
+        if !plan.effective().dense_coded {
+            coded.disable_silent();
+        }
+        coded.arm_slab_report();
+
         crate::profile::load_mark("inkling2: DSpark drafter");
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
@@ -1957,7 +1992,7 @@ impl Inkling2Runner {
                     plan.layout.warm_claim_without_slab
                 ));
             }
-            let claimed = plan.layout.warm_claim_without_slab as usize;
+            let claimed = plan.layout.warm_claim_without_slab as usize + coded.planned_bytes_dense();
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
         }
@@ -1966,6 +2001,7 @@ impl Inkling2Runner {
 
         Ok(Self {
             cfg,
+            coded,
             w,
             ws,
             state,
@@ -2306,10 +2342,19 @@ impl Inkling2Runner {
         Ok(())
     }
 
-    /// Whether a graph captured now would keep the launches later calls make.  #69: false
-    /// while the coded copy is unsettled.
+    /// A captured graph retains the weight pointers it saw during capture.
     fn capture_ready(&self) -> bool {
-        true
+        self.coded.settled()
+    }
+
+    fn advance_coded(&mut self, rt: &mut Runtime) {
+        self.coded.advance(&mut crate::coded::LateCtx {
+            plan: &mut rt.memory_plan,
+            store: &rt.store,
+            trunk_bank: &self.state.global_kv,
+            drafter_bank: self.drafter.kv_bank(),
+            slots: self.state.slots,
+        });
     }
 
     pub(crate) fn forward_impl_inner(
@@ -2485,6 +2530,9 @@ impl Inkling2Runner {
         })?;
         let done = run == PassRun::Replayed;
         if run == (PassRun::Eager { stopped: true }) {
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            rt.store.release_expert_warmer();
+            self.advance_coded(rt);
             return Ok(Vec::new());
         }
         if self.state.paged && !done {
@@ -2527,6 +2575,7 @@ impl Inkling2Runner {
         }
         rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         rt.store.release_expert_warmer();
+        self.advance_coded(rt);
 
         for g in &groups {
             self.state.seq_len[g.slot] += g.len;
@@ -2663,6 +2712,15 @@ impl Inkling2Runner {
         h: usize,
         cap: f32,
     ) -> Result<(), String> {
+        if n <= SMALL_T_THRESHOLD {
+            if let Some(head) = self.coded.get(self.w.unembed.data_id()) {
+                let ran = inkling2::lm_head_f32_coded(&rt.stream, x_bf16, head, out_f32, n, v_unpad, h, cap)
+                    .map_err(|e| format!("coded lm_head: {e}"))?;
+                if ran {
+                    return Ok(());
+                }
+            }
+        }
         Self::compute_logits_f32_raw(rt, x_bf16, w_bf16, out_f32, n, v_unpad, h, cap)
     }
 
@@ -3294,10 +3352,10 @@ impl Inkling2Runner {
         let x_q_c = x_q_ptr as *const c_void;
         let qrg_w = rt.store.device_ptr(lw.qrg_sink_w)? as *const c_void;
         rt.lt
-            .gemm_bf16_raw(
+            .gemm_w(
                 s,
                 x_q_c,
-                qrg_w,
+                self.coded.w(lw.qrg_sink_w, qrg_w),
                 self.ws.qrg_sink.as_ptr(),
                 t,
                 qrg_dim,
@@ -3691,10 +3749,10 @@ impl Inkling2Runner {
         // ---- 4. o_proj + attn_sconv + block boundary --------------------
         let wo = rt.store.device_ptr(lw.wo_ud.data_id())?;
         rt.lt
-            .gemm_bf16_raw(
+            .gemm_w(
                 s,
                 self.ws.attn_out.as_ptr() as *const c_void,
-                wo as *const c_void,
+                self.coded.w(lw.wo_ud.data_id(), wo as *const c_void),
                 self.ws.attn_proj.as_ptr(),
                 t,
                 h,

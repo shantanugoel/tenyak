@@ -49,6 +49,11 @@ costs 0.00 ms: short-conv snapshots are batched, so nothing replays.
 | tok/s | 27.8 | 22.3 | 18.3 |
 | ms/token before #52 | 38.6 | 54.3 | 72.7 |
 
+Inkling packs lossless 768-weight blocks for `qrg_sink_w`, `wo_ud` and
+`lm_head` after the weights become resident (#69). The K/V projection stays
+raw. The coded matrices serve up to 13 rows with KS 1 and 8 with KS 2.
+See [configuration](../CONFIG.md) for the memory guard.
+
 **`--kv-cache-dtype fp8`** (issue #62, opt-in; the default stays bf16). The 8
 global-attention visits read an E4M3 cache with one fp32 scale per (token, kv
 head), the same format as Qwen4's: 1,056 B per token and layer instead of 2,048
@@ -149,9 +154,9 @@ Two changes made the difference (each measured alone with `ctxbench`, base and n
   the 54.6 ms step (measured before #66), so it can pay there (up to ~9.5 ms). 64k now decodes in 39.6 ms.
 - Issue #66 estimated 22.6 ms; it left out the expert block scales and the
   four MXFP8 layers (8-bit weights), which put the weight floor at 23.4 ms.
-- Follow-ups from this breakdown (filed as issues): coded dense weights for Inkling (the dense
-  2.73 GB and `lm_head` already stream at 231–235 GB/s, so only fewer bytes help), the
-  residual in the decode expert kernels, and the short-context attention fixed cost.
+- #69 completed the coded dense weights follow-up (the dense 2.73 GB and `lm_head` already
+  streamed at 231–235 GB/s). The residual in the decode expert kernels and the short-context
+  attention fixed cost remain open.
 
 ## Prefill
 

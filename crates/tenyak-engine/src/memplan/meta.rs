@@ -224,7 +224,12 @@ pub fn collect_inputs(
             let requested = mode != CodedMode::Off && !both_rows.is_empty();
             CodedInfo { dense_rows, both_rows, requested }
         }
-        PlanArch::Inkling2Loop => CodedInfo::none(),
+        PlanArch::Inkling2Loop => {
+            let cfg = &inkling.as_ref().ok_or("missing InklingInfo")?.cfg;
+            let st = crate::arch::inkling2::runner::plan_coded(store, cfg, coded_mode());
+            let dense_rows = st.packer_rows_dense().rows().to_vec();
+            CodedInfo { requested: !dense_rows.is_empty(), both_rows: dense_rows.clone(), dense_rows }
+        }
     };
 
     let mut assumptions = req.assumptions.clone();

@@ -116,12 +116,14 @@ extern "C" int ty_skinny_gemm_coded_opts(const void *x, const void *cw, const vo
     const int big_n = skinny_resolve_big_n(big_n_opt);
     if (big_n < 0) return -2;
     if (m < 1 || m > TY_ROW_INVARIANT_MAX_T || n < 1 || k < 8 || (k & 7) != 0) return 1;
-    if (ks < 1 || ks > 2 || m > ty_skinny::coded_max_m(ks) ||
-        ks != skinny_ks_for(n, k, big_n))
-        return 1;
+    if (ks < 1 || ks > 2 || ks != skinny_ks_for(n, k, big_n)) return 1;
+    const int max_m = ty_coded::chunks_per_lane(k) == 3
+        ? ty_skinny::coded_inkling_max_m(ks) : ty_skinny::coded_max_m(ks);
+    if (m > max_m) return 1;
     if (base < 0 || base > 120) return 1;
     const int chunks = k >> 3, per = (chunks + ks - 1) / ks;
-    if (nblk != (per + ty_coded::BLK_CHUNKS - 1) / ty_coded::BLK_CHUNKS) return 1;
+    const int block_chunks = 32 * ty_coded::chunks_per_lane(k);
+    if (nblk != (per + block_chunks - 1) / block_chunks) return 1;
     if ((((uintptr_t)x) | ((uintptr_t)cw) | ((uintptr_t)rawtab)) & 15) return 1;
     cudaStream_t s = (cudaStream_t)stream;
     cudaError_t e;

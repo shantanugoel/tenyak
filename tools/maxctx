@@ -9,8 +9,8 @@
     tools/maxctx calibrate DIR...
 
 The run starts one `tenyak-serve` with the published preset defaults, drives it
-through boot, one probe chat, warm completion (`[memory] warm_done` and, for
-Qwen with `state=resident`, `[memory] coded_slab_bytes`), four checked chats,
+through boot, one probe chat, warm completion (`[memory] warm_done` and, with
+`state=resident`, `[memory] coded_slab_bytes`), four checked chats,
 a 20 s settle, optional three-slot fill, three streams plus the long prompt,
 and a final checked chat.  Every 0.1 s it samples MemAvailable and the full
 breakdown, timestamps each log line as it arrives (0.2 s poll), and SIGKILLs
@@ -254,9 +254,13 @@ def find_int(lines, regex):
     return None
 
 
-def parse_coding(lines, is_qwen):
-    if not is_qwen:
-        return {"coding": "n/a", "pack_unreliable": False, "coded_off": False}
+def coding_settled(lines):
+    return find_coded_slab(lines) is not None or any(
+        line.startswith(("[coded] off:", "[coded] off for this run:")) for _, line in lines
+    )
+
+
+def parse_coding(lines):
     last = None
     saw_off_fail = False
     saw_off_auto = False
@@ -758,17 +762,13 @@ def run_cmd(args, server_bin=None):
                     break
                 lines = tailer.snapshot()
                 wd = find_warm_done(lines)
-                slab_line = find_coded_slab(lines)
                 if wd is not None:
                     last_done = wd
                     state = wd["state"]
-                    if not is_qwen:
-                        warm_state = state
-                        break
                     if state in ("no_warmer", "halted"):
                         warm_state = state
                         break
-                    if state == "resident" and slab_line is not None:
+                    if state == "resident" and coding_settled(lines):
                         warm_state = state
                         break
                 now = time.monotonic()
@@ -967,7 +967,7 @@ def run_cmd(args, server_bin=None):
         breakdown = {k: int(min_sample["mem"].get(k, 0)) for k in MEM_KEYS + PROC_KEYS}
         required_peak = find_int(lines, REQ_RE)
         effective_peak = find_int(lines, EFF_RE)
-        coding = parse_coding(lines, is_qwen)
+        coding = parse_coding(lines)
         wd = find_warm_done(lines)
         slab_line = find_coded_slab(lines)
         slab_min = slab_at_minimum(min_sample["t"], slab_line)

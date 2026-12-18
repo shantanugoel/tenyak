@@ -763,33 +763,41 @@ impl Engine {
 
     /// Block until the lossless coded copy of the decode weights is packed (or coding is off for this
     /// run): a benchmark calls this before the timed decode so it never measures a raw/coded mix.
-    /// A no-op for a model without one.
     pub fn wait_coded(&mut self) -> Result<(), String> {
         let plan = &mut self.rt.memory_plan;
         let store = &self.rt.store;
         match &mut self.runner {
             ModelRunner::Qwen4(q) => {
                 let slots = q.state.slots;
-                let mut ctx = crate::coded::LateCtx { plan, store, state: &q.state, drafter: &q.drafter, slots };
+                let mut ctx = crate::coded::LateCtx {
+                    plan, store, trunk_bank: &q.state.qsa, drafter_bank: q.drafter.kv_bank(), slots,
+                };
                 q.coded.wait(&mut ctx)
             }
-            ModelRunner::Inkling2(_) => Ok(()),
+            ModelRunner::Inkling2(i) => {
+                let mut ctx = crate::coded::LateCtx {
+                    plan, store, trunk_bank: &i.state.global_kv,
+                    drafter_bank: i.drafter.kv_bank(), slots: i.state.slots,
+                };
+                i.coded.wait(&mut ctx)
+            }
         }
     }
 
     /// `(coded matrices, seconds until ready)` once the coded copy is packed.
     pub fn coded_info(&self) -> Option<(usize, f64)> {
-        match &self.runner {
-            ModelRunner::Qwen4(q) if q.coded.ready() => Some((q.coded.len(), q.coded.ready_after_s.unwrap_or(0.0))),
-            _ => None,
-        }
+        let coded = match &self.runner {
+            ModelRunner::Qwen4(q) => &q.coded,
+            ModelRunner::Inkling2(i) => &i.coded,
+        };
+        coded.ready().then(|| (coded.len(), coded.ready_after_s.unwrap_or(0.0)))
     }
 
-    /// The coded copy's phase; `Absent` for a model without one (Inkling, until #69).
+    /// The coded copy's phase.
     pub fn coded_phase(&self) -> CodedPhase {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.coded.phase(),
-            ModelRunner::Inkling2(_) => CodedPhase::Absent,
+            ModelRunner::Inkling2(i) => i.coded.phase(),
         }
     }
 
@@ -1256,8 +1264,8 @@ impl Qwen4Runner {
                 let mut ctx = crate::coded::LateCtx {
                     plan: &mut rt.memory_plan,
                     store: &rt.store,
-                    state: &self.state,
-                    drafter: &self.drafter,
+                    trunk_bank: &self.state.qsa,
+                    drafter_bank: self.drafter.kv_bank(),
                     slots,
                 };
                 self.coded.advance(&mut ctx);
@@ -1291,8 +1299,8 @@ impl Qwen4Runner {
             let mut ctx = crate::coded::LateCtx {
                 plan: &mut rt.memory_plan,
                 store: &rt.store,
-                state: &self.state,
-                drafter: &self.drafter,
+                trunk_bank: &self.state.qsa,
+                drafter_bank: self.drafter.kv_bank(),
                 slots,
             };
             self.coded.advance(&mut ctx);

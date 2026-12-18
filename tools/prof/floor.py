@@ -14,10 +14,11 @@ matrix at its checkpoint bytes, the historical one) and the **bytes-actually-rea
 floor**, where each coded matrix is charged what the coded kernel fetches.  The saving
 is exact, not a ratio: `R - C`, where `R` (`raw_replaced_bytes`) and `C`
 (`coded_read_bytes`) come from the `[coded] ...` line the engine prints once the copy is
-packed (`--coded-log` parses a ctxbench log).  `C` is `blocks * 1552 + raw_blocks * 2048`
+packed (`--coded-log` parses a ctxbench log). For Qwen4, `C` is `blocks * 1552 + raw_blocks * 2048`
 over the accepted matrices: the slab size is not it (2 MiB-aligned items plus a raw-table
 reserve), a rejected matrix stays raw, and the MTP head's matrices are left out (plain
-decode never reads them).  Inkling has no coded path: one floor.
+decode never reads them). Inkling's `[coded]` line counts each looped matrix once.
+`--coded-*` is supported for Qwen4 only.
 
 The floor is weights read once per visit plus the context the attention must
 fetch from DRAM.  It leaves out writes, activations, recurrent state and
@@ -172,7 +173,7 @@ def main():
     print(f"{args.model}: floor at {args.bw:.0f} GB/s")
     if cfg["model_type"].startswith("inkling"):
         if coded:
-            print("note: Inkling has no coded dense path; --coded-* ignored")
+            print("note: Inkling's [coded] line counts each looped matrix once; --coded-* ignored")
         inkling(tensors, cfg, args.ctx, args.bw)
     else:
         qwen4(tensors, cfg, args.ctx, args.bw, coded)

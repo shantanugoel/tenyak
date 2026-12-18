@@ -229,6 +229,15 @@ pub static KEYS: &[Key] = &[
     // ---- TENYAK_CHECK ----------------------------------------------------
     Key {
         ns: Ns::Check,
+        key: "coded-async",
+        value: Value::Flag,
+        doc: "test asynchronous packing with the shape and byte thresholds lifted by coded-force; requires coded-force",
+        owner: Owner::EngineMem,
+        affects_numerics: true,
+        tracking: "#69",
+    },
+    Key {
+        ns: Ns::Check,
         key: "coded-force",
         value: Value::Flag,
         doc: "pack the coded weight copy synchronously right after the first forward and lift the shape and byte thresholds, so the tiny test models are coded (the escape and raw-block rule still applies; tests)",
