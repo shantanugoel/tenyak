@@ -166,7 +166,7 @@ impl EngineOptions {
             return Err(caps.kv_refusal(self.kv_dtype));
         }
         if caps.uses_moed_threshold {
-            crate::runner::inkling2::inkling2_moed_max_t_ok()?;
+            crate::arch::inkling2::runner::inkling2_moed_max_t_ok()?;
         }
         if self.drafter.dflash.is_some() && !caps.supports_drafter(DrafterKind::Dflash2) {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());

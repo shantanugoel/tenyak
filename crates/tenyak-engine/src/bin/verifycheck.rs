@@ -25,7 +25,7 @@
 use std::path::Path;
 
 use tenyak_engine::checkkit;
-use tenyak_engine::dspark::SWA_RING_SLACK;
+use tenyak_engine::arch::inkling2::dspark::SWA_RING_SLACK;
 use tenyak_engine::pick::argmax;
 use tenyak_engine::runner::SlotReset;
 use tenyak_engine::spec::{SpecSeq, SpecStep};

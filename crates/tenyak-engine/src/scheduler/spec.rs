@@ -632,14 +632,14 @@ mod tests {
 
     #[test]
     fn the_default_dflash_block_needs_its_logits_rows() {
-        let e = crate::dflash::default_dflash_block(7).unwrap_err();
+        let e = crate::arch::qwen4::dflash::default_dflash_block(7).unwrap_err();
         assert!(e.contains('8') && e.contains('7'), "{e}");
-        assert_eq!(crate::dflash::default_dflash_block(8), Ok(crate::dflash::MAX_BLOCK));
+        assert_eq!(crate::arch::qwen4::dflash::default_dflash_block(8), Ok(crate::arch::qwen4::dflash::MAX_BLOCK));
     }
 
     #[test]
     fn an_explicit_step_limit_shortens_a_block_drafter_s_drafts() {
-        let block = crate::dflash::MAX_BLOCK - 1;
+        let block = crate::arch::qwen4::dflash::MAX_BLOCK - 1;
         assert_eq!(draft_len(3, block, false, true, 16), 3);
         assert_eq!(draft_len(3, block, false, false, 16), block, "not explicit");
         assert_eq!(draft_len(20, block, false, true, 16), block);

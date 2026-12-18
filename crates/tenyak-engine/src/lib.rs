@@ -49,7 +49,7 @@ pub mod bf16 {
     pub use tenyak_cuda::{bf16_to_f32, f32_to_bf16};
 }
 pub use numerics_epoch::NUMERICS_EPOCH;
-pub use runner::{DraftVocabPolicy, GraphStats, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
+pub use runner::{DraftVocabPolicy, GraphStats, ModelRunner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;
 pub use tenyak_cuda::memledger;
 pub use profile::{Profile, Stage};
@@ -58,9 +58,6 @@ pub use row_window::ROW_INVARIANT_MAX_T;
 pub use scheduler::{Scheduler, StepReport};
 pub use vision::{Grid, VisionOutput, VisionTower};
 pub use weights::Qwen4Weights;
-// The old paths of the modules that moved under `arch/` (#102).
-pub use arch::inkling2::{dspark, imageproc_inkling2, vision_inkling2};
-pub use arch::qwen4::{dflash, mtp};
 
 #[cfg(test)]
 pub(crate) mod testcfg;

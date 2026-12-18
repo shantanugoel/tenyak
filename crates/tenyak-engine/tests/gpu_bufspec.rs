@@ -185,12 +185,12 @@ fn inkling_state_pool_allocates_its_table() {
     ] {
         let ctx = format!("{slots}x{len} {} paged={paged}", dt.name());
         let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
-        let plan = tenyak_engine::runner::inkling2::Inkling2StatePool::plan(&cfg, slots, len, paged, dt)
+        let plan = tenyak_engine::arch::inkling2::runner::Inkling2StatePool::plan(&cfg, slots, len, paged, dt)
             .unwrap_or_else(|e| panic!("{ctx}: {e}"));
         // the driver-granularity plan matches the pool and its table
-        let gplan = tenyak_engine::runner::inkling2::Inkling2StatePlan::with_granularity(&cfg, slots, len, paged, dt, g).unwrap();
+        let gplan = tenyak_engine::arch::inkling2::runner::Inkling2StatePlan::with_granularity(&cfg, slots, len, paged, dt, g).unwrap();
         assert_eq!(plan.max_len, gplan.max_len, "{ctx}");
-        let pool = tenyak_engine::runner::inkling2::Inkling2StatePool::build(&cfg, slots, len, paged, dt)
+        let pool = tenyak_engine::arch::inkling2::runner::Inkling2StatePool::build(&cfg, slots, len, paged, dt)
             .unwrap_or_else(|e| panic!("{ctx}: {e}"));
         let table = BufTable::from_rows("inkling2 state", gplan.specs());
         table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
@@ -215,9 +215,9 @@ fn inkling_workspace_allocates_its_table() {
     let pre = (0..cfg.loop_config.core_start).filter(|l| l.is_multiple_of(n_block)).count();
     for (t, rows) in [(1usize, 1usize), (17, 5), (256, 16)] {
         let ctx = format!("t={t} rows={rows}");
-        let ws = tenyak_engine::runner::inkling2::Inkling2Workspace::new(&cfg, t, rows, pre)
+        let ws = tenyak_engine::arch::inkling2::runner::Inkling2Workspace::new(&cfg, t, rows, pre)
             .unwrap_or_else(|e| panic!("{ctx}: {e}"));
-        let table = tenyak_engine::runner::inkling2::workspace_rows(&cfg, t, rows, pre, 16);
+        let table = tenyak_engine::arch::inkling2::runner::workspace_rows(&cfg, t, rows, pre, 16);
         table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
         let live = ws.buffers();
         assert_eq!(live.len(), table.rows().len(), "{ctx}");
@@ -228,6 +228,6 @@ fn inkling_workspace_allocates_its_table() {
             assert!(buf.bytes() == 0 || !buf.as_ptr().is_null(), "{ctx}: {name}");
         }
         assert_eq!(ws.device_bytes(), table.total(BufBacking::Device).unwrap(), "{ctx}");
-        assert_eq!(ws.device_bytes(), tenyak_engine::runner::inkling2::Inkling2Workspace::plan_bytes(&cfg, t, rows, pre), "{ctx}");
+        assert_eq!(ws.device_bytes(), tenyak_engine::arch::inkling2::runner::Inkling2Workspace::plan_bytes(&cfg, t, rows, pre), "{ctx}");
     }
 }

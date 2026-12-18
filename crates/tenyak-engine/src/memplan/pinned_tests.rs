@@ -1028,13 +1028,6 @@ fn memledger_scope_names_are_plan_owners() {
 }
 
 #[test]
-fn deferred_shared_exports_exist() {
-    // A small compile-time guard that the compatibility exports are still
-    // root-accessible for the CLI and the engine.
-    let _ = crate::memplan::STARTUP_UNMODELED;
-}
-
-#[test]
 fn resolve_facts_is_consistent() {
     // Layout facts must expose the checked invariants the policy relies on.
     let inputs = builder_for("Q", "bf16", 327680, "dflash2").build();
@@ -1419,7 +1412,7 @@ fn overflow_controls_refuse_instead_of_wrapping() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.safetensors"), u64::MAX.to_le_bytes()).unwrap();
-    let err = crate::dflash::dflash_meta(&dir).unwrap_err();
+    let err = crate::arch::qwen4::dflash::dflash_meta(&dir).unwrap_err();
     assert!(err.contains("header length"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tenyak_engine::checkkit;
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, Scheduler};
 use tenyak_engine::Engine;
 

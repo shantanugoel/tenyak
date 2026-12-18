@@ -34,9 +34,9 @@
 use std::fmt;
 use std::path::Path;
 
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::imageproc::{decode_image, process_rgb, ImageProcConfig};
-use tenyak_engine::imageproc_inkling2::{
+use tenyak_engine::arch::inkling2::imageproc_inkling2::{
     decode_image as decode_inkling2_image, process_rgb as process_inkling2_rgb,
     ImageProcessor as ArchImageProcessor, Inkling2ImageProcConfig,
 };

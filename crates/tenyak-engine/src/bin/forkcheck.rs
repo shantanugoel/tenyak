@@ -549,7 +549,7 @@ fn main() {
     }
     if let Some(df) = ctx.eng.as_ref().and_then(|e| e.planned_dflash()).map(Path::to_path_buf) {
         let mut e = ctx.eng.take().unwrap();
-        e.enable_dflash(&df, tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+        e.enable_dflash(&df, tenyak_engine::arch::qwen4::dflash::MAX_BLOCK).expect("dflash");
         ctx.eng = Some(e);
         let p = ctx.group(&prompt, 4, m, true, 0, true, none, &[]);
         let same = p.outs == a.outs;

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::forward::ImageInput;
+use crate::runner::ImageInput;
 
 use super::spec::SPEC_MAX_K;
 use super::{FinishReason, Live, Pending, RequestHooks, Scheduler, StepReport};
@@ -214,7 +214,7 @@ impl Scheduler {
                 pc.evict(&self.engine, dst);
             }
             if self.fork_fault == ForkFault::SkipRunning {
-                self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
+                self.engine.claim_sequence(dst, crate::runner::SlotReset::Keep)?;
                 let aux = self.engine.aux_rows(pslot).min(pos);
                 if let Err(e) = self.engine.copy_prefix(pslot, dst, pos, aux) {
                     self.engine.free_sequence(dst);
@@ -439,7 +439,7 @@ impl Scheduler {
                         pc.evict(&self.engine, dst);
                     }
                 }
-                self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
+                self.engine.claim_sequence(dst, crate::runner::SlotReset::Keep)?;
                 let r = self.restore_fork(gi, src, dst);
                 if let Err(e) = r {
                     self.engine.free_sequence(dst);

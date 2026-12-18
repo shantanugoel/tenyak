@@ -28,7 +28,7 @@ use std::path::Path;
 
 use tenyak_cuda::Stream;
 use tenyak_engine::checkkit;
-use tenyak_engine::forward::ImageInput;
+use tenyak_engine::runner::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::vision::{Grid, VisionTower};
 use tenyak_model::Config;

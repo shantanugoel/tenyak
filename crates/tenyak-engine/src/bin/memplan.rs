@@ -8,7 +8,7 @@
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 4] [--len 131072] [--tokens 16384]
 //!       [--prefix-checkpoints 4] [--drafter auto|dflash2|mtp|off] [--drafter-dir DIR] [--spec-k N]
-//!       [--kv-cache-gb G] [--seq N] [--kv-cache-dtype bf16|fp8|nvfp4]
+//!       [--kv-cache-gb G] [--kv-cache-dtype bf16|fp8|nvfp4]
 //!       [--prefix-cache-gb G] [--no-prefix-cache] [--prefix-store-dir DIR]
 //!       [--prefix-store-gb G] [--vision | --no-vision] [--vision-max-patches N]
 
@@ -31,14 +31,12 @@ usage: memplan MODEL_DIR [options]\n\
   --slots N                  sequences (default 8)\n\
   --len N                    max context per sequence in tokens (default 32768)\n\
   --tokens N, --row-budget N rows one forward may feed (default 16384)\n\
-  --seq N                    accepted for compatibility (store capacity is not modelled)\n\
   --kv-cache-gb G            pooled KV cache budget in GiB; normalized like tenyak-serve\n\
   --kv-cache-dtype T         bf16 (default), fp8 or nvfp4 (Inkling: bf16 or fp8)\n\
   --kv-slot-floor N          per-slot KV floor rows (requires a pooled cache; without\n\
                              --kv-cache-gb prints the needed budget rounded up at 4 decimals)\n\
   --drafter D                auto (default), dflash2, mtp or off\n\
   --drafter-dir DIR          DFlash2 checkpoint directory\n\
-  --dflash [DIR]             same as --drafter dflash2 [--drafter-dir DIR]\n\
   --spec-k N                 draft length, 0..=7, as tenyak-serve takes it (the plan is the same)\n\
   --prefix-checkpoints N     snapshots per slot in the prefix pool (default 4)\n\
   --no-prefix-cache          disable the prefix cache, snapshots and disk tier\n\
@@ -91,16 +89,6 @@ fn main() {
         if flag == "-h" || flag == "--help" {
             usage();
         }
-        if flag == "--dflash" {
-            choice = tenyak_engine::drafter::DrafterChoice::Dflash2;
-            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                dflash_dir = Some(std::path::PathBuf::from(&args[i + 1]));
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
         if flag == "--no-prefix-cache" {
             prefix_cache = false;
             i += 1;
@@ -145,11 +133,6 @@ fn main() {
                         std::process::exit(2);
                     }
                     kv_gb = Some(gb);
-                }
-                "--seq" => {
-                    // accepted for compatibility; the itemised plan does not
-                    // model per-conversation store capacity
-                    let _ = parse_usize(value);
                 }
                 "--kv-slot-floor" => kv_slot_floor = Some(parse_usize(value)),
                 "--kv-cache-dtype" => {

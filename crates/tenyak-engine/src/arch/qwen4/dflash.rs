@@ -872,7 +872,7 @@ impl Engine {
             }
         }
         let (rt, q) = self.split_qwen4();
-        let df = q.drafter.get::<crate::dflash::DflashDraft>().ok_or("dflash is not enabled")?;
+        let df = q.drafter.get::<crate::arch::qwen4::dflash::DflashDraft>().ok_or("dflash is not enabled")?;
         let m = seqs.len();
         if m == 0 {
             return Ok(Vec::new());
@@ -1025,10 +1025,10 @@ impl Engine {
     }
 }
 
-impl crate::runner::Qwen4Runner {
+impl crate::arch::qwen4::runner::Qwen4Runner {
     /// Copy layer `l`'s attention input rows `[r0, t)` into the tap buffer.
     pub(crate) fn dflash_tap(&self, rt: &crate::runner::Runtime, l: usize, r0: usize, t: usize) -> Result<(), String> {
-        let (Some(df), Some(j)) = (self.drafter.get::<crate::dflash::DflashDraft>(), DflashDraft::tap_index(l)) else {
+        let (Some(df), Some(j)) = (self.drafter.get::<crate::arch::qwen4::dflash::DflashDraft>(), DflashDraft::tap_index(l)) else {
             return Ok(());
         };
         let src = unsafe { (self.ws.mixed.as_ptr() as *const u8).add(r0 * H * 2) } as *const c_void;
@@ -1038,7 +1038,7 @@ impl crate::runner::Qwen4Runner {
     /// Project the tapped rows `[r0, t)` and write their context K/V into the
     /// rings of their slots, at their positions.
     pub(crate) fn dflash_ctx(&self, rt: &crate::runner::Runtime, r0: usize, t: usize) -> Result<(), String> {
-        let Some(df) = self.drafter.get::<crate::dflash::DflashDraft>() else { return Ok(()) };
+        let Some(df) = self.drafter.get::<crate::arch::qwen4::dflash::DflashDraft>() else { return Ok(()) };
         let n = t - r0;
         if n == 0 {
             return Ok(());

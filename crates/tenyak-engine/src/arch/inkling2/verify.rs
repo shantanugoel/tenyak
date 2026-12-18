@@ -12,10 +12,10 @@ impl VerifyModel for Inkling2Verify {
     fn precheck(seqs: &[SpecSeq]) -> Result<(), String> {
         for q in seqs {
             let m_j = q.drafts.len() + 1;
-            if m_j > crate::dspark::SWA_RING_SLACK {
+            if m_j > crate::arch::inkling2::dspark::SWA_RING_SLACK {
                 return Err(format!(
                     "inkling2 verify: sequence row count {m_j} exceeds SWA_RING_SLACK ({})",
-                    crate::dspark::SWA_RING_SLACK
+                    crate::arch::inkling2::dspark::SWA_RING_SLACK
                 ));
             }
         }
@@ -90,7 +90,7 @@ impl VerifyModel for Inkling2Verify {
         let &Packed { offs, lens, .. } = p;
         {
             let (rt, i) = e.split_inkling2_mut();
-            if let Some(ds) = i.drafter.get_mut::<crate::dspark::DsparkDrafter>() {
+            if let Some(ds) = i.drafter.get_mut::<crate::arch::inkling2::dspark::DsparkDrafter>() {
                 let active: Vec<(usize, usize, usize, usize)> = seqs
                     .iter()
                     .enumerate()
