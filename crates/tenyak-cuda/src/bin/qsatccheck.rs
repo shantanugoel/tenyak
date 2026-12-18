@@ -22,6 +22,7 @@ use std::time::Instant;
 use tenyak_cuda::kernels::{
     self, QsaAttnMode, QsaAttnOpts, QsaCombine, QsaRan,
 };
+use tenyak_cuda::testutil::{diff, worse, Diff};
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
 struct Rng(u64);
@@ -283,34 +284,36 @@ fn run_case(
         o
     };
     let sample: Vec<usize> = (0..48).map(|i| (i * 7919 + 13) % t).chain([0, t - 1]).collect();
-    let (mut e_fma, mut e_tc, mut e_ab, mut mref, mut e_onl) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    let (mut d_fma, mut d_tc, mut d_onl) = (Diff::new(), Diff::new(), Diff::new());
     for &r in &sample {
         for h in 0..hq {
             let rf = reference(&idx, r, h);
             for i in 0..d {
                 let k = (r * hq + h) * d + i;
-                mref = mref.max(rf[i].abs());
-                e_fma = e_fma.max((o_fma[k] as f64 - rf[i]).abs());
-                e_tc = e_tc.max((o_tc1[k] as f64 - rf[i]).abs());
-                e_onl = e_onl.max((o_onl[k] as f64 - rf[i]).abs());
+                d_fma.push(o_fma[k] as f64, rf[i]);
+                d_tc.push(o_tc1[k] as f64, rf[i]);
+                d_onl.push(o_onl[k] as f64, rf[i]);
             }
         }
     }
-    for k in 0..o_fma.len() {
-        e_ab = e_ab.max((o_fma[k] - o_tc1[k]).abs() as f64);
-    }
+    let (e_fma, e_tc, e_onl, mref) = (d_fma.max_abs, d_tc.max_abs, d_onl.max_abs, d_fma.scale);
+    let e_ab = diff(&o_fma, &o_tc1).max_abs;
+    let e_onl_all = diff(&o_onl, &o_fma).max_abs;
     let ulp = mref * 2f64.powi(-8);
     println!(
         "  vs fp64 reference (sampled {} rows x {hq} heads): fma {e_fma:.3e}  fma(online) {e_onl:.3e}  tc {e_tc:.3e}  max|ref| {mref:.3e}  bf16 ulp@max {ulp:.3e}",
         sample.len()
     );
     println!("  fma vs tc, all rows: max abs {e_ab:.3e}");
-    let ok = e_tc <= 2.0 * ulp
+    // no bound over all rows, but a non-finite value in any arm fails; `e.max(ulp)` would drop a NaN `e`
+    let finite = [e_fma, e_onl].iter().all(|e| e.is_finite()) && e_ab.is_finite() && e_onl_all.is_finite();
+    let ok = finite
+        && e_tc <= 2.0 * ulp
         && e_tc <= 2.0 * e_fma.max(ulp)
         && e_fma <= 2.0 * e_onl.max(ulp)
         && e_onl <= 2.0 * e_fma.max(ulp)
         && tc_equal;
-    let combine_ok = e_fma <= 2.0 * e_onl.max(ulp) && e_onl <= 2.0 * e_fma.max(ulp);
+    let combine_ok = finite && e_fma <= 2.0 * e_onl.max(ulp) && e_onl <= 2.0 * e_fma.max(ulp);
     let combine_verdict = !split || verify_combine_pair(ran_fma, ran_onl, combine_ok);
 
     // negative control: drop one selected group from one row -> must differ
@@ -322,19 +325,13 @@ fn run_case(
     let badd = up_i(&bad);
     let (o_bad, _, ran_bad) = run(&badd, tc_opts, 1);
     tally(tally_acc, ran_bad);
-    let mut diff = 0f64;
-    for k in (r_bad * hq * d)..((r_bad + 1) * hq * d) {
-        diff = diff.max((o_bad[k] - o_tc1[k]).abs() as f64);
-    }
-    let mut other = 0f64;
-    for k in 0..o_bad.len() {
-        if k / (hq * d) != r_bad {
-            other = other.max((o_bad[k] - o_tc1[k]).abs() as f64);
-        }
-    }
-    let neg_ok = diff > 0.0 && other == 0.0;
+    let (lo, hi) = (r_bad * hq * d, (r_bad + 1) * hq * d);
+    let row = diff(&o_bad[lo..hi], &o_tc1[lo..hi]).max_abs;
+    let (before, after) = (diff(&o_bad[..lo], &o_tc1[..lo]).max_abs, diff(&o_bad[hi..], &o_tc1[hi..]).max_abs);
+    let other = if worse(after, before) { after } else { before };
+    let neg_ok = row > 0.0 && other == 0.0;
     println!(
-        "negative control (row {r_bad} loses one group): row diff {diff:.3e} (must be > 0), other rows {other:.3e} (must be 0) -> {}",
+        "negative control (row {r_bad} loses one group): row diff {row:.3e} (must be > 0), other rows {other:.3e} (must be 0) -> {}",
         if neg_ok { "rejected" } else { "NOT DETECTED" }
     );
     (ok && combine_verdict, arms_ok && neg_ok)

@@ -16,6 +16,7 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::kernels::{self, GdnOpts, GdnRan};
+use tenyak_cuda::testutil::{diff, Diff};
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
 struct Rng(u64);
@@ -144,7 +145,7 @@ fn main() {
     };
     let (o_rec, s_rec, ms_rec, _) = run(Arm::Rec, &bd, 1, 64);
 
-    let maxdiff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs() as f64).fold(0f64, f64::max);
+    let maxdiff = |x: &[f32], y: &[f32]| diff(x, y).max_abs as f64;
     let maxabs = |x: &[f32]| x.iter().map(|a| a.abs() as f64).fold(0f64, f64::max);
     let mo = maxabs(&o_rec);
     let ms = maxabs(&s_rec);
@@ -236,24 +237,29 @@ fn main() {
         bitwise_ok &= bitwise;
         arms_ok &= verify_inv_chunk2(ran_plain, ran_c2, bitwise);
 
-        let (mut e64_old, mut e64_new, mut e64_rec) = (0f64, 0f64, 0f64);
+        let (mut d_old, mut d_new, mut d_rec) = (Diff::new(), Diff::new(), Diff::new());
         for r in 0..split {
             for e in 0..dv {
                 let idx = (r * hv + hh) * dv + e;
                 let rf = ref_h[r * dv + e];
-                e64_rec = e64_rec.max((o_rec[idx] as f64 - rf).abs());
-                e64_old = e64_old.max((o_old[idx] as f64 - rf).abs());
-                e64_new = e64_new.max((o_plain[idx] as f64 - rf).abs());
+                d_rec.push(o_rec[idx] as f64, rf);
+                d_old.push(o_old[idx] as f64, rf);
+                d_new.push(o_plain[idx] as f64, rf);
             }
         }
-        let bounds = eo_new <= 2.0 * eo_old.max(ulp)
+        let (e64_old, e64_new, e64_rec) = (d_old.max_abs, d_new.max_abs, d_rec.max_abs);
+        // `old.max(ulp)` would drop a NaN `old`
+        let finite = [eo_old, es_old, e64_old, e64_rec].iter().all(|e| e.is_finite());
+        let bounds = finite
+            && eo_new <= 2.0 * eo_old.max(ulp)
             && es_new <= 2.0 * es_old.max(1e-6 * ms)
             && e64_new <= 2.0 * e64_old.max(m64 * 2f64.powi(-8));
         bounds_ok &= bounds;
 
         // negative control: corrupt one row's beta logit and run the chunk2 arm
         let (o_bad, _, _, _) = run(Arm::Chunk(opts_c2), &bbd, 1, c);
-        let dneg = (0..dv).map(|e| (o_bad[(row * hv + 7) * dv + e] - o_plain[(row * hv + 7) * dv + e]).abs() as f64).fold(0f64, f64::max);
+        let at = (row * hv + 7) * dv..(row * hv + 8) * dv;
+        let dneg = maxdiff(&o_bad[at.clone()], &o_plain[at]);
         let neg = dneg > 4.0 * ulp.max(eo_old);
         neg_ok &= neg;
 

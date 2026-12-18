@@ -5,6 +5,7 @@
 
 use std::os::raw::c_void;
 
+use tenyak_cuda::testutil::{diff, Diff};
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, ops, DeviceBuf, Stream};
 
 /// Deterministic uniform-ish values in [-1, 1) from splitmix64.
@@ -76,12 +77,7 @@ impl Report {
 
 fn compare(name: &'static str, got: &[f32], want: &[f32]) -> Report {
     assert_eq!(got.len(), want.len(), "{name}: length mismatch");
-    let mut max_abs = 0f32;
-    let mut scale = 0f32;
-    for (g, w) in got.iter().zip(want) {
-        max_abs = max_abs.max((g - w).abs());
-        scale = scale.max(w.abs());
-    }
+    let Diff { max_abs, scale, .. } = diff(got, want);
     let r = Report {
         name,
         max_abs,
