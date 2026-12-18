@@ -1,4 +1,6 @@
-# NemoChonk loader fixture
+# NemoChonk reference outputs
+
+## Tiny fixture
 
 Run these commands from the repository root with the oracle's PyTorch and
 safetensors environment. The generator writes the tiny consolidated checkpoint
@@ -27,3 +29,19 @@ target/release/memplan models/nemochonk-nano-95b-a7b --slots 4 --len 1048576
 
 The plan covers trunk weights and state. Its checkpoint inventory also reports
 deferred MTP and vision weights. Forward workspace sizing comes with the runner.
+
+## Real weights
+
+`Dockerfile` builds Mistral's vLLM fork for GB10 (`docker build -t tenyak-nemochonk-ref tools/oracle/nemochonk`).
+`real/run.sh` runs it on the published checkpoint and saves tokens, logits and
+the values between layers; `real/realcheck.py` feeds those values through
+`tiny.py`'s math one layer at a time:
+
+```bash
+refdata/venv-oracle/bin/python tools/oracle/nemochonk/real/realcheck.py \
+    tools/oracle/nemochonk/tiny.py models/nemochonk-nano-95b-a7b refdata/nemochonk/real
+```
+
+The fork is not repeatable: two greedy runs of the same prompt part after 7 to
+35 tokens on three of four prompts, and their first logits differ by 3 to 14%
+(relative L2). Compare layers and likelihoods with it, not token sequences.
