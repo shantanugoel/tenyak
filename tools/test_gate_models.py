@@ -594,6 +594,9 @@ class GateModelsTest(unittest.TestCase):
             self.assertEqual(p["slots"], 4)
             self.assertEqual(p["min_mem_available_gib"], 8)
             self.assertEqual(p["max_context_tokens"], {"bf16": bf16, "fp8": fp8})
+        self.assertEqual(c["presets"]["qwen_bf16"]["context_policy"], {"bf16": "coded", "fp8": "coded"})
+        self.assertEqual(c["presets"]["qwen_fp8"]["context_policy"], {"bf16": "coded", "fp8": "coded"})
+        self.assertEqual(c["presets"]["inkling"]["context_policy"], {"bf16": "none", "fp8": "none"})
 
     def test_manifest_metrics_are_exactly_the_baseline_keys(self):
         """43 declared speed metrics plus the 9 boot metrics perf measures: the whole
@@ -868,6 +871,15 @@ class GateModelsTest(unittest.TestCase):
         def bad_version(r):
             r["version"] = 2
 
+        def no_context_policy(r):
+            del r["presets"]["qwen_bf16"]["context_policy"]
+
+        def bad_context_policy(r):
+            r["presets"]["qwen_bf16"]["context_policy"]["bf16"] = "kept"
+
+        def context_policy_dtypes(r):
+            r["presets"]["qwen_bf16"]["context_policy"] = {"bf16": "coded"}
+
         def ab_set(name, files):
             return lambda r: r["ab_prompt_sets"].__setitem__(name, files)
 
@@ -917,6 +929,10 @@ class GateModelsTest(unittest.TestCase):
             ("a holder tag that is not a string", list_tag, "models.inkling.holder.tag"),
             ("held exactness without a holder", held_without_holder, "models.inkling.holder.exact"),
             ("another manifest version", bad_version, "version"),
+            ("a missing context policy", no_context_policy, "presets.qwen_bf16.context_policy"),
+            ("an unknown context policy", bad_context_policy, "presets.qwen_bf16.context_policy.bf16"),
+            ("context policy dtype keys that differ from max_context_tokens", context_policy_dtypes,
+             "presets.qwen_bf16.context_policy"),
         ]
         for name, mutate, needle in cases:
             with self.subTest(name):
