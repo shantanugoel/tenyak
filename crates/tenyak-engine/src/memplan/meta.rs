@@ -107,7 +107,7 @@ pub fn collect_inputs(
     store: &Arc<ModelStore>,
     req: &PlanRequest,
 ) -> Result<PlanInputs, String> {
-    let (arch, qwen, inkling) = match &model_cfg.arch {
+    let (arch, qwen, inkling, nemo) = match &model_cfg.arch {
         ArchConfig::Qwen4Moe(tc) => {
             let cfg = (**tc).clone();
             // Match `Qwen4Weights::resolve`: the runtime builds the MTP head whenever
@@ -134,7 +134,7 @@ pub fn collect_inputs(
                 mrope_pool: req.mrope_pool,
                 has_mtp,
             };
-            (PlanArch::Qwen4Moe, Some(q), None)
+            (PlanArch::Qwen4Moe, Some(q), None, None)
         }
         ArchConfig::Inkling2Loop(tc) => {
             let cfg = (**tc).clone();
@@ -161,13 +161,15 @@ pub fn collect_inputs(
                 derived_layers,
                 dspark_derived,
             };
-            (PlanArch::Inkling2Loop, None, Some(i))
+            (PlanArch::Inkling2Loop, None, Some(i), None)
         }
+        ArchConfig::NemoChonk(tc) => (PlanArch::NemoChonk, None, None, Some((**tc).clone())),
     };
 
     // Drafter resolution for the plan.  A DFlash2 checkpoint's header is read
     // (no payload); a missing weight file leaves no drafter footprint.
     let drafter = match arch {
+        PlanArch::NemoChonk => DrafterInfo::Off,
         PlanArch::Qwen4Moe => {
             let wants_dflash = matches!(req.drafter, Some(Kind::Dflash2(_))) || req.dflash_dir.is_some();
             if wants_dflash {
@@ -214,6 +216,7 @@ pub fn collect_inputs(
 
     // Coded copy projections: metadata only.
     let coded = match arch {
+        PlanArch::NemoChonk => CodedInfo::none(),
         PlanArch::Qwen4Moe => {
             let mode = coded_mode();
             let tc = qwen.as_ref().map(|q| &q.cfg).ok_or("missing QwenInfo")?;
@@ -233,6 +236,12 @@ pub fn collect_inputs(
     };
 
     let mut assumptions = req.assumptions.clone();
+    if let Some(inv) = store.nemo_inventory() {
+        assumptions.push(format!(
+            "Batch 1 excludes {} B of packed vision weights and {} B of packed MTP weights; forward workspace and prefix snapshots are deferred",
+            inv.vision_bytes, inv.mtp_bytes
+        ));
+    }
     if let Some(p) = &req.weights_partial {
         assumptions.push(p.clone());
     }
@@ -264,6 +273,7 @@ pub fn collect_inputs(
         coded,
         qwen,
         inkling,
+        nemo,
         assumptions,
     })
 }

@@ -47,6 +47,14 @@ fn driver(arch: ModelArch) -> &'static Driver {
     use GraphExpectation::{Capture, Hit, Miss};
 
     match arch {
+        ModelArch::NemoChonk => &Driver {
+            forward: None,
+            multimodal: None,
+            vision: None,
+            graph: None,
+            verify_window: None,
+            image_processor: None,
+        },
         ModelArch::Qwen4Moe => &Driver {
             forward: Some(forwardcheck::run_qwen4),
             multimodal: Some(mmcheck::run_qwen4),

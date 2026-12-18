@@ -20,6 +20,7 @@ use crate::memplan::layout;
 pub enum PlanArch {
     Qwen4Moe,
     Inkling2Loop,
+    NemoChonk,
 }
 
 impl PlanArch {
@@ -27,6 +28,7 @@ impl PlanArch {
         match self {
             PlanArch::Qwen4Moe => "Qwen4",
             PlanArch::Inkling2Loop => "Inkling-2",
+            PlanArch::NemoChonk => "NemoChonk",
         }
     }
 }
@@ -204,6 +206,7 @@ pub struct PlanInputs {
     pub coded: CodedInfo,
     pub qwen: Option<QwenInfo>,
     pub inkling: Option<InklingInfo>,
+    pub nemo: Option<tenyak_model::nemochonk::NemoConfig>,
     /// Assumptions printed with the report (e.g. cold CLI has no holder).
     pub assumptions: Vec<String>,
 }
@@ -213,11 +216,12 @@ impl PlanInputs {
         match &self.drafter {
             DrafterInfo::CheckpointOwn => match self.arch {
                 PlanArch::Qwen4Moe => self.qwen.as_ref().is_some_and(|q| q.has_mtp),
+                PlanArch::NemoChonk => false,
                 PlanArch::Inkling2Loop => self.inkling.as_ref().is_some_and(|i| i.mtp.is_some() && i.has_fuse),
             },
             DrafterInfo::Dflash2(d) => match self.arch {
                 PlanArch::Qwen4Moe => d.include_mtp && self.qwen.as_ref().is_some_and(|q| q.has_mtp),
-                PlanArch::Inkling2Loop => false,
+                PlanArch::Inkling2Loop | PlanArch::NemoChonk => false,
             },
             DrafterInfo::Off => false,
         }

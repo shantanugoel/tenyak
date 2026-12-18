@@ -1911,6 +1911,7 @@ impl Inkling2Runner {
             QuantScheme::Fp8Block128 => {
                 return Err("Inkling2Loop does not support Qwen4 Fp8Block128 quant scheme".into())
             }
+            QuantScheme::NemoChonk => return Err("Inkling2Loop does not support NemoChonk weights".into()),
         };
 
         let visits = cfg.effective_visits();

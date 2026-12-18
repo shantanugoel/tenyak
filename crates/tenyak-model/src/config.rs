@@ -541,6 +541,7 @@ impl Config {
 pub enum ModelArch {
     Qwen4Moe,
     Inkling2Loop,
+    NemoChonk,
 }
 
 /// A speculative drafter family a model can load.
@@ -571,6 +572,7 @@ pub struct ModelCaps {
     pub vision: bool,
     pub video: bool,
     pub mrope: bool,
+    pub default_kv_dtype: KvDtype,
     pub kv_dtypes: &'static [KvDtype],
     pub uses_moed_threshold: bool,
 }
@@ -634,6 +636,7 @@ impl ModelArch {
                 vision: true,
                 video: true,
                 mrope: true,
+                default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: QWEN4_KV,
                 uses_moed_threshold: false,
             },
@@ -655,8 +658,31 @@ impl ModelArch {
                 vision: true,
                 video: false,
                 mrope: false,
+                default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: true,
+            },
+            ModelArch::NemoChonk => ModelCaps {
+                name: "NemoChonk",
+                fingerprint_arch_id: 2,
+                store: StoreCaps {
+                    host_stream_prefixes: &[],
+                    sliceable_markers: &[],
+                    layout: LayoutAdapter::Identity,
+                    mtp_file: None,
+                },
+                quant_methods: &[],
+                chat_format: ChatFormat::Mistral,
+                prompt_lookup: false,
+                coded_weights: false,
+                qsa_indexer: false,
+                drafters: &[],
+                vision: false,
+                video: false,
+                mrope: false,
+                default_kv_dtype: KvDtype::Fp8,
+                kv_dtypes: INKLING2_KV,
+                uses_moed_threshold: false,
             },
         }
     }
@@ -1306,6 +1332,7 @@ pub enum QuantScheme {
     None,
     Fp8Block128,
     Inkling2Mixed(Inkling2QuantConfig),
+    NemoChonk,
 }
 
 #[derive(Debug, Clone)]
@@ -1325,6 +1352,7 @@ pub struct CommonTextConfig {
 pub enum ArchConfig {
     Qwen4Moe(Box<TextConfig>),
     Inkling2Loop(Box<Inkling2TextConfig>),
+    NemoChonk(Box<crate::nemochonk::NemoConfig>),
 }
 
 #[derive(Debug, Clone)]
@@ -1502,7 +1530,16 @@ impl ModelConfig {
     /// and flat text-only `config.json`, plus auto-loading `hf_quant_config.json`.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let p = dir.join("config.json");
-        let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let s = match std::fs::read_to_string(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join("params.json").is_file() => {
+                let path = dir.join("params.json");
+                let params = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let params = serde_json::from_str::<serde_json::Value>(&params)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                return crate::nemochonk::NemoConfig::from_params(&path, &params);
+            }
+            result => result.map_err(|e| format!("{}: {e}", p.display()))?,
+        };
         let root: serde_json::Value =
             serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
         let text_val = match root.get("text_config") {
@@ -1579,6 +1616,7 @@ impl ModelConfig {
                 };
                 (common, ArchConfig::Inkling2Loop(Box::new(tc)))
             }
+            ModelArch::NemoChonk => unreachable!("NemoChonk loads params.json"),
         };
 
         let vision = match root.get("vision_config") {
@@ -1587,6 +1625,7 @@ impl ModelConfig {
                     serde_json::from_value(v.clone())
                         .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
                 ),
+                ModelArch::NemoChonk => unreachable!("NemoChonk loads params.json"),
                 ModelArch::Inkling2Loop => VisionArchConfig::Inkling2(
                     serde_json::from_value(v.clone())
                         .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
@@ -1650,6 +1689,8 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.kv_bytes_per_token(),
             ArchConfig::Inkling2Loop(tc) => tc.kv_bytes_per_token(),
+            ArchConfig::NemoChonk(tc) => tc.attention_layers().count() *
+                (crate::nemochonk::NemoConfig::kv_row_bytes(KvDtype::Fp8) + crate::nemochonk::NemoConfig::INDEX_ROW_BYTES),
         }
     }
 
@@ -1657,6 +1698,8 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.state_bytes_per_seq(),
             ArchConfig::Inkling2Loop(tc) => tc.state_bytes_per_seq(),
+            ArchConfig::NemoChonk(tc) => (tc.blocks.len() - tc.attention_layers().count()) *
+                (2 * crate::nemochonk::NemoConfig::GDP_STATE_BYTES + crate::nemochonk::NemoConfig::CONV_STATE_BYTES),
         }
     }
 
@@ -1671,14 +1714,14 @@ impl ModelConfig {
     pub fn as_qwen4(&self) -> Option<&TextConfig> {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => Some(tc),
-            ArchConfig::Inkling2Loop(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_inkling2(&self) -> Option<&Inkling2TextConfig> {
         match &self.arch {
-            ArchConfig::Qwen4Moe(_) => None,
             ArchConfig::Inkling2Loop(tc) => Some(tc),
+            _ => None,
         }
     }
 
@@ -1687,6 +1730,7 @@ impl ModelConfig {
             QuantScheme::None => "bf16",
             QuantScheme::Fp8Block128 => "fp8-e4m3-block128",
             QuantScheme::Inkling2Mixed(_) => "inkling2-nvfp4-mxfp8",
+            QuantScheme::NemoChonk => "nemochonk-mxfp4-mxfp8",
         }
     }
 }

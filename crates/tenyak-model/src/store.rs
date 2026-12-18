@@ -33,6 +33,7 @@
 //! bandwidth-bound.
 
 use std::collections::HashMap;
+use crate::nemochonk::{NemoConfig, NemoInventory, layout::{self as nemo_layout, Conversion}};
 use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::os::raw::c_void;
@@ -164,6 +165,7 @@ pub struct StorePolicy {
     /// Additional safetensors files in the checkpoint directory to mmap and
     /// expose as `(filename, tensor_name_prefix)`.
     pub extra_files: Vec<(String, String)>,
+    nemochonk: Option<NemoConfig>,
 }
 
 impl StorePolicy {
@@ -174,7 +176,11 @@ impl StorePolicy {
 
     /// Derive a [`StorePolicy`] from a parsed [`ModelConfig`].
     pub fn from_config(cfg: &ModelConfig, include_mtp: bool) -> Self {
-        Self::from_caps(cfg.caps().store, include_mtp)
+        let mut policy = Self::from_caps(cfg.caps().store, include_mtp);
+        if let crate::ArchConfig::NemoChonk(nemo) = &cfg.arch {
+            policy.nemochonk = Some((**nemo).clone());
+        }
+        policy
     }
 
     fn from_caps(caps: StoreCaps, include_mtp: bool) -> Self {
@@ -183,6 +189,7 @@ impl StorePolicy {
             sliceable_markers: caps.sliceable_markers.to_vec(),
             fuse_per_expert: caps.layout == LayoutAdapter::FusePerExpert,
             fuse_inkling_attn: caps.layout == LayoutAdapter::FuseInklingAttn,
+            nemochonk: None,
             extra_files: caps
                 .mtp_file
                 .filter(|_| include_mtp)
@@ -270,7 +277,7 @@ impl TensorInfo {
     /// One byte range in one shard (everything the checkpoint stores as a
     /// tensor; not a fused per-expert tensor).
     pub fn is_contiguous(&self) -> bool {
-        self.pieces.len() == 1
+        self.pieces.len() == 1 && self.pieces[0].nbytes == self.nbytes
     }
 }
 
@@ -593,6 +600,8 @@ fn register_exit_stop() {
 }
 
 pub struct ModelStore {
+    nemo_inventory: Option<NemoInventory>,
+    conversions: HashMap<usize, Conversion>,
     pub dir: PathBuf,
     pub shards: Vec<Shard>,
     pub infos: Vec<TensorInfo>,
@@ -954,10 +963,15 @@ impl ModelStore {
             }
         }
 
-        policy
-            .layout_adapter()
-            .apply(&mut infos, &mut index)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (nemo_inventory, conversions) = if let Some(cfg) = &policy.nemochonk {
+            let (inventory, conversions) = nemo_layout::adapt(cfg, &mut infos, &mut index)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            (Some(inventory), conversions)
+        } else {
+            policy.layout_adapter().apply(&mut infos, &mut index)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            (None, HashMap::new())
+        };
 
         let (companions, is_companion) = Self::discover_companions(&infos, &index, &policy);
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
@@ -972,6 +986,8 @@ impl ModelStore {
         };
 
         let store = Self {
+            nemo_inventory,
+            conversions,
             dir: dir.to_path_buf(),
             shards,
             infos,
@@ -1022,6 +1038,10 @@ impl ModelStore {
         Ok(store)
     }
 
+    pub fn nemo_inventory(&self) -> Option<&NemoInventory> {
+        self.nemo_inventory.as_ref()
+    }
+
     pub fn policy(&self) -> &StorePolicy {
         &self.policy
     }
@@ -1051,6 +1071,12 @@ impl ModelStore {
                 } else {
                     return Err(format!("{name}: F8E4M3 tensor missing _scale or _scale_inv"));
                 }
+            }
+            Dtype::U8 if self.nemo_inventory.is_some() && info.is_expert() => {
+                let [Some(scale), None, None] = self.companions[info.id] else {
+                    return Err(format!("{name}: MXFP4 tensor missing weight_scale"));
+                };
+                QuantFormat::Mxfp4 { scale }
             }
             Dtype::U8 => {
                 let [Some(scale), Some(amax), Some(denom)] = self.companions[info.id] else {
@@ -1338,7 +1364,12 @@ impl ModelStore {
                     && dir.join(filename).exists()
             })
         };
-        let idx = dir.join("model.safetensors.index.json");
+        let stem = if dir.join("params.json").is_file() && !dir.join("config.json").exists() {
+            "consolidated"
+        } else {
+            "model"
+        };
+        let idx = dir.join(format!("{stem}.safetensors.index.json"));
         if idx.exists() {
             let s = std::fs::read_to_string(&idx).map_err(|e| format!("{}: {e}", idx.display()))?;
             let v: serde_json::Value =
@@ -1372,7 +1403,7 @@ impl ModelStore {
             }
             return Ok(out);
         }
-        let single = dir.join("model.safetensors");
+        let single = dir.join(format!("{stem}.safetensors"));
         if single.exists() {
             return Ok(vec![single]);
         }
@@ -1380,7 +1411,7 @@ impl ModelStore {
             return Ok(Vec::new());
         }
         Err(format!(
-            "no model.safetensors[.index.json] in {}",
+            "no {stem}.safetensors[.index.json] in {}",
             dir.display()
         ))
     }
@@ -1410,6 +1441,7 @@ impl ModelStore {
     /// The tensor's bytes, concatenated from its pieces.
     pub fn host_copy(&self, id: usize) -> Vec<u8> {
         let i = &self.infos[id];
+        assert!(!self.conversions.contains_key(&id), "{} requires conversion during promotion", i.name);
         let mut v = Vec::with_capacity(i.nbytes);
         for p in &i.pieces {
             v.extend_from_slice(&self.shards[p.shard].mmap[p.offset..p.offset + p.nbytes]);
@@ -1890,7 +1922,8 @@ impl ModelStore {
     ) -> Result<(), String> {
         let _scope = tenyak_cuda::memledger::scope("store thread staging");
         let info = &self.infos[id];
-        let segs = self.segments(id, off0, nbytes);
+        let conversion = self.conversions.get(&id).copied();
+        let segs = if conversion.is_none() { self.segments(id, off0, nbytes) } else { Vec::new() };
         STAGE.with(|cell| -> Result<(), String> {
             let mut st = cell.borrow_mut();
             if st.is_none() {
@@ -1915,6 +1948,10 @@ impl ModelStore {
             }
             let stage = st.as_ref().unwrap();
             let r = (|| -> Result<(), String> {
+                if let Some(conversion) = conversion {
+                    debug_assert_eq!((off0, nbytes), (0, info.nbytes));
+                    self.stage_nemo_conversion(stage, info, conversion, dst)?;
+                }
                 let mut k = 0usize;
                 // small pieces being packed: (buffer, bytes filled, rel of the first)
                 let mut pack: Option<(usize, usize, usize)> = None;
@@ -1983,6 +2020,43 @@ impl ModelStore {
             }
             r
         })
+    }
+
+    fn stage_nemo_conversion(
+        &self,
+        stage: &Stage,
+        info: &TensorInfo,
+        conversion: Conversion,
+        dst: *mut c_void,
+    ) -> Result<(), String> {
+        let read = |p: Piece| self.shards[p.shard].mmap.get(p.offset..p.offset + p.nbytes)
+            .ok_or_else(|| format!("{}: source range exceeds shard", info.name));
+        let raw = read(info.pieces[0])?;
+        for (chunk, off) in (0..info.nbytes).step_by(STAGE_BYTES).enumerate() {
+            let len = STAGE_BYTES.min(info.nbytes - off);
+            let b = chunk % 2;
+            let stream = &stage.streams[b];
+            stream.sync().map_err(|e| format!("staging sync: {e}"))?;
+            let host = stage.buf[b].host_ptr() as *mut u8;
+            let output = unsafe { std::slice::from_raw_parts_mut(host, len) };
+            let result = match conversion {
+                Conversion::Exponent => raw[off * 4..(off + len) * 4].chunks_exact(4)
+                    .zip(output).try_for_each(|(scale, byte)| {
+                        *byte = nemo_layout::exponent(scale)?;
+                        Ok(())
+                    }),
+                Conversion::Fp8 { scale } => nemo_layout::quantize(
+                    &raw[off * 2..(off + len) * 2],
+                    &read(scale)?[off / 8..(off + len) / 8],
+                    output,
+                ),
+            };
+            result.map_err(|e| format!("{}: {e}", info.name))?;
+            let target = unsafe { dst.cast::<u8>().add(off).cast() };
+            memcpy_async(target, host.cast(), len, MEMCPY_HOST_TO_DEVICE, stream)
+                .map_err(|e| format!("H2D {}: {e}", info.name))?;
+        }
+        Ok(())
     }
 
     /// One segment through the two staging buffers, `STAGE_BYTES` at a time:
@@ -2088,7 +2162,19 @@ impl ModelStore {
     /// are dropped; a boundary page shared with a neighbouring expert stays.
     fn drop_source_range(&self, id: usize, off0: usize, nbytes: usize) {
         let ps = page_size();
-        for seg in self.segments(id, off0, nbytes) {
+        let segs = if let Some(conv) = self.conversions.get(&id) {
+            assert_eq!((off0, nbytes), (0, self.infos[id].nbytes));
+            let mut pieces = self.infos[id].pieces.clone();
+            if let Conversion::Fp8 { scale } = conv {
+                pieces.push(*scale);
+            }
+            pieces.into_iter().map(|p| Seg {
+                shard: p.shard, file_off: p.offset, len: p.nbytes, rel: 0, whole: true,
+            }).collect()
+        } else {
+            self.segments(id, off0, nbytes)
+        };
+        for seg in segs {
             let shard = &self.shards[seg.shard];
             let (a, b) = (seg.file_off, seg.file_off + seg.len);
             let (start, end) = if seg.whole {
@@ -2329,7 +2415,7 @@ impl ModelStore {
         // segment or a shard without it) and moves it with asynchronous DMAs, so
         // several promoters are what reads the disk at its parallel rate.
         let mut handles = Vec::new();
-        let sliced_ok = self.sliced().is_ok() && sliced_promotion();
+        let sliced_ok = self.nemo_inventory.is_none() && self.sliced().is_ok() && sliced_promotion();
         if sliced_ok {
             let sliced = self.sliced().expect("just initialized");
             // One shared work list: whole dense tensors, then sliced tensors

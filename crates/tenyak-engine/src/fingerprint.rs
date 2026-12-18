@@ -47,6 +47,7 @@ pub(crate) fn base(arch: ModelArch, quant: &QuantScheme, model_dir: &Path) -> Sh
         QuantScheme::None => 0,
         QuantScheme::Fp8Block128 => 1,
         QuantScheme::Inkling2Mixed(_) => 2,
+        QuantScheme::NemoChonk => 3,
     });
     for name in CONFIG_FILES {
         match std::fs::read(model_dir.join(name)) {

@@ -121,6 +121,13 @@ pub fn resolve(
     choice: DrafterChoice,
     dir_flag: Option<&Path>,
 ) -> Result<Resolved, String> {
+    let caps = cfg.caps();
+    if caps.drafters.is_empty() {
+        if choice == DrafterChoice::Off || (choice == DrafterChoice::Auto && dir_flag.is_none()) {
+            return Ok(Resolved { kind: Kind::Off, include_mtp: false, why: format!("{} drafting is unavailable", caps.name) });
+        }
+        return Err(format!("{} currently has no drafter", caps.name));
+    }
     let vocab = Some(cfg.common.unpadded_vocab_size);
     if !cfg.caps().supports_drafter(DrafterKind::Dflash2) {
         // Inkling-2 keeps DSpark; a DFlash2 request cannot be honoured

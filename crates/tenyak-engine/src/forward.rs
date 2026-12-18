@@ -110,9 +110,12 @@ impl Engine {
         let o = spec.opts();
         let (model_dir, max_tokens, slots, max_len, logits_rows) =
             (o.model_dir.as_path(), o.max_tokens, o.slots, o.max_len, o.logits_rows);
-        let (kv_cache, kv_dtype, include_mtp) = (o.kv_pool, o.kv_dtype, o.drafter.head);
+        let (kv_cache, kv_dtype, include_mtp) = (o.kv_pool, spec.kv_dtype(), o.drafter.head);
         let model_cfg = spec.model().clone();
         let common_cfg = model_cfg.common.clone();
+        if common_cfg.arch == ModelArch::NemoChonk {
+            return Err(crate::arch::nemochonk::FORWARD_PENDING.into());
+        }
         let warm = spec.warm();
 
         let policy = StorePolicy::from_config(&model_cfg, include_mtp);
@@ -177,6 +180,7 @@ impl Engine {
         crate::profile::load_mark("stream + cuBLASLt");
 
         let runner = match common_cfg.arch {
+            ModelArch::NemoChonk => unreachable!("NemoChonk is refused before opening the store"),
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
                 &model_cfg,
                 &store,

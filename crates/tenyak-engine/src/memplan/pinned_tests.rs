@@ -308,6 +308,7 @@ impl Builder {
             coded,
             qwen: qwen_info,
             inkling: inkling_info,
+            nemo: None,
             assumptions: vec![],
         }
     }

@@ -32,7 +32,7 @@ struct Args {
     max_len: usize,
     kv_cache_gb: Option<f64>,
     kv_slot_floor: Option<usize>,
-    kv_dtype: tenyak_engine::KvDtype,
+    kv_dtype: Option<tenyak_engine::KvDtype>,
     row_budget: usize,
     prefill_chunk: usize,
     model_id: String,
@@ -109,12 +109,13 @@ fn usage() -> ! {
                             that cannot grow is preempted (default: off)
   --kv-slot-floor N         pooled KV cache per-slot floor in rows (requires
                             --kv-cache-gb; must be below --max-len)
-  --kv-cache-dtype T        the KV cache's format: bf16 (default), fp8 (E4M3,
+  --kv-cache-dtype T        the KV cache's format: bf16 (Qwen4 and Inkling default), fp8 (E4M3,
                             a scale per token and head: 1.89x the tokens per
                             GiB) or nvfp4 (E2M1 + E4M3 block scales:
                             3.14x; experimental, see docs/bench/qwen4-35b-a3b.md); the
                             indexer keys stay bf16.  Inkling-2-Mini takes
-                            bf16 or fp8 only (nvfp4 is refused)
+                            bf16 or fp8 only (nvfp4 is refused). NemoChonk
+                            plans fp8 by default and also accepts bf16.
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)
@@ -250,7 +251,7 @@ fn parse() -> Args {
         max_len: 131072,
         kv_cache_gb: None,
         kv_slot_floor: None,
-        kv_dtype: tenyak_engine::KvDtype::Bf16,
+        kv_dtype: None,
         row_budget: 16384,
         prefill_chunk: 1024,
         model_id: String::new(),
@@ -323,10 +324,10 @@ fn parse() -> Args {
             "--kv-cache-gb" => a.kv_cache_gb = Some(num(flag, value(&mut i))),
             "--kv-slot-floor" => a.kv_slot_floor = Some(num(flag, value(&mut i))),
             "--kv-cache-dtype" => {
-                a.kv_dtype = tenyak_engine::KvDtype::parse(&value(&mut i)).unwrap_or_else(|e| {
+                a.kv_dtype = Some(tenyak_engine::KvDtype::parse(&value(&mut i)).unwrap_or_else(|e| {
                     eprintln!("--kv-cache-dtype: {e}");
                     std::process::exit(2);
-                })
+                }))
             }
             "--row-budget" => a.row_budget = value(&mut i).parse().expect("row-budget"),
             "--prefill-chunk" => a.prefill_chunk = value(&mut i).parse().expect("prefill-chunk"),
@@ -544,7 +545,7 @@ fn main() {
         ..PrefixConfig::default()
     });
     let spec = EngineOptions::serving(&a.model, a.slots, a.max_len, a.row_budget)
-        .kv_dtype(a.kv_dtype)
+        .kv_dtype_override(a.kv_dtype)
         .kv_pool(a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes))
         .drafter(drafter.into())
         .spec_k(a.spec_k)
