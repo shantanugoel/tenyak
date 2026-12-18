@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """Generate the Mistral v15 chat and response fixture for tenyak-tokenizer.
 
-Runs `mistral-common==2.0.0rc1` (the version in refdata/nemochonk/venv-tok)
-against the model's `tekken.json`:
+Runs `mistral-common==2.0.0rc1` (the version in refdata/nemochonk/venv-tok,
+with its OpenCV extra for the image chats) against the model's `tekken.json`:
 
     refdata/nemochonk/venv-tok/bin/python tools/oracle/nemochonk/make_chat_reference.py
     refdata/nemochonk/venv-tok/bin/python tools/oracle/nemochonk/make_chat_reference.py --full tmp/mistral_full_reference.json
 
-Writes `crates/tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json`.
+Writes `crates/tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json`
+including `image_chats` (image-then-text, text-then-image reordering,
+multi-image and row breaks).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
+import io
 import json
 from pathlib import Path
+
+import numpy as np
+from PIL import Image
 
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
@@ -404,6 +411,100 @@ def fixture_chats():
     ]
 
 
+def tiny_image_data_url(width, height, seed):
+    """A deterministic, tiny PNG data URL for the image chat cases."""
+    yy, xx = np.mgrid[0:height, 0:width]
+    arr = np.stack(
+        [
+            (xx * 255 // max(width - 1, 1) + seed * 23) % 256,
+            (yy * 255 // max(height - 1, 1) + seed * 41) % 256,
+            ((xx + yy) * 17 + seed * 7) % 256,
+        ],
+        axis=-1,
+    ).astype("uint8")
+    buf = io.BytesIO()
+    Image.fromarray(arr, "RGB").save(buf, format="PNG", compress_level=9)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def fixture_image_chats(tok):
+    """Image chats: text/image order, multi-image and row breaks."""
+    img_a = tiny_image_data_url(28, 28, 1)
+    img_b = tiny_image_data_url(28, 56, 2)
+    img_c = tiny_image_data_url(56, 28, 3)
+    enc = tok.instruct_tokenizer.image_encoder
+
+    def grid_of(url):
+        raw = base64.b64decode(url.split(",", 1)[1])
+        im = Image.open(io.BytesIO(raw))
+        w_tokens, h_tokens = enc._image_to_num_tokens(im)
+        merge = enc.image_config.spatial_merge_size
+        return [1, h_tokens * merge, w_tokens * merge]
+
+    def part(url):
+        return {"type": "image_url", "image_url": {"url": url}}
+
+    base = {
+        "tools": None,
+        "add_generation_prompt": True,
+        "enable_thinking": None,
+        "reasoning_effort": None,
+        "preserve_thinking": None,
+    }
+    specs = [
+        (
+            "image_then_text",
+            [{"role": "user", "content": [part(img_a), {"type": "text", "text": "describe"}]}],
+            [img_a],
+        ),
+        (
+            "text_then_image_reorders",
+            [{"role": "user", "content": [{"type": "text", "text": "describe"}, part(img_b)]}],
+            [img_b],
+        ),
+        (
+            "multi_image_then_text",
+            [
+                {
+                    "role": "user",
+                    "content": [part(img_a), part(img_c), {"type": "text", "text": "both"}],
+                }
+            ],
+            [img_a, img_c],
+        ),
+        (
+            "multi_image_mixed_text",
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "first"},
+                        part(img_b),
+                        {"type": "text", "text": "then"},
+                        part(img_c),
+                    ],
+                }
+            ],
+            [img_b, img_c],
+        ),
+        (
+            "multi_image_text_then_two",
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "compare"}, part(img_a), part(img_b)],
+                }
+            ],
+            [img_a, img_b],
+        ),
+    ]
+    cases = []
+    for name, messages, urls in specs:
+        grids = [grid_of(url) for url in urls]
+        cases.append({**base, "name": name, "messages": messages, "images": grids})
+    return cases
+
+
 def fixture_responses(tk):
     markers = {
         m: tk.get_special_token(m)
@@ -626,14 +727,23 @@ def main():
         case["ids"] = ids
         case["rendered"] = rendered
         chats.append(case)
+    image_chats = []
+    for case in fixture_image_chats(tok):
+        ids, rendered = encode_chat(case, tok, tk)
+        case = dict(case)
+        case["ids"] = ids
+        case["rendered"] = rendered
+        image_chats.append(case)
     responses = fixture_responses(tk)
-    fixture = {"meta": meta, "chats": chats, "responses": responses}
+    fixture = {"meta": meta, "chats": chats, "image_chats": image_chats, "responses": responses}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(fixture, ensure_ascii=False, indent=1) + "\n")
     size = args.out.stat().st_size
     print(
         f"fixture: {len(chats)} chats "
         f"({sum(len(c['ids']) for c in chats)} ids), "
+        f"{len(image_chats)} image chats "
+        f"({sum(len(c['ids']) for c in image_chats)} ids), "
         f"{len(responses)} responses, {size} bytes"
     )
 

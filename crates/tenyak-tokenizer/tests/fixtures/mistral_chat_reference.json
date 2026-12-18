@@ -1001,6 +1001,325 @@
    "rendered": "<s>[SYSTEM_PROMPT]one[/SYSTEM_PROMPT][SYSTEM_PROMPT]two[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]"
   }
  ],
+ "image_chats": [
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "image_then_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAOklEQVR42mMU12TnZBDkZBDkwkGSIcXCwCnIwEBlRCNDuUZdOurSIeDS0Ygadelo4h+NqFGXDlqXAgCO9Taysv30iAAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "text",
+       "text": "describe"
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     2,
+     2
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    13,
+    51374,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_END]describe[/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "text_then_image_reorders",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "describe"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAUUlEQVR42u3TsQkAIAxE0RNiEQshiziM+w/jBDaihfohpAmEPI6k1qsrXFEmfWFkspA2lymfWHrPpfDhf8snKPjwuRQ+fPgEBR8+b0pQ8N/kD6Vza3mv8GK0AAAAAElFTkSuQmCC"
+       }
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     4,
+     2
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    12,
+    10,
+    13,
+    51374,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_BREAK][IMG][IMG_END]describe[/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "multi_image_then_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAOklEQVR42mMU12TnZBDkZBDkwkGSIcXCwCnIwEBlRCNDuUZdOurSIeDS0Ygadelo4h+NqFGXDlqXAgCO9Taysv30iAAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAAcCAIAAAC72etpAAAATElEQVR42mN0rRZlYRBkZRCEkHgYA62AU5CBYQigIeRQrtEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDVHaIgCa0GtQP/5ZfgAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "text",
+       "text": "both"
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     2,
+     2
+    ],
+    [
+     1,
+     2,
+     4
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    13,
+    10,
+    10,
+    13,
+    71490,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_END][IMG][IMG][IMG_END]both[/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "multi_image_mixed_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAUUlEQVR42u3TsQkAIAxE0RNiEQshiziM+w/jBDaihfohpAmEPI6k1qsrXFEmfWFkspA2lymfWHrPpfDhf8snKPjwuRQ+fPgEBR8+b0pQ8N/kD6Vza3mv8GK0AAAAAElFTkSuQmCC"
+       }
+      },
+      {
+       "type": "text",
+       "text": "then"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAAcCAIAAAC72etpAAAATElEQVR42mN0rRZlYRBkZRCEkHgYA62AU5CBYQigIeRQrtEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDVHaIgCa0GtQP/5ZfgAAAABJRU5ErkJggg=="
+       }
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     4,
+     2
+    ],
+    [
+     1,
+     2,
+     4
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    11441,
+    10,
+    12,
+    10,
+    13,
+    10269,
+    10,
+    10,
+    13,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]first[IMG][IMG_BREAK][IMG][IMG_END]then[IMG][IMG][IMG_END][/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "multi_image_text_then_two",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "compare"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAOklEQVR42mMU12TnZBDkZBDkwkGSIcXCwCnIwEBlRCNDuUZdOurSIeDS0Ygadelo4h+NqFGXDlqXAgCO9Taysv30iAAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAUUlEQVR42u3TsQkAIAxE0RNiEQshiziM+w/jBDaihfohpAmEPI6k1qsrXFEmfWFkspA2lymfWHrPpfDhf8snKPjwuRQ+fPgEBR8+b0pQ8N/kD6Vza3mv8GK0AAAAAElFTkSuQmCC"
+       }
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     2,
+     2
+    ],
+    [
+     1,
+     4,
+     2
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    52069,
+    10,
+    13,
+    10,
+    12,
+    10,
+    13,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]compare[IMG][IMG_END][IMG][IMG_BREAK][IMG][IMG_END][/INST]"
+  }
+ ],
  "responses": [
   {
    "name": "think_and_content",

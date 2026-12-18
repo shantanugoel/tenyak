@@ -27,3 +27,24 @@ target/release/memplan models/nemochonk-nano-95b-a7b --slots 4 --len 1048576
 
 The plan covers trunk weights and state. Its checkpoint inventory also reports
 deferred MTP and vision weights. Forward workspace sizing comes with the runner.
+
+## Image input references
+
+The image processor fixtures are generated with the tokenizer venv and
+`mistral-common==2.0.0rc1` plus its OpenCV extra (the image encoder calls
+`cv2.resize(..., INTER_AREA)`):
+
+```bash
+refdata/nemochonk/venv-tok/bin/pip install 'mistral-common[opencv]'
+refdata/nemochonk/venv-tok/bin/python tools/oracle/nemochonk/make_image_reference.py
+refdata/nemochonk/venv-tok/bin/python tools/oracle/nemochonk/make_chat_reference.py
+```
+
+`make_image_reference.py` writes the committed
+`crates/tenyak-engine/tests/fixtures/nemochonk_imgproc/` (eight input images,
+their `pixel_values` packed as raw-f32 PNGs, and tiny direct resizer cases;
+about 100 KB). `make_chat_reference.py` adds the five image chats to
+`crates/tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json`.
+`imgproccheck` checks the image fixture with `--nemochonk <dir>`, and the
+tokenizer `crosscheck` checks the image chats and the row-wise placeholder
+expansion.

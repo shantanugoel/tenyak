@@ -68,6 +68,9 @@ pub const MISTRAL_THINK_O: &str = "[THINK]";
 pub const MISTRAL_THINK_C: &str = "[/THINK]";
 pub const MISTRAL_SETTINGS_O: &str = "[MODEL_SETTINGS]";
 pub const MISTRAL_SETTINGS_C: &str = "[/MODEL_SETTINGS]";
+pub const MISTRAL_IMG: &str = "[IMG]";
+pub const MISTRAL_IMG_BREAK: &str = "[IMG_BREAK]";
+pub const MISTRAL_IMG_END: &str = "[IMG_END]";
 
 /// The special tokens that `tokenizer_config.json` lists explicitly.
 ///

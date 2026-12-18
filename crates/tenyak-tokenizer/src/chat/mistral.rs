@@ -14,8 +14,8 @@ use crate::bpe::CoreBpe;
 use crate::error::{chat_err, Result, TokenizerError};
 use crate::json::py_dumps;
 use crate::vocab::{
-    MISTRAL_ARGS, MISTRAL_BOS, MISTRAL_CALL_ID, MISTRAL_EOS, MISTRAL_INST_C, MISTRAL_INST_O,
-    MISTRAL_SETTINGS_C, MISTRAL_SETTINGS_O, MISTRAL_SYSTEM_C, MISTRAL_SYSTEM_O,
+    MISTRAL_ARGS, MISTRAL_BOS, MISTRAL_CALL_ID, MISTRAL_EOS, MISTRAL_IMG, MISTRAL_INST_C,
+    MISTRAL_INST_O, MISTRAL_SETTINGS_C, MISTRAL_SETTINGS_O, MISTRAL_SYSTEM_C, MISTRAL_SYSTEM_O,
     MISTRAL_THINK_C, MISTRAL_THINK_O, MISTRAL_TOOLS_C, MISTRAL_TOOLS_O, MISTRAL_TOOL_CALLS,
     MISTRAL_TOOL_RESULTS_C, MISTRAL_TOOL_RESULTS_O,
 };
@@ -40,6 +40,7 @@ fn effort_str(effort: ReasoningEffort) -> &'static str {
 enum Chunk {
     Text(String),
     Think { text: String, closed: bool },
+    Image,
 }
 
 #[derive(Clone, Debug)]
@@ -76,14 +77,6 @@ enum NMsg {
     User { content: AggContent },
     Assistant { content: AggContent, tool_calls: Vec<NormToolCall> },
     Tool { content: AggContent },
-}
-
-fn image_err<T>() -> Result<T> {
-    chat_err(
-        "Mistral image content is not supported: the reference needs [IMG] patches with \
-         [IMG_BREAK] between rows and [IMG_END] at the end, which the existing \
-         ImagePlaceholders::GridCells/SpatialMerge expansion cannot express",
-    )
 }
 
 fn audio_err<T>() -> Result<T> {
@@ -146,7 +139,14 @@ fn convert_content(content: Option<&Value>, role: &str) -> Result<Vec<Chunk>> {
                         };
                         chunks.push(Chunk::Think { text: text.to_string(), closed });
                     }
-                    "image" | "image_url" => return image_err(),
+                    "image" | "image_url" | "input_image" => {
+                        if role != "user" && role != "tool" {
+                            return chat_err(format!(
+                                "image chunks are only allowed in user and tool messages, got {role}"
+                            ));
+                        }
+                        chunks.push(Chunk::Image);
+                    }
                     "input_audio" | "audio" | "audio_url" => return audio_err(),
                     other => {
                         return chat_err(format!("Unknown content chunk type: {other}"));
@@ -183,6 +183,12 @@ fn aggregate_content(groups: &[Vec<Chunk>]) -> AggContent {
                         all.push(Chunk::Text(std::mem::take(&mut text)));
                     }
                     all.push(Chunk::Think { text: t.clone(), closed: *closed });
+                }
+                Chunk::Image => {
+                    if !text.is_empty() {
+                        all.push(Chunk::Text(std::mem::take(&mut text)));
+                    }
+                    all.push(Chunk::Image);
                 }
             }
         }
@@ -256,6 +262,20 @@ fn tool_result_key(m: &Message) -> String {
     }
 }
 
+/// `_maybe_put_image_first`: a trailing image after only text chunks moves to
+/// the front (`force_img_first=True` for user and tool messages).
+fn put_image_first(content: &mut AggContent) {
+    if let AggContent::Chunks(chunks) = content {
+        if chunks.len() >= 2
+            && matches!(chunks.last(), Some(Chunk::Image))
+            && chunks[..chunks.len() - 1].iter().all(|c| matches!(c, Chunk::Text(_)))
+        {
+            let image = chunks.pop().expect("checked non-empty");
+            chunks.insert(0, image);
+        }
+    }
+}
+
 fn normalize_messages(messages: &[Message]) -> Result<Vec<NMsg>> {
     let mut out = Vec::new();
     let mut latest_ids: Vec<String> = Vec::new();
@@ -279,7 +299,9 @@ fn normalize_messages(messages: &[Message]) -> Result<Vec<NMsg>> {
                 for m in group {
                     groups.push(convert_content(m.content.as_ref(), "user")?);
                 }
-                out.push(NMsg::User { content: aggregate_content(&groups) });
+                let mut content = aggregate_content(&groups);
+                put_image_first(&mut content);
+                out.push(NMsg::User { content });
             }
             "assistant" => {
                 let mut groups = Vec::with_capacity(group.len());
@@ -324,7 +346,9 @@ fn normalize_messages(messages: &[Message]) -> Result<Vec<NMsg>> {
                     let chunks = convert_content(m.content.as_ref(), "tool")?;
                     let key = tool_result_key(m);
                     let pos = order.get(key.as_str()).copied().unwrap_or(usize::MAX);
-                    items.push((pos, NMsg::Tool { content: aggregate_content(&[chunks]) }));
+                    let mut content = aggregate_content(&[chunks]);
+                    put_image_first(&mut content);
+                    items.push((pos, NMsg::Tool { content }));
                 }
                 // Stable sort by the tool-call index only; original order breaks ties.
                 items.sort_by_key(|(pos, _)| *pos);
@@ -411,6 +435,7 @@ fn emit_plain_content(
             for chunk in chunks {
                 match chunk {
                     Chunk::Text(s) => dt(segs, s, tag, trainable),
+                    Chunk::Image => sp(segs, MISTRAL_IMG, &format!("{tag}/image"), trainable),
                     Chunk::Think { .. } => {
                         return chat_err("thinking chunks are only allowed in assistant messages")
                     }
@@ -476,6 +501,9 @@ pub(crate) fn encode(messages: &[Message], opts: &ChatOptions) -> Result<Vec<Seg
                                     if *closed {
                                         sp(&mut segs, MISTRAL_THINK_C, "asst/think", true);
                                     }
+                                }
+                                Chunk::Image => {
+                                    return chat_err("image chunks are only allowed in user and tool messages")
                                 }
                             }
                         }
@@ -641,19 +669,23 @@ mod tests {
     }
 
     #[test]
-    fn image_content_is_refused_with_the_missing_placeholder_layout() {
+    fn image_content_renders_one_placeholder_and_reorders_a_trailing_image() {
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
         let msg = Message::from_value(&serde_json::json!({
             "role": "user",
-            "content": [{"type": "text", "text": "look"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+            "content": [{"type": "text", "text": "look"}, image]
         }))
         .unwrap();
-        let err = encode(&[msg], &ChatOptions::new())
-            .expect_err("Mistral images need row placeholders")
-            .to_string();
-        assert!(err.contains("Mistral image content is not supported"), "{err}");
-        assert!(err.contains("IMG_BREAK") && err.contains("IMG_END"), "{err}");
-        assert!(err.contains("ImagePlaceholders"), "{err}");
+        let segs = encode(&[msg], &ChatOptions::new()).unwrap();
+        let rendered: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert!(rendered.contains("[INST][IMG]look[/INST]"), "{rendered}");
+        // Image content in an assistant message is refused.
+        let bad = Message::from_value(&serde_json::json!({
+            "role": "assistant",
+            "content": [image]
+        }))
+        .unwrap();
+        assert!(encode(&[bad], &ChatOptions::new()).is_err());
     }
 
     #[test]

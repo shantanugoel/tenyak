@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, ReasoningEffort, Tokenizer};
+use tenyak_tokenizer::{ChatFormat, ChatOptions, ImagePlaceholders, Message, ReasoningEffort, Tokenizer};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -691,5 +691,127 @@ fn mistral_chat_matches_reference_and_rejects_offset_999() {
         chat_ids,
         responses.len(),
         response_ids
+    );
+}
+
+/// Mistral v15 image chats: image-then-text, text-then-image reordering,
+/// multiple images, and the row-wise `[IMG]`/`[IMG_BREAK]`/`[IMG_END]`
+/// placeholder expansion against mistral-common's own token stream.
+#[test]
+fn mistral_image_chats_match_reference_and_reject_grid_cells_layout() {
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("mistral_chat_reference.json");
+    let fixture: Value = serde_json::from_slice(
+        &std::fs::read(&fixture_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", fixture_path.display())),
+    )
+    .expect("mistral chat fixture is valid JSON");
+    let dir = repo_root().join("refdata").join("nemochonk").join("hf");
+    let tekken = dir.join("tekken.json");
+    assert!(
+        tekken.is_file(),
+        "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+        tekken.display()
+    );
+    let tok = Tokenizer::load(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    assert_eq!(tok.chat_format(), ChatFormat::Mistral);
+    assert_eq!(
+        tok.chat_format().caps().image_placeholders,
+        ImagePlaceholders::MistralRows
+    );
+
+    let img_tok = tok.special_token_id("[IMG]").unwrap();
+    let brk_tok = tok.special_token_id("[IMG_BREAK]").unwrap();
+    let end_tok = tok.special_token_id("[IMG_END]").unwrap();
+    let layout = tok.chat_format().caps().image_placeholders;
+    let expand = |ids: &[u32], grids: &[[u32; 3]], layout: ImagePlaceholders| -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut next = 0usize;
+        for &t in ids {
+            if t == img_tok {
+                let grid = grids[next];
+                next += 1;
+                out.extend(layout.expand(grid, 2, img_tok, Some(brk_tok), Some(end_tok)).unwrap());
+            } else {
+                out.push(t);
+            }
+        }
+        assert_eq!(next, grids.len(), "placeholder/image count mismatch");
+        out
+    };
+
+    let chats = fixture["image_chats"].as_array().expect("fixture image_chats");
+    let mut total_ids = 0usize;
+    let mut wrong_layout = 0usize;
+    for case in chats {
+        let name = case["name"].as_str().unwrap();
+        let messages: Vec<Message> = case["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| Message::from_value(m).unwrap())
+            .collect();
+        let grids: Vec<[u32; 3]> = case["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| {
+                let a = g.as_array().unwrap();
+                [
+                    a[0].as_u64().unwrap() as u32,
+                    a[1].as_u64().unwrap() as u32,
+                    a[2].as_u64().unwrap() as u32,
+                ]
+            })
+            .collect();
+        let opts = ChatOptions {
+            tools: None,
+            add_generation_prompt: case["add_generation_prompt"].as_bool().unwrap(),
+            enable_thinking: case["enable_thinking"].as_bool(),
+            reasoning_effort: None,
+            preserve_thinking: case["preserve_thinking"].as_bool(),
+        };
+        let raw = tok
+            .apply_chat_template(&messages, &opts)
+            .unwrap_or_else(|e| panic!("render {name}: {e}"));
+        assert_eq!(
+            raw.iter().filter(|&&t| t == img_tok).count(),
+            grids.len(),
+            "{name}: one placeholder per image"
+        );
+        let expanded = expand(&raw, &grids, layout);
+        let want = ids_of(&case["ids"]);
+        total_ids += want.len();
+        assert_eq!(expanded, want, "expanded ids of {name}");
+        assert_eq!(
+            tok.decode(&expanded),
+            case["rendered"].as_str().unwrap(),
+            "rendered expansion of {name}"
+        );
+        let plain = tok.render_chat_string(&messages, &opts).unwrap();
+        assert_eq!(tok.decode(&raw), plain, "decode roundtrip of {name}");
+        let (ids_b, _) = tok
+            .apply_chat_template_with_boundaries(&messages, &opts)
+            .unwrap_or_else(|e| panic!("boundaries {name}: {e}"));
+        assert_eq!(ids_b, raw, "boundaries ids of {name}");
+        // Negative control: the cell-only layout cannot express the row
+        // breaks/end markers and must disagree with the reference.
+        let wrong = expand(&raw, &grids, ImagePlaceholders::GridCells);
+        if wrong != want {
+            wrong_layout += 1;
+        }
+    }
+    assert_eq!(chats.len(), 5, "fixture image chat count");
+    assert!(
+        wrong_layout == chats.len(),
+        "negative control: GridCells layout must mismatch every image chat ({wrong_layout}/{})",
+        chats.len()
+    );
+    println!(
+        "mistral image chat crosscheck: {} chats, {} ids, 0 mismatches; negative control (GridCells layout): {wrong_layout} chats mismatched",
+        chats.len(),
+        total_ids
     );
 }

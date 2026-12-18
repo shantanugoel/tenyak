@@ -18,7 +18,7 @@ use tenyak_tokenizer::{ChatEncoder, ChatOptions, ImagePlaceholders, Message, Rea
 use crate::generate::{Finish, GenEvent, GenerateRequest, Timings};
 use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use crate::http::{Conn, Request, Response};
-use crate::images::{placeholders_for, ImageError, ImageRequest};
+use crate::images::{ImageError, ImageRequest};
 use crate::logprobs::TokenLogprob;
 use crate::stop::StopSpec;
 use crate::video::{placeholder_ids, VideoOptions};
@@ -296,6 +296,10 @@ impl Api {
         if !videos.is_empty() && video_token.is_none() {
             return Err(not_impl("video_token_id"));
         }
+        let caps = self.tok.chat_format().caps();
+        let layout = caps.image_placeholders;
+        let image_break = caps.image_break_token_name.and_then(|n| self.tok.special_token_id(n));
+        let image_end = caps.vision_end_token.and_then(|n| self.tok.special_token_id(n));
         let mut out = Vec::with_capacity(tokens.len());
         let mut media = Vec::new();
         let mut images = images.into_iter();
@@ -305,20 +309,25 @@ impl Api {
         while i < tokens.len() {
             let t = tokens[i];
             if Some(t) == image_token {
-                // one run (the template emits one pad) is one image
-                while i < tokens.len() && tokens[i] == t {
-                    i += 1;
-                }
                 let img = images.next().ok_or_else(|| {
                     error(400, "invalid_request_error", "the prompt has more image placeholders than images")
                 })?;
                 n_img += 1;
-                let count = match self.tok.chat_format().caps().image_placeholders {
-                    ImagePlaceholders::SpatialMerge => placeholders_for(img.grid, self.spatial_merge),
-                    ImagePlaceholders::GridCells => img.grid[1] as usize * img.grid[2] as usize,
-                };
-                out.extend(std::iter::repeat_n(t, count));
+                let expansion = layout
+                    .expand(img.grid, self.spatial_merge, t, image_break, image_end)
+                    .map_err(|e| error(400, "invalid_request_error", &e))?;
+                out.extend(expansion);
                 media.push(img);
+                if layout == ImagePlaceholders::MistralRows {
+                    // One placeholder token per image: adjacent images stay
+                    // separate even without text between them.
+                    i += 1;
+                } else {
+                    // one run (the template emits one pad) is one image
+                    while i < tokens.len() && tokens[i] == t {
+                        i += 1;
+                    }
+                }
                 continue;
             }
             if Some(t) == video_token {
@@ -1461,6 +1470,33 @@ mod tests {
             assert!(consumes(grammar(switches.clone()), &answer), "the JSON message alone: {switches}");
             assert_eq!(consumes(grammar(switches.clone()), &thought), thinking, "a thinking message first: {switches}");
         }
+    }
+
+    #[test]
+    fn mistral_image_placeholders_expand_row_wise_and_keep_adjacent_images_apart() {
+        let tok = crate::test_tok::mistral();
+        let api = test_api(tok.clone());
+        let img = tok.special_token_id("[IMG]").unwrap();
+        let brk = tok.special_token_id("[IMG_BREAK]").unwrap();
+        let end = tok.special_token_id("[IMG_END]").unwrap();
+        let prompt = vec![3, img, img, 4];
+        let images = vec![
+            // [1, 4, 2] patch grid -> 2 token rows x 1 token col
+            ImageInput { pixel_values: vec![0.0; 12], grid: [1, 4, 2] },
+            // [1, 2, 4] patch grid -> 1 token row x 2 token cols
+            ImageInput { pixel_values: vec![0.0; 12], grid: [1, 2, 4] },
+        ];
+        let (expanded, media) = api.expand_media(&prompt, images, Vec::new()).unwrap();
+        assert_eq!(media.len(), 2);
+        assert_eq!(
+            expanded,
+            vec![3, img, brk, img, end, img, img, end, 4],
+            "row-wise [IMG]/[IMG_BREAK]/[IMG_END] layout"
+        );
+        // More placeholders than images is refused.
+        assert!(api
+            .expand_media(&[img, img, img], vec![ImageInput { pixel_values: vec![0.0; 12], grid: [1, 2, 2] }], Vec::new())
+            .is_err());
     }
 
     #[test]
