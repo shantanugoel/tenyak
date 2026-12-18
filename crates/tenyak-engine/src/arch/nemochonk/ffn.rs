@@ -59,7 +59,7 @@ pub(crate) struct FfnWorkspace {
 
 impl FfnWorkspace {
     pub(crate) fn specs(capacity: usize, hidden: usize, inter_cap: usize) -> BufTable {
-        assert!(capacity >= 1 && hidden % 32 == 0 && inter_cap % 32 == 0);
+        assert!(capacity >= 1 && hidden.is_multiple_of(32) && inter_cap.is_multiple_of(32));
         let tiles = capacity.div_ceil(PREFILL_BM).max(1);
         BufTable::from_rows(
             "nemochonk FFN",
@@ -112,7 +112,7 @@ impl FfnWorkspace {
         assert!(rows >= 1 && rows <= max_rows);
         assert_eq!(weights.hidden, self.hidden);
         assert!(weights.inter <= self.inter_cap);
-        assert!(weights.hidden % 32 == 0 && weights.inter % 32 == 0);
+        assert!(weights.hidden.is_multiple_of(32) && weights.inter.is_multiple_of(32));
     }
 
     fn w(weights: &FfnWeights<'_>, id: usize) -> Result<*mut c_void, String> {

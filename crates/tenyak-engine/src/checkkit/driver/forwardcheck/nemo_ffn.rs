@@ -200,7 +200,7 @@ fn host_mxfp8_codes(x: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
             let inv = if e == 0 {
                 0f32
             } else {
-                f32::from_bits(((254u32 - e as u32) << 23) as u32)
+                f32::from_bits((254u32 - e as u32) << 23)
             };
             scales[r * (k / 32) + b] = e;
             for i in 0..32 {

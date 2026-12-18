@@ -36,7 +36,7 @@ pub(crate) struct HeadWorkspace {
 
 impl HeadWorkspace {
     pub(crate) fn specs(max_rows: usize, hidden: usize) -> BufTable {
-        assert!(max_rows >= 1 && hidden % 8 == 0);
+        assert!(max_rows >= 1 && hidden.is_multiple_of(8));
         BufTable::from_rows(
             "nemochonk head",
             [
@@ -78,7 +78,7 @@ impl HeadWorkspace {
         }
         assert!(row_indices.len() <= self.max_rows);
         assert_eq!(weights.hidden, self.hidden);
-        assert!(self.hidden % 8 == 0);
+        assert!(self.hidden.is_multiple_of(8));
         for &r in row_indices {
             assert!(r < hidden_rows);
         }
