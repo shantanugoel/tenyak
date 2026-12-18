@@ -42,10 +42,7 @@ pub(crate) fn base(arch: ModelArch, quant: &QuantScheme, model_dir: &Path) -> Sh
     let mut h = Sha256::new();
     h.update(TAG);
     h.update_u64(MODEL_FP_FORMAT);
-    h.update_u64(match arch {
-        ModelArch::Qwen4Moe => 0,
-        ModelArch::Inkling2Loop => 1,
-    });
+    h.update_u64(arch.caps().fingerprint_arch_id);
     h.update_u64(match quant {
         QuantScheme::None => 0,
         QuantScheme::Fp8Block128 => 1,

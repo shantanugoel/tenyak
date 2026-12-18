@@ -45,7 +45,7 @@ use memmap2::{Mmap, MmapOptions};
 use tenyak_cuda::bufspec::{BufAllocError, BufBacking, BufCursor, BufRow, BufTable};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
-use crate::config::{ModelArch, ModelConfig};
+use crate::config::{ModelArch, ModelConfig, StoreCaps};
 use crate::layout::LayoutAdapter;
 use crate::ngram_table::{self, NgramTable};
 use crate::safetensors::{Dtype, ShardHeader};
@@ -169,30 +169,26 @@ pub struct StorePolicy {
 impl StorePolicy {
     /// Default policy matching Qwen4-35B-A3B checkpoints.
     pub fn qwen4_default() -> Self {
-        Self {
-            host_stream_prefixes: vec!["ngram_embedding"],
-            sliceable_markers: vec![".experts."],
-            fuse_per_expert: true,
-            fuse_inkling_attn: false,
-            extra_files: Vec::new(),
-        }
+        Self::from_caps(ModelArch::Qwen4Moe.caps().store, true)
     }
 
     /// Derive a [`StorePolicy`] from a parsed [`ModelConfig`].
     pub fn from_config(cfg: &ModelConfig, include_mtp: bool) -> Self {
-        match cfg.common.arch {
-            ModelArch::Qwen4Moe => Self::qwen4_default(),
-            ModelArch::Inkling2Loop => Self {
-                host_stream_prefixes: Vec::new(),
-                sliceable_markers: vec![".experts."],
-                fuse_per_expert: false,
-                fuse_inkling_attn: true,
-                extra_files: if include_mtp {
-                    vec![("mtp.safetensors".to_string(), "mtp.".to_string())]
-                } else {
-                    Vec::new()
-                },
-            },
+        Self::from_caps(cfg.caps().store, include_mtp)
+    }
+
+    fn from_caps(caps: StoreCaps, include_mtp: bool) -> Self {
+        Self {
+            host_stream_prefixes: caps.host_stream_prefixes.to_vec(),
+            sliceable_markers: caps.sliceable_markers.to_vec(),
+            fuse_per_expert: caps.layout == LayoutAdapter::FusePerExpert,
+            fuse_inkling_attn: caps.layout == LayoutAdapter::FuseInklingAttn,
+            extra_files: caps
+                .mtp_file
+                .filter(|_| include_mtp)
+                .map(|(file, prefix)| (file.to_owned(), prefix.to_owned()))
+                .into_iter()
+                .collect(),
         }
     }
 

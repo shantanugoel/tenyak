@@ -11,6 +11,8 @@ use serde::Deserialize;
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_tokenizer::{ChatFormat, Tokenizer, TokenizerError};
 
+use crate::layout::LayoutAdapter;
+
 fn d_theta() -> f64 {
     10_000_000.0
 }
@@ -555,6 +557,9 @@ pub enum DrafterKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelCaps {
     pub name: &'static str,
+    /// Stable, append-only architecture tag in the prefix-store fingerprint.
+    pub fingerprint_arch_id: u64,
+    pub(crate) store: StoreCaps,
     /// The `quant_method`s this architecture loads, besides unquantised weights.
     pub quant_methods: &'static [&'static str],
     /// The chat format a tokenizer for this architecture has.
@@ -568,6 +573,15 @@ pub struct ModelCaps {
     pub mrope: bool,
     pub kv_dtypes: &'static [KvDtype],
     pub uses_moed_threshold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreCaps {
+    pub host_stream_prefixes: &'static [&'static str],
+    pub sliceable_markers: &'static [&'static str],
+    pub layout: LayoutAdapter,
+    /// External drafter file and its tensor-name prefix, when loaded.
+    pub mtp_file: Option<(&'static str, &'static str)>,
 }
 
 const QWEN4_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp, DrafterKind::Dflash2];
@@ -604,6 +618,13 @@ impl ModelArch {
         match self {
             ModelArch::Qwen4Moe => ModelCaps {
                 name: "Qwen4",
+                fingerprint_arch_id: 0,
+                store: StoreCaps {
+                    host_stream_prefixes: &["ngram_embedding"],
+                    sliceable_markers: &[".experts."],
+                    layout: LayoutAdapter::FusePerExpert,
+                    mtp_file: None,
+                },
                 quant_methods: &["fp8"],
                 chat_format: ChatFormat::Qwen4,
                 prompt_lookup: true,
@@ -618,6 +639,13 @@ impl ModelArch {
             },
             ModelArch::Inkling2Loop => ModelCaps {
                 name: "Inkling2",
+                fingerprint_arch_id: 1,
+                store: StoreCaps {
+                    host_stream_prefixes: &[],
+                    sliceable_markers: &[".experts."],
+                    layout: LayoutAdapter::FuseInklingAttn,
+                    mtp_file: Some(("mtp.safetensors", "mtp.")),
+                },
                 quant_methods: &["inkling2"],
                 chat_format: ChatFormat::Inkling2,
                 prompt_lookup: false,
