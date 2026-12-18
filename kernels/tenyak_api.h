@@ -99,6 +99,8 @@ int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *ta
                             const int *tile_expert, const int *tile_start,
                             const int *tile_count, float *out, int N, int K, int max_tiles,
                             void *stream);
+int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, const void *ws,
+                               void *out, int M, int N, int K, void *stream);
 
 /* ---- tenyak_dflash.cu ---- */
 int ty_df_tap_copy(const void *src, void *dst, int rows, int h, int ntap, int tap, void *stream);

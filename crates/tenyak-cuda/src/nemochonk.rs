@@ -205,6 +205,17 @@ extern "C" {
         max_tiles: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_fp8_prefill_gemm(
+        xq: *const c_void,
+        xs: *const c_void,
+        wq: *const c_void,
+        ws: *const c_void,
+        out: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
 }
 
 /// One token per distinct slot. GDP states are `[slots, 24, 64, 128]` in
@@ -712,6 +723,36 @@ pub fn decode_group(
             rows as c_int,
             topk as c_int,
             experts as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+/// Dense MXFP8 prefill GEMM: `out[m,n] = dequant(x)[m,k] * dequant(w)[n,k]^T`,
+/// bf16 output. Requires N % 64 == 0 and K % 128 == 0.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_prefill_gemm(
+    stream: &Stream,
+    xq: *const c_void,
+    xs: *const c_void,
+    wq: *const c_void,
+    ws: *const c_void,
+    out: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_fp8_prefill_gemm(
+            xq,
+            xs,
+            wq,
+            ws,
+            out,
+            m as c_int,
+            n as c_int,
+            k as c_int,
             stream.as_ptr(),
         )
     };

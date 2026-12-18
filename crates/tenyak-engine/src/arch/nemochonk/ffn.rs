@@ -188,40 +188,68 @@ impl FfnWorkspace {
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity);
         let (hidden, inter) = (weights.hidden, weights.inter);
+        let fast = hidden % 64 == 0 && inter % 64 == 0 && hidden % 128 == 0 && inter % 128 == 0;
         let tiles = rows.div_ceil(PREFILL_BM);
-        assert!(tiles <= self.tile_expert.bytes() / 4);
-        let te: Vec<i32> = vec![0; tiles];
-        let ts: Vec<i32> = (0..tiles).map(|t| (t * PREFILL_BM) as i32).collect();
-        let tc: Vec<i32> = (0..tiles)
-            .map(|t| (rows - t * PREFILL_BM).min(PREFILL_BM) as i32)
-            .collect();
-        self.tile_expert.copy_from_host(&te).map_err(|e| e.to_string())?;
-        self.tile_start.copy_from_host(&ts).map_err(|e| e.to_string())?;
-        self.tile_count.copy_from_host(&tc).map_err(|e| e.to_string())?;
+        if !fast {
+            assert!(tiles <= self.tile_expert.bytes() / 4);
+            let te: Vec<i32> = vec![0; tiles];
+            let ts: Vec<i32> = (0..tiles).map(|t| (t * PREFILL_BM) as i32).collect();
+            let tc: Vec<i32> = (0..tiles)
+                .map(|t| (rows - t * PREFILL_BM).min(PREFILL_BM) as i32)
+                .collect();
+            self.tile_expert.copy_from_host(&te).map_err(|e| e.to_string())?;
+            self.tile_start.copy_from_host(&ts).map_err(|e| e.to_string())?;
+            self.tile_count.copy_from_host(&tc).map_err(|e| e.to_string())?;
+        }
         Self::cuda(
             "prefill quantize",
             nemochonk::mxfp8_quant(stream, input, self.q_in.as_ptr(), self.s_in.as_ptr(), rows, hidden),
         )?;
+        let gemm = |xq: *const c_void,
+                    xs: *const c_void,
+                    wq: *const c_void,
+                    ws: *const c_void,
+                    out: *mut c_void,
+                    n: usize,
+                    k: usize,
+                    op: &'static str| {
+            if fast {
+                nemochonk::fp8_prefill_gemm(stream, xq, xs, wq, ws, out, rows, n, k)
+                    .map_err(|e| format!("NemoChonk FFN prefill {op}: CUDA error {e}"))
+            } else {
+                // Grouped BM=64 fallback for widths the dense tile cannot take.
+                unsafe {
+                    inkling2_mma::moe_gemm_mxfp8(
+                        stream,
+                        xq,
+                        xs,
+                        wq,
+                        ws,
+                        self.tile_expert.as_ptr().cast(),
+                        self.tile_start.as_ptr().cast(),
+                        self.tile_count.as_ptr().cast(),
+                        ptr::null(),
+                        out,
+                        n,
+                        k,
+                        tiles,
+                        PREFILL_BM,
+                    )
+                    .map_err(|e| format!("NemoChonk FFN prefill {op}: CUDA error {e}"))
+                }
+            }
+        };
         // w1: [rows, hidden] x w1 [inter, hidden]^T -> [rows, inter] bf16.
-        unsafe {
-            inkling2_mma::moe_gemm_mxfp8(
-                stream,
-                self.q_in.as_ptr(),
-                self.s_in.as_ptr(),
-                Self::w(weights, weights.w1)?,
-                Self::w(weights, weights.w1_scale)?,
-                self.tile_expert.as_ptr().cast(),
-                self.tile_start.as_ptr().cast(),
-                self.tile_count.as_ptr().cast(),
-                ptr::null(),
-                self.h1.as_ptr(),
-                inter,
-                hidden,
-                tiles,
-                PREFILL_BM,
-            )
-            .map_err(|e| format!("NemoChonk FFN prefill w1: CUDA error {e}"))?;
-        }
+        gemm(
+            self.q_in.as_ptr(),
+            self.s_in.as_ptr(),
+            Self::w(weights, weights.w1)?,
+            Self::w(weights, weights.w1_scale)?,
+            self.h1.as_ptr(),
+            inter,
+            hidden,
+            "w1",
+        )?;
         Self::cuda(
             "prefill activation",
             nemochonk::act_quant(
@@ -236,25 +264,16 @@ impl FfnWorkspace {
             ),
         )?;
         // w2: [rows, inter] x w2 [hidden, inter]^T -> [rows, hidden] bf16.
-        unsafe {
-            inkling2_mma::moe_gemm_mxfp8(
-                stream,
-                self.q_act.as_ptr(),
-                self.s_act.as_ptr(),
-                Self::w(weights, weights.w2)?,
-                Self::w(weights, weights.w2_scale)?,
-                self.tile_expert.as_ptr().cast(),
-                self.tile_start.as_ptr().cast(),
-                self.tile_count.as_ptr().cast(),
-                ptr::null(),
-                output,
-                hidden,
-                inter,
-                tiles,
-                PREFILL_BM,
-            )
-            .map_err(|e| format!("NemoChonk FFN prefill w2: CUDA error {e}"))?;
-        }
+        gemm(
+            self.q_act.as_ptr(),
+            self.s_act.as_ptr(),
+            Self::w(weights, weights.w2)?,
+            Self::w(weights, weights.w2_scale)?,
+            output,
+            hidden,
+            inter,
+            "w2",
+        )?;
         Ok(())
     }
 }

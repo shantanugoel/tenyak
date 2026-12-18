@@ -268,16 +268,7 @@ pub fn run(model_dir: &Path) -> Result<(), String> {
         }
     }
 
-    // 4. FP8 prefill GEMMs on tensor cores (8,192 rows, existing grouped MXFP8 kernel).
-    let tiles = MAX_ROWS.div_ceil(PREFILL_BM);
-    let te: Vec<i32> = vec![0; tiles];
-    let ts: Vec<i32> = (0..tiles).map(|t| (t * PREFILL_BM) as i32).collect();
-    let tc: Vec<i32> = (0..tiles)
-        .map(|t| (MAX_ROWS - t * PREFILL_BM).min(PREFILL_BM) as i32)
-        .collect();
-    ffn.tile_expert.copy_from_host(&te).unwrap();
-    ffn.tile_start.copy_from_host(&ts).unwrap();
-    ffn.tile_count.copy_from_host(&tc).unwrap();
+    // 4. FP8 prefill GEMMs on tensor cores (8,192 rows, BM=256 dense tile).
     for (tag, w1, w1s, w2, w2s, n1, n2) in [
         (
             "dense",
@@ -306,22 +297,17 @@ pub fn run(model_dir: &Path) -> Result<(), String> {
             fp8_w_bytes(n1, hidden) + fp8_x_bytes(MAX_ROWS, hidden),
             3,
             1,
-            || unsafe {
-                inkling2_mma::moe_gemm_mxfp8(
+            || {
+                nemochonk::fp8_prefill_gemm(
                     &stream,
                     ffn.q_in.as_ptr(),
                     ffn.s_in.as_ptr(),
                     w1,
                     w1s,
-                    ffn.tile_expert.as_ptr().cast(),
-                    ffn.tile_start.as_ptr().cast(),
-                    ffn.tile_count.as_ptr().cast(),
-                    std::ptr::null(),
                     ffn.h1.as_ptr(),
+                    MAX_ROWS,
                     n1,
                     hidden,
-                    tiles,
-                    PREFILL_BM,
                 )
                 .unwrap();
             },
@@ -334,22 +320,17 @@ pub fn run(model_dir: &Path) -> Result<(), String> {
             fp8_w_bytes(n2, n1) + fp8_x_bytes(MAX_ROWS, n1),
             3,
             1,
-            || unsafe {
-                inkling2_mma::moe_gemm_mxfp8(
+            || {
+                nemochonk::fp8_prefill_gemm(
                     &stream,
                     ffn.q_act.as_ptr(),
                     ffn.s_act.as_ptr(),
                     w2,
                     w2s,
-                    ffn.tile_expert.as_ptr().cast(),
-                    ffn.tile_start.as_ptr().cast(),
-                    ffn.tile_count.as_ptr().cast(),
-                    std::ptr::null(),
                     ffn.h1.as_ptr(),
+                    MAX_ROWS,
                     n2,
                     n1,
-                    tiles,
-                    PREFILL_BM,
                 )
                 .unwrap();
             },
