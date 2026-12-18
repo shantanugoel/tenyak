@@ -87,9 +87,11 @@ how each number was taken.
 ## Run it
 
 You need a DGX Spark (or another GB10 box) with CUDA 13, Rust ≥ 1.88
-(`rustup`), `python3` (the build uses it with the toolkit's `cuobjdump` to
-stamp the kernel identity), and free disk for the checkpoint: about 120 GB for
-Qwen4 BF16, 60 GB for FP8, or 20 GB for Inkling-2-Mini.
+(`rustup`), and free disk for the checkpoint: about 120 GB for Qwen4 BF16,
+60 GB for FP8, or 20 GB for Inkling-2-Mini. To build from source, the kernel
+identity also requires `python3`, `cuobjdump`, and `nvdisasm`. For a minimal
+CUDA 13.0 installation on Ubuntu, install `cuda-cuobjdump-13-0` and
+`cuda-nvdisasm-13-0`.
 Prebuilt binaries are on the [releases](https://github.com/shantanugoel/tenyak/releases) page.
 
 ```bash
