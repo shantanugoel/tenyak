@@ -12,8 +12,8 @@ hardware: [README](README.md).
 | metric | BF16 | FP8 |
 |---|---:|---:|
 | resident weights (+ n-gram table in page cache) | 67.7 GiB (+38.2) | **37.0 GiB** (+19.1) |
-| 1 stream, prose: plain / MTP k=2 / DFlash2 / DFlash2 with FP8 drafter (tok/s) | 38.1 / 49.2 / 52.3 / 48.5 | **44.9 / 66.2 / 73.4 / 67.3** |
-| 1 stream, code: MTP best k / DFlash2 with FP8 drafter (tok/s) | 55.8 (k=3) / 66.2 | **72.3 (k=4) / 90.7** |
+| 1 stream, prose: plain / MTP k=2 / DFlash2 (tok/s) | 38.1 / 49.2 / 52.3 | **44.9 / 66.2 / 73.4** |
+| 1 stream, code: MTP best k (tok/s) | 55.8 (k=3) | **72.3 (k=4)** |
 | 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 73.7 / 81.0 / 87.6 | **103.2 / 110.8 / 115.4** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
 | plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
@@ -22,8 +22,8 @@ hardware: [README](README.md).
 
 The 1- and 4-stream, prefill and cold-boot cells are `bench/baseline.json` as re-recorded for #121 on
 `dd4561a51` (per-metric median of three clean gate runs; runs in [bench/README.md](README.md)). The
-FP8-drafter, code and 32-stream figures, the decode-by-context row and the warm-first-token column were
-not re-measured (DFlash2 with the FP8 drafter predates #60).
+code and 32-stream figures, the decode-by-context row and the warm-first-token column were
+not re-measured in that baseline run.
 
 Speculative output (MTP, DFlash2) is token-for-token identical to plain
 decoding at 1, 2 and 4 streams (`multibench --cmp`, `tools/gate exact`).
@@ -204,8 +204,7 @@ FP8, `TENYAK_DEBUG=nopdl` (the true kernel durations; the idle gap is the launch
   cuts the draft where its confidence product falls below `TENYAK_DF_TAU` (0.3).
 - Each verify row costs about 7.7 ms, because a distinct token reads distinct
   experts. That is why the draft length adapts.
-- `TENYAK_DFLASH_FP8=1` makes the draft 8% faster with acceptance unchanged. It
-  only pays at 1–2 streams.
+- `TENYAK_DFLASH_FP8=1` is an opt-in FP8 copy of the drafter; see [CONFIG.md](../CONFIG.md#environment).
 
 **Several streams** (BF16, `multibench`, tok/s total):
 

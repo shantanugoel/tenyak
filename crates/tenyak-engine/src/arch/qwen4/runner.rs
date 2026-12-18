@@ -319,7 +319,7 @@ impl Qwen4Runner {
     /// Qwen4 draft vocabulary prefix truncation policy.
     pub fn draft_vocab_policy(&self) -> DraftVocabPolicy {
         DraftVocabPolicy {
-            draft_prefix: 65536,
+            draft_prefix: super::dflash::DRAFT_PREFIX,
             special_first: 248044,
             unpadded_vocab: self.cfg.vocab_size,
         }

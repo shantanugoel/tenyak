@@ -27,6 +27,7 @@ use crate::spec::{dflash_tau, running_products, DraftBatch, DraftDriver, Drafter
 use crate::Engine;
 
 const H: usize = 2048;
+pub(crate) const DRAFT_PREFIX: usize = 65536;
 /// The Qwen4 tokenizer's special tokens start here (`scheduler.rs` calls it
 /// `SPECIAL_FIRST`).  They sit past `DRAFT_PREFIX`, so the draft vocabulary
 /// could never propose them until #25.
@@ -107,16 +108,14 @@ pub struct DflashDraft {
     u: DeviceBuf,
     act: DeviceBuf,
     logits: DeviceBuf,
-    /// E4M3 copy of the GEMM weights (`TENYAK_DFLASH_FP8=1`), same row-major
-    /// layout at half the element size, plus a per-tensor scale.  Issue #36.
+    /// Packed E4M3 copies of the draft-step GEMM weights, when
+    /// `TENYAK_DFLASH_FP8=1`.
     wq: Option<DeviceBuf>,
-    /// `(bf16 byte offset, scale)` for every quantised tensor.
-    wq_scale: Vec<(usize, f32)>,
-    /// E4M3 copy of the trunk `lm_head`'s first `DRAFT_PREFIX` columns, built
-    /// lazily on the first FP8 draft (issue #36's remaining half).  The slice
-    /// is 0.268 GB in bf16 and the draft reads it every step.
+    /// `(bf16 byte offset, fp8 byte offset, scale)` per quantised tensor.
+    wq_scale: Vec<(usize, usize, f32)>,
+    /// E4M3 copy of the trunk's draft-vocabulary prefix and its scale, when
+    /// `TENYAK_DFLASH_FP8=1`.
     head_q: Option<(DeviceBuf, f32)>,
-    head_q_cols: usize,
     tk_v: DeviceBuf,
     tk_i: DeviceBuf,
     cand_v: DeviceBuf,
@@ -350,31 +349,93 @@ pub fn dflash_meta(dir: &Path) -> Result<Option<(u64, u64)>, String> {
     Ok(Some((layout.file_len, layout.packed_len)))
 }
 
-/// `(offset, own byte length)` of the drafter's GEMM weights, from their
-/// shapes.  The length must be the tensor's own, not the distance to the next
-/// pushed offset: `push` interleaves norms, conv base kernels and the 242 MiB
+const LAYER_GEMM_ELEMS: [usize; 7] = [QKV * H, H * H, FF * H, FF * H, H * FF, 512 * H, 512 * H];
+const HPROJ_ELEMS: usize = RANK * H;
+
+fn packed_fp8_bytes() -> usize {
+    NL * LAYER_GEMM_ELEMS.iter().sum::<usize>() + HPROJ_ELEMS
+}
+
+/// `(offset, own element count)` for each FP8 draft-step GEMM. The context
+/// projections `fc` and `kv_all` stay BF16. Use each tensor's own length:
+/// `push` interleaves norms, conv base kernels and the 242 MiB
 /// of selector codebooks between them, and taking the amax over that span
 /// inflates the scale.
-fn quant_spans(lo: &[LayerOff; NL], fc: usize, hproj: usize, kv_all: usize) -> Vec<(usize, usize)> {
-    let mut v = vec![
-        (fc, H * NTAP * H * 2),
-        (hproj, RANK * H * 2),
-        (kv_all, NL * 2 * 256 * H * 2),
-    ];
+fn quant_spans(lo: &[LayerOff; NL], hproj: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::with_capacity(NL * LAYER_GEMM_ELEMS.len() + 1);
     for o in lo {
-        v.extend_from_slice(&[
-            (o.qkv, (H * H + 2 * 256 * H) * 2),
-            (o.o, H * H * 2),
-            (o.gate, FF * H * 2),
-            (o.up, FF * H * 2),
-            (o.down, H * FF * 2),
-            (o.att_proj, 512 * H * 2),
-            (o.mlp_proj, 512 * H * 2),
-        ]);
+        v.extend([o.qkv, o.o, o.gate, o.up, o.down, o.att_proj, o.mlp_proj].into_iter().zip(LAYER_GEMM_ELEMS));
     }
-    v.sort_unstable();
-    v.dedup_by_key(|e| e.0);
+    v.push((hproj, HPROJ_ELEMS));
     v
+}
+
+fn e4m3_lut(scale: f32) -> Vec<u8> {
+    (0..=u16::MAX)
+        .map(|bits| e4m3_rn(f32::from_bits(u32::from(bits) << 16) / scale))
+        .collect()
+}
+
+fn quantise_bf16(src: &[u8], dst: &mut [u8]) -> f32 {
+    let (src, tail) = src.as_chunks::<2>();
+    assert!(tail.is_empty());
+    assert_eq!(src.len(), dst.len());
+    // Magnitude bits have the same order as nonnegative BF16 values. Ignore
+    // NaNs, as the scalar f32 max did, and keep infinities.
+    let abs_max = src.iter().fold(0, |max, &bytes| {
+        let abs = u16::from_le_bytes(bytes) & 0x7fff;
+        max.max(if abs <= 0x7f80 { abs } else { 0 })
+    });
+    let amax = f32::from_bits(u32::from(abs_max) << 16);
+    let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
+    let lut = e4m3_lut(scale);
+    for (out, &bytes) in dst.iter_mut().zip(src) {
+        *out = lut[usize::from(u16::from_le_bytes(bytes))];
+    }
+    scale
+}
+
+/// Quantise every GEMM span of `host` and `head_bf16` into their packed E4M3
+/// buffers in parallel, returning the scales in the spans' order. Each span's
+/// bytes and scale are exactly `quantise_bf16`'s; only the independent tensors
+/// run on separate threads.
+fn quantise_all(
+    host: &[u8],
+    spans: &[(usize, usize)],
+    head_bf16: &[u8],
+) -> (Vec<u8>, Vec<(usize, usize, f32)>, Vec<u8>, f32) {
+    let total: usize = spans.iter().map(|&(_, n)| n).sum();
+    let mut packed = vec![0u8; total];
+    let mut dsts: Vec<&mut [u8]> = Vec::with_capacity(spans.len());
+    let mut rest = packed.as_mut_slice();
+    for &(_, n) in spans {
+        let (a, b) = rest.split_at_mut(n);
+        dsts.push(a);
+        rest = b;
+    }
+    let mut packed_head = vec![0u8; head_bf16.len() / 2];
+    let (scales, head_scale) = std::thread::scope(|s| {
+        let head = s.spawn(|| quantise_bf16(head_bf16, &mut packed_head));
+        let handles: Vec<_> = dsts
+            .into_iter()
+            .zip(spans.iter())
+            .map(|(dst, &(off, n))| s.spawn(move || quantise_bf16(&host[off..off + 2 * n], dst)))
+            .collect();
+        let scales: Vec<f32> = handles.into_iter().map(|h| h.join().expect("quantise thread")).collect();
+        let head_scale = head.join().expect("quantise head thread");
+        (scales, head_scale)
+    });
+    let mut dst_offset = 0;
+    let wq_scale = spans
+        .iter()
+        .zip(scales)
+        .map(|(&(off, n), scale)| {
+            let e = (off, dst_offset, scale);
+            dst_offset += n;
+            e
+        })
+        .collect();
+    (packed, wq_scale, packed_head, head_scale)
 }
 
 fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
@@ -396,7 +457,8 @@ pub(crate) fn dflash_rows(
     let mut rows = BufTable::new("dflash drafter");
     rows.push(BufRow::device("w", host_len.max(16)));
     if fp8 {
-        rows.push(BufRow::device("wq", (host_len / 2).max(16)));
+        rows.push(BufRow::device("wq", packed_fp8_bytes()));
+        rows.push(BufRow::device("head_q", (DRAFT_PREFIX.min(vocab) * H).max(16)));
     }
     rows.push(BufRow::device("cache", (slots * NL * RING * KVROW * 2).max(16)));
     rows.push(BufRow::device("taps", (max_rows * NTAP * H * 2).max(16)));
@@ -433,7 +495,14 @@ pub(crate) fn dflash_rows(
 impl DflashDraft {
     /// Load `dir/model.safetensors` and allocate the per-slot rings and the
     /// tap buffers for forwards of up to `max_rows` rows.
-    pub fn load(dir: &Path, slots: usize, max_rows: usize, vocab: usize, block: usize) -> Result<Self, String> {
+    pub fn load(
+        dir: &Path,
+        slots: usize,
+        max_rows: usize,
+        vocab: usize,
+        block: usize,
+        head_bf16: Option<&[u8]>,
+    ) -> Result<Self, String> {
         let _scope = tenyak_cuda::memledger::scope("dflash drafter");
         let block = block.clamp(2, MAX_BLOCK);
         let path = dir.join("model.safetensors");
@@ -525,7 +594,7 @@ impl DflashDraft {
         }
         // The drafter's buffers, in the order they are allocated (every row
         // carries `dbuf`'s 16-byte floor).
-        let fp8 = std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false);
+        let fp8 = head_bf16.is_some();
         let rows = dflash_rows(host.len(), fp8, slots, max_rows, vocab);
         let mut cur = rows.cursor().map_err(|e| e.to_string())?;
         let mut next = |name: &'static str, what: &str| -> Result<DeviceBuf, String> {
@@ -536,39 +605,18 @@ impl DflashDraft {
         let w = next("w", "weights")?;
         w.copy_from_host(&host).map_err(|e| format!("dflash upload: {e}"))?;
 
-        // Issue #36: an E4M3 copy of the GEMM weights.  The drafter runs at
-        // M <= 8, where `k_skinny` is weight-bandwidth bound, so halving the
-        // weight bytes is the whole win (measured 1.88-1.93x).  Only the big
-        // projections are quantised: the norms, the conv base kernels and the
-        // 242 MiB of selector codebooks are read once or are not GEMMs.
-        let (wq, wq_scale) = if fp8 {
-            let mut q = vec![0u8; host.len() / 2];
-            let mut scales = Vec::new();
-            // Each tensor's OWN byte length, from its shape.  Inferring it from
-            // the next quantised offset spans the norms, conv base kernels and
-            // codebooks pushed in between, and the amax over that polluted span
-            // made 11 of 38 scales 1.75-3x too coarse -- `fc`'s own amax is
-            // 2.359 against a span amax of 7.094, costing ~1.6 mantissa bits on
-            // the largest GEMM.
-            for (off, n) in quant_spans(&lo, fc, hproj, kv_all) {
-                let src = &host[off..off + n];
-                let mut amax = 0f32;
-                for c in src.as_chunks::<2>().0 {
-                    let x = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16).abs();
-                    amax = amax.max(x);
-                }
-                let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
-                for (i, c) in src.as_chunks::<2>().0.iter().enumerate() {
-                    let x = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16) / scale;
-                    q[off / 2 + i] = e4m3_rn(x);
-                }
-                scales.push((off, scale));
-            }
+        let (wq, wq_scale, head_q) = if let Some(head_bf16) = head_bf16 {
             let d = next("wq", "weights fp8")?;
-            d.copy_from_host(&q).map_err(|e| format!("dflash fp8 upload: {e}"))?;
-            (Some(d), scales)
+            let spans = quant_spans(&lo, hproj);
+            let (packed, wq_scale, packed_head, head_scale) = quantise_all(&host, &spans, head_bf16);
+            d.copy_from_host(&packed).map_err(|e| format!("dflash fp8 upload: {e}"))?;
+            drop(packed);
+            let h = next("head_q", "head fp8")?;
+            h.copy_from_host(&packed_head).map_err(|e| format!("dflash head fp8: {e}"))?;
+            drop(packed_head);
+            (Some(d), wq_scale, Some((h, head_scale)))
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), None)
         };
         drop(host);
 
@@ -580,8 +628,7 @@ impl DflashDraft {
         let out = Self {
             wq,
             wq_scale,
-            head_q: None,
-            head_q_cols: 0,
+            head_q,
             w,
             lo,
             fc,
@@ -641,13 +688,11 @@ impl DflashDraft {
         unsafe { (self.w.as_ptr() as *const u8).add(off) as *const c_void }
     }
 
-    /// The E4M3 copy of the tensor at `off`, with its scale, when
-    /// `TENYAK_DFLASH_FP8=1` quantised it.
+    /// The E4M3 copy of the tensor at BF16 offset `off`, with its scale.
     fn wpq(&self, off: usize) -> Option<(*const c_void, f32)> {
         let wq = self.wq.as_ref()?;
-        let &(_, scale) = self.wq_scale.iter().find(|e| e.0 == off)?;
-        // the quantised buffer holds the same rows at half the element size
-        Some((unsafe { (wq.as_ptr() as *const u8).add(off / 2) } as *const c_void, scale))
+        let &(_, packed_offset, scale) = self.wq_scale.iter().find(|e| e.0 == off)?;
+        Some((unsafe { (wq.as_ptr() as *const u8).add(packed_offset) } as *const c_void, scale))
     }
 
     fn cache_layer(&self, slot: usize, l: usize) -> *const c_void {
@@ -810,7 +855,14 @@ impl Engine {
         let slots = self.slots();
         let max_tokens = self.max_tokens();
         let vocab = self.unpadded_vocab_size();
-        let d = DflashDraft::load(dir, slots, max_tokens, vocab, block)?;
+        let head = if crate::memplan::meta::dflash_fp8_from_env() {
+            let head_id = self.as_qwen4().w.lm_head.data_id();
+            let host = self.rt.store.host_bytes(head_id);
+            Some(host.get(..DRAFT_PREFIX.min(vocab) * H * 2).ok_or("dflash: short BF16 head")?)
+        } else {
+            None
+        };
+        let d = DflashDraft::load(dir, slots, max_tokens, vocab, block, head)?;
         if self.as_qwen4().drafter.is_active() {
             self.kv_quiesce()?;
             let (rt, q) = self.split_qwen4_mut();
@@ -840,37 +892,6 @@ impl Engine {
     }
 
     pub fn dflash_draft_multi(&mut self, seqs: &[(usize, u32)], cols: usize) -> Result<Vec<(Vec<u32>, Vec<f32>)>, String> {
-        let vocab = self.unpadded_vocab_size();
-        {
-            let want = cols.clamp(16, vocab);
-            let have = self.dflash().map(|d| d.head_q_cols).unwrap_or(0);
-            let fp8 = self.dflash().map(|d| d.wq.is_some()).unwrap_or(false);
-            if fp8 && want <= 65536 && have < want {
-                let need = want * H;
-                let head = self.rt.store.device_ptr(self.as_qwen4().w.lm_head.data_id())? as *const c_void;
-                let mut h = vec![0u16; need];
-                let rc = unsafe { tenyak_cuda::device_to_host(h.as_mut_ptr() as *mut c_void, head, need * 2) };
-                if rc != 0 {
-                    return Err(format!("dflash head read: cuda {rc}"));
-                }
-                let mut amax = 0f32;
-                for &b in &h {
-                    amax = amax.max(f32::from_bits((b as u32) << 16).abs());
-                }
-                let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
-                let q: Vec<u8> = h.iter().map(|&b| e4m3_rn(f32::from_bits((b as u32) << 16) / scale)).collect();
-                // the grown FP8 head, as its own one-row request
-                let table = BufTable::from_rows("dflash head", [BufRow::device("head_q", q.len().max(16))]);
-                let mut cur = table.cursor().map_err(|e| e.to_string())?;
-                let d = dbuf(cur.next_device("head_q", None).map_err(|e| e.to_string())?, "head fp8")?;
-                cur.finish().map_err(|e| e.to_string())?;
-                d.copy_from_host(&q).map_err(|e| format!("dflash head fp8: {e}"))?;
-                if let Some(dfm) = self.dflash_mut() {
-                    dfm.head_q = Some((d, scale));
-                    dfm.head_q_cols = want;
-                }
-            }
-        }
         let (rt, q) = self.split_qwen4();
         let df = q.drafter.get::<crate::arch::qwen4::dflash::DflashDraft>().ok_or("dflash is not enabled")?;
         let m = seqs.len();
@@ -954,7 +975,7 @@ impl Engine {
         let (r0, nr) = if m == 1 { (1, np) } else { (0, rows) };
         let src = at(&df.n, r0 * H) as *const c_void;
         match &df.head_q {
-            Some((hq, hs)) if df.head_q_cols >= cols && nr <= 8 && (H & 7) == 0 => {
+            Some((hq, hs)) if cols <= DRAFT_PREFIX && nr <= 8 => {
                 match tenyak_cuda::kernels::skinny_gemm_fp8(s, src, hq.as_ptr(), *hs, df.logits.as_ptr(), nr, cols, H) {
                     Ok(()) => {}
                     Err(_) => gemm_head(src, df.logits.as_ptr(), nr, cols)?,
@@ -1066,21 +1087,71 @@ mod bufspec_tests {
     use super::*;
     use tenyak_cuda::bufspec::BufBacking;
 
+    #[test]
+    fn e4m3_lut_matches_scalar_for_every_bf16_value() {
+        for scale in [0.0, 0.00001, 0.0073, 1.0, 32.0, f32::INFINITY] {
+            let lut = e4m3_lut(scale);
+            for bits in 0..=u16::MAX {
+                let x = f32::from_bits(u32::from(bits) << 16);
+                assert_eq!(lut[usize::from(bits)], e4m3_rn(x / scale), "{bits:#06x} at scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_quantise_matches_sequential_bytes_and_scales() {
+        let mut host = vec![0u8; 4096];
+        for (i, b) in host.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let spans = [(0usize, 100usize), (256, 300), (1024, 700)];
+        let head = &host[2048..];
+        let (packed, scales, packed_head, head_scale) = quantise_all(&host, &spans, head);
+        let mut want = Vec::new();
+        let mut dst_offset = 0;
+        let mut want_scales = Vec::new();
+        for &(off, n) in &spans {
+            let mut dst = vec![0u8; n];
+            let scale = quantise_bf16(&host[off..off + 2 * n], &mut dst);
+            want.extend_from_slice(&dst);
+            want_scales.push((off, dst_offset, scale));
+            dst_offset += n;
+        }
+        let mut want_head = vec![0u8; head.len() / 2];
+        let want_head_scale = quantise_bf16(head, &mut want_head);
+        assert_eq!(packed, want);
+        assert_eq!(scales, want_scales);
+        assert_eq!(packed_head, want_head);
+        assert_eq!(head_scale, want_head_scale);
+    }
+
     /// The rows in allocation order, each with the 16-byte floor; the fp8 copy
-    /// of the weights is the only optional row.
+    /// of the weights and head is optional.
     #[test]
     fn bufspec_dflash_rows() {
-        for (fp8, slots, max_rows) in [(false, 1usize, 8usize), (true, 2, 17), (false, 0, 1)] {
-            let ctx = format!("fp8={fp8} slots={slots} rows={max_rows}");
+        for (fp8, slots, max_rows, vocab) in [
+            (false, 1usize, 8usize, 248_320usize),
+            (true, 2, 17, 248_320),
+            (false, 0, 1, 248_320),
+            (true, 2, 17, DRAFT_PREFIX),
+            (true, 2, 17, 384),
+        ] {
+            let ctx = format!("fp8={fp8} slots={slots} rows={max_rows} vocab={vocab}");
             let host_len = 4096;
-            let vocab = 248_320;
             let table = dflash_rows(host_len, fp8, slots, max_rows, vocab);
             table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
             let r = table.rows();
-            assert_eq!(r.len(), if fp8 { 31 } else { 30 }, "{ctx}");
+            assert_eq!(r.len(), if fp8 { 32 } else { 30 }, "{ctx}");
             assert_eq!(r[0].key(), ("w", None), "{ctx}");
             assert_eq!(r[0].spec.bytes, host_len.max(16), "{ctx}");
-            assert_eq!(r[1].key(), if fp8 { ("wq", None) } else { ("cache", None) }, "{ctx}");
+            if fp8 {
+                assert_eq!(r[1].key(), ("wq", None), "{ctx}");
+                assert_eq!(r[1].spec.bytes, 246_939_648, "{ctx}");
+                assert_eq!(r[2].key(), ("head_q", None), "{ctx}");
+                assert_eq!(r[2].spec.bytes, DRAFT_PREFIX.min(vocab) * H, "{ctx}");
+            } else {
+                assert_eq!(r[1].key(), ("cache", None), "{ctx}");
+            }
             assert!(
                 r.iter().all(|row| row.backing == BufBacking::Device && !row.is_alias() && row.index.is_none()),
                 "{ctx}"

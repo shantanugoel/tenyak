@@ -139,6 +139,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | DFlash2 card's 4.35 accept length | **rejected** (analysis): pooled math/code tokens/step; our chat prose 2.2–2.6 | — |
 | Cut the DFlash2 draft at confidence product τ | **adopted**: τ = 0.3 (0.15–0.5 within ~1 ms); block 8 best with it | `TENYAK_DF_TAU` |
 | FP8 DFlash2 drafter + FP8 skinny GEMM | **adopted**: −8.0% ms/token, acceptance unchanged; no gain at 4 streams | 807e606, v0.6.0 |
+| DFlash2 FP8 drafter as the default | **rejected as default; kept as an opt-in** (`TENYAK_DFLASH_FP8=1`). 1× +3.9% FP8 / +2.2% BF16, agent 1× +2.2% / +1.9%, 2× and 4× neutral, exact. Failed the memory condition: +0.355 GiB, and FP8/bf16 4 × 704k from 115.8 GiB free kept dense weights above 8 GiB in 0 of 2 runs against 2 of 2. The earlier opt-in quantised with a scalar loop (about 8 s of start-up and a 3.4 s stall on the first draft); a 65,536-entry lookup at load removed both. One earlier unmatched run from 116.66 GiB dropped HC; its log was overwritten and the cause is not established. | #110 |
 | CUDA graph for the DFlash2 draft | **rejected**: already GPU-busy at 228 GB/s, the DRAM roof | fccb1fe |
 | Head-indexer top-k reuse across draft steps; last draft's `lm_head` merged into the verify | **open**: estimated ~3% and ~4.6 ms at k ≥ 2; never tried | — |
 
