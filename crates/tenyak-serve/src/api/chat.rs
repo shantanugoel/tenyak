@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tenyak_engine::runner::ImageInput;
 use tenyak_engine::videoproc::ProcessedVideo;
-use tenyak_tokenizer::{ChatEncoder, ChatFormat, ChatOptions, Message, ReasoningEffort};
+use tenyak_tokenizer::{ChatEncoder, ChatOptions, ImagePlaceholders, Message, ReasoningEffort};
 
 use crate::generate::{Finish, GenEvent, GenerateRequest, Timings};
 use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
@@ -72,15 +72,14 @@ impl Api {
         let tools = tools.iter().map(ToolDef::from_value).collect::<Result<Vec<_>, _>>()?;
         let spec = Spec { json, tools, choice, parallel: req.parallel_tool_calls.unwrap_or(true) };
         let fmt = self.tok.chat_format();
-        let toks = match fmt {
-            ChatFormat::Qwen4 => {
-                let (open_name, close_name) = fmt.tool_delimiters();
-                match (self.tok.special_token_id(open_name), self.tok.special_token_id(close_name)) {
-                    (Some(open), Some(close)) => Some(ToolTokens { open, close }),
-                    _ => None,
-                }
+        let toks = if fmt.caps().grammar_tool_tokens {
+            let (open_name, close_name) = fmt.tool_delimiters();
+            match (self.tok.special_token_id(open_name), self.tok.special_token_id(close_name)) {
+                (Some(open), Some(close)) => Some(ToolTokens { open, close }),
+                _ => None,
             }
-            ChatFormat::Inkling2 => None,
+        } else {
+            None
         };
         let Some(lark) = build_lark(fmt, &spec, toks, thinking)? else {
             return Ok(None);
@@ -314,9 +313,9 @@ impl Api {
                     error(400, "invalid_request_error", "the prompt has more image placeholders than images")
                 })?;
                 n_img += 1;
-                let count = match self.tok.chat_format() {
-                    ChatFormat::Qwen4 => placeholders_for(img.grid, self.spatial_merge),
-                    ChatFormat::Inkling2 => img.grid[1] as usize * img.grid[2] as usize,
+                let count = match self.tok.chat_format().caps().image_placeholders {
+                    ImagePlaceholders::SpatialMerge => placeholders_for(img.grid, self.spatial_merge),
+                    ImagePlaceholders::GridCells => img.grid[1] as usize * img.grid[2] as usize,
                 };
                 out.extend(std::iter::repeat_n(t, count));
                 media.push(img);

@@ -55,6 +55,18 @@ impl CoreBpe {
         specials: Vec<(String, u32)>,
         pattern: &str,
     ) -> Result<Self, String> {
+        Self::with_pattern_at(mergeable, specials, pattern, 0)
+    }
+
+    /// Like [`Self::with_pattern`], with mergeable rank `i` at token id
+    /// `base_id + i` (Mistral's Tekken puts its special tokens first, ids
+    /// `0..base_id`, and the mergeable ranks after them).
+    pub fn with_pattern_at(
+        mergeable: Vec<Vec<u8>>,
+        specials: Vec<(String, u32)>,
+        pattern: &str,
+        base_id: u32,
+    ) -> Result<Self, String> {
         if mergeable.is_empty() {
             return Err("empty vocabulary".to_string());
         }
@@ -66,19 +78,14 @@ impl CoreBpe {
         }
 
         let mut encoder: HashMap<Vec<u8>, u32> = HashMap::with_capacity(mergeable.len() * 2);
-        let mut data: Vec<u8> = Vec::with_capacity(mergeable.len() * 4);
-        // `offsets[i]` is the start of token `i`; the last entry is the end of
-        // the last token.
-        let mut offsets: Vec<u32> = Vec::with_capacity(mergeable.len() + 2);
-        offsets.push(0);
         for (rank, token) in mergeable.iter().enumerate() {
-            if encoder.insert(token.clone(), rank as u32).is_some() {
+            let id = base_id
+                .checked_add(rank as u32)
+                .ok_or_else(|| format!("token id overflows u32 at rank {rank}"))?;
+            if encoder.insert(token.clone(), id).is_some() {
                 return Err(format!("duplicate token at rank {rank}"));
             }
-            data.extend_from_slice(token);
-            offsets.push(data.len() as u32);
         }
-        let n_base = mergeable.len();
 
         let mut special_map: HashMap<String, u32> = HashMap::with_capacity(specials.len());
         let mut special_ids: HashMap<u32, String> = HashMap::with_capacity(specials.len());
@@ -106,14 +113,26 @@ impl CoreBpe {
             specials_by_first.entry(first).or_default().push(idx);
         }
 
-        // Extend the decoder to cover the special ids.
-        let max_id = special_ids.keys().copied().max().unwrap_or(0) as usize;
-        let total = n_base.max(max_id + 1);
-        while offsets.len() < total + 1 {
-            let id = (offsets.len() - 1) as u32;
-            let bytes: &[u8] = match special_ids.get(&id) {
-                Some(s) => s.as_bytes(),
-                None => b"",
+        // Build the decoder up to the largest declared id. A mergeable token
+        // keeps its bytes over a special at the same id (older layouts split
+        // overlapping specials out of `mergeable` first); gaps are empty.
+        let last_base = base_id
+            .checked_add(mergeable.len() as u32 - 1)
+            .ok_or_else(|| "token id overflows u32".to_string())?;
+        let max_special = special_ids.keys().copied().max();
+        let total = last_base.max(max_special.unwrap_or(0)) as usize + 1;
+        let mut data: Vec<u8> = Vec::with_capacity(mergeable.len() * 4);
+        // `offsets[i]` is the start of token `i`; the last entry is the end of
+        // the last token.
+        let mut offsets: Vec<u32> = Vec::with_capacity(total + 1);
+        offsets.push(0);
+        for id in 0..total as u32 {
+            let bytes: &[u8] = if id >= base_id && ((id - base_id) as usize) < mergeable.len() {
+                &mergeable[(id - base_id) as usize]
+            } else if let Some(s) = special_ids.get(&id) {
+                s.as_bytes()
+            } else {
+                b""
             };
             data.extend_from_slice(bytes);
             offsets.push(data.len() as u32);

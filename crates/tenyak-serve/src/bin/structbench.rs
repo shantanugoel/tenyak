@@ -30,15 +30,11 @@ use tenyak_engine::checkkit;
 use tenyak_engine::scheduler::{RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_model::ModelConfig;
 use tenyak_serve::generate::{GenEvent, GenerateRequest, ServeHooks};
-use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice};
+use tenyak_serve::grammar::{build_lark, free_lark, Grammars, Spec, ToolChoice};
 use tenyak_serve::sampler::SamplingParams;
 use tenyak_serve::stop::StopSpec;
 use tenyak_serve::worker::WorkerStats;
-use tenyak_tokenizer::vocab::{
-    CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
-    CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL,
-};
-use tenyak_tokenizer::{ChatFormat, ChatOptions, Message};
+use tenyak_tokenizer::{ChatOptions, Message};
 
 const MAX_LEN: usize = 4096;
 const ROW_BUDGET: usize = 2048;
@@ -96,14 +92,7 @@ fn main() {
             "required": ["name", "description"], "additionalProperties": false}}},
         "required": ["items"], "additionalProperties": false
     });
-    let any = match fmt {
-        ChatFormat::Qwen4 => "start: /(?s:.*)/\n".to_string(),
-        ChatFormat::Inkling2 => format!(
-            "FREE: /(?s:.*)/\n\
-             block: {MESSAGE_MODEL} FREE? ({CONTENT_THINKING} | {CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT} | {CONTENT_INVOKE_TOOL_JSON}) FREE {END_MESSAGE}\n\
-             start: block*\n"
-        ),
-    };
+    let any = free_lark(fmt).expect("free grammar");
     let json_lark = build_lark(
         fmt,
         &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },

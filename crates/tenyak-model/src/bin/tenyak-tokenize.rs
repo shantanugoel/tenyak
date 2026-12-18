@@ -1,4 +1,7 @@
-//! `tenyak-tokenize`: a small CLI around the Qwen4 tokenizer.
+//! `tenyak-tokenize`: a small CLI around a checkpoint's tokenizer.
+//!
+//! The chat format comes from the model's config (`ModelConfig::load_tokenizer`,
+//! hence `ModelCaps::chat_format`), not from guessing at the vocabulary.
 //!
 //! ```text
 //! tenyak-tokenize encode  --model-dir DIR [--ordinary] TEXT
@@ -23,10 +26,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde_json::{json, Value};
+use tenyak_model::ModelConfig;
 use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
 
 const USAGE: &str = "\
-tenyak-tokenize - Qwen4 tokenizer CLI
+tenyak-tokenize - tenyak tokenizer CLI
 
 USAGE:
   tenyak-tokenize encode  --model-dir DIR [--ordinary] TEXT
@@ -39,7 +43,7 @@ USAGE:
   tenyak-tokenize chat-bench --model-dir DIR --chat FILE.json [--repeat N] [--cached]
 
 OPTIONS:
-  --model-dir DIR   Directory holding tiktoken.model (default: refdata/tokenizer-ref)
+  --model-dir DIR   Checkpoint directory holding config.json and its tokenizer (default: models/qwen4-35b-a3b)
   --chat FILE       Chat JSON file, or - for stdin
   --input FILE      JSON array of strings (encode-batch)
   --ordinary        Encode without recognising control tokens
@@ -72,7 +76,7 @@ struct Args {
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut out = Args {
-        model_dir: PathBuf::from("refdata/tokenizer-ref"),
+        model_dir: PathBuf::from("models/qwen4-35b-a3b"),
         chat: None,
         input: None,
         ordinary: false,
@@ -121,13 +125,17 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(out)
 }
 
+fn load_tokenizer(dir: &std::path::Path) -> Result<Tokenizer, String> {
+    ModelConfig::from_dir(dir)?.load_tokenizer(dir)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
         print!("{USAGE}");
         return Err("no command given".to_string());
     };
     let parsed = parse_args(&args[1..])?;
-    let tokenizer = Tokenizer::load(&parsed.model_dir).map_err(|e| e.to_string())?;
+    let tokenizer = load_tokenizer(&parsed.model_dir)?;
 
     match command.as_str() {
         "encode" => {
@@ -296,7 +304,7 @@ fn chat_bench(tokenizer: &Tokenizer, args: &Args) -> Result<(), String> {
 
     // The server's cache at its default size, carried from turn to turn.
     let cached = if args.cached {
-        let tok = Tokenizer::load(&args.model_dir).map_err(|e| e.to_string())?;
+        let tok = load_tokenizer(&args.model_dir)?;
         Some(tok.with_segment_cache(64 << 20))
     } else {
         None
