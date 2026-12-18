@@ -1,4 +1,5 @@
-//! Chat encoding protocols for Qwen4 and Inkling-2-Mini.
+//! Chat encoding protocols for Qwen4 and Inkling-2-Mini (Mistral's template is
+//! not implemented yet and refuses to render).
 //!
 //! Each protocol renders a conversation into a list of [`Segment`]s; every
 //! segment carries an `allow_special` flag that decides whether control
@@ -29,6 +30,7 @@ pub(crate) const SUPPORTED_ROLES: [&str; 4] = ["system", "user", "assistant", "t
 pub enum ChatFormat {
     Qwen4,
     Inkling2,
+    Mistral,
 }
 
 /// Which grammar builder a format uses.
@@ -151,6 +153,23 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
     image_placeholders: ImagePlaceholders::GridCells,
 };
 
+static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
+    name: "mistral",
+    markers: &["<s>", "</s>", "[INST]", "[/INST]"],
+    end_of_turn_token: "</s>",
+    stop_token_names: &["</s>"],
+    reasoning_delimiters: ("[THINK]", "[/THINK]"),
+    opens_thinking_in_prompt: false,
+    tool_delimiters: ("[TOOL_CALLS]", "</s>"),
+    image_token_name: Some("[IMG]"),
+    vision_end_token: Some("[IMG_END]"),
+    role_start: RoleStartMarkers { prefixes: &["[INST]"], exact: &[] },
+    grammar: GrammarDialect::Unsupported,
+    grammar_tool_tokens: false,
+    stream: StreamProtocol::Unsupported,
+    image_placeholders: ImagePlaceholders::GridCells,
+};
+
 impl std::str::FromStr for ChatFormat {
     type Err = TokenizerError;
 
@@ -162,13 +181,14 @@ impl std::str::FromStr for ChatFormat {
 }
 
 impl ChatFormat {
-    pub const ALL: [ChatFormat; 2] = [ChatFormat::Qwen4, ChatFormat::Inkling2];
+    pub const ALL: [ChatFormat; 3] = [ChatFormat::Qwen4, ChatFormat::Inkling2, ChatFormat::Mistral];
 
     /// The one capability table: every per-format difference is a row here.
     pub fn caps(self) -> &'static ChatFormatCaps {
         match self {
             ChatFormat::Qwen4 => &QWEN4_CAPS,
             ChatFormat::Inkling2 => &INKLING2_CAPS,
+            ChatFormat::Mistral => &MISTRAL_CAPS,
         }
     }
 
@@ -525,6 +545,10 @@ impl ChatEncoder {
         match self.format {
             ChatFormat::Qwen4 => qwen4::encode(messages, opts),
             ChatFormat::Inkling2 => inkling2::encode(messages, opts),
+            ChatFormat::Mistral => chat_err(format!(
+                "the {} chat template is not implemented yet",
+                self.format.name()
+            )),
         }
     }
 
@@ -741,6 +765,10 @@ pub fn parse_assistant_response_ids_with_format(
     match format {
         ChatFormat::Qwen4 => qwen4::parse_response_ids(tok, ids),
         ChatFormat::Inkling2 => inkling2::parse_response_ids(tok, ids),
+        ChatFormat::Mistral => chat_err(format!(
+            "{} response parsing is not implemented yet",
+            format.name()
+        )),
     }
 }
 
@@ -949,7 +977,7 @@ mod tests {
             crate::Tokenizer::load(&f.0).is_err(),
             "strict load must refuse an ambiguous directory"
         );
-        for format in ChatFormat::ALL {
+        for format in ChatFormat::ALL.into_iter().filter(|f| *f != ChatFormat::Mistral) {
             let tok = crate::Tokenizer::load_as(&f.0, format)
                 .unwrap_or_else(|e| panic!("{}: {e}", format.name()));
             assert_eq!(tok.chat_format(), format);
@@ -988,6 +1016,14 @@ mod tests {
         });
         let (messages, opts) = crate::chat_request_from_json(&request).unwrap();
         for format in ChatFormat::ALL {
+            if format == ChatFormat::Mistral {
+                let e = ChatEncoder::with_format(format)
+                    .encode(&messages, &opts)
+                    .expect_err("no mistral template yet")
+                    .to_string();
+                assert!(e.contains("mistral chat template is not implemented"), "{e}");
+                continue;
+            }
             let f = Fixture::new("markers", format.name());
             let tok = crate::Tokenizer::load(&f.0).unwrap();
             let ids = tok.apply_chat_template(&messages, &opts).unwrap();

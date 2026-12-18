@@ -19,8 +19,10 @@
 //! may declare it instead, as `"tenyak_chat_format": "qwen4" | "inkling2"`,
 //! for a synthetic vocabulary too small to hold any; `tokenizer_class` is no
 //! declaration.  No complete set, both, or a declaration the vocabulary
-//! contradicts is an error.  Where there is a model, its format must be the
-//! tokenizer's too (`ModelConfig::load_tokenizer` in `tenyak-model`).
+//! contradicts is an error.  Where there is a model, its config names the
+//! format (`ModelConfig::load_tokenizer` calls [`Tokenizer::load_as`] with
+//! `ModelCaps::chat_format`), so formats that share markers stay loadable
+//! while [`Tokenizer::load`] stays strict.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -52,7 +54,7 @@ pub use chat::{
 pub use error::{Result, TokenizerError};
 use segcache::SegmentCache;
 
-/// A loaded tokenizer (Qwen4 or Inkling-2-Mini).
+/// A loaded tokenizer (Qwen4, Inkling-2-Mini or Mistral).
 pub struct Tokenizer {
     bpe: CoreBpe,
     chat_format: ChatFormat,
@@ -67,7 +69,7 @@ impl Tokenizer {
     /// strictly from the vocabulary's control tokens or a declaration.
     ///
     /// Supports Qwen4 `tiktoken.model`, Inkling-2-Mini `tiktoken/tokenizer.model`,
-    /// and HuggingFace `tokenizer.json` (ByteLevel BPE) layouts.
+    /// HuggingFace `tokenizer.json` (ByteLevel BPE), and Mistral `tekken.json`.
     /// A directory whose vocabulary fits more than one format is refused: use
     /// [`Self::load_as`] when the model config names the format.
     pub fn load(dir: &Path) -> Result<Self> {
@@ -95,8 +97,13 @@ impl Tokenizer {
             )?,
             None => ChatFormat::detect(dir, has, loaded.declared_format.as_deref())?,
         };
-        let bpe = CoreBpe::with_pattern(loaded.mergeable, loaded.specials, &loaded.pattern)
-            .map_err(TokenizerError::Vocab)?;
+        let bpe = CoreBpe::with_pattern_at(
+            loaded.mergeable,
+            loaded.specials,
+            &loaded.pattern,
+            loaded.base_id,
+        )
+        .map_err(TokenizerError::Vocab)?;
         let lookup = |token: Option<String>| -> Option<u32> {
             token.and_then(|t| bpe.special_id(&t))
         };

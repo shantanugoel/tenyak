@@ -1,5 +1,6 @@
 //! Loading of BPE vocabularies: Qwen4 `tiktoken.model`, Inkling-2-Mini
-//! `tiktoken/tokenizer.model`, and HuggingFace ByteLevel BPE `tokenizer.json`.
+//! `tiktoken/tokenizer.model`, HuggingFace ByteLevel BPE `tokenizer.json`, and
+//! Mistral's `tekken.json`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -283,13 +284,144 @@ pub struct LoadedVocab {
     pub pad_tok: Option<String>,
     /// `tokenizer_config.json`'s `tenyak_chat_format`.
     pub declared_format: Option<String>,
+    /// Token id of mergeable rank 0 (0 for tiktoken/tokenizer.json; the
+    /// special-token count for Mistral Tekken, whose specials come first).
+    pub base_id: u32,
 }
 
 /// Whether `dir` holds any vocabulary file [`load_vocab_and_config`] reads.
 pub fn has_vocab(dir: &Path) -> bool {
-    ["tiktoken.model", "tiktoken/tokenizer.model", "tokenizer.json"]
+    ["tiktoken.model", "tiktoken/tokenizer.model", "tokenizer.json", "tekken.json"]
         .iter()
         .any(|f| dir.join(f).exists())
+}
+
+/// Load a Mistral `tekken.json` (version v15) vocabulary.
+///
+/// Tekken's ids put the `default_num_special_tokens` special tokens first, at
+/// their own ranks (`0..1000`; e.g. `1 = <s>`, `2 = </s>`, `3 = [INST]`,
+/// `34 = [THINK]`), and offset every mergeable rank by that count
+/// (`id = rank + 1000`), matching `mistral_common.Tekkenizer.encode`
+/// (`[t + self._num_special_tokens for t in ...]`).
+fn load_tekken_vocab(path: &Path) -> Result<LoadedVocab> {
+    let err = |msg: String| TokenizerError::Vocab(format!("{}: {msg}", path.display()));
+    let bytes = std::fs::read(path)?;
+    let root: Value = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
+    let config = root
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or_else(|| err("missing config object".to_string()))?;
+    let version = config
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("missing config.version".to_string()))?;
+    if version != "v15" {
+        return Err(err(format!("unsupported tekken version {version:?} (expected \"v15\")")));
+    }
+    let pattern = config
+        .get("pattern")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("missing config.pattern".to_string()))?;
+    let vocab_size = config
+        .get("default_vocab_size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| err("missing config.default_vocab_size".to_string()))? as usize;
+    let num_special_tokens = config
+        .get("default_num_special_tokens")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| err("missing config.default_num_special_tokens".to_string()))?
+        as usize;
+    if num_special_tokens > vocab_size {
+        return Err(err(format!(
+            "default_num_special_tokens {num_special_tokens} exceeds default_vocab_size {vocab_size}"
+        )));
+    }
+
+    let special_entries = root
+        .get("special_tokens")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("missing special_tokens array".to_string()))?;
+    if special_entries.len() > num_special_tokens {
+        return Err(err(format!(
+            "{} special_tokens entries exceed default_num_special_tokens {num_special_tokens}",
+            special_entries.len()
+        )));
+    }
+    let mut specials: Vec<(String, u32)> = Vec::with_capacity(num_special_tokens);
+    for (i, entry) in special_entries.iter().enumerate() {
+        let rank = entry
+            .get("rank")
+            .and_then(Value::as_u64)
+            .and_then(|r| u32::try_from(r).ok())
+            .ok_or_else(|| err(format!("special_tokens[{i}] missing valid rank")))?;
+        if rank as usize != i {
+            return Err(err(format!(
+                "special_tokens[{i}] has rank {rank}; expected contiguous ranks from 0"
+            )));
+        }
+        let token_str = entry
+            .get("token_str")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err(format!("special_tokens[{i}] missing token_str")))?
+            .to_string();
+        specials.push((token_str, rank));
+    }
+    for rank in specials.len()..num_special_tokens {
+        specials.push((format!("<SPECIAL_{rank}>"), rank as u32));
+    }
+
+    let vocab_entries = root
+        .get("vocab")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("missing vocab array".to_string()))?;
+    let inner_vocab_size = vocab_size - num_special_tokens;
+    if vocab_entries.len() < inner_vocab_size {
+        return Err(err(format!(
+            "vocab has {} entries, fewer than the {inner_vocab_size} mergeable ranks",
+            vocab_entries.len()
+        )));
+    }
+    let mut mergeable: Vec<Vec<u8>> = Vec::with_capacity(inner_vocab_size);
+    for (i, entry) in vocab_entries[..inner_vocab_size].iter().enumerate() {
+        let rank = entry
+            .get("rank")
+            .and_then(Value::as_u64)
+            .and_then(|r| u32::try_from(r).ok())
+            .ok_or_else(|| err(format!("vocab[{i}] missing valid rank")))?;
+        if rank as usize != i {
+            return Err(err(format!(
+                "vocab[{i}] has rank {rank}; expected contiguous ranks from 0"
+            )));
+        }
+        let b64 = entry
+            .get("token_bytes")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err(format!("vocab[{i}] missing token_bytes")))?;
+        let token = base64_decode(b64)
+            .ok_or_else(|| err(format!("vocab[{i}] has invalid base64 token_bytes")))?;
+        mergeable.push(token);
+    }
+
+    let special_named = |name: &str| {
+        specials
+            .iter()
+            .find(|(content, _)| content == name)
+            .map(|(content, _)| content.clone())
+    };
+    let eos_tok = special_named("</s>");
+    let bos_tok = special_named("<s>");
+    let pad_tok = special_named("<pad>");
+
+    Ok(LoadedVocab {
+        mergeable,
+        specials,
+        pattern: pattern.to_string(),
+        eos_tok,
+        bos_tok,
+        pad_tok,
+        declared_format: None,
+        base_id: num_special_tokens as u32,
+    })
 }
 
 /// Load vocabulary, special tokens, pre-tokenizer pattern, and metadata from a
@@ -304,6 +436,11 @@ pub fn has_vocab(dir: &Path) -> bool {
 /// reserved special-token slots are only appended when loading Qwen4's root
 /// `tiktoken.model` layout without overlapping specials.
 pub fn load_vocab_and_config(dir: &Path) -> Result<LoadedVocab> {
+    let tekken_path = dir.join("tekken.json");
+    if tekken_path.is_file() {
+        return load_tekken_vocab(&tekken_path);
+    }
+
     let config_path = dir.join("tokenizer_config.json");
     let config = if config_path.exists() {
         let bytes = std::fs::read(&config_path)?;
@@ -423,6 +560,7 @@ pub fn load_vocab_and_config(dir: &Path) -> Result<LoadedVocab> {
         bos_tok,
         pad_tok,
         declared_format,
+        base_id: 0,
     })
 }
 
