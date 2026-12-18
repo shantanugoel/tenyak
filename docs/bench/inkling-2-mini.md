@@ -261,13 +261,24 @@ including vision and the disk tier. Use the measured maxima below for long-conte
 
 ### #114 re-verification (2026-12-16)
 
-New `tools/maxctx` long runs at the recommended contexts (1 × long prompt plus three short streams, with `--ledger`);
-the tables below are historical records except the 1M row, which is #132's own run on 2026-12-18.
+Dated `tools/maxctx` long runs at the recommended contexts (1 × long prompt plus three short streams, with `--ledger`);
+these rows are historical records.
 
 | KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | long prompt / s |
 |---|---:|---|---:|---:|---:|---|---:|
 | bf16 | 512k (524,288) | 501ee7e | 115.66 | **11.56** / long | 2,847,910,028 | n/a | 367,141 / 386 |
 | fp8 | 896k (917,504) | 501ee7e | 115.55 | **11.90** / long | 2,643,007,628 | n/a | 646,291 / 973 |
+
+### v0.10.0 release runs (2026-12-18/19)
+
+Two `tools/maxctx` long runs on the release tree (`f209326c`, same tree as main `5a43f409`), 4 slots. Both
+were recommended and above the 8 GiB floor. Since #69's coded weights, the 1M fp8 minimum is 9.56 GiB (was 11.13 GiB in
+the #132 row below).
+
+| KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | prompt tokens / wall (s) |
+|---|---:|---|---:|---:|---:|---|---:|
+| bf16 | 512k (524,288) | f209326c | 117.45 | **11.88** / long | 2,847,692,940 | dense | 367,141 / 433 |
+| fp8 | 1M (model max) | f209326c | 117.28 | **9.56** / long | 2,749,483,148 | dense | 740,902 / 1,265 |
 
 Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`, except the 1M row (#132, 2026-12-18).
 Method: [`README.md`](README.md#verified-maximum-context). "Recommended" keeps at least 8 GiB of `MemAvailable` at the
@@ -293,8 +304,8 @@ streaming slots kept decoding during the long prefill, a short chat correct afte
 384k run's long answer was empty: the 64-token cap ended inside Inkling's reasoning. The memory numbers stand; the re-run
 at 512k and the fp8 runs allowed 1,500 tokens.) `memplan`'s headroom overstated the real minimum by 9.5–10.1 GiB in every run
 that completed, so about 18 GiB of old plan headroom is what 8 GiB of real `MemAvailable` took. The rows before #132 are historical
-and their `memplan` columns are the old plan's arithmetic, not a measurement; the #132 row is the current
-plan and a measured long run:
+and their `memplan` columns are the old plan's arithmetic, not a measurement; the #132 row is a measured long run with the
+itemised plan:
 [`README.md`](README.md#verified-maximum-context) describes the itemised plan and its calibrated allowances.
 
 ## Boot
