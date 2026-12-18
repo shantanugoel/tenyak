@@ -14,6 +14,8 @@
 # (docs/bench/README.md).  Nothing here is scheduled from:
 # the floors are the bar later PRs are judged against, not a job list, and a
 # max-context floor is never a matrix row.
+# `context_policy` states per KV dtype what the preset's verified maximum keeps:
+# `coded` keeps the coded weights, `raw` trades them for context, `none` has none.
 version = 1
 model_order = ["qwen_bf16", "qwen_fp8", "inkling"]
 perf_order = ["qwen_bf16", "inkling", "qwen_fp8"]
@@ -185,6 +187,7 @@ model = "qwen_bf16"
 slots = 4
 min_mem_available_gib = 8
 max_context_tokens = { bf16 = 327680, fp8 = 589824 }
+context_policy = { bf16 = "coded", fp8 = "coded" }
 decode = ["decode_8k_ms", "decode_64k_ms"]
 prefill = ["prefill_8k_tps", "prefill_64k_tps"]
 multibench = ["multi_4x_plain_tps", "multi_4x_mtp_tps", "multi_4x_dflash_tps",
@@ -205,6 +208,7 @@ model = "qwen_fp8"
 slots = 4
 min_mem_available_gib = 8
 max_context_tokens = { bf16 = 720896, fp8 = 1048576 }
+context_policy = { bf16 = "coded", fp8 = "coded" }
 decode = ["fp8_decode_8k_ms", "fp8_decode_64k_ms"]
 prefill = ["fp8_prefill_8k_tps", "fp8_prefill_64k_tps"]
 multibench = ["fp8_multi_4x_plain_tps", "fp8_multi_4x_mtp_tps", "fp8_multi_4x_dflash_tps",
@@ -224,6 +228,7 @@ model = "inkling"
 slots = 4
 min_mem_available_gib = 8
 max_context_tokens = { bf16 = 524288, fp8 = 917504 }
+context_policy = { bf16 = "none", fp8 = "none" }
 decode = ["inkling_decode_8k_ms", "inkling_decode_64k_ms"]
 prefill = ["inkling_prefill_8k_tps", "inkling_prefill_64k_tps"]
 multibench = ["inkling_multi_4x_plain_tps", "inkling_multi_4x_dspark_tps",

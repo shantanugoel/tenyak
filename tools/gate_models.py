@@ -66,8 +66,9 @@ _MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", 
                "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
 _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
                    "stages", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows", "holder")
-_PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "decode", "prefill",
-                "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
+_PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "context_policy",
+                "decode", "prefill", "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
+CONTEXT_POLICIES = ("coded", "raw", "none")
 _DRAFTER_KEYS = {"path", "engine", "with_head", "fp8_drafter"}
 _TINY_KEYS = {"paths", "goldens", "tokenizer", "not_applicable"}
 # the mixed-load workload (#105): one table for every preset, and per preset the
@@ -576,8 +577,17 @@ def _preset(pid, p, catalog, ids):
     for dt in ("bf16", "fp8"):
         if dt not in ctx:
             _err(f"{key}.max_context_tokens", f"the published {dt} KV maximum is required")
+    policy = _table(p["context_policy"], f"{key}.context_policy")
+    if sorted(policy) != sorted(ctx):
+        _err(f"{key}.context_policy", "must have the same KV dtype keys as max_context_tokens "
+             f"({sorted(ctx)}), not {sorted(policy)}")
+    norm_policy = {}
+    for dt, v in policy.items():
+        if v not in CONTEXT_POLICIES:
+            _err(f"{key}.context_policy.{dt}", f"must be one of {', '.join(CONTEXT_POLICIES)}, not {v!r}")
+        norm_policy[dt] = v
     out = {"model": mid, "slots": slots, "min_mem_available_gib": floor,
-           "max_context_tokens": {k: int(v) for k, v in ctx.items()}}
+           "max_context_tokens": {k: int(v) for k, v in ctx.items()}, "context_policy": norm_policy}
     pre = m["prefix"]
     for field, want in (("decode", [f"{pre}decode_8k_ms", f"{pre}decode_64k_ms"]),
                         ("prefill", [f"{pre}prefill_8k_tps", f"{pre}prefill_64k_tps"]),
