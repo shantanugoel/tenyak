@@ -447,6 +447,18 @@ pub enum ModelRunner {
     Inkling2(Box<Inkling2Runner>),
 }
 
+/// Apply the same operation to each concrete runner. Keep model-specific
+/// bodies and refusals in explicit matches.
+macro_rules! delegate_runner {
+    ($runner:expr, $inner:ident => $body:expr) => {
+        match $runner {
+            $crate::runner::ModelRunner::Qwen4($inner) => $body,
+            $crate::runner::ModelRunner::Inkling2($inner) => $body,
+        }
+    };
+}
+pub(crate) use delegate_runner;
+
 impl ModelRunner {
     pub fn arch(&self) -> ModelArch {
         match self {
@@ -456,52 +468,31 @@ impl ModelRunner {
     }
 
     pub fn slots(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.slots,
-            Self::Inkling2(i) => i.state.slots,
-        }
+        delegate_runner!(self, runner => runner.state.slots)
     }
 
     pub fn max_len(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.max_len,
-            Self::Inkling2(i) => i.state.max_len,
-        }
+        delegate_runner!(self, runner => runner.state.max_len)
     }
 
     pub fn max_tokens(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.ws.max_tokens,
-            Self::Inkling2(i) => i.ws.max_tokens,
-        }
+        delegate_runner!(self, runner => runner.ws.max_tokens)
     }
 
     pub fn logits_rows(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.ws.logits_rows,
-            Self::Inkling2(i) => i.ws.logits_rows,
-        }
+        delegate_runner!(self, runner => runner.ws.logits_rows)
     }
 
     pub fn seq_len(&self, slot: usize) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.seq_len[slot],
-            Self::Inkling2(i) => i.state.seq_len[slot],
-        }
+        delegate_runner!(self, runner => runner.state.seq_len[slot])
     }
 
     pub fn set_seq_len(&mut self, slot: usize, len: usize) {
-        match self {
-            Self::Qwen4(q) => q.state.seq_len[slot] = len,
-            Self::Inkling2(i) => i.state.seq_len[slot] = len,
-        }
+        delegate_runner!(self, runner => runner.state.seq_len[slot] = len)
     }
 
     pub(crate) fn seq_len_mut(&mut self) -> &mut Vec<usize> {
-        match self {
-            Self::Qwen4(q) => &mut q.state.seq_len,
-            Self::Inkling2(i) => &mut i.state.seq_len,
-        }
+        delegate_runner!(self, runner => &mut runner.state.seq_len)
     }
 
     /// The pool's and the slot table's per-slot vectors all cover every slot.  `tracked` is
@@ -538,32 +529,20 @@ impl ModelRunner {
     }
 
     pub(crate) fn drafter(&self) -> &ActiveDrafter {
-        match self {
-            Self::Qwen4(q) => &q.drafter,
-            Self::Inkling2(i) => &i.drafter,
-        }
+        delegate_runner!(self, runner => &runner.drafter)
     }
 
     pub(crate) fn drafter_mut(&mut self) -> &mut ActiveDrafter {
-        match self {
-            Self::Qwen4(q) => &mut q.drafter,
-            Self::Inkling2(i) => &mut i.drafter,
-        }
+        delegate_runner!(self, runner => &mut runner.drafter)
     }
 
     /// The per-slot state owners a slot transition drives: the state pool, then the drafter.
     pub(crate) fn slot_parts_mut(&mut self) -> (&mut dyn SlotState, &mut dyn SlotState) {
-        match self {
-            Self::Qwen4(q) => (&mut q.state, &mut q.drafter),
-            Self::Inkling2(i) => (&mut i.state, &mut i.drafter),
-        }
+        delegate_runner!(self, runner => (&mut runner.state, &mut runner.drafter))
     }
 
     pub fn is_paged(&self) -> bool {
-        match self {
-            Self::Qwen4(q) => q.state.paged,
-            Self::Inkling2(i) => i.state.paged,
-        }
+        delegate_runner!(self, runner => runner.state.paged)
     }
 
     pub(crate) fn kv_banks_with<R>(&self, f: impl FnOnce(&[&KvBank]) -> R) -> R {
@@ -597,10 +576,7 @@ impl ModelRunner {
     }
 
     pub fn state_device_bytes(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.device_bytes(),
-            Self::Inkling2(i) => i.state.device_bytes(),
-        }
+        delegate_runner!(self, runner => runner.state.device_bytes())
     }
 
     pub fn ws_device_bytes(&self) -> usize {
@@ -628,24 +604,15 @@ impl ModelRunner {
     }
 
     pub fn step_cost(&self, rows: usize) -> f64 {
-        match self {
-            Self::Qwen4(q) => q.step_cost(rows),
-            Self::Inkling2(i) => i.step_cost(rows),
-        }
+        delegate_runner!(self, runner => runner.step_cost(rows))
     }
 
     pub fn draft_vocab_policy(&self) -> DraftVocabPolicy {
-        match self {
-            Self::Qwen4(q) => q.draft_vocab_policy(),
-            Self::Inkling2(i) => i.draft_vocab_policy(),
-        }
+        delegate_runner!(self, runner => runner.draft_vocab_policy())
     }
 
     pub fn drafter_caps(&self) -> DrafterCaps {
-        let logits_rows = match self {
-            Self::Qwen4(q) => q.ws.logits_rows,
-            Self::Inkling2(i) => i.ws.logits_rows,
-        };
+        let logits_rows = self.logits_rows();
         self.drafter().caps(logits_rows)
     }
 
@@ -658,10 +625,7 @@ impl ModelRunner {
     }
 
     pub fn has_vision(&self) -> bool {
-        match self {
-            Self::Qwen4(q) => q.vision.is_some(),
-            Self::Inkling2(i) => i.vision.is_some(),
-        }
+        delegate_runner!(self, runner => runner.vision.is_some())
     }
 
     pub fn is_vision_placeholder(&self, tok: u32) -> bool {
@@ -681,17 +645,11 @@ impl ModelRunner {
     }
 
     pub fn image_token_id(&self) -> Option<u64> {
-        match self {
-            Self::Qwen4(q) => q.image_token_id,
-            Self::Inkling2(i) => i.image_token_id,
-        }
+        delegate_runner!(self, runner => runner.image_token_id)
     }
 
     pub fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
-        match self {
-            Self::Qwen4(q) => q.prefix_fingerprint(rt),
-            Self::Inkling2(i) => i.prefix_fingerprint(rt),
-        }
+        delegate_runner!(self, runner => runner.prefix_fingerprint(rt))
     }
 
     pub fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
@@ -717,17 +675,11 @@ impl ModelRunner {
     }
 
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        match self {
-            Self::Qwen4(q) => q.prefix_pieces(slot),
-            Self::Inkling2(i) => i.prefix_pieces(slot),
-        }
+        delegate_runner!(self, runner => runner.prefix_pieces(slot))
     }
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.prefix_kv_token_bytes(),
-            Self::Inkling2(i) => i.prefix_kv_token_bytes(),
-        }
+        delegate_runner!(self, runner => runner.prefix_kv_token_bytes())
     }
 
     /// The trunk's ranges, then the drafter's aux banks'.
@@ -737,10 +689,7 @@ impl ModelRunner {
         r: usize,
         aux_rows: usize,
     ) -> Vec<(*mut c_void, usize, Part)> {
-        let mut v = match self {
-            Self::Qwen4(q) => q.prefix_store_ranges(slot, r),
-            Self::Inkling2(i) => i.prefix_store_ranges(slot, r),
-        };
+        let mut v = delegate_runner!(self, runner => runner.prefix_store_ranges(slot, r));
         v.extend(aux_ranges(self.drafter(), slot, r, aux_rows));
         v
     }

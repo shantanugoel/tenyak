@@ -46,7 +46,7 @@ use crate::profile::{Profile, Stage};
 use crate::slots::{self, ResetScope, SlotCx, SlotOps, SlotTable};
 use crate::arch::{inkling2::runner::Inkling2Runner, qwen4::runner::Qwen4Runner};
 use crate::runner::{
-    GraphKey, GraphStats, MropeSpan, PassRun, Runtime,
+    delegate_runner, GraphKey, GraphStats, MropeSpan, PassRun, Runtime,
 };
 use crate::runner::{
     DraftVocabPolicy, Group, ImageInput, ModelRunner, SlotReset, EXTRA_LOGITS_ROWS,
@@ -486,10 +486,7 @@ impl Engine {
 
     /// Build the vision tower for this checkpoint.
     pub fn enable_vision(&mut self, max_patches: usize) -> Result<(), String> {
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
-            ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
-        }
+        delegate_runner!(&mut self.runner, runner => runner.enable_vision(&mut self.rt, max_patches))
     }
 
     /// The rotary-table row of `slot`'s row `row`: its own row for an image
@@ -538,10 +535,7 @@ impl Engine {
 
     /// Verification only: replace the router's decision with a recording.
     pub fn set_router_injection(&mut self, dir: Option<String>) {
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.inject_router_dir = dir,
-            ModelRunner::Inkling2(i) => i.inject_router_dir = dir,
-        }
+        delegate_runner!(&mut self.runner, runner => runner.inject_router_dir = dir)
     }
 
     /// Verification only: replace the MTP head's router and indexer decisions.
@@ -728,10 +722,10 @@ impl Engine {
         let t_call = std::time::Instant::now();
         let promote0 = self.rt.store.promote_ns();
         *self.rt.cursor.borrow_mut() = t_call;
-        let result = match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
-            ModelRunner::Inkling2(i) => i.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
-        };
+        let result = delegate_runner!(
+            &mut self.runner,
+            runner => runner.forward_impl_inner(&mut self.rt, tokens, slots, rows, images)
+        );
         self.rt.prof(
             Stage::WeightPromote,
             std::time::Duration::from_nanos(self.rt.store.promote_ns().saturating_sub(promote0)),
@@ -755,10 +749,7 @@ impl Engine {
 
     /// Logits of `rows` of the last forward call as bf16 bits `[rows.len(), vocab]`.
     pub fn logits_of_rows(&mut self, rows: &[usize], out: &mut Vec<u16>) -> Result<(), String> {
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.logits_of_rows(&mut self.rt, rows, out),
-            ModelRunner::Inkling2(i) => i.logits_of_rows(&mut self.rt, rows, out),
-        }
+        delegate_runner!(&mut self.runner, runner => runner.logits_of_rows(&mut self.rt, rows, out))
     }
 
     /// Block until the lossless coded copy of the decode weights is packed (or coding is off for this
@@ -786,19 +777,13 @@ impl Engine {
 
     /// `(coded matrices, seconds until ready)` once the coded copy is packed.
     pub fn coded_info(&self) -> Option<(usize, f64)> {
-        let coded = match &self.runner {
-            ModelRunner::Qwen4(q) => &q.coded,
-            ModelRunner::Inkling2(i) => &i.coded,
-        };
+        let coded = delegate_runner!(&self.runner, runner => &runner.coded);
         coded.ready().then(|| (coded.len(), coded.ready_after_s.unwrap_or(0.0)))
     }
 
     /// The coded copy's phase.
     pub fn coded_phase(&self) -> CodedPhase {
-        match &self.runner {
-            ModelRunner::Qwen4(q) => q.coded.phase(),
-            ModelRunner::Inkling2(i) => i.coded.phase(),
-        }
+        delegate_runner!(&self.runner, runner => runner.coded.phase())
     }
 
     /// Greedy next token.
