@@ -1629,3 +1629,40 @@ fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
     );
 }
 
+#[test]
+fn dflash2_with_mtp_head_counts_the_mtp_aux_rows_in_the_pooled_reach() {
+    // #231: DFlash2 planned with the checkpoint's MTP head (`--mtp-head`) must
+    // count the same MTP aux rows in the pooled reach as the runner does.
+    let mut b = Builder::qwen("bf16", 256, "dflash2");
+    b.slots = 2;
+    b.cap = Some(GIB);
+    b.prefix = false;
+    b.vision = false;
+    b.disk = false;
+    let mut with_head = b.build();
+    let dflash = match &with_head.drafter {
+        DrafterInfo::Dflash2(d) => d.clone(),
+        other => panic!("expected a DFlash2 drafter, got {other:?}"),
+    };
+    with_head.drafter = DrafterInfo::Dflash2(DflashInfo { include_mtp: true, ..dflash.clone() });
+    assert!(with_head.mtp_built(), "DFlash2 with --mtp-head builds the MTP head");
+    let p_head = raw_plan(&with_head, Some(TOTAL_DEFAULT), None);
+
+    let mut without_head = with_head.clone();
+    without_head.drafter = DrafterInfo::Dflash2(DflashInfo { include_mtp: false, ..dflash });
+    assert!(!without_head.mtp_built());
+    let p_no_head = raw_plan(&without_head, Some(TOTAL_DEFAULT), None);
+    assert!(
+        p_head.layout.kv_counted > p_no_head.layout.kv_counted,
+        "the MTP aux rows must count once --mtp-head is planned"
+    );
+
+    // The head's pooled reach matches the checkpoint-own MTP plan: same state
+    // plan plus the same MTP share.
+    let mut own = without_head;
+    own.drafter = DrafterInfo::CheckpointOwn;
+    assert!(own.mtp_built());
+    let p_own = raw_plan(&own, Some(TOTAL_DEFAULT), None);
+    assert_eq!(p_head.layout.kv_counted, p_own.layout.kv_counted);
+    assert_eq!(p_head.layout.warm_claim_without_slab, p_own.layout.warm_claim_without_slab);
+}
