@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use knobs::Ns;
 
 use tenyak_engine::checkkit;
-use tenyak_engine::golden::Golden;
+use tenyak_engine::golden::{qsa_covers_all, Golden};
 use tenyak_model::{Config, ModelArch, ModelConfig, ModelStore};
 
 #[path = "oracle_bounds/mod.rs"]
@@ -864,11 +864,9 @@ fn run_qwen4(
             // every row's selection covers all of those, the selection cannot
             // change the output at all -- sparse attention degenerates to full
             // causal attention -- so any difference from the goldens is
-            // immaterial.  This is checkable without an fp32 dump.
-            let covers_all = (0..rows).all(|r| {
-                let row = &got[r * width..(r + 1) * width];
-                (0..=r).all(|i| row.contains(&(i as i64)))
-            });
+            // immaterial.  This is checkable without an fp32 dump (shared with decodecheck,
+            // `golden::qsa_covers_all`).
+            let covers_all = (0..rows).all(|r| qsa_covers_all(&got[r * width..(r + 1) * width], r));
             if covers_all {
                 println!(
                     "{:<40} ok (immaterial) ({} of {} entries differ, but every row's selection \

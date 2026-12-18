@@ -25,8 +25,9 @@ Stages
            pooled KV cache, prefixcheck --faults on tiny Qwen MTP and tiny Inkling,
            kvpoolcheck, verifycheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck capped with
-           exactly its 3 known failures and decodecheck uncapped on FP32 (all layers,
-           every QSA/router integer capture exact), moefp8check (FP8 expert kernels bitwise equal to
+           exactly its 3 known failures and decodecheck uncapped on FP32 and BF16 (all layers,
+           every QSA/router integer capture proven, the BF16 step-0 QSA row in its one known
+           other order), moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), the model-free kernel checks
            ltcheck, moedcheck, qsatccheck and skinnyfp8 at the real shapes, and
            ngramcheck (the host n-gram row ids against the oracle's goldens),
@@ -1261,8 +1262,14 @@ NEEDS = {
     + sorted(FILE_TEST["inkling"]),
 }
 NEEDS["sanitize"] = NEEDS["fast"]
-# decodecheck exits non-zero by design: these three tiny-magnitude DeltaNet tensors are its known failures
+# decodecheck exits non-zero by design: these DeltaNet tensors are its known failures (docs/DEVELOPING.md,
+# the decodecheck paragraphs; #189)
 DECODECHECK_KNOWN = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
+# the BF16 golden also fails step.6.deltanet.0.core: the engine's 1.1e-6 is inside upstream's own
+# bf16-vs-fp32 spread there (1.5e-6), which itself exceeds the 2 % bound (#189)
+DECODECHECK_KNOWN_BF16 = sorted(DECODECHECK_KNOWN + ["step.6.deltanet.0.core"])
+# step.6.deltanet.0.norm_out passes on this golden at 99.6 % of its bound (5.035e-4 of 5.054e-4): a
+# kind:numerics change can tip it, and that PR then updates this list with a new per-step table (#189)
 
 
 def decodecheck_verdict(rc, out):
@@ -1281,15 +1288,26 @@ DECODECHECK_UNCAPPED_QSA = [f"step.{i}.qsa.3.topk_indices" for i in range(8)]
 DECODECHECK_UNCAPPED_ROUTER = [f"step.{i}.router.{j}.topk_indices" for i in range(8) for j in range(4)]
 
 
-def decodecheck_uncapped_verdict(rc, out):
-    """(ok, why): the uncapped FP32 decodecheck ran to its end (positive count) and
-    proved every QSA and router index tensor exactly, with only the pinned floats."""
+def decodecheck_uncapped_verdict(rc, out, golden="fp32"):
+    """(ok, why): the uncapped decodecheck on the FP32 or BF16 golden ran to its end (positive
+    count) and proved every QSA and router index tensor, with only that golden's pinned floats.
+    On BF16 the step-0 QSA row must be the one known order-only difference (#189)."""
+    if golden not in ("fp32", "bf16"):
+        raise ValueError(f"golden {golden!r}: expected fp32 or bf16")
+    known = sorted(DECODECHECK_KNOWN) if golden == "fp32" else DECODECHECK_KNOWN_BF16
+    proven = "8 QSA + 32 router integer tensors exact" if golden == "fp32" else \
+        "8 QSA (step 0 order-only) + 32 router integer tensors proven"
+    exact = r"ok \(0 of 35 entries differ\)"
+    order = r"ok \(immaterial: 8 of 35 entries differ in order only, every causal position selected\)"
+    qsa_ok = {n: exact for n in DECODECHECK_UNCAPPED_QSA}
+    if golden == "bf16":
+        qsa_ok[DECODECHECK_UNCAPPED_QSA[0]] = order
     fails = sorted(set(re.findall(r"^((?:prefill|step)\.\S+)\s.*FAIL", out, re.M)))
     qsa = {name: 0 for name in DECODECHECK_UNCAPPED_QSA}
     router = {name: 0 for name in DECODECHECK_UNCAPPED_ROUTER}
     for line in out.splitlines():
-        m = re.fullmatch(r"(step\.[0-7]\.qsa\.3\.topk_indices) +ok \(0 of 35 entries differ\)", line)
-        if m:
+        m = re.fullmatch(r"(step\.[0-7]\.qsa\.3\.topk_indices) +(ok .*)", line)
+        if m and re.fullmatch(qsa_ok[m.group(1)], m.group(2)):
             qsa[m.group(1)] += 1
         m = re.fullmatch(r"(step\.[0-7]\.router\.[0-3]\.topk_indices) +ok \(0 of 2 entries differ\)", line)
         if m:
@@ -1309,13 +1327,13 @@ def decodecheck_uncapped_verdict(rc, out):
     count, status = summaries[0]
     if not fails:
         if rc == 0 and status == "all passed":
-            return True, f"{count} checks, all passed; 8 QSA + 32 router integer tensors exact"
+            return True, f"{count} checks, all passed; {proven}"
         return False, f"no failures but did not pass cleanly (rc={rc}, {status}, {count} checks)"
-    if fails != sorted(DECODECHECK_KNOWN):
+    if fails != known:
         return False, f"failures {fails}"
     if rc != 1 or status != "SOME FAILED":
         return False, f"pinned float failures but did not complete cleanly (rc={rc}, {status}, {count} checks)"
-    return True, f"{count} checks; 8 QSA + 32 router integer tensors exact; pinned floats only"
+    return True, f"{count} checks; {proven}; pinned floats only"
 # compute-sanitizer suppressions (see docs/DEVELOPING.md "Sanitizer"): passed only if the file exists
 # the packer's own line: a coded run that silently stayed on the raw weights has none (N > 0 matrices coded)
 CODED_RAN = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
@@ -2084,6 +2102,14 @@ class Gate:
             self.check("fast", "decodecheck uncapped", ok, why)
 
         items.append(("fast", "decodecheck uncapped", decodecheck_uncapped))
+        # the same at full depth on the BF16 golden (#189): a QSA row may differ in order only where it
+        # selects every causal position (decodecheck's own rule), and one more pinned DeltaNet float
+        def decodecheck_uncapped_bf16():
+            rc, out = self.run("decodecheck uncapped bf16", [f"{T}/decodecheck", tiny, gold["bf16"]])
+            ok, why = decodecheck_uncapped_verdict(rc, out, "bf16")
+            self.check("fast", "decodecheck uncapped bf16", ok, why)
+
+        items.append(("fast", "decodecheck uncapped bf16", decodecheck_uncapped_bf16))
         # forwardcheck / mtpcheck write and read back a scratch directory: one each,
         # so two of them can run at once
         check("forwardcheck tiny", [f"{T}/forwardcheck", tiny, *goldens,
