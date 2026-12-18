@@ -142,7 +142,8 @@ class ReleaseTest(unittest.TestCase):
                 dirs[(pid, kv)] = os.path.join("runs", d)
         return dirs
 
-    def cli(self, root, report=None, summaries=None, extra=None, maxctx="all", write=False):
+    def cli(self, root, report=None, summaries=None, extra=None, maxctx="all", write=False,
+            version="0.10.0", out="out"):
         r = copy.deepcopy(self.report if report is None else report)
         if report is None or report.get("head") == "0" * 40:
             r["head"] = self.head(root)
@@ -155,7 +156,9 @@ class ReleaseTest(unittest.TestCase):
                 self.summaries = self.make_summaries(root, self.head(root))
             summaries = self.summaries
         summaries = summaries or {}
-        argv = ["report", "--version", "0.10.0", "--gate-run", gate_dir, "--out", "out"]
+        argv = ["report", "--version", version, "--gate-run", gate_dir]
+        if out is not None:
+            argv += ["--out", out]
         if maxctx == "all":
             argv += ["--maxctx"] + [d for d in summaries.values()]
         elif maxctx:
@@ -177,6 +180,10 @@ class ReleaseTest(unittest.TestCase):
         with open(os.path.join(root, "out", "report.json")) as f:
             return json.load(f)
 
+    def out_json_default(self, root):
+        with open(os.path.join(root, "tmp", "release", "v0.10.0", "report.json")) as f:
+            return json.load(f)
+
     def mutate_summary(self, root, pid, kv, **delta):
         path = os.path.join(root, self.summaries[(pid, kv)], "summary.json")
         with open(path) as f:
@@ -193,6 +200,29 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("## Verdict: PASS", out)
         self.assertTrue(os.path.isfile(os.path.join(root, "out", "report.md")))
         self.assertTrue(os.path.isfile(os.path.join(root, "out", "report.json")))
+
+    def test_version_with_v_prefix_normalized(self):
+        root = self.make_tree("version_v")
+        rc, out, err = self.cli(root, version="v0.10.0", write=True, out=None)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("# Release report 0.10.0", out)
+        self.assertEqual(self.out_json_default(root)["version"], "0.10.0")
+        self.assertTrue(os.path.isfile(os.path.join(root, "tmp", "release", "v0.10.0", "report.md")))
+        self.assertFalse(os.path.exists(os.path.join(root, "tmp", "release", "vv0.10.0")))
+        path = os.path.join(root, "docs", "releases", "v0.10.0.md")
+        table = pathlib.Path(path).read_text()
+        self.assertIn("## Measured GB10 performance (v0.9.0 → v0.10.0)", table)
+        self.assertFalse(os.path.exists(os.path.join(root, "docs", "releases", "vv0.10.0.md")))
+
+    def test_symlinked_model_path_matches(self):
+        root = self.make_tree("symlink")
+        os.makedirs(os.path.join(root, "models", "qwen4-35b-a3b"), exist_ok=True)
+        os.symlink("models", os.path.join(root, "models-link"))
+        self.summaries = self.make_summaries(root, self.head(root))
+        self.mutate_summary(root, "qwen_bf16", "bf16",
+                            model=os.path.join("models-link", "qwen4-35b-a3b"))
+        rc, out, err = self.cli(root)
+        self.assertEqual(rc, 0, err)
 
     def test_refusals_exit_2_and_render_nothing(self):
         cases = []
@@ -267,6 +297,22 @@ class ReleaseTest(unittest.TestCase):
             rc, out, err = self.cli(root)
             self.assertEqual(rc, 2)
             self.assertIn("differs from HEAD tree", err)
+        with self.subTest("min_gib not a number"):
+            root = self.make_tree("min_gib_type")
+            self.summaries = self.make_summaries(root, self.head(root))
+            self.mutate_summary(root, "qwen_bf16", "bf16", min_gib="8.5")
+            rc, out, err = self.cli(root)
+            self.assertEqual(rc, 2)
+            self.assertIn("min_gib", err)
+            self.assertFalse(os.path.exists(os.path.join(root, "out")))
+        with self.subTest("start_gib not a number"):
+            root = self.make_tree("start_gib_type")
+            self.summaries = self.make_summaries(root, self.head(root))
+            self.mutate_summary(root, "qwen_bf16", "bf16", start_gib=True)
+            rc, out, err = self.cli(root)
+            self.assertEqual(rc, 2)
+            self.assertIn("start_gib", err)
+            self.assertFalse(os.path.exists(os.path.join(root, "out")))
         with self.subTest("duplicate"):
             root = self.make_tree("dup")
             self.summaries = self.make_summaries(root, self.head(root))
@@ -295,6 +341,9 @@ class ReleaseTest(unittest.TestCase):
         def perf_metric_fail(r):
             r["checks"].append(["perf", "fp8_decode_8k_ms", False, "outside tolerance"])
 
+        def boot_metric_fail(r):
+            r["checks"].append(["perf", "fp8_cold_resident_s", False, "outside tolerance"])
+
         def rerecord(r):
             r["checks"].append(["perf", "re-record the baseline", False, "IMPROVED (A/B): cmd"])
 
@@ -304,12 +353,10 @@ class ReleaseTest(unittest.TestCase):
         def holder(r):
             r["holder_failed"] = [["prefill", "timeout"]]
 
-        def head_mismatch(r):
-            pass
-
         cases = [
             ("quality cell FAIL", quality_fail, "qwen_bf16", "real.forward"),
             ("failing perf metric", perf_metric_fail, "qwen_fp8", "fp8_decode_8k_ms"),
+            ("failing boot metric", boot_metric_fail, "qwen_fp8", "fp8_cold_resident_s"),
             ("re-record the baseline", rerecord, "gate", "re-record the baseline"),
             ("failing non-preset check", gate_check_fail, "gate", "some tiny check"),
             ("holder_failed", holder, "gate", "holder_failed"),
@@ -401,7 +448,43 @@ class ReleaseTest(unittest.TestCase):
             rc, out, err = self.cli(root, report=r)
             self.assertEqual(rc, 0, out)
             self.assertIn("## Regressions vs v0.9.0", out)
-            self.assertIn("decode_8k_ms", out)
+            self.assertIn("decode_8k_ms: 30 vs v0.9.0 26.895 (+11.5%, tol 2.0%)", out)
+        with self.subTest("throughput drop regression"):
+            root = self.make_tree("regression_tps")
+            self.summaries = self.make_summaries(root, self.head(root))
+            r = copy.deepcopy(self.report)
+            r["metrics"]["prefill_8k_tps"] = 4000.0
+            rc, out, err = self.cli(root, report=r)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("prefill_8k_tps: 4000 vs v0.9.0 5427.5 (-26.3%, tol 2.5%)", out)
+
+    def test_table_delta_sign_follows_raw_change(self):
+        root = self.make_tree("delta")
+        r = copy.deepcopy(self.report)
+        r["metrics"]["decode_8k_ms"] = 26.0       # lower is better, improved -> negative
+        r["metrics"]["decode_64k_ms"] = 30.0      # lower is better, worse -> positive
+        r["metrics"]["prefill_8k_tps"] = 6000.0   # higher is better, improved -> positive
+        r["metrics"]["prefill_64k_tps"] = 5000.0  # higher is better, worse -> negative
+        rc, out, err = self.cli(root, report=r, write=True)
+        self.assertEqual(rc, 0, err)
+        table = pathlib.Path(root, "docs", "releases", "v0.10.0.md").read_text()
+
+        def row(metric):
+            return next(line for line in table.splitlines()
+                        if line.startswith(f"| qwen_bf16 · {metric} |"))
+
+        self.assertTrue(row("decode_8k_ms").endswith("| -3.3% |"), row("decode_8k_ms"))
+        self.assertTrue(row("decode_64k_ms").endswith("| +10.0% |"), row("decode_64k_ms"))
+        self.assertTrue(row("prefill_8k_tps").endswith("| +10.5% |"), row("prefill_8k_tps"))
+        self.assertTrue(row("prefill_64k_tps").endswith("| -5.6% |"), row("prefill_64k_tps"))
+
+    def test_table_missing_maxctx_cell(self):
+        root = self.make_tree("missing_table")
+        rc, out, err = self.cli(root, maxctx=None, write=True)
+        self.assertEqual(rc, 1)
+        table = pathlib.Path(root, "docs", "releases", "v0.10.0.md").read_text()
+        self.assertIn("| qwen_bf16 · max context bf16 | — (see `docs/releases/v0.9.0.md`) | — | — |", table)
+        self.assertNotIn("— (—)", table)
 
     def test_write_and_golden_table(self):
         root = self.make_tree()

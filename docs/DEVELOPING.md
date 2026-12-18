@@ -793,7 +793,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest, the report's model × check matrix and `engine_args` (a drafter entry's settings as flags) |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
 | `tools/maxctx`, `tools/test_maxctx.py` | the max-context verification harness (boot/warm/short/settle/long, memory sampling, ledger parse, calibration) and its unit tests |
-| `tools/release`, `tools/test_release.py` | the release report from a full gate run and the max-context runs, and its tests |
+| `tools/release` | the release report from a full gate run and the max-context runs |
 | `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py`, `tools/test_provenance.py`, `tools/test_numerics_epoch.py`, `tools/test_sasscmp.py`, `tools/test_ab.py`, `tools/test_readme_numbers.py`, `tools/test_release.py` | the quiet window's, the model manifest's, the knob registry's, the bench JSON's, the epoch drift rule's, `sasscmp`'s `KERNEL_ID`, `tools/ab`'s, `tools/readme-numbers`'s and the release report's tests (the gate's `unit` stage runs them; the last six are imported into `test_quiet.py`) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |

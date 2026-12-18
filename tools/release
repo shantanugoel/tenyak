@@ -50,10 +50,6 @@ def parse_version(s):
     return tuple(int(x) for x in m.groups())
 
 
-def version_str(v):
-    return "v" + ".".join(str(x) for x in v)
-
-
 def git(root, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
     return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, env=env)
@@ -237,8 +233,16 @@ def check_summary(root, d, catalog, head_tree, seen):
     if not isinstance(model, str) or not model:
         raise Refuse(f"{rel}: model is missing")
     target = os.path.normpath(resolve_path(root, model))
-    matched = [mid for mid, m in catalog["models"].items()
-               if os.path.normpath(os.path.join(root, m["path"])) == target]
+    target_real = os.path.realpath(target)
+
+    def model_matches(m):
+        p = os.path.normpath(os.path.join(root, m["path"]))
+        if p == target:
+            return True
+        return (os.path.exists(p) and os.path.exists(target)
+                and os.path.realpath(p) == target_real)
+
+    matched = [mid for mid, m in catalog["models"].items() if model_matches(m)]
     if not matched:
         raise Refuse(f"{rel}: model {model!r} does not resolve to a preset's model path")
     pid = matched[0]
@@ -261,6 +265,11 @@ def check_summary(root, d, catalog, head_tree, seen):
         raise Refuse(f"{rel}: build_commit {build_commit} is not a commit in this tree")
     if tree != head_tree:
         raise Refuse(f"{rel}: build_commit {build_commit} (tree {tree[:12]}) differs from HEAD tree {head_tree[:12]}")
+    min_gib = s.get("min_gib")
+    start_gib = s.get("start_gib")
+    for field, value in (("min_gib", min_gib), ("start_gib", start_gib)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise Refuse(f"{rel}: {field} must be a number or null, not {value!r}")
     key = (pid, kv)
     if key in seen:
         raise Refuse(f"{rel}: duplicate summary for ({pid}, {kv}); already {seen[key]['path']}")
@@ -269,12 +278,12 @@ def check_summary(root, d, catalog, head_tree, seen):
         "preset": pid,
         "kv": kv,
         "max_len": s.get("max_len"),
-        "min_gib": s.get("min_gib"),
+        "min_gib": min_gib,
         "recommended": bool(s.get("recommended")),
         "coding": s.get("coding"),
         "coded_off": bool(s.get("coded_off")),
         "slab_unreliable": bool(s.get("slab_unreliable")),
-        "start_gib": s.get("start_gib"),
+        "start_gib": start_gib,
     }
 
 
@@ -362,8 +371,6 @@ def prev_ctx_or_text(prev, prev_models, pid, kv):
 
 def build_report(root, args):
     version = args.version
-    verify = parse_version(version)
-    del verify
     catalog = gm.load_models(root)
     baseline_path = "bench/baseline.json"
     baseline = load_json(root, baseline_path)
@@ -577,7 +584,8 @@ def build_report(root, args):
                     headline_drift.append(f"{hkey}: bench/headlines.toml has {hval!r}, run has {runval}")
 
     # failing checks: preset perf rows, quality evidence, other gate checks
-    metric_owner = {k: pid for pid in catalog["model_order"] for k in gm.speed_keys(catalog, pid)}
+    metric_owner = {k: pid for pid in catalog["model_order"]
+                    for k in gm.speed_keys(catalog, pid) + gm.boot_keys(catalog, pid)}
     for st, nm, ok, detail in checks:
         if ok:
             continue
@@ -616,9 +624,10 @@ def build_report(root, args):
             if tol is None:
                 continue
             higher = bool(base.get("higher_is_better"))
-            worse = ((pv - cur) / abs(pv) * 100.0) if higher else ((cur - pv) / abs(pv) * 100.0)
+            raw = (cur - pv) / abs(pv) * 100.0
+            worse = -raw if higher else raw
             if worse > tol:
-                regressions.append(f"{k}: {fmt(cur)} vs {prev} {fmt(pv)} ({worse:+.1f}%, tol {tol}%)")
+                regressions.append(f"{k}: {fmt(cur)} vs {prev} {fmt(pv)} ({raw:+.1f}%, tol {tol}%)")
 
     regressions.sort()
     policy_mismatches.sort()
@@ -754,9 +763,7 @@ def render_table(out, catalog, baseline_metrics, prev_baseline):
             pv = prev_baseline.get(k, {}).get("value") if isinstance(prev_baseline.get(k), dict) else None
             delta = NO_PREV
             if isinstance(val, (int, float)) and isinstance(pv, (int, float)) and pv != 0:
-                base = baseline_metrics.get(k, {})
-                higher = bool(base.get("higher_is_better"))
-                pct = ((val - pv) / abs(pv) * 100.0) if higher else ((pv - val) / abs(pv) * 100.0)
+                pct = (val - pv) / abs(pv) * 100.0
                 delta = f"{pct:+.1f}%"
             lines.append(f"| {pid} · {k} | {fmt(pv)} | {fmt(val)} | {delta} |")
         for kv in preset["max_context_tokens"]:
@@ -766,9 +773,9 @@ def render_table(out, catalog, baseline_metrics, prev_baseline):
             delta = NO_PREV
             if isinstance(pv, int) and isinstance(curval, int):
                 delta = f"{curval - pv:+d}"
-            pv_cell = str(pv) if isinstance(pv, int) else str(pv)
-            lines.append(f"| {pid} · max context {kv} | {pv_cell} | "
-                         f"{fmt(curval)} ({fmt_ctx(curval)}) | {delta} |")
+            pv_cell = str(pv)
+            cur_cell = NO_PREV if curval is None else f"{fmt(curval)} ({fmt_ctx(curval)})"
+            lines.append(f"| {pid} · max context {kv} | {pv_cell} | {cur_cell} | {delta} |")
     return "\n".join(lines) + "\n"
 
 def apply_write(root, version, table):
@@ -798,6 +805,11 @@ def main(argv=None, root=None):
     rep.add_argument("--out", default=None, help="output directory (default tmp/release/vX.Y.Z)")
     rep.add_argument("--write", action="store_true", help="replace the release table block in docs/releases/vX.Y.Z.md")
     args = parser.parse_args(argv)
+    try:
+        args.version = ".".join(str(x) for x in parse_version(args.version))
+    except Refuse as e:
+        print(f"release: {e}", file=sys.stderr)
+        return 2
     try:
         out, baseline_metrics, prev_baseline, nongate = build_report(root, args)
     except (Refuse, gm.ManifestError) as e:

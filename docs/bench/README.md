@@ -93,7 +93,7 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
 
 ## Release report
 
-`tools/release report --version X.Y.Z --gate-run DIR --maxctx DIR... [--prev vA.B.C] [--write]`
+`tools/release report --version X.Y.Z --gate-run DIR [--maxctx DIR ...] [--prev vA.B.C] [--out DIR] [--write]`
 renders the per-preset release report from one full gate run and the `tools/maxctx` runs on the same
 tree. Exit 2 refuses an unusable input (dirty, incomplete, another tree, a bad summary); exit 1 names
 every unmet criterion (quality, perf, max context, headline max context) under its preset or "gate".
