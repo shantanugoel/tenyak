@@ -68,9 +68,7 @@ fn draft_vocab_for(policy: &crate::DraftVocabPolicy, hi_share: f32, multi: bool)
 
 /// Whether the scheduler drafts from prompt lookup on `arch`.
 ///
-/// Prompt lookup is a Qwen4-only experiment (`docs/CONFIG.md`): the checks
-/// that exercise it ask this instead of assuming it, so a checkpoint that does
-/// not support it says so rather than reporting zero drafts.
+/// The checks use the same capability as the scheduler.
 pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
     arch.caps().prompt_lookup
 }
@@ -83,6 +81,7 @@ pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
 /// exactly what plain decoding of each would.  The engine must keep this many
 /// logits rows.
 pub const SPEC_MAX_ROWS: usize = crate::ROW_INVARIANT_MAX_T;
+const _: () = assert!(SPEC_MAX_ROWS <= crate::arch::inkling2::dspark::SWA_RING_SLACK);
 
 /// Longest draft a speculative step may use; the engine must keep
 /// `SPEC_MAX_K + 1` logits rows for it.
