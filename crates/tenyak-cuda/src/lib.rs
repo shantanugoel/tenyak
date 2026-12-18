@@ -929,21 +929,61 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// f32 -> bf16, round-to-nearest-even.
+/// f32 -> bf16, round-to-nearest-even.  Every NaN gives a quiet NaN with the input's sign
+/// and top payload bits (bit 6 of the bf16 set); nothing can wrap: the largest non-NaN
+/// input, -inf (0xff80_0000), plus the bias stays below 2^32.
 pub fn f32_to_bf16(v: f32) -> u16 {
     let b = v.to_bits();
+    if v.is_nan() {
+        return ((b >> 16) | 0x40) as u16;
+    }
     let rounding_bias = 0x7fff + ((b >> 16) & 1);
-    ((b + rounding_bias) >> 16) as u16
+    (b.wrapping_add(rounding_bias) >> 16) as u16
 }
 
 #[cfg(test)]
 mod bf16_tie_tests {
-    //! Round-to-nearest-even at the f32/bf16 tie, for the inputs the engine's f32
-    //! logits actually carry: finite values and canonical quiet NaN (`f32::NAN`,
-    //! `0x7fc0_0000` -> `0x7fc0`).  The helper is unchanged; a signalling NaN
-    //! (`0x7f80_0001`) rounds to +inf and `0x7fff_ffff` overflows the u32 add,
-    //! which is a known follow-up outside this check.
+    //! Round-to-nearest-even at the f32/bf16 tie, the specials, and every NaN (#187).
     use super::{bf16_to_f32, f32_to_bf16};
+
+    #[test]
+    fn nan_inputs_stay_nan_with_their_sign() {
+        for pos in [0x7f80_0001u32, 0x7fbf_ffff, 0x7fc0_0000, 0x7fc0_8001, 0x7fff_8000, 0x7fff_ffff] {
+            for b in [pos, pos | 0x8000_0000] {
+                let out = f32_to_bf16(f32::from_bits(b));
+                assert!(bf16_to_f32(out).is_nan(), "{b:#010x} -> {out:#06x}");
+                assert_eq!(out >> 15, (b >> 31) as u16, "{b:#010x} -> {out:#06x}: sign");
+                assert_ne!(out & 0x0040, 0, "{b:#010x} -> {out:#06x}: not quiet");
+            }
+        }
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7f80_0001)), 0x7fc0);
+        assert_eq!(f32_to_bf16(f32::from_bits(0xffff_ffff)), 0xffff);
+    }
+
+    #[test]
+    fn largest_finite_rounds_to_inf() {
+        assert_eq!(f32_to_bf16(f32::MAX), 0x7f80);
+        assert_eq!(f32_to_bf16(-f32::MAX), 0xff80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7f7f_7fff)), 0x7f7f);
+    }
+
+    #[test]
+    fn finite_inputs_match_the_wide_formula() {
+        let mut n = 0;
+        for hi in 0..=0xffffu32 {
+            for lo in [0x0000u32, 0x0001, 0x7fff, 0x8000, 0x8001, 0xffff] {
+                let b = hi << 16 | lo;
+                let x = f32::from_bits(b);
+                if x.is_nan() {
+                    continue;
+                }
+                let wide = ((b as u64 + 0x7fff + ((b as u64 >> 16) & 1)) >> 16) as u16;
+                assert_eq!(f32_to_bf16(x), wide, "{b:#010x}");
+                n += 1;
+            }
+        }
+        assert_eq!(n, 391_682);
+    }
 
     #[test]
     fn ties_round_to_even_at_both_parities() {
