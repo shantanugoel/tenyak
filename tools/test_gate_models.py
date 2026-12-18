@@ -536,6 +536,18 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(mod.MIXED_TOL, gm.mixed_tol(c))
         self.assertEqual(mod.MIXED_ENGINE, {"": dflash, "fp8_": dflash, "inkling_": {}})
 
+    def test_tiny_qwen3_is_pinned_and_required(self):
+        c = self.catalog()
+        t = c["tiny"]["qwen3"]
+        self.assertEqual(t["paths"], {"default": "tools/oracle/tiny-qwen3"})
+        self.assertEqual(t["goldens"], {"bf16": "tools/oracle/goldens/tiny-qwen3-bf16",
+                                        "fp32": "tools/oracle/goldens/tiny-qwen3-fp32"})
+        self.assertEqual(t["tokenizer"], "tools/oracle/tiny-qwen3")
+        paths = gm.required_paths(c)
+        for p in ("tools/oracle/tiny-qwen3", "tools/oracle/goldens/tiny-qwen3-bf16",
+                  "tools/oracle/goldens/tiny-qwen3-fp32"):
+            self.assertIn(p, paths)
+
     # ---- engine settings (#121) -------------------------------------------
     def gate_settings(self):
         """Every settings combination a gate row asks for."""

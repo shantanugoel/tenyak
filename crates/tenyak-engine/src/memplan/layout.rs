@@ -182,7 +182,7 @@ pub fn build_layout(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         return Err(PlanError::Invalid("plan dimensions are out of range".into()));
     }
     match inputs.arch {
-        PlanArch::Qwen4Moe => build_qwen(inputs),
+        PlanArch::Qwen4Moe | PlanArch::Qwen3Dense => build_qwen(inputs),
         PlanArch::Inkling2Loop => build_inkling(inputs),
     }
 }

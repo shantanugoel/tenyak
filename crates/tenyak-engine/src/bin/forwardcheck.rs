@@ -158,6 +158,8 @@ fn main() {
     match model_cfg.common.arch {
         ModelArch::Qwen4Moe => run_qwen4(model_dir, dump_dir, fp32_dir, inject_dir),
         ModelArch::Inkling2Loop => run_inkling2(&model_cfg, model_dir, dump_dir, fp32_dir, inject_dir),
+        ModelArch::Qwen3Dense => run_qwen3(&model_cfg, model_dir, dump_dir, fp32_dir),
+
     }
 }
 
@@ -1091,6 +1093,121 @@ fn run_qwen4(
         margin
     );
     ok &= same || margin < 0.01;
+
+    if !skipped.is_empty() {
+        println!("\nnot in the goldens (skipped): {}", skipped.join(", "));
+    }
+    println!("\n{checked} checks, {}", if ok { "all passed" } else { "SOME FAILED" });
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
+fn run_qwen3(
+    model_cfg: &ModelConfig,
+    model_dir: &Path,
+    dump_dir: &Path,
+    fp32_dir: Option<PathBuf>,
+) {
+    let tc = model_cfg.as_qwen3().expect("qwen3 config");
+    let n_layers = tc.num_hidden_layers;
+    let v = tc.vocab_size;
+    let g = Golden::open(&dump_dir.join("forward.safetensors")).expect("golden");
+    let fp32_golden = fp32_dir
+        .as_ref()
+        .and_then(|d| Golden::open(&d.join("forward.safetensors")).ok());
+    let ids: Vec<u32> = g.ints("input_ids").unwrap_or_else(|e| panic!("input_ids: {e}")).into_iter().map(|v| v as u32).collect();
+    let t = ids.len();
+    let mut engine = checkkit::build(checkkit::options(model_dir, t, 2, 512, t)).expect("engine");
+    engine.set_capture(true);
+    let slot = engine.new_sequence().expect("slot");
+    let logits = engine.forward(slot, &ids).expect("forward");
+    let (caps, _) = engine.take_captures();
+
+    let mut ok = true;
+    let mut checked = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    for (name, got) in &caps {
+        if !g.has(name) {
+            skipped.push(name.clone());
+            continue;
+        }
+        let want = g.f32s(name).unwrap();
+        if got.len() != want.len() {
+            println!("{name:<40} FAIL (size {} vs golden {})", got.len(), want.len());
+            ok = false;
+            checked += 1;
+            continue;
+        }
+        let depth = if name == "final_norm" || name == "logits" {
+            n_layers
+        } else {
+            depth_of(name, n_layers)
+        };
+        let scale = want.iter().fold(0f32, |m, w| m.max(w.abs()));
+        let drift = if n_layers <= 8 {
+            0.02 * scale
+        } else {
+            0.02 * (1.0 + depth as f32).sqrt() * scale
+        };
+        let floor = fp32_golden
+            .as_ref()
+            .and_then(|f| f.f32s(name).ok())
+            .filter(|b| b.len() == want.len())
+            .map(|b| spread(&want, &b));
+        // The fp32 oracle's own bf16 spread widens the depth heuristic: a few
+        // late Qwen3 captures sit just over the 2% heuristic while being as
+        // close to fp32 as the bf16 golden itself.
+        let drift = drift + floor.unwrap_or(0.0);
+        ok &= compare_terms(name, got, &want, drift, None, None, floor);
+        checked += 1;
+    }
+    // Returned logits (the engine's own output) must match the golden tail.
+    let want_logits = g.f32s("logits").expect("golden logits");
+    if logits.len() == want_logits.len() {
+        let sc = want_logits.iter().fold(0f32, |m, w| m.max(w.abs()));
+        let floor = fp32_golden.as_ref().and_then(|f| f.f32s("logits").ok()).filter(|b| b.len() == want_logits.len()).map(|b| spread(&want_logits, &b));
+        let drift = (if n_layers <= 8 { 0.02 * sc } else { 0.02 * (1.0 + n_layers as f32).sqrt() * sc }) + floor.unwrap_or(0.0);
+        ok &= compare_terms("returned logits", &logits, &want_logits, drift, None, None, floor);
+        checked += 1;
+    } else {
+        println!("returned logits                     FAIL (size {} vs golden {})", logits.len(), want_logits.len());
+        ok = false;
+    }
+    let last = &logits[(t - 1) * v..t * v];
+    let next = last.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap();
+    let want_row = &want_logits[(t - 1) * v..t * v];
+    let best = want_row.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap();
+    let mut sorted: Vec<f32> = want_row.to_vec();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let margin = sorted[0] - sorted[1];
+    let same = next == best;
+    println!(
+        "{:<40} {} (engine {} vs oracle {}, top-1/top-2 margin {:.4})",
+        "greedy next token",
+        if same { "ok" } else if margin < 0.01 { "ok (inside the tie margin)" } else { "FAIL" },
+        next,
+        best,
+        margin
+    );
+    ok &= same || margin < 0.01;
+    checked += 1;
+
+    // Negative control: the comparator must reject a perturbed golden tensor.
+    let base = g.f32s("embed_tokens").expect("embed_tokens");
+    let sc = base.iter().fold(0f32, |m, w| m.max(w.abs())).max(1.0);
+    let mut bad = base.clone();
+    for x in bad.iter_mut().take(64) {
+        *x += 0.5 * sc;
+    }
+    let rejected = !compare_terms("negative control", &bad, &base, 0.02 * sc, None, None, None);
+    println!(
+        "{:<40} {}",
+        "negative control",
+        if rejected { "ok (rejected)" } else { "FAIL (not detected)" }
+    );
+    ok &= rejected;
+    checked += 1;
 
     if !skipped.is_empty() {
         println!("\nnot in the goldens (skipped): {}", skipped.join(", "));

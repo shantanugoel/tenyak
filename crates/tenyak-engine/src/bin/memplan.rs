@@ -231,6 +231,18 @@ fn main() {
                 tc.num_experts_per_tok
             );
         }
+        ArchConfig::Qwen3Dense(tc) => {
+            println!(
+                "config: Qwen3 dense {} layers, {} q / {} kv heads, head_dim {}, hidden {}, intermediate {}, vocab {}",
+                tc.num_hidden_layers,
+                tc.num_attention_heads,
+                tc.num_key_value_heads,
+                tc.head_dim(),
+                tc.hidden_size,
+                tc.intermediate_size,
+                tc.vocab_size
+            );
+        }
         ArchConfig::Inkling2Loop(tc) => {
             let visits = tc.effective_visits();
             let glob = visits.iter().filter(|&&(_, p, _)| tc.is_global_layer(p)).count();

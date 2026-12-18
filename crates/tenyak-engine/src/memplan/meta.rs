@@ -136,6 +136,18 @@ pub fn collect_inputs(
             };
             (PlanArch::Qwen4Moe, Some(q), None)
         }
+        ArchConfig::Qwen3Dense(tc) => {
+            let view = tc.qwen4_view();
+            let q = QwenInfo {
+                cfg: view,
+                vision: None,
+                gdn_layers: Vec::new(),
+                ngram_row_bytes: 0,
+                mrope_pool: None,
+                has_mtp: false,
+            };
+            (PlanArch::Qwen3Dense, Some(q), None)
+        }
         ArchConfig::Inkling2Loop(tc) => {
             let cfg = (**tc).clone();
             let has_fuse = store.index.contains_key("mtp.fuse_weight");
@@ -200,6 +212,7 @@ pub fn collect_inputs(
                 DrafterInfo::Off
             }
         }
+        PlanArch::Qwen3Dense => DrafterInfo::Off,
     };
 
     let warmable = store.warmable_bytes();
@@ -224,7 +237,7 @@ pub fn collect_inputs(
             let requested = mode != CodedMode::Off && !both_rows.is_empty();
             CodedInfo { dense_rows, both_rows, requested }
         }
-        PlanArch::Inkling2Loop => CodedInfo::none(),
+        PlanArch::Inkling2Loop | PlanArch::Qwen3Dense => CodedInfo::none(),
     };
 
     let mut assumptions = req.assumptions.clone();

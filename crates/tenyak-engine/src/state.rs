@@ -75,7 +75,14 @@ impl Layered {
                         row.spec.bytes
                     ));
                 }
-                let b = DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?;
+                let b = if bytes == 0 {
+                    // A dense architecture without this state class (e.g. the Qwen3
+                    // dense trial has no GDN/PLE rows) keeps a zero-length owned
+                    // allocation so the drift check sees the empty row it planned.
+                    DeviceBuf::new(0).unwrap_or_else(|_| unsafe { DeviceBuf::borrowed(std::ptr::null_mut(), 0) })
+                } else {
+                    DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?
+                };
                 b.zero().map_err(|e| format!("zero {what}: {e}"))?;
                 Ok(Self { buf: Backing::Dense(b), per, layers, slots })
             }
@@ -1137,6 +1144,9 @@ impl Qwen4StatePool {
             ArchConfig::Qwen4Moe(tc) => Self::kv_row_bytes(tc, kv_dtype),
             ArchConfig::Inkling2Loop(tc) => {
                 kv_row_bytes(tc.num_key_value_heads, tc.head_dim, kv_dtype)
+            }
+            ArchConfig::Qwen3Dense(tc) => {
+                kv_row_bytes(tc.num_key_value_heads, tc.head_dim(), kv_dtype)
             }
         }
     }

@@ -71,7 +71,7 @@ fn main() {
             run_inkling2(dir, ref_dir, &mcfg, &args);
             return;
         }
-        ModelArch::Qwen4Moe => {}
+        ModelArch::Qwen4Moe | ModelArch::Qwen3Dense => {}
     }
 
     let g = Golden::open(&ref_dir.join("mm.safetensors")).expect("mm.safetensors");

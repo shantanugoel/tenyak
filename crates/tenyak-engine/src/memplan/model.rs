@@ -20,6 +20,7 @@ use crate::memplan::layout;
 pub enum PlanArch {
     Qwen4Moe,
     Inkling2Loop,
+    Qwen3Dense,
 }
 
 impl PlanArch {
@@ -27,6 +28,7 @@ impl PlanArch {
         match self {
             PlanArch::Qwen4Moe => "Qwen4",
             PlanArch::Inkling2Loop => "Inkling-2",
+            PlanArch::Qwen3Dense => "Qwen3",
         }
     }
 }
@@ -214,10 +216,11 @@ impl PlanInputs {
             DrafterInfo::CheckpointOwn => match self.arch {
                 PlanArch::Qwen4Moe => self.qwen.as_ref().is_some_and(|q| q.has_mtp),
                 PlanArch::Inkling2Loop => self.inkling.as_ref().is_some_and(|i| i.mtp.is_some() && i.has_fuse),
+                PlanArch::Qwen3Dense => false,
             },
             DrafterInfo::Dflash2(d) => match self.arch {
                 PlanArch::Qwen4Moe => d.include_mtp && self.qwen.as_ref().is_some_and(|q| q.has_mtp),
-                PlanArch::Inkling2Loop => false,
+                PlanArch::Inkling2Loop | PlanArch::Qwen3Dense => false,
             },
             DrafterInfo::Off => false,
         }

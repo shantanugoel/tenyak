@@ -696,6 +696,9 @@ impl Engine {
             crate::runner::ModelRunner::Inkling2(_) => {
                 self.spec_verify_with::<Inkling2Verify>(seqs, draft_s, pick)
             }
+            crate::runner::ModelRunner::Qwen3(_) => {
+                Err("Qwen3 has no speculative drafter".into())
+            }
         }
     }
 

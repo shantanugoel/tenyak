@@ -365,7 +365,7 @@ fn main() {
             run_inkling2_vision(&mcfg, &args);
             return;
         }
-        ModelArch::Qwen4Moe => {}
+        ModelArch::Qwen4Moe | ModelArch::Qwen3Dense => {}
     }
 
     let t_cfg = Instant::now();

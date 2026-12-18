@@ -44,7 +44,9 @@ use crate::options::EngineSpec;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::slots::{self, ResetScope, SlotCx, SlotOps, SlotTable};
-use crate::arch::{inkling2::runner::Inkling2Runner, qwen4::runner::Qwen4Runner};
+use crate::arch::{
+    inkling2::runner::Inkling2Runner, qwen3::runner::Qwen3Runner, qwen4::runner::Qwen4Runner,
+};
 use crate::runner::{
     GraphKey, GraphStats, MropeSpan, PassRun, Runtime,
 };
@@ -195,6 +197,19 @@ impl Engine {
                 &store,
                 &stream,
                 lt.clone(),
+                max_tokens,
+                slots,
+                max_len,
+                logits_rows,
+                kv_cache,
+                kv_dtype,
+                include_mtp,
+                &plan,
+            )?)),
+            ModelArch::Qwen3Dense => ModelRunner::Qwen3(Box::new(Qwen3Runner::build(
+                &model_cfg,
+                &store,
+                &stream,
                 max_tokens,
                 slots,
                 max_len,
@@ -438,49 +453,49 @@ impl Engine {
     pub fn as_qwen4(&self) -> &Qwen4Runner {
         match &self.runner {
             ModelRunner::Qwen4(q) => q,
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => panic!("expected Qwen4 runner"),
         }
     }
 
     pub fn as_qwen4_mut(&mut self) -> &mut Qwen4Runner {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q,
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => panic!("expected Qwen4 runner"),
         }
     }
 
     pub(crate) fn split_qwen4(&self) -> (&Runtime, &Qwen4Runner) {
         match &self.runner {
             ModelRunner::Qwen4(q) => (&self.rt, q),
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => panic!("expected Qwen4 runner"),
         }
     }
 
     pub(crate) fn split_qwen4_mut(&mut self) -> (&mut Runtime, &mut Qwen4Runner) {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => (&mut self.rt, q),
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => panic!("expected Qwen4 runner"),
         }
     }
 
     pub fn as_inkling2(&self) -> &Inkling2Runner {
         match &self.runner {
             ModelRunner::Inkling2(i) => i,
-            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+            ModelRunner::Qwen4(_) | ModelRunner::Qwen3(_) => panic!("expected Inkling2 runner"),
         }
     }
 
     pub fn as_inkling2_mut(&mut self) -> &mut Inkling2Runner {
         match &mut self.runner {
             ModelRunner::Inkling2(i) => i,
-            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+            ModelRunner::Qwen4(_) | ModelRunner::Qwen3(_) => panic!("expected Inkling2 runner"),
         }
     }
 
     pub(crate) fn split_inkling2_mut(&mut self) -> (&mut Runtime, &mut Inkling2Runner) {
         match &mut self.runner {
             ModelRunner::Inkling2(i) => (&mut self.rt, i),
-            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+            ModelRunner::Qwen4(_) | ModelRunner::Qwen3(_) => panic!("expected Inkling2 runner"),
         }
     }
 
@@ -489,6 +504,7 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
             ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
+            ModelRunner::Qwen3(q) => q.enable_vision(&mut self.rt, max_patches),
         }
     }
 
@@ -498,6 +514,7 @@ impl Engine {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.rope_row(slot, row),
             ModelRunner::Inkling2(_) => row as i32,
+            ModelRunner::Qwen3(q) => q.rope_row(slot, row),
         }
     }
 
@@ -516,7 +533,7 @@ impl Engine {
     pub fn vision(&self) -> Option<&VisionTower> {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.vision.as_ref(),
-            ModelRunner::Inkling2(_) => None,
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => None,
         }
     }
 
@@ -524,7 +541,7 @@ impl Engine {
     pub fn vision_mut(&mut self) -> Option<&mut VisionTower> {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.vision.as_mut(),
-            ModelRunner::Inkling2(_) => None,
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => None,
         }
     }
 
@@ -541,6 +558,7 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.inject_router_dir = dir,
             ModelRunner::Inkling2(i) => i.inject_router_dir = dir,
+            ModelRunner::Qwen3(_) => {}
         }
     }
 
@@ -659,7 +677,7 @@ impl Engine {
     pub fn prefetch_ngram(&self, slot: usize, tokens: &[u32]) {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.prefetch_ngram(&self.rt, slot, tokens),
-            ModelRunner::Inkling2(_) => {}
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => {}
         }
     }
 
@@ -670,7 +688,7 @@ impl Engine {
     pub fn prefetch_ngram_ahead(&self, items: &[(usize, &[u32], &[u32])]) {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.prefetch_ngram_ahead(&self.rt, items),
-            ModelRunner::Inkling2(_) => {}
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => {}
         }
     }
 
@@ -731,6 +749,7 @@ impl Engine {
         let result = match &mut self.runner {
             ModelRunner::Qwen4(q) => q.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
             ModelRunner::Inkling2(i) => i.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
+            ModelRunner::Qwen3(q) => q.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
         };
         self.rt.prof(
             Stage::WeightPromote,
@@ -758,6 +777,7 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.logits_of_rows(&mut self.rt, rows, out),
             ModelRunner::Inkling2(i) => i.logits_of_rows(&mut self.rt, rows, out),
+            ModelRunner::Qwen3(q) => q.logits_of_rows(&mut self.rt, rows, out),
         }
     }
 
@@ -773,7 +793,7 @@ impl Engine {
                 let mut ctx = crate::coded::LateCtx { plan, store, state: &q.state, drafter: &q.drafter, slots };
                 q.coded.wait(&mut ctx)
             }
-            ModelRunner::Inkling2(_) => Ok(()),
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => Ok(()),
         }
     }
 
@@ -789,7 +809,7 @@ impl Engine {
     pub fn coded_phase(&self) -> CodedPhase {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.coded.phase(),
-            ModelRunner::Inkling2(_) => CodedPhase::Absent,
+            ModelRunner::Inkling2(_) | ModelRunner::Qwen3(_) => CodedPhase::Absent,
         }
     }
 

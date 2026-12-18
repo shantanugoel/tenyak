@@ -529,6 +529,7 @@ fn main() {
     let arch = match e.arch() {
         ModelArch::Qwen4Moe => "qwen4",
         ModelArch::Inkling2Loop => "inkling2",
+        ModelArch::Qwen3Dense => "qwen3",
     };
     let (row_boundary_expect, group_boundary_expect, long_boundary_expect): (Vec<Expect>, Vec<Expect>, Vec<Expect>) =
         match e.arch() {
@@ -542,6 +543,7 @@ fn main() {
                 vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit],
                 vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit, Expect::Hit],
             ),
+            ModelArch::Qwen3Dense => (vec![], vec![], vec![]),
         };
     let mut traces: Vec<Trace> = Vec::new();
     for (case_idx, (_, a, b, c)) in cases.into_iter().enumerate() {
@@ -671,6 +673,7 @@ fn main() {
         let text = match e.arch() {
             ModelArch::Qwen4Moe => "new key at 16->17 rows and 4->2 groups, as expected",
             ModelArch::Inkling2Loop => "one key across both, as expected",
+            ModelArch::Qwen3Dense => "Qwen3 has no graph capture",
         };
         println!("group boundary ({arch}): {text}");
     } else {

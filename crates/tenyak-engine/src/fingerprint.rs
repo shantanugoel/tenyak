@@ -45,6 +45,7 @@ pub(crate) fn base(arch: ModelArch, quant: &QuantScheme, model_dir: &Path) -> Sh
     h.update_u64(match arch {
         ModelArch::Qwen4Moe => 0,
         ModelArch::Inkling2Loop => 1,
+        ModelArch::Qwen3Dense => 2,
     });
     h.update_u64(match quant {
         QuantScheme::None => 0,

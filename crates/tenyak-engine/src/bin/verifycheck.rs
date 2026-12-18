@@ -384,6 +384,7 @@ fn main() {
     let window = match &cfg.arch {
         tenyak_model::ArchConfig::Inkling2Loop(tc) => Some(tc.sliding_window_size),
         tenyak_model::ArchConfig::Qwen4Moe(_) => None,
+        tenyak_model::ArchConfig::Qwen3Dense(_) => None,
     };
     let max_len = window.map_or(256, |w| w + SWA_RING_SLACK + 64);
     let opts = checkkit::options(dir, MAX_TOKENS, SLOTS, max_len, LOGITS_ROWS);

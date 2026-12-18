@@ -88,6 +88,11 @@ paths = { stacked = "tools/oracle/tiny-model-stacked", mtp = "tools/oracle/tiny-
 goldens = { bf16 = "tools/oracle/goldens/tiny-bf16", fp32 = "tools/oracle/goldens/tiny-fp32", mtp = "tools/oracle/goldens/tiny-mtp" }
 tokenizer = "tools/oracle/tiny-qwen4-tokenizer"
 
+[tiny.qwen3]
+paths = { default = "tools/oracle/tiny-qwen3" }
+goldens = { bf16 = "tools/oracle/goldens/tiny-qwen3-bf16", fp32 = "tools/oracle/goldens/tiny-qwen3-fp32" }
+tokenizer = "tools/oracle/tiny-qwen3"
+
 [tiny.inkling]
 paths = { default = "tools/oracle/tiny-inkling2" }
 goldens = { dspark = "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors", fp32 = "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", bf16 = "tools/oracle/goldens/tiny-inkling2-bf16-w4a4", decode_fp32 = "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode", decode_bf16 = "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode" }
