@@ -589,7 +589,9 @@ class GateModelsTest(unittest.TestCase):
         # D4: the user decided in #113 that Qwen BF16/fp8 uses 576k (589824) as
         # its recommended maximum; 640k stays published and may run raw.  #207
         # lowered Qwen FP8/bf16 from 704k to 640k, off the 8 GiB floor.
-        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 917504)}
+        # #132 measured 4 x 1M Inkling with FP8 KV at 11.13 GiB minimum, so the
+        # recommended fp8 maximum is the model maximum.
+        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 1048576)}
         for mid, (bf16, fp8) in published.items():
             p = c["presets"][mid]
             self.assertEqual(p["model"], mid)

@@ -84,7 +84,7 @@ fn inkling2_goldens() {
     let cases = [
         Case { name: "no DSpark, bf16", model: "tiny-inkling2", mtp: false, kv: KvDtype::Bf16, pool: None, want: "edd2552bba07a169b8fac9dc5afbf3d153565bc55b6ec8313a441884bf1c006d" },
         Case { name: "DSpark, bf16", model: "tiny-inkling2", mtp: true, kv: KvDtype::Bf16, pool: None, want: "c47259489749b301e25bdf85ccb215c5e6fbc99b1f7a4518f9b9ed953b585ed6" },
-        Case { name: "DSpark, fp8", model: "tiny-inkling2", mtp: true, kv: KvDtype::Fp8, pool: None, want: "61ef1a268c6dc3834bad89e3865b5f2ff7890b7bcd714208c342cfb409436215" },
+        Case { name: "DSpark, fp8", model: "tiny-inkling2", mtp: true, kv: KvDtype::Fp8, pool: None, want: "b9bc2a05a5f214901c13533a7386e0db3ea9032f267bf2e1e7e1fb637bd5d6b6" },
         Case { name: "no DSpark, fp8, pooled", model: "tiny-inkling2", mtp: false, kv: KvDtype::Fp8, pool: Some(64 << 20), want: "79b86c13104b9bb2b8fc6bcc88e9622bd18b69c46b04fdefc3980c83f5f2fde8" },
     ];
     run(&cases);

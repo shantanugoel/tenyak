@@ -23,10 +23,8 @@
 ///
 /// Under this reserve the Qwen BF16/fp8 768k MTP rows and the bare Qwen
 /// FP8/bf16 768k MTP rows need more than 115 GiB free and refuse there; the
-/// Inkling fp8 1M variants with the disk tier and with vision pass the startup
-/// check from about 114.66 / 114.75 GiB free after #133, while vision + disk
-/// needs 115.01 GiB and is refused at 115.00 (never completed a run; expect
-/// under 3 GiB free; not recommended; use 896k).  The README's recommended
+/// 4-slot Inkling fp8 1M plan with vision and disk needs 107.25 GiB to boot.
+/// The long run reached 11.13 GiB minimum MemAvailable (#132). The README's recommended
 /// contexts still boot at 110 GiB.  Known limit: it is calibrated for startup
 /// and does not guarantee unlimited request-time growth; a later live check
 /// still drops optional coding on the 8/9 GiB floors.  Every production

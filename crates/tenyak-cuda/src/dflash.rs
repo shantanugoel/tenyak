@@ -73,6 +73,21 @@ extern "C" {
         eps: f32,
         s: *mut c_void,
     ) -> c_int;
+    fn ty_df_ctx_write_kvq(
+        kv: *const c_void,
+        n: c_int,
+        kw: *const c_void,
+        pos: *const c_int,
+        slot: *const c_int,
+        cache_k: *mut c_void,
+        cache_v: *mut c_void,
+        slot_bytes: usize,
+        nkv: c_int,
+        hd: c_int,
+        theta: f32,
+        eps: f32,
+        s: *mut c_void,
+    ) -> c_int;
     fn ty_df_conv(
         x: *const c_void,
         proj: *const c_void,
@@ -111,6 +126,23 @@ extern "C" {
         window: c_int,
         is_causal: c_int,
         window_anchor_at_start: c_int,
+        nq: c_int,
+        nkv: c_int,
+        hd: c_int,
+        nsplit: c_int,
+        scratch_ml: *mut c_void,
+        scratch_acc: *mut c_void,
+        out: *mut c_void,
+        s: *mut c_void,
+    ) -> c_int;
+    fn ty_df_attn_kvq(
+        qkv: *const c_void,
+        ld: c_int,
+        cache_k: *const c_void,
+        cache_v: *const c_void,
+        row_bytes: usize,
+        a: c_int,
+        rows: c_int,
         nq: c_int,
         nkv: c_int,
         hd: c_int,
@@ -579,6 +611,32 @@ pub fn ctx_write_ex(
     })
 }
 
+/// Normalize and rotate K, then write packed BF16 K/V source rows into the
+/// separate FP8 context banks. The per-slot destination stride is in bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn ctx_write_kvq(
+    s: &Stream,
+    kv: *const c_void,
+    n: usize,
+    kw: *const c_void,
+    pos: *const c_int,
+    slot: *const c_int,
+    cache_k: *mut c_void,
+    cache_v: *mut c_void,
+    slot_bytes: usize,
+    nkv: usize,
+    hd: usize,
+    theta: f32,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_df_ctx_write_kvq(
+            kv, n as c_int, kw, pos, slot, cache_k, cache_v, slot_bytes,
+            nkv as c_int, hd as c_int, theta, eps, s.as_ptr(),
+        )
+    })
+}
+
 /// Generalized block attention over context cache + block (`is_causal` / `window_anchor_at_start`).
 /// Pass `window = 0` for full (non-windowed) attention.
 #[allow(clippy::too_many_arguments)]
@@ -624,6 +682,35 @@ pub fn attn_ex(
             scratch_acc,
             out,
             s.as_ptr(),
+        )
+    })
+}
+
+/// Full, noncausal DSpark attention over separate FP8 context K/V rows and
+/// the BF16 draft block. `ld` counts BF16 elements, `row_bytes` counts bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_kvq(
+    s: &Stream,
+    qkv: *const c_void,
+    ld: usize,
+    cache_k: *const c_void,
+    cache_v: *const c_void,
+    row_bytes: usize,
+    a: usize,
+    rows: usize,
+    nq: usize,
+    nkv: usize,
+    hd: usize,
+    nsplit: usize,
+    scratch_ml: *mut c_void,
+    scratch_acc: *mut c_void,
+    out: *mut c_void,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_df_attn_kvq(
+            qkv, ld as c_int, cache_k, cache_v, row_bytes, a as c_int, rows as c_int,
+            nq as c_int, nkv as c_int, hd as c_int, nsplit as c_int, scratch_ml,
+            scratch_acc, out, s.as_ptr(),
         )
     })
 }

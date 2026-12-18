@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdint>
 #include "tenyak_api.h"
+#include "tenyak_kvq.cuh"
 
 #include "ty_common.cuh"
 static __device__ __forceinline__ float df_f(bf16 v) { return __bfloat162float(v); }
@@ -267,6 +268,72 @@ extern "C" int ty_df_ctx_write_ex(const void *k_src, const void *v_src, int n, c
     } else {
         fprintf(stderr, "[tenyak] ty_df_ctx_write_ex: unsupported head_dim %d\n", hd);
         return -1;
+    }
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// DSpark's full-attention bank: packed BF16 source rows [K, V], separate
+// FP8 destination rows. Ring writes stay on k_df_ctx_write_ex.
+template <int HD>
+__global__ void k_df_ctx_write_kvq(const bf16 *kv, const bf16 *__restrict__ kw,
+                                   const int *__restrict__ pos, const int *__restrict__ slot,
+                                   uint8_t *__restrict__ cache_k, uint8_t *__restrict__ cache_v,
+                                   size_t slot_bytes, size_t row_bytes, int nkv, float theta, float eps) {
+    constexpr int ELEMS = HD / 32;
+    constexpr int HALF_E = ELEMS / 2;
+    int lane = threadIdx.x % 32;
+    int item = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32;
+    if (item >= 2 * nkv) return;
+    int head = item % nkv;
+    bool is_key = item < nkv;
+    int r = blockIdx.x;
+    int p = pos[r];
+    const bf16 *src = kv + ((size_t)r * 2 * nkv + item) * HD;
+    uint8_t *row = (is_key ? cache_k : cache_v) + (size_t)slot[r] * slot_bytes + (size_t)p * row_bytes;
+    float v[ELEMS];
+#pragma unroll
+    for (int j = 0; j < ELEMS; ++j) v[j] = df_f(src[lane + 32 * j]);
+    if (is_key) {
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < ELEMS; ++j) ss += v[j] * v[j];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+        float inv = rsqrtf(ss / (float)HD + eps);
+#pragma unroll
+        for (int j = 0; j < ELEMS; ++j) v[j] = df_f(df_b(v[j] * inv * df_f(kw[lane + 32 * j])));
+#pragma unroll
+        for (int j = 0; j < HALF_E; ++j)
+            df_rope_pair_t<HD>(v[j], v[j + HALF_E], lane + 32 * j, p, theta);
+#pragma unroll
+        for (int j = 0; j < ELEMS; ++j) v[j] = df_f(df_b(v[j]));
+    }
+    kvq_store_head_fp8_strided(v, row, head, nkv, HD, lane);
+    // Prefix snapshots copy whole rows including the alignment padding.
+    size_t payload = (size_t)nkv * (HD + sizeof(float));
+    if (head == 0 && payload + lane < row_bytes) row[payload + lane] = 0;
+}
+
+extern "C" int ty_df_ctx_write_kvq(const void *kv, int n, const void *kw,
+                                   const int *pos, const int *slot, void *cache_k, void *cache_v,
+                                   size_t slot_bytes, int nkv, int hd, float theta, float eps,
+                                   void *stream) {
+    if (n <= 0) return 0;
+    if (nkv <= 0 || (hd != 64 && hd != 128)) {
+        fprintf(stderr, "[tenyak] ty_df_ctx_write_kvq: invalid nkv=%d hd=%d\n", nkv, hd);
+        return -1;
+    }
+    size_t row_bytes = kvq_row_bytes(KVQ_FP8, nkv, hd);
+    dim3 grid(n, (2 * nkv + 7) / 8);
+    if (hd == 128) {
+        k_df_ctx_write_kvq<128><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)kv, (const bf16 *)kw, pos, slot, (uint8_t *)cache_k, (uint8_t *)cache_v,
+            slot_bytes, row_bytes, nkv, theta, eps);
+    } else {
+        k_df_ctx_write_kvq<64><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)kv, (const bf16 *)kw, pos, slot, (uint8_t *)cache_k, (uint8_t *)cache_v,
+            slot_bytes, row_bytes, nkv, theta, eps);
     }
     TY_CHECK(cudaGetLastError());
     return 0;
@@ -627,6 +694,228 @@ extern "C" int ty_df_attn(const void *qkv, int ld, const void *cache_l, int ring
                           void *stream) {
     return ty_df_attn_ex(qkv, ld, cache_l, nullptr, 1, ring, a, rows, window, 1, 0, DF_NQ, DF_NKV,
                          DF_HD, nsplit, scratch_ml, scratch_acc, out, stream);
+}
+
+// The draft block's K/V stay BF16. Only committed context rows are
+// dequantised, with the usual FP8-to-BF16 rounding before attention.
+__device__ __forceinline__ __nv_bfloat162 df_kvq_load_pair(const uint8_t *row, int h, int d2,
+                                                          int nkv, int hd) {
+    float pair[2];
+    kvq_load<KVQ_FP8, 2>(pair, row, h, 2 * d2, nkv, hd);
+    return __floats2bfloat162_rn(pair[0], pair[1]);
+}
+
+template <int HD, int GROUP>
+__global__ void __launch_bounds__(GROUP * 32) k_df_attn_part_kvq_t(
+    const bf16 *__restrict__ qkv, int ld, const uint8_t *__restrict__ cache_k,
+    const uint8_t *__restrict__ cache_v, size_t row_bytes, int a, int rows, int nq, int nkv,
+    int nsplit, float scale,
+    float *__restrict__ part_ml, float *__restrict__ part_acc) {
+    constexpr int ELEMS = HD / 32;
+    __shared__ bf16 Ks[DF_ATT_TILE][HD + 2];
+    __shared__ bf16 Vs[DF_ATT_TILE][HD];
+    __shared__ float Qs[GROUP][HD];
+    int kvh = blockIdx.x, i = blockIdx.y, sp = blockIdx.z;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int qh = kvh * GROUP + warp;
+    int nkey = a + rows;
+    int per = (nkey + nsplit - 1) / nsplit;
+    int k0 = sp * per, k1 = min(nkey, k0 + per);
+    const bf16 *q = qkv + (size_t)i * ld + (size_t)qh * HD;
+#pragma unroll
+    for (int j = 0; j < ELEMS; ++j) Qs[warp][lane + 32 * j] = df_f(q[lane + 32 * j]) * scale;
+    float m = -INFINITY, l = 0.f, acc[ELEMS];
+#pragma unroll
+    for (int j = 0; j < ELEMS; ++j) acc[j] = 0.f;
+    __syncwarp();
+    for (int t0 = k0; t0 < k1; t0 += DF_ATT_TILE) {
+        __syncthreads();
+        for (int e = threadIdx.x; e < DF_ATT_TILE * (HD / 2); e += blockDim.x) {
+            int kk = e / (HD / 2), d2 = e % (HD / 2);
+            int key = t0 + kk;
+            __nv_bfloat162 kvk = __floats2bfloat162_rn(0.f, 0.f), kvv = kvk;
+            if (key < k1) {
+                if (key < a) {
+                    size_t off = (size_t)key * row_bytes;
+                    kvk = df_kvq_load_pair(cache_k + off, kvh, d2, nkv, HD);
+                    kvv = df_kvq_load_pair(cache_v + off, kvh, d2, nkv, HD);
+                } else {
+                    const bf16 *row = qkv + (size_t)(key - a) * ld;
+                    kvk = ((const __nv_bfloat162 *)(row + (size_t)nq * HD + (size_t)kvh * HD))[d2];
+                    kvv = ((const __nv_bfloat162 *)(row + (size_t)(nq + nkv) * HD + (size_t)kvh * HD))[d2];
+                }
+            }
+            *(__nv_bfloat162 *)&Ks[kk][2 * d2] = kvk;
+            *(__nv_bfloat162 *)&Vs[kk][2 * d2] = kvv;
+        }
+        __syncthreads();
+        int key = t0 + lane;
+        float s = -INFINITY;
+        if (key < k1) {
+            float d = 0.f;
+#pragma unroll 16
+            for (int c = 0; c < HD; c += 2) {
+                __nv_bfloat162 kk = *(const __nv_bfloat162 *)&Ks[lane][c];
+                d += Qs[warp][c] * __low2float(kk) + Qs[warp][c + 1] * __high2float(kk);
+            }
+            s = d;
+        }
+        float tm = s;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffff, tm, o));
+        float nm = fmaxf(m, tm);
+        float p = (s == -INFINITY) ? 0.f : __expf(s - nm);
+        float corr = (m == -INFINITY) ? 0.f : __expf(m - nm);
+        float ps = p;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) ps += __shfl_xor_sync(0xffffffff, ps, o);
+        l = l * corr + ps;
+#pragma unroll
+        for (int j = 0; j < ELEMS; ++j) acc[j] *= corr;
+        int nk = min(DF_ATT_TILE, k1 - t0);
+        for (int kk = 0; kk < nk; ++kk) {
+            float pk = __shfl_sync(0xffffffff, p, kk);
+#pragma unroll
+            for (int j = 0; j < ELEMS; ++j) acc[j] += pk * df_f(Vs[kk][lane + 32 * j]);
+        }
+        m = nm;
+    }
+    size_t pi = (((size_t)i * nq + qh) * nsplit + sp);
+    if (lane == 0) {
+        part_ml[pi * 2] = m;
+        part_ml[pi * 2 + 1] = l;
+    }
+#pragma unroll
+    for (int j = 0; j < ELEMS; ++j) part_acc[pi * HD + lane + 32 * j] = acc[j];
+}
+
+__global__ void k_df_attn_part_kvq_generic(
+    const bf16 *__restrict__ qkv, int ld, const uint8_t *__restrict__ cache_k,
+    const uint8_t *__restrict__ cache_v, size_t row_bytes, int a, int rows, int nq, int nkv,
+    int hd, int nsplit, float scale,
+    float *__restrict__ part_ml, float *__restrict__ part_acc) {
+    extern __shared__ unsigned char smem_raw[];
+    int kpad = hd + 2;
+    bf16 *Ks = (bf16 *)smem_raw;
+    bf16 *Vs = Ks + DF_ATT_TILE * kpad;
+    float *Qs = (float *)(Vs + DF_ATT_TILE * hd);
+
+    int kvh = blockIdx.x, i = blockIdx.y, sp = blockIdx.z;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int nwarps = blockDim.x / 32;
+    int group = nq / nkv;
+    int elems = hd / 32;
+    int nkey = a + rows;
+    int per = (nkey + nsplit - 1) / nsplit;
+    int k0 = sp * per, k1 = min(nkey, k0 + per);
+
+    for (int g = warp; g < group; g += nwarps) {
+        int qh = kvh * group + g;
+        const bf16 *q = qkv + (size_t)i * ld + (size_t)qh * hd;
+        for (int j = 0; j < elems; ++j) Qs[g * hd + lane + 32 * j] = df_f(q[lane + 32 * j]) * scale;
+    }
+    __syncthreads();
+
+    for (int g0 = 0; g0 < group; g0 += nwarps) {
+        int g = g0 + warp;
+        float m = -INFINITY, l = 0.f, acc[8] = {0.f};
+        for (int t0 = k0; t0 < k1; t0 += DF_ATT_TILE) {
+            __syncthreads();
+            for (int e = threadIdx.x; e < DF_ATT_TILE * (hd / 2); e += blockDim.x) {
+                int kk = e / (hd / 2), d2 = e % (hd / 2);
+                int key = t0 + kk;
+                __nv_bfloat162 kvk = __floats2bfloat162_rn(0.f, 0.f), kvv = kvk;
+                if (key < k1) {
+                    if (key < a) {
+                        size_t off = (size_t)key * row_bytes;
+                        kvk = df_kvq_load_pair(cache_k + off, kvh, d2, nkv, hd);
+                        kvv = df_kvq_load_pair(cache_v + off, kvh, d2, nkv, hd);
+                    } else {
+                        const bf16 *row = qkv + (size_t)(key - a) * ld;
+                        kvk = ((const __nv_bfloat162 *)(row + (size_t)nq * hd + (size_t)kvh * hd))[d2];
+                        kvv = ((const __nv_bfloat162 *)(row + (size_t)(nq + nkv) * hd + (size_t)kvh * hd))[d2];
+                    }
+                }
+                *(__nv_bfloat162 *)&Ks[kk * kpad + 2 * d2] = kvk;
+                *(__nv_bfloat162 *)&Vs[kk * hd + 2 * d2] = kvv;
+            }
+            __syncthreads();
+            if (g < group) {
+                int key = t0 + lane;
+                float s = -INFINITY;
+                if (key < k1) {
+                    float d = 0.f;
+                    for (int c = 0; c < hd; c += 2) {
+                        __nv_bfloat162 kk = *(const __nv_bfloat162 *)&Ks[lane * kpad + c];
+                        d += Qs[g * hd + c] * __low2float(kk) + Qs[g * hd + c + 1] * __high2float(kk);
+                    }
+                    s = d;
+                }
+                float tm = s;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffff, tm, o));
+                float nm = fmaxf(m, tm);
+                float p = (s == -INFINITY) ? 0.f : __expf(s - nm);
+                float corr = (m == -INFINITY) ? 0.f : __expf(m - nm);
+                float ps = p;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) ps += __shfl_xor_sync(0xffffffff, ps, o);
+                l = l * corr + ps;
+                for (int j = 0; j < elems; ++j) acc[j] *= corr;
+                int nk = min(DF_ATT_TILE, k1 - t0);
+                for (int kk = 0; kk < nk; ++kk) {
+                    float pk = __shfl_sync(0xffffffff, p, kk);
+                    for (int j = 0; j < elems; ++j) acc[j] += pk * df_f(Vs[kk * hd + lane + 32 * j]);
+                }
+                m = nm;
+            }
+        }
+        if (g < group) {
+            int qh = kvh * group + g;
+            size_t pi = (((size_t)i * nq + qh) * nsplit + sp);
+            if (lane == 0) {
+                part_ml[pi * 2] = m;
+                part_ml[pi * 2 + 1] = l;
+            }
+            for (int j = 0; j < elems; ++j) part_acc[pi * hd + lane + 32 * j] = acc[j];
+        }
+    }
+}
+
+extern "C" int ty_df_attn_kvq(const void *qkv, int ld, const void *cache_k, const void *cache_v,
+                              size_t row_bytes, int a, int rows, int nq, int nkv, int hd,
+                              int nsplit, void *scratch_ml, void *scratch_acc, void *out, void *stream) {
+    if (rows <= 0) return 0;
+    if (nkv <= 0 || nq <= 0 || nq % nkv != 0 || (hd != 64 && hd != 128)) {
+        fprintf(stderr, "[tenyak] ty_df_attn_kvq: invalid nq=%d nkv=%d hd=%d\n", nq, nkv, hd);
+        return -1;
+    }
+    int group = nq / nkv;
+    float scale = 1.0f / sqrtf((float)hd);
+    dim3 g1(nkv, rows, nsplit), g2(rows, nq);
+    if (hd == 128 && group == 3) {
+        k_df_attn_part_kvq_t<128, 3><<<g1, 96, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)qkv, ld, (const uint8_t *)cache_k, (const uint8_t *)cache_v, row_bytes,
+            a, rows, nq, nkv, nsplit, scale, (float *)scratch_ml, (float *)scratch_acc);
+        TY_CHECK(cudaGetLastError());
+        k_df_attn_combine_t<128><<<g2, 128, 0, (cudaStream_t)stream>>>(
+            (const float *)scratch_ml, (const float *)scratch_acc, nq, nsplit, (bf16 *)out);
+    } else {
+        size_t smem = (size_t)DF_ATT_TILE * (2 * hd + 2) * sizeof(bf16) +
+                      (size_t)group * hd * sizeof(float);
+        if (smem > 48 * 1024) {
+            TY_CHECK(cudaFuncSetAttribute(k_df_attn_part_kvq_generic,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        }
+        k_df_attn_part_kvq_generic<<<g1, 256, smem, (cudaStream_t)stream>>>(
+            (const bf16 *)qkv, ld, (const uint8_t *)cache_k, (const uint8_t *)cache_v, row_bytes,
+            a, rows, nq, nkv, hd, nsplit, scale, (float *)scratch_ml, (float *)scratch_acc);
+        TY_CHECK(cudaGetLastError());
+        k_df_attn_combine_generic<<<g2, hd, 0, (cudaStream_t)stream>>>(
+            (const float *)scratch_ml, (const float *)scratch_acc, nq, hd, nsplit, (bf16 *)out);
+    }
+    TY_CHECK(cudaGetLastError());
+    return 0;
 }
 
 // ------------------------------------------------------------------- top-k

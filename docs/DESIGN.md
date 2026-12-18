@@ -949,9 +949,8 @@ layers' K and V rows quantised; bf16 stays the default and its path is the old c
   next to bf16's chunk-size floor and speculation == plain (`correct`).
 * **Inkling-2-Mini (issue #62).**  The same row format and read contract
   (`kvq_row_bytes(FP8, 8, 128)` = 1,056 B, 1.94× fewer), for the **global**
-  visits' K and V only: the 40 sliding-window visits read a constant 168 MB a
-  token and the DSpark drafter's KV is 4 KiB a token, so both stay bf16.  The
-  fp8 write is fused into `k_qkvr_prep<FP8>` (a warp holds its head
+  visits' K and V and DSpark's full-attention KV. The sliding-window rings
+  stay bf16. The trunk's fp8 write is fused into `k_qkvr_prep<FP8>` (a warp holds its head
   lane-strided; `kvq_store_head_fp8_strided` takes the same amax, scale and
   codes as the Qwen4 writer, from bf16-rounded values); the read is
   `k_attn_decode_gqa<NREP, FP8>` (a lane's 16 dims are one `uint4`; raw rows

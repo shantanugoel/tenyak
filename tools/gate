@@ -2886,7 +2886,7 @@ class Gate:
 
     def inkling_kv_fp8(self):
         """--kv-cache-dtype fp8 on Inkling-2-Mini (issue #62): the global-attention KV
-        quantised, SWA rings and the drafter's KV bf16.  Three nllcheck runs (essay, 6144
+        quantised in the trunk and DSpark, with BF16 SWA rings. Three nllcheck runs (essay, 6144
         positions, the last 256 decoded one by one: the decode kernels) -- bf16 KV at chunk
         2048 (the reference), bf16 at chunk 1024 (its own noise floor) and fp8 KV at chunk 2048
         -- each read for NLL, KLD and the decoded tail; and DSpark == plain under fp8 (4 streams).

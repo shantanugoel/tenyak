@@ -227,7 +227,7 @@ quality = ["exact.4x", "exact.2x", "exact.1x", "checkpoint.nll", "checkpoint.kld
 model = "inkling"
 slots = 4
 min_mem_available_gib = 8
-max_context_tokens = { bf16 = 524288, fp8 = 917504 }
+max_context_tokens = { bf16 = 524288, fp8 = 1048576 }
 context_policy = { bf16 = "none", fp8 = "none" }
 decode = ["inkling_decode_8k_ms", "inkling_decode_64k_ms"]
 prefill = ["inkling_prefill_8k_tps", "inkling_prefill_64k_tps"]

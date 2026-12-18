@@ -373,8 +373,9 @@ Keeping dense live needs the measured start values in [README.md](README.md#veri
 still tests live `MemAvailable` against the 8/9 GiB floors), and the BF16/fp8 640k config remains published, still boots, and may run without coded weights
 below about 117 GiB free. The `memplan` report prints the boot/plan-level figures and every downgrade line. With MTP
 instead of DFlash2 at 115 GiB the BF16/fp8 640k row runs raw (the published Q/fp8 640k MTP row), while FP8/bf16 640k
-is planned dense+hc at startup, but keeping them needs about 115.9 / 117.5 GiB (plan-level), and BF16/bf16 320k is planned dense at startup, but keeping it needs about 118 GiB. The recommended Q/fp8 576k row keeps dense. The approved Qwen 768k MTP rows flip to refuse at 115 GiB under the calibrated reserve; the published
-Inkling fp8 1M: **Passes the startup check from about 114.66 GiB free with the disk tier, 114.75 with vision, and 115.01 with both, so vision + disk is refused at 115.00. Never completed a run; expect under 3 GiB free. Not recommended; use 896k.** and all other published hard verdicts at 115 GiB are unchanged. Details and `TENYAK_SKIP_MEMGUARD=1`: [Inkling's memory section](inkling-2-mini.md#memory).
+is planned dense+hc at startup, but keeping them needs about 115.9 / 117.5 GiB (plan-level). BF16/bf16 320k is
+planned dense at startup, but keeping it needs about 118 GiB. The recommended Q/fp8 576k row keeps dense.
+The Qwen 768k MTP rows above refuse at 115 GiB under the calibrated reserve.
 
 ## Serving: prefix cache, store, fork
 

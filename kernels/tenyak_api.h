@@ -58,12 +58,18 @@ int ty_df_ctx_write_ex(const void *k_src, const void *v_src, int n, const void *
                        const int *slot, void *cache_k, void *cache_v, int interleaved,
                        size_t slot_stride_k, size_t slot_stride_v, int cap, int nkv, int hd,
                        size_t kv_src_stride, float theta, float eps, void *stream);
+int ty_df_ctx_write_kvq(const void *kv, int n, const void *kw,
+                        const int *pos, const int *slot, void *cache_k, void *cache_v,
+                        size_t slot_bytes, int nkv, int hd, float theta, float eps, void *stream);
 int ty_df_conv(const void *x, const void *proj, int side, const void *base, void *out, int rows,
                int block, int h, int group, void *stream);
 int ty_df_attn_ex(const void *qkv, int ld, const void *cache_k, const void *cache_v,
                   int interleaved, int ring, int a, int rows, int window, int is_causal,
                   int window_anchor_at_start, int nq, int nkv, int hd, int nsplit,
                   void *scratch_ml, void *scratch_acc, void *out, void *stream);
+int ty_df_attn_kvq(const void *qkv, int ld, const void *cache_k, const void *cache_v,
+                   size_t row_bytes, int a, int rows, int nq, int nkv, int hd, int nsplit,
+                   void *scratch_ml, void *scratch_acc, void *out, void *stream);
 int ty_df_attn(const void *qkv, int ld, const void *cache_l, int ring, int a, int rows, int window,
                int nsplit, void *scratch_ml, void *scratch_acc, void *out, void *stream);
 int ty_df_add_offset(void *ix, int n, int off, void *stream);
