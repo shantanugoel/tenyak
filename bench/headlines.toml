@@ -155,34 +155,34 @@ source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 640k (
 measured = "a32d9028"
 
 [nongate.headroom_qwen_fp8_fp8]
-value = "20.39"
-display = "20.4"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | 501ee7e | 115.60 | **20.39**" }
-measured = "501ee7e"
+value = "21.79"
+display = "21.8"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | f209326c | 117.36 | **21.79**" }
+measured = "f209326c"
 
 [nongate.headroom_qwen_bf16_bf16]
-value = "8.99"
-display = "9.0"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | 67ac5db | 115.74 | **8.99**" }
-measured = "67ac5db"
+value = "9.18"
+display = "9.2"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | f209326c | 117.44 | **9.18**" }
+measured = "f209326c"
 
 [nongate.headroom_qwen_bf16_fp8]
-value = "9.18"
-display = "9.18"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | 67ac5db | 115.81 | **9.18**" }
-measured = "67ac5db"
+value = "11.16"
+display = "11.2"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | f209326c | 117.36 | **11.16**" }
+measured = "f209326c"
 
 [nongate.headroom_inkling_bf16]
-value = "11.56"
-display = "11.6"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | 501ee7e | 115.66 | **11.56**" }
-measured = "501ee7e"
+value = "11.88"
+display = "11.9"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | f209326c | 117.45 | **11.88**" }
+measured = "f209326c"
 
 [nongate.headroom_inkling_fp8]
-value = "11.13"
-display = "11.1"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 1M (model max) | 103.7 / 18.0 | **11.13** | **recommended max**" }
-measured = "c2cb4621"
+value = "9.56"
+display = "9.6"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 1M (model max) | f209326c | 117.28 | **9.56**" }
+measured = "f209326c"
 
 [nongate.qwen_ttft_fp8_cached]
 value = "0.21"

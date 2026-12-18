@@ -285,7 +285,7 @@ route to mostly different experts.
 
 ### #114 re-verification (2026-12-16)
 
-These rows are new `tools/maxctx` long runs at the recommended contexts (1 × long prompt plus three short streams), with
+These dated `tools/maxctx` long runs at the recommended contexts (1 × long prompt plus three short streams), with
 `--ledger` unless noted; the table below is the 2026-12-13 historical record. The 576k ledger-off control (same context
 without `--ledger`) started at 115.55 GiB and reached a 9.74 GiB minimum (long, `dense+hc`, `R_boot` 2,660,954,440 B),
 0.56 GiB above the 9.18 GiB ledger-on minimum from a 115.81 GiB start; both pass the 8 GiB floor. The 640k D2 boot
@@ -307,6 +307,19 @@ the 8 GiB floor (#110).
 | checkpoint | KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | long prompt / s |
 |---|---|---:|---|---:|---:|---:|---|---:|
 | FP8 | bf16 | 640k (655,360) | a32d9028 | 117.09 | **14.43** / long | 2,637,936,968 | dense+hc | 455,879 / 236 |
+
+### v0.10.0 release runs (2026-12-18/19)
+
+Four `tools/maxctx` long runs on the release tree (`f209326c`, same tree as main `5a43f409`), 4 slots, vision and disk on,
+DFlash2. All four were recommended and above the 8 GiB floor. These are the current minima; the dated rows
+above and below keep their numbers.
+
+| checkpoint | KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | prompt tokens / wall (s) |
+|---|---|---:|---|---:|---:|---:|---|---:|
+| FP8 | bf16 | 640k (655,360) | f209326c | 117.38 | **14.43** / settle | 2,940,578,120 | dense+hc | 455,879 / 291 |
+| FP8 | fp8 | 1M (model max) | f209326c | 117.36 | **21.79** / short | 3,205,017,928 | dense+hc | 737,215 / 386 |
+| BF16 | bf16 | 320k (327,680) | f209326c | 117.44 | **9.18** / long | 4,285,297,480 | dense+hc | 229,212 / 198 |
+| BF16 | fp8 | 576k (589,824) | f209326c | 117.36 | **11.16** / long | 3,216,377,672 | dense+hc | 410,362 / 320 |
 
 Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`
 (the commits since are docs and baselines). Method: [`README.md`](README.md#verified-maximum-context). "Recommended" keeps at

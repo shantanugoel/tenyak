@@ -87,8 +87,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         # every non-gate display is rendered
         for name, e in cfg["nongate"].items():
             self.assertIn(e["display"], readme, name)
-        self.assertIn("14.4 / 20.4 GiB", readme)
-        self.assertIn("9.0 / 9.18 GiB", readme)
+        self.assertIn("14.4 / 21.8 GiB", readme)
+        self.assertIn("9.2 / 11.2 GiB", readme)
         self.assertIn("**0.21 s** (cold: 13.3 s)", readme)
         self.assertIn("_Baseline `96bff14af` recorded 2026-12-18; per-metric commits:", readme)
 
