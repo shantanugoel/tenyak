@@ -27,6 +27,8 @@ use crate::options::{effective_spec_k, DrafterPlan, EngineOptions};
 use crate::scheduler::SPEC_MAX_K;
 use crate::Engine;
 
+pub mod driver;
+
 /// Which sizing flags a binary takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accept {

@@ -39,7 +39,7 @@ use tenyak_engine::checkkit;
 use tenyak_engine::benchprompt::fold_into_vocab;
 use tenyak_engine::coded::{coded_mode, CodedMode, CodedPhase};
 use tenyak_engine::{benchstate, Engine, GraphStats};
-use tenyak_model::{ModelArch, ModelConfig};
+use tenyak_engine::checkkit::driver::{self, GraphExpectation as Expect};
 
 fn arg(args: &[String], name: &str, d: usize) -> usize {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|v| v.parse().unwrap()).unwrap_or(d)
@@ -192,13 +192,6 @@ fn coded_gating(e: &mut Engine, prompt: &[u32]) -> bool {
 // ------------------------------------------------------------ permutation proof
 
 const SLOTS: usize = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Expect {
-    Miss,
-    Capture,
-    Hit,
-}
 
 #[derive(Clone)]
 struct Call {
@@ -449,7 +442,9 @@ fn main() {
     let steps = arg(&args, "--steps", 12);
     // the synthetic prompt is Qwen4-sized; fold it into this checkpoint's
     // vocabulary (ids inside it come back unchanged)
-    let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
+    let cfg = driver::model_config(model);
+    let graph = driver::require(&cfg, "graphcheck", |d| d.graph);
+    let vocab = cfg.common.unpadded_vocab_size;
     if args.iter().any(|arg| arg == "--drop-mid-pack") {
         drop_mid_pack(model, fold_into_vocab(13, vocab));
         return;
@@ -549,23 +544,6 @@ fn main() {
     let mut ok = coded_ok && det.is_none() && g1.is_none() && g2.is_none() && neg.map(|(i, _)| i == 4).unwrap_or(false) && ngraphs >= 3 && counts_ok;
 
     // ---- permutation replay + group-boundary proof -----------------------
-    let arch = match e.arch() {
-        ModelArch::Qwen4Moe => "qwen4",
-        ModelArch::Inkling2Loop => "inkling2",
-    };
-    let (row_boundary_expect, group_boundary_expect, long_boundary_expect): (Vec<Expect>, Vec<Expect>, Vec<Expect>) =
-        match e.arch() {
-            ModelArch::Qwen4Moe => (
-                vec![Expect::Miss, Expect::Capture, Expect::Miss, Expect::Capture, Expect::Hit],
-                vec![Expect::Miss, Expect::Capture, Expect::Miss, Expect::Capture],
-                vec![Expect::Miss, Expect::Capture, Expect::Miss, Expect::Capture, Expect::Hit],
-            ),
-            ModelArch::Inkling2Loop => (
-                vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit, Expect::Hit],
-                vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit],
-                vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit, Expect::Hit],
-            ),
-        };
     let mut traces: Vec<Trace> = Vec::new();
     for (case_idx, (_, a, b, c)) in cases.into_iter().enumerate() {
         for &use_batch in &[false, true] {
@@ -591,7 +569,7 @@ fn main() {
         10,
         &row_boundary_groups,
         false,
-        row_boundary_expect,
+        graph.row_boundary.to_vec(),
         true,
         vocab,
     ));
@@ -600,7 +578,7 @@ fn main() {
         11,
         &group_boundary_groups,
         false,
-        group_boundary_expect,
+        graph.group_boundary.to_vec(),
         true,
         vocab,
     ));
@@ -609,7 +587,7 @@ fn main() {
         12,
         &long_boundary_groups,
         false,
-        long_boundary_expect,
+        graph.long_boundary.to_vec(),
         true,
         vocab,
     ));
@@ -691,11 +669,7 @@ fn main() {
     }
     println!("permutation replay: {traces_ok} traces, {identical_calls} calls bit-identical to eager");
     if boundary_ok {
-        let text = match e.arch() {
-            ModelArch::Qwen4Moe => "new key at 16->17 rows and 4->2 groups, as expected",
-            ModelArch::Inkling2Loop => "one key across both, as expected",
-        };
-        println!("group boundary ({arch}): {text}");
+        println!("group boundary ({}): {}", graph.name, graph.verdict);
     } else {
         ok = false;
     }

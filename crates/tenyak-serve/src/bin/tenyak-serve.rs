@@ -11,16 +11,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use tenyak_engine::arch::inkling2::imageproc_inkling2::ImageProcessor as ArchImageProcessor;
+use tenyak_engine::checkkit::driver;
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::SPEC_MAX_K;
 use tenyak_engine::{EngineOptions, PlannedStartup};
-use tenyak_model::{ModelArch, ModelConfig};
+use tenyak_model::ModelConfig;
 use tenyak_serve::api::{parse_effort, Api, ChatDefaults, ModelDefaults};
 use tenyak_serve::http::{Cors, Server};
-use tenyak_serve::images::{
-    ImageProcessor, InklingImageProcessor, NoImageProcessor, QwenImageProcessor,
-};
+use tenyak_serve::images::{ImageProcessor, NoImageProcessor};
 use tenyak_serve::media::MediaPolicy;
 use tenyak_serve::signals;
 use tenyak_serve::video::{FfmpegVideoProcessor, NoVideoProcessor, VideoProcessor};
@@ -673,34 +671,11 @@ fn main() {
     }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
-        let (proc, desc) = match model_cfg.common.arch {
-            ModelArch::Qwen4Moe => {
-                let p = QwenImageProcessor::from_model_dir(&a.model, a.vision_max_patches)
-                    .unwrap_or_else(|e| {
-                        eprintln!("image processor: {e}");
-                        std::process::exit(1);
-                    });
-                let d = format!(
-                    "PNG/JPEG, {}..{} pixels, patch {}",
-                    p.cfg.min_pixels, p.cfg.max_pixels, p.cfg.patch_size
-                );
-                (ArchImageProcessor::Qwen4(p.cfg), d)
-            }
-            ModelArch::Inkling2Loop => {
-                let p = InklingImageProcessor::from_model_dir(&a.model, a.vision_max_patches)
-                    .unwrap_or_else(|e| {
-                        eprintln!("image processor: {e}");
-                        std::process::exit(1);
-                    });
-                let d = format!(
-                    "PNG/JPEG, patch {}x{} ({} merged)",
-                    p.cfg.native_patch_size,
-                    p.cfg.adapter_merge_size,
-                    p.cfg.patch_size()
-                );
-                (ArchImageProcessor::Inkling2(p.cfg), d)
-            }
-        };
+        let load = driver::require_vision(&model_cfg, "image processor", |d| d.image_processor);
+        let (proc, desc) = load(&a.model, a.vision_max_patches).unwrap_or_else(|e| {
+            eprintln!("image processor: {e}");
+            std::process::exit(1);
+        });
         (Arc::new(proc), desc)
     } else {
         (Arc::new(NoImageProcessor), "none".to_string())

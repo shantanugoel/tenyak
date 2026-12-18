@@ -121,14 +121,6 @@ where
     }
 }
 
-fn json_triple(v: &serde_json::Value, k: &str) -> Option<[f32; 3]> {
-    let a = v.get(k)?.as_array()?;
-    if a.len() != 3 {
-        return None;
-    }
-    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32])
-}
-
 /// The checkpoint's own processor: decode (PNG, or JPEG with its EXIF
 /// orientation applied, both bit-exact with PIL), `smart_resize`, bicubic resize,
 /// normalise and patchify, bit-exact with HF `Qwen2VLImageProcessorPil`
@@ -148,48 +140,7 @@ impl QwenImageProcessor {
     /// Read `<dir>/preprocessor_config.json` (the defaults when it is
     /// missing) and cap `max_pixels` at `max_patches` patches.
     pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
-        let mut cfg = ImageProcConfig::default();
-        let path = dir.join("preprocessor_config.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let v: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
-            if let Some(x) = u("patch_size") {
-                cfg.patch_size = x as u32;
-            }
-            if let Some(x) = u("temporal_patch_size") {
-                cfg.temporal_patch_size = x as u32;
-            }
-            if let Some(x) = u("merge_size") {
-                cfg.merge_size = x as u32;
-            }
-            let size = v.get("size");
-            if let Some(x) = size.and_then(|s| s.get("shortest_edge")).and_then(|x| x.as_u64()).or(u("min_pixels")) {
-                cfg.min_pixels = x;
-            }
-            if let Some(x) = size.and_then(|s| s.get("longest_edge")).and_then(|x| x.as_u64()).or(u("max_pixels")) {
-                cfg.max_pixels = x;
-            }
-            if let Some(m) = json_triple(&v, "image_mean") {
-                cfg.image_mean = m;
-            }
-            if let Some(s) = json_triple(&v, "image_std") {
-                cfg.image_std = s;
-            }
-            if let Some(x) = v.get("rescale_factor").and_then(|x| x.as_f64()) {
-                cfg.rescale_factor = x;
-            }
-        }
-        let cap = max_patches as u64 * cfg.patch_size as u64 * cfg.patch_size as u64;
-        cfg.max_pixels = cfg.max_pixels.min(cap);
-        if cfg.max_pixels < cfg.min_pixels {
-            return Err(format!(
-                "the vision tower holds {max_patches} patches ({cap} pixels), fewer than the \
-                 processor's minimum of {} pixels; raise --vision-max-patches",
-                cfg.min_pixels
-            ));
-        }
-        Ok(Self { cfg })
+        Ok(Self { cfg: ImageProcConfig::from_model_dir(dir, max_patches)? })
     }
 }
 
@@ -251,98 +202,7 @@ impl InklingImageProcessor {
     /// [`Inkling2ImageProcConfig`] and cap `max_tokens` at `max_patches`
     /// native patches converted to merged adapter tokens.
     pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
-        let mut cfg = Inkling2ImageProcConfig::default();
-        let cfg_path = dir.join("config.json");
-        if let Ok(text) = std::fs::read_to_string(&cfg_path) {
-            let root: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
-            if let Some(vis) = root.get("vision_config") {
-                if let Some(x) = vis.get("native_patch_size").and_then(|x| x.as_u64()) {
-                    cfg.native_patch_size = x as u32;
-                }
-                if let Some(x) = vis
-                    .get("adapter_merge_size")
-                    .or_else(|| vis.get("merge_size"))
-                    .and_then(|x| x.as_u64())
-                {
-                    cfg.adapter_merge_size = x as u32;
-                }
-            }
-        }
-        for file in ["preprocessor_config.json", "processor_config.json"] {
-            let path = dir.join(file);
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let root: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let v = root.get("image_processor").unwrap_or(&root);
-            let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
-            if let Some(x) = u("adapter_merge_size").or_else(|| u("merge_size")) {
-                cfg.adapter_merge_size = x as u32;
-            }
-            if let Some(x) = u("native_patch_size").or_else(|| u("patch_size")) {
-                cfg.native_patch_size = x as u32;
-            }
-            let size_h = v
-                .get("size")
-                .and_then(|s| s.get("height"))
-                .and_then(|x| x.as_u64());
-            let size_w = v
-                .get("size")
-                .and_then(|s| s.get("width"))
-                .and_then(|x| x.as_u64());
-            let size_patch = match (size_h, size_w) {
-                (Some(h), Some(w)) => {
-                    if h != w {
-                        return Err(format!(
-                            "{}: non-square size {h}x{w} is not supported",
-                            path.display()
-                        ));
-                    }
-                    Some(h)
-                }
-                (Some(h), None) => Some(h),
-                (None, Some(w)) => Some(w),
-                (None, None) => None,
-            };
-            if let Some(eff) = size_patch {
-                if eff == 0 {
-                    return Err(format!("{}: size must be > 0", path.display()));
-                }
-                let merge = cfg.adapter_merge_size.max(1) as u64;
-                if eff.is_multiple_of(merge) {
-                    cfg.native_patch_size = (eff / merge) as u32;
-                } else {
-                    cfg.native_patch_size = eff as u32;
-                    cfg.adapter_merge_size = 1;
-                }
-            }
-            if let Some(m) = json_triple(v, "image_mean") {
-                cfg.image_mean = m;
-            }
-            if let Some(s) = json_triple(v, "image_std") {
-                cfg.image_std = s;
-            }
-            if let Some(x) = v.get("rescale_factor").and_then(|x| x.as_f64()) {
-                cfg.rescale_factor = x;
-            }
-            if let Some(x) = v.get("pad_value").and_then(|x| x.as_f64()) {
-                cfg.pad_value = x as f32;
-            }
-        }
-        if max_patches > 0 {
-            let merge = cfg.adapter_merge_size.max(1) as usize;
-            let max_tokens = max_patches / (merge * merge);
-            if max_tokens == 0 {
-                return Err(format!(
-                    "the vision tower holds {max_patches} patches, fewer than one \
-                     {merge}x{merge} merged token; raise --vision-max-patches"
-                ));
-            }
-            cfg.max_tokens = Some(max_tokens);
-        }
-        Ok(Self { cfg })
+        Ok(Self { cfg: Inkling2ImageProcConfig::from_model_dir(dir, max_patches)? })
     }
 }
 
