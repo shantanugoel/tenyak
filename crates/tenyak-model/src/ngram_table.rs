@@ -90,7 +90,7 @@ impl NgramTable {
                 }
                 let mut lut = [0u16; 256];
                 for (c, v) in lut.iter_mut().enumerate() {
-                    *v = f32_to_bf16_bits(tenyak_cuda::nvfp4::e4m3_to_f32(c as u8) * scale);
+                    *v = tenyak_cuda::f32_to_bf16(tenyak_cuda::nvfp4::e4m3_to_f32(c as u8) * scale);
                 }
                 Some(Arc::new(lut))
             }
@@ -106,16 +106,6 @@ impl NgramTable {
             decode,
         }))
     }
-}
-
-/// fp32 -> bf16 bits, round to nearest even (NaN stays NaN).
-pub fn f32_to_bf16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    if x.is_nan() {
-        return ((b >> 16) | 0x40) as u16;
-    }
-    let round = 0x7fff + ((b >> 16) & 1);
-    (b.wrapping_add(round) >> 16) as u16
 }
 
 /// Most threads of a batched n-gram gather or readahead: eight, with `MADV_RANDOM` and `WILLNEED`
