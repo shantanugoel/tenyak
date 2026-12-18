@@ -1,0 +1,301 @@
+{
+  "model_dir": "tools/oracle/tiny-qwen3",
+  "out_dir": "tools/oracle/goldens/tiny-qwen3-fp32",
+  "mode": "fp32",
+  "seq_len": 64,
+  "input_ids": [
+    201,
+    60,
+    354,
+    92,
+    36,
+    323,
+    413,
+    411,
+    265,
+    100,
+    55,
+    279,
+    295,
+    473,
+    177,
+    275,
+    274,
+    56,
+    393,
+    237,
+    313,
+    50,
+    442,
+    92,
+    270,
+    324,
+    484,
+    109,
+    368,
+    307,
+    227,
+    140,
+    101,
+    219,
+    93,
+    433,
+    190,
+    34,
+    350,
+    452,
+    165,
+    269,
+    472,
+    400,
+    34,
+    44,
+    290,
+    161,
+    442,
+    211,
+    409,
+    148,
+    11,
+    323,
+    160,
+    211,
+    46,
+    511,
+    234,
+    437,
+    254,
+    140,
+    132,
+    411
+  ],
+  "torch": "2.14.1+cu130",
+  "transformers": "5.27.0.dev0",
+  "python": "3.12.3",
+  "tensors": {
+    "embed_tokens": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.0.input_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.0.post_attention_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.1.input_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.1.post_attention_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.2.input_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.2.post_attention_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.3.input_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.3.post_attention_layernorm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "final_norm": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "logits": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.0.self_attn.q_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.0.self_attn.k_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.0.self_attn.attn_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.1.self_attn.q_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.1.self_attn.k_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.1.self_attn.attn_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.2.self_attn.q_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.2.self_attn.k_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.2.self_attn.attn_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.3.self_attn.q_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "layer.3.self_attn.k_norm_rope": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        256
+      ]
+    },
+    "layer.3.self_attn.attn_out": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ]
+    },
+    "input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        64
+      ]
+    }
+  }
+}

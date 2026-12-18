@@ -41,7 +41,7 @@ fn load_tokenizer() -> Option<Tokenizer> {
         eprintln!("skipping: no vocabulary at {}", dir.display());
         return None;
     }
-    Some(Tokenizer::load(&dir).expect("tokenizer loads"))
+    Some(Tokenizer::load_as(&dir, ChatFormat::Qwen4).expect("tokenizer loads"))
 }
 
 fn ids_of(value: &Value) -> Vec<u32> {
@@ -265,7 +265,7 @@ fn load_inkling_tokenizer() -> Option<Tokenizer> {
         eprintln!("skipping: no vocabulary at {}", dir.display());
         return None;
     }
-    Some(Tokenizer::load(&dir).expect("inkling2 tokenizer loads"))
+    Some(Tokenizer::load_as(&dir, ChatFormat::Inkling2).expect("inkling2 tokenizer loads"))
 }
 
 #[test]

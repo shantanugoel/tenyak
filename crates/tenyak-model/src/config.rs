@@ -539,6 +539,7 @@ impl Config {
 pub enum ModelArch {
     Qwen4Moe,
     Inkling2Loop,
+    Qwen3Dense,
 }
 
 /// A speculative drafter family a model can load.
@@ -572,8 +573,10 @@ pub struct ModelCaps {
 
 const QWEN4_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp, DrafterKind::Dflash2];
 const INKLING2_DRAFTERS: &[DrafterKind] = &[DrafterKind::Dspark];
+const QWEN3_DRAFTERS: &[DrafterKind] = &[];
 const QWEN4_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8, KvDtype::Nvfp4];
 const INKLING2_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8];
+const QWEN3_KV: &[KvDtype] = &[KvDtype::Bf16];
 
 impl ModelCaps {
     pub fn supports_drafter(&self, kind: DrafterKind) -> bool {
@@ -629,6 +632,20 @@ impl ModelArch {
                 mrope: false,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: true,
+            },
+            ModelArch::Qwen3Dense => ModelCaps {
+                name: "Qwen3",
+                quant_methods: &[],
+                chat_format: ChatFormat::Qwen3,
+                prompt_lookup: false,
+                coded_weights: false,
+                qsa_indexer: false,
+                drafters: QWEN3_DRAFTERS,
+                vision: false,
+                video: false,
+                mrope: false,
+                kv_dtypes: QWEN3_KV,
+                uses_moed_threshold: false,
             },
         }
     }
@@ -1273,6 +1290,196 @@ impl Inkling2QuantConfig {
     }
 }
 
+/// Qwen3 dense GQA (the thin model #3 trial, issue #127).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Qwen3TextConfig {
+    #[serde(default)]
+    pub model_type: Option<String>,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    pub intermediate_size: usize,
+    #[serde(default = "d_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    pub vocab_size: usize,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default)]
+    pub hidden_act: Option<String>,
+    #[serde(default)]
+    pub max_position_embeddings: Option<usize>,
+    #[serde(default)]
+    pub eos_token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub rope_scaling: Option<serde_json::Value>,
+    #[serde(default)]
+    pub rope_parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    pub use_sliding_window: Option<bool>,
+    #[serde(default)]
+    pub layer_types: Option<Vec<String>>,
+    #[serde(default)]
+    pub torch_dtype: Option<String>,
+}
+
+impl Qwen3TextConfig {
+    pub fn head_dim(&self) -> usize {
+        self.head_dim.unwrap_or(self.hidden_size / self.num_attention_heads.max(1))
+    }
+
+    pub fn rotary_dim(&self) -> usize {
+        self.head_dim()
+    }
+
+    /// The validated `rope_theta` (either top-level or `rope_parameters`).
+    pub fn theta(&self) -> f64 {
+        self.rope_theta.unwrap_or(1_000_000.0)
+    }
+
+    fn rope_default(v: &serde_json::Value, key: &str) -> Result<(), String> {
+        if v.is_null() {
+            return Ok(());
+        }
+        let obj = v.as_object().ok_or_else(|| format!("{key}: must be an object or null"))?;
+        if let Some(rt) = obj.get("rope_type").or_else(|| obj.get("type")) {
+            let s = rt.as_str().ok_or_else(|| format!("{key}.rope_type: must be a string"))?;
+            if s != "default" {
+                return Err(format!("{key}.rope_type: unsupported {s:?}; only default is supported"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.attention_bias {
+            return Err("attention_bias: Qwen3 dense attention has no bias".into());
+        }
+        if let Some(a) = &self.hidden_act {
+            if a != "silu" {
+                return Err(format!("hidden_act: Qwen3 supports only silu, not {a:?}"));
+            }
+        }
+        if self.use_sliding_window == Some(true) {
+            return Err("use_sliding_window: Qwen3 trial supports full attention only".into());
+        }
+        if let Some(lt) = &self.layer_types {
+            if lt.len() != self.num_hidden_layers || lt.iter().any(|t| t != "full_attention") {
+                return Err("layer_types: Qwen3 trial supports full_attention on every layer".into());
+            }
+        }
+        if self.num_hidden_layers == 0 || self.num_attention_heads == 0 || self.num_key_value_heads == 0 {
+            return Err("hidden geometry: num_hidden_layers, num_attention_heads and num_key_value_heads must be positive".into());
+        }
+        if !self.num_attention_heads.is_multiple_of(self.num_key_value_heads) {
+            return Err("num_attention_heads: must be a multiple of num_key_value_heads".into());
+        }
+        if self.head_dim() == 0 || !self.head_dim().is_multiple_of(2) {
+            return Err("head_dim: must be a positive even number".into());
+        }
+        let mut theta = self.rope_theta;
+        if let Some(rp) = &self.rope_parameters {
+            if !rp.is_null() {
+                Self::rope_default(rp, "rope_parameters")?;
+                let obj = rp.as_object().expect("checked object");
+                if let Some(t) = obj.get("rope_theta") {
+                    let t = t.as_f64().ok_or("rope_parameters.rope_theta: must be a number")?;
+                    theta = Some(t);
+                } else if theta.is_none() {
+                    return Err("rope_parameters.rope_theta: missing".into());
+                }
+            }
+        }
+        if let Some(rs) = &self.rope_scaling {
+            Self::rope_default(rs, "rope_scaling")?;
+            if !rs.is_null() && theta.is_none() {
+                if let Some(t) = rs.as_object().and_then(|o| o.get("rope_theta")).and_then(|v| v.as_f64()) {
+                    theta = Some(t);
+                }
+            }
+        }
+        let t = theta.ok_or("rope_theta: Qwen3 config needs a top-level rope_theta or rope_parameters.rope_theta")?;
+        if !t.is_finite() || t <= 0.0 {
+            return Err(format!("rope_theta: must be finite and positive, not {t}"));
+        }
+        self.rope_theta = Some(t);
+        Ok(())
+    }
+
+    pub fn kv_bytes_per_token(&self) -> usize {
+        self.num_hidden_layers * 2 * self.num_key_value_heads * self.head_dim() * 2
+    }
+
+    pub fn state_bytes_per_seq(&self) -> usize {
+        0
+    }
+
+    /// A Qwen4-shaped view used only to reuse the existing BufSpec state,
+    /// workspace, RoPE and memplan layout tables for the dense trial: every
+    /// layer is full attention, there is no DeltaNet/PLE/MoE/coded state, and
+    /// the spare buffers are minimal.  The Qwen3 runner reads only the
+    /// attention KV rows and the activation buffers it needs.
+    pub fn qwen4_view(&self) -> TextConfig {
+        TextConfig {
+            hidden_size: self.hidden_size,
+            num_hidden_layers: self.num_hidden_layers,
+            layer_types: vec!["full_attention".to_string(); self.num_hidden_layers],
+            head_dim: Some(self.head_dim()),
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_key_value_heads,
+            attention_bias: false,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 1,
+            linear_value_head_dim: 1,
+            linear_conv_kernel_dim: 2,
+            num_experts: 1,
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 1,
+            shared_expert_intermediate_size: self.intermediate_size,
+            norm_topk_prob: true,
+            hc_count: 1,
+            hc_lowrank: 1,
+            rms_norm_eps: self.rms_norm_eps,
+            hidden_act: "silu".into(),
+            output_gate_type: None,
+            vocab_size: self.vocab_size,
+            tie_word_embeddings: self.tie_word_embeddings,
+            rope_parameters: RopeParams {
+                rope_theta: self.theta(),
+                partial_rotary_factor: 1.0,
+                mrope_section: None,
+                mrope_interleaved: false,
+                rope_type: None,
+            },
+            indexer_n_heads: Some(1),
+            indexer_kv_heads: 1,
+            indexer_head_dim: 1,
+            indexer_budget: 1,
+            indexer_compress_ratio: 16,
+            ple_layer_ids: Vec::new(),
+            ple_embed_dim: Some(1),
+            ple_conv_kernel_size: 1,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            ngram_vocab_size_base: 1,
+            make_ngram_vocab_size_divisible_by: 1,
+            split_ngram_parts: 1,
+            seed: 0,
+            max_position_embeddings: self.max_position_embeddings,
+            eos_token_id: None,
+            bos_token_id: None,
+            mtp_num_hidden_layers: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuantScheme {
     None,
@@ -1297,6 +1504,7 @@ pub struct CommonTextConfig {
 pub enum ArchConfig {
     Qwen4Moe(Box<TextConfig>),
     Inkling2Loop(Box<Inkling2TextConfig>),
+    Qwen3Dense(Box<Qwen3TextConfig>),
 }
 
 #[derive(Debug, Clone)]
@@ -1350,6 +1558,7 @@ fn detect_arch(root: &serde_json::Value, text: &serde_json::Value) -> Result<Mod
         Some("inkling2_loop" | "inkling2_loop_text" | "inkling2" | "inkling2_text") => {
             return Ok(ModelArch::Inkling2Loop);
         }
+        Some("qwen3" | "qwen3_text") => return Ok(ModelArch::Qwen3Dense),
         _ => {}
     }
     if let Some(arches) = root.get("architectures").and_then(|v| v.as_array()) {
@@ -1359,6 +1568,9 @@ fn detect_arch(root: &serde_json::Value, text: &serde_json::Value) -> Result<Mod
             }
             if a.starts_with("Inkling2") {
                 return Ok(ModelArch::Inkling2Loop);
+            }
+            if a.starts_with("Qwen3") {
+                return Ok(ModelArch::Qwen3Dense);
             }
         }
     }
@@ -1551,7 +1763,42 @@ impl ModelConfig {
                 };
                 (common, ArchConfig::Inkling2Loop(Box::new(tc)))
             }
+            ModelArch::Qwen3Dense => {
+                let mut tc: Qwen3TextConfig = serde_json::from_value(text_val.clone())
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                tc.validate().map_err(|e| format!("{}: {e}", p.display()))?;
+                let tie = text_val
+                    .get("tie_word_embeddings")
+                    .and_then(|v| v.as_bool())
+                    .or(tie_top)
+                    .unwrap_or(tc.tie_word_embeddings);
+                tc.tie_word_embeddings = tie;
+                let mut eos = parse_eos_token_ids(tc.eos_token_id.as_ref());
+                if eos.is_empty() {
+                    eos = parse_eos_token_ids(root.get("eos_token_id"));
+                }
+                if eos.is_empty() {
+                    eos.push(151645);
+                }
+                let common = CommonTextConfig {
+                    arch: ModelArch::Qwen3Dense,
+                    hidden_size: tc.hidden_size,
+                    num_hidden_layers: tc.num_hidden_layers,
+                    embed_vocab_size: tc.vocab_size,
+                    unpadded_vocab_size: tc.vocab_size,
+                    rms_norm_eps: tc.rms_norm_eps,
+                    max_position_embeddings: tc.max_position_embeddings,
+                    tie_word_embeddings: tie,
+                    eos_token_ids: eos,
+                };
+                (common, ArchConfig::Qwen3Dense(Box::new(tc)))
+            }
         };
+        if model_arch == ModelArch::Qwen3Dense
+            && root.get("vision_config").is_some_and(|v| !v.is_null())
+        {
+            return Err(format!("{}: vision_config is not supported for Qwen3", p.display()));
+        }
 
         let vision = match root.get("vision_config") {
             Some(v) if !v.is_null() => Some(match model_arch {
@@ -1563,6 +1810,9 @@ impl ModelConfig {
                     serde_json::from_value(v.clone())
                         .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
                 ),
+                ModelArch::Qwen3Dense => {
+                    return Err(format!("{}: vision_config is not supported for Qwen3", p.display()))
+                }
             }),
             _ => None,
         };
@@ -1600,20 +1850,17 @@ impl ModelConfig {
     /// The tokenizer in `dir` for this model, refused unless its chat format
     /// is the architecture's.
     pub fn load_tokenizer(&self, dir: &Path) -> Result<Tokenizer, String> {
-        let tok = Tokenizer::load(dir).map_err(|e| match e {
-            TokenizerError::ChatFormat(m) => m,
-            e => format!("{}: {e}", dir.display()),
-        })?;
         let caps = self.caps();
-        if tok.chat_format() != caps.chat_format {
-            return Err(format!(
-                "{}: the tokenizer's chat format is {}, but {} models use {}",
+        let tok = Tokenizer::load_as(dir, caps.chat_format).map_err(|e| match e {
+            TokenizerError::ChatFormat(m) => format!(
+                "{}: the tokenizer's chat format is not {}, but {} models use {}: {m}",
                 dir.display(),
-                tok.chat_format().name(),
+                caps.chat_format.name(),
                 caps.name,
                 caps.chat_format.name()
-            ));
-        }
+            ),
+            e => format!("{}: {e}", dir.display()),
+        })?;
         Ok(tok)
     }
 
@@ -1621,6 +1868,7 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.kv_bytes_per_token(),
             ArchConfig::Inkling2Loop(tc) => tc.kv_bytes_per_token(),
+            ArchConfig::Qwen3Dense(tc) => tc.kv_bytes_per_token(),
         }
     }
 
@@ -1628,6 +1876,7 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.state_bytes_per_seq(),
             ArchConfig::Inkling2Loop(tc) => tc.state_bytes_per_seq(),
+            ArchConfig::Qwen3Dense(tc) => tc.state_bytes_per_seq(),
         }
     }
 
@@ -1643,6 +1892,7 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => Some(tc),
             ArchConfig::Inkling2Loop(_) => None,
+            ArchConfig::Qwen3Dense(_) => None,
         }
     }
 
@@ -1650,6 +1900,14 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(_) => None,
             ArchConfig::Inkling2Loop(tc) => Some(tc),
+            ArchConfig::Qwen3Dense(_) => None,
+        }
+    }
+
+    pub fn as_qwen3(&self) -> Option<&Qwen3TextConfig> {
+        match &self.arch {
+            ArchConfig::Qwen4Moe(_) | ArchConfig::Inkling2Loop(_) => None,
+            ArchConfig::Qwen3Dense(tc) => Some(tc),
         }
     }
 
@@ -2220,7 +2478,41 @@ mod tests {
         assert!(load("tiny-model-stacked", "tiny-qwen4-tokenizer").is_ok());
         assert!(load("tiny-inkling2", "tiny-inkling2-tokenizer").is_ok());
         let e = load("tiny-model-stacked", "tiny-inkling2-tokenizer").err().expect("refused");
-        assert!(e.contains("chat format is inkling2, but Qwen4 models use qwen4"), "{e}");
+        assert!(e.contains("chat format is not qwen4, but Qwen4 models use qwen4") && e.contains("qwen4 lacks"), "{e}");
+    }
+
+    #[test]
+    fn qwen3_config_refuses_unsupported_fields_naming_the_key() {
+        let root = repo_root();
+        let tiny = root.join("tools/oracle/tiny-qwen3/config.json");
+        let base: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tiny).expect("tiny qwen3 config")).unwrap();
+        let write = |name: &str, v: serde_json::Value| {
+            let d = TempDir::new(name);
+            std::fs::write(d.0.join("config.json"), serde_json::to_string(&v).unwrap()).unwrap();
+            ModelConfig::from_dir(&d.0).unwrap_err()
+        };
+        let mut a = base.clone();
+        a["attention_bias"] = serde_json::json!(true);
+        let e = write("q3-attn-bias", a);
+        assert!(e.contains("attention_bias"), "{e}");
+        let mut r = base.clone();
+        r["rope_scaling"] = serde_json::json!({"rope_type": "yarn", "factor": 4.0});
+        r["rope_theta"] = serde_json::json!(1e6);
+        let e = write("q3-yarn", r);
+        assert!(e.contains("rope_scaling.rope_type") && e.contains("yarn"), "{e}");
+        let mut n = base.clone();
+        n.as_object_mut().unwrap().remove("rope_parameters");
+        n.as_object_mut().unwrap().remove("rope_theta");
+        let e = write("q3-no-theta", n);
+        assert!(e.contains("rope_theta"), "{e}");
+        let cfg = ModelConfig::from_dir(&root.join("tools/oracle/tiny-qwen3")).expect("tiny qwen3 loads");
+        assert_eq!(cfg.common.arch, ModelArch::Qwen3Dense);
+        let caps = cfg.caps();
+        assert_eq!(caps.name, "Qwen3");
+        assert_eq!(caps.chat_format, tenyak_tokenizer::ChatFormat::Qwen3);
+        assert!(!caps.vision && !caps.video && !caps.coded_weights && !caps.qsa_indexer && !caps.prompt_lookup);
+        assert!(caps.drafters.is_empty());
+        assert_eq!(caps.kv_dtypes, &[KvDtype::Bf16]);
     }
 
     #[test]

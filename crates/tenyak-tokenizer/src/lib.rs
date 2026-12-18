@@ -68,6 +68,7 @@ impl Tokenizer {
     /// and HuggingFace `tokenizer.json` (ByteLevel BPE) layouts.
     pub fn load(dir: &Path) -> Result<Self> {
         let loaded = vocab::load_vocab_and_config(dir)?;
+        let (eos_tok, bos_tok, pad_tok) = (loaded.eos_tok.clone(), loaded.bos_tok.clone(), loaded.pad_tok.clone());
         let bpe = CoreBpe::with_pattern(loaded.mergeable, loaded.specials, &loaded.pattern)
             .map_err(TokenizerError::Vocab)?;
         let chat_format = ChatFormat::detect(
@@ -75,18 +76,46 @@ impl Tokenizer {
             |m| bpe.special_id(m).is_some(),
             loaded.declared_format.as_deref(),
         )?;
+        Ok(Self::from_loaded(eos_tok, bos_tok, pad_tok, bpe, chat_format))
+    }
 
+    /// Load a tokenizer for a model whose chat format is `format` (B1): the
+    /// format's markers must all be present, or `tenyak_chat_format` must name
+    /// the same format when the vocabulary holds no complete set.  Unlike
+    /// [`Self::load`], the match need not be unique (Qwen3 and Qwen4 share
+    /// every marker).  There is no fallback to another format.
+    pub fn load_as(dir: &Path, format: ChatFormat) -> Result<Self> {
+        let loaded = vocab::load_vocab_and_config(dir)?;
+        let (eos_tok, bos_tok, pad_tok) = (loaded.eos_tok.clone(), loaded.bos_tok.clone(), loaded.pad_tok.clone());
+        let bpe = CoreBpe::with_pattern(loaded.mergeable, loaded.specials, &loaded.pattern)
+            .map_err(TokenizerError::Vocab)?;
+        let chat_format = ChatFormat::detect_as(
+            dir,
+            format,
+            |m| bpe.special_id(m).is_some(),
+            loaded.declared_format.as_deref(),
+        )?;
+        Ok(Self::from_loaded(eos_tok, bos_tok, pad_tok, bpe, chat_format))
+    }
+
+    fn from_loaded(
+        eos_tok: Option<String>,
+        bos_tok: Option<String>,
+        pad_tok: Option<String>,
+        bpe: CoreBpe,
+        chat_format: ChatFormat,
+    ) -> Self {
         let lookup = |token: Option<String>| -> Option<u32> {
             token.and_then(|t| bpe.special_id(&t))
         };
-        Ok(Tokenizer {
-            eos_id: lookup(loaded.eos_tok),
-            bos_id: lookup(loaded.bos_tok),
-            pad_id: lookup(loaded.pad_tok),
+        Tokenizer {
+            eos_id: lookup(eos_tok),
+            bos_id: lookup(bos_tok),
+            pad_id: lookup(pad_tok),
             chat_format,
             bpe,
             seg_cache: None,
-        })
+        }
     }
 
     /// Keep the ids of chat segments, up to `cap_bytes` of text and ids, so a
@@ -169,7 +198,7 @@ impl Tokenizer {
         self.for_each_segment_ids(&segments, |segment, segment_ids| {
             let is_role_start = segment.tag.ends_with("/role")
                 && match self.chat_format {
-                    ChatFormat::Qwen4 => segment.text.starts_with(vocab::IM_START),
+                    ChatFormat::Qwen4 | ChatFormat::Qwen3 => segment.text.starts_with(vocab::IM_START),
                     ChatFormat::Inkling2 => {
                         segment.text.starts_with("<|message_")
                             || segment.text == vocab::CONTENT_MODEL_END_SAMPLING

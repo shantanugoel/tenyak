@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
+use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, Tokenizer};
 
 const USAGE: &str = "\
 tenyak-tokenize - Qwen4 tokenizer CLI
@@ -127,7 +127,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("no command given".to_string());
     };
     let parsed = parse_args(&args[1..])?;
-    let tokenizer = Tokenizer::load(&parsed.model_dir).map_err(|e| e.to_string())?;
+    let tokenizer = Tokenizer::load_as(&parsed.model_dir, ChatFormat::Qwen4).map_err(|e| e.to_string())?;
 
     match command.as_str() {
         "encode" => {
@@ -296,7 +296,7 @@ fn chat_bench(tokenizer: &Tokenizer, args: &Args) -> Result<(), String> {
 
     // The server's cache at its default size, carried from turn to turn.
     let cached = if args.cached {
-        let tok = Tokenizer::load(&args.model_dir).map_err(|e| e.to_string())?;
+        let tok = Tokenizer::load_as(&args.model_dir, ChatFormat::Qwen4).map_err(|e| e.to_string())?;
         Some(tok.with_segment_cache(64 << 20))
     } else {
         None

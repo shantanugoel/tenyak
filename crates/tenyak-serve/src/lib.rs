@@ -57,13 +57,13 @@ pub(crate) mod test_tok {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use tenyak_tokenizer::Tokenizer;
+    use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
     fn checkpoint(rel: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
     }
 
-    fn load(dir: &Path, files: &[&str]) -> Arc<Tokenizer> {
+    fn load(dir: &Path, format: ChatFormat, files: &[&str]) -> Arc<Tokenizer> {
         for f in files {
             let path = dir.join(f);
             assert!(
@@ -72,12 +72,12 @@ pub(crate) mod test_tok {
                 path.display()
             );
         }
-        Arc::new(Tokenizer::load(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())))
+        Arc::new(Tokenizer::load_as(dir, format).unwrap_or_else(|e| panic!("{}: {e}", dir.display())))
     }
 
     /// `models/qwen4-35b-a3b`
     pub fn qwen4() -> Arc<Tokenizer> {
-        load(&checkpoint("../../models/qwen4-35b-a3b"), &["tiktoken.model"])
+        load(&checkpoint("../../models/qwen4-35b-a3b"), ChatFormat::Qwen4, &["tiktoken.model"])
     }
 
     /// `models/inkling-2-mini`.  The vocabulary loader falls back between the
@@ -85,6 +85,7 @@ pub(crate) mod test_tok {
     pub fn inkling2() -> Arc<Tokenizer> {
         load(
             &checkpoint("../../models/inkling-2-mini"),
+            ChatFormat::Inkling2,
             &["tokenizer.json", "tiktoken/tokenizer.model", "tokenizer_config.json"],
         )
     }

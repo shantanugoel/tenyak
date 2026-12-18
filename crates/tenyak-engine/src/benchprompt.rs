@@ -236,7 +236,7 @@ mod tests {
         let refused = PromptLoader::with_tokenizer(&tiny, &dir).map(|_| ());
         let _ = std::fs::remove_dir_all(&dir);
         let e = refused.unwrap_err();
-        assert!(e.contains("unknown chat format"), "{e}");
+        assert!(e.contains("qwen4 lacks") && e.contains("Qwen4 models use qwen4"), "{e}");
 
         // another architecture's tokenizer is refused too
         let other = root().join("tools/oracle/tiny-inkling2-tokenizer");

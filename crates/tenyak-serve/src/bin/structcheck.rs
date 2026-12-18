@@ -234,7 +234,7 @@ fn main() {
                 close: tok.special_token_id(close_name).expect("tool close"),
             })
         }
-        ChatFormat::Inkling2 => None,
+        ChatFormat::Inkling2 | ChatFormat::Qwen3 => None,
     };
     let larks: Vec<String> = cases
         .iter()

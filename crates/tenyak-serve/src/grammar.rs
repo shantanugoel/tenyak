@@ -242,6 +242,7 @@ pub fn build_lark(
     let g = match format {
         ChatFormat::Qwen4 => build_lark_qwen4(spec, toks, forced, any_strict)?,
         ChatFormat::Inkling2 => build_lark_inkling2(spec, forced, any_strict, thinking)?,
+        ChatFormat::Qwen3 => return Err("chat grammars are not implemented for qwen3".into()),
     };
     Ok(Some(g))
 }

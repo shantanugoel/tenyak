@@ -245,7 +245,7 @@ mod tests {
             vocab.display()
         );
         let load = || {
-            Tokenizer::load(&dir)
+            Tokenizer::load_as(&dir, crate::ChatFormat::Qwen4)
                 .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         };
         let (plain, cached, tiny) =

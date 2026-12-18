@@ -1,0 +1,19 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are concise."
+  },
+  {
+   "role": "user",
+   "content": "hi"
+  },
+  {
+   "role": "assistant",
+   "reasoning_content": "Think.",
+   "content": "Hello!"
+  }
+ ],
+ "add_generation_prompt": true,
+ "expected": "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nThink.\n</think>\n\nHello!<|im_end|>\n<|im_start|>assistant\n"
+}

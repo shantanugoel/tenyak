@@ -7,6 +7,7 @@
 //! control-token strings in user text from becoming special token IDs.
 
 mod inkling2;
+mod qwen3;
 mod qwen4;
 
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ pub(crate) const SUPPORTED_ROLES: [&str; 4] = ["system", "user", "assistant", "t
 pub enum ChatFormat {
     Qwen4,
     Inkling2,
+    Qwen3,
 }
 
 impl std::str::FromStr for ChatFormat {
@@ -42,12 +44,13 @@ impl std::str::FromStr for ChatFormat {
 }
 
 impl ChatFormat {
-    pub const ALL: [ChatFormat; 2] = [ChatFormat::Qwen4, ChatFormat::Inkling2];
+    pub const ALL: [ChatFormat; 3] = [ChatFormat::Qwen4, ChatFormat::Inkling2, ChatFormat::Qwen3];
 
     pub fn name(self) -> &'static str {
         match self {
             ChatFormat::Qwen4 => "qwen4",
             ChatFormat::Inkling2 => "inkling2",
+            ChatFormat::Qwen3 => "qwen3",
         }
     }
 
@@ -57,7 +60,7 @@ impl ChatFormat {
     pub fn markers(self) -> &'static [&'static str] {
         use crate::vocab::*;
         match self {
-            ChatFormat::Qwen4 => &[IM_START, IM_END, THINK_O, THINK_C, TOOL_CALL_O, TOOL_CALL_C],
+            ChatFormat::Qwen4 | ChatFormat::Qwen3 => &[IM_START, IM_END, THINK_O, THINK_C, TOOL_CALL_O, TOOL_CALL_C],
             ChatFormat::Inkling2 => &[
                 MESSAGE_SYSTEM,
                 MESSAGE_USER,
@@ -118,11 +121,49 @@ impl ChatFormat {
         }
     }
 
+    /// `load_as`'s check: the requested format's markers, or a matching
+    /// `tenyak_chat_format` when the vocabulary holds no complete set.  The
+    /// match need not be unique (Qwen3 and Qwen4 share all markers).
+    pub(crate) fn detect_as(
+        dir: &Path,
+        format: Self,
+        has: impl Fn(&str) -> bool,
+        declared: Option<&str>,
+    ) -> Result<Self> {
+        let refuse = |why: String| Err(TokenizerError::ChatFormat(format!("{}: {why}", dir.display())));
+        if let Some(name) = declared {
+            let Ok(d) = name.parse::<Self>() else {
+                let known = Self::ALL.map(Self::name).join(", ");
+                return refuse(format!(
+                    "unknown chat format {name:?} in tenyak_chat_format (known: {known})"
+                ));
+            };
+            if d != format {
+                return refuse(format!(
+                    "tenyak_chat_format declares {name}, but {} was requested",
+                    format.name()
+                ));
+            }
+        }
+        let have_all = format.markers().iter().all(|m| has(m));
+        if have_all {
+            return Ok(format);
+        }
+        let any_complete = Self::ALL
+            .into_iter()
+            .any(|f| f.markers().iter().all(|m| has(m)));
+        if !any_complete && declared == Some(format.name()) {
+            return Ok(format);
+        }
+        let missing: Vec<&str> = format.markers().iter().copied().filter(|m| !has(m)).collect();
+        refuse(format!("{} lacks {}", format.name(), missing.join(", ")))
+    }
+
     /// End-of-turn special token name (`<|im_end|>` for Qwen4,
     /// `<|content_model_end_sampling|>` for Inkling2).
     pub fn end_of_turn_token(self) -> &'static str {
         match self {
-            ChatFormat::Qwen4 => crate::vocab::IM_END,
+            ChatFormat::Qwen4 | ChatFormat::Qwen3 => crate::vocab::IM_END,
             ChatFormat::Inkling2 => crate::vocab::CONTENT_MODEL_END_SAMPLING,
         }
     }
@@ -130,7 +171,7 @@ impl ChatFormat {
     /// Control token names that terminate generation for this format.
     pub fn stop_token_names(self) -> &'static [&'static str] {
         match self {
-            ChatFormat::Qwen4 => &[crate::vocab::IM_END, "<|endoftext|>"],
+            ChatFormat::Qwen4 | ChatFormat::Qwen3 => &[crate::vocab::IM_END, "<|endoftext|>"],
             ChatFormat::Inkling2 => &[
                 crate::vocab::CONTENT_MODEL_END_SAMPLING,
                 "<|endoftext|>",
@@ -141,7 +182,7 @@ impl ChatFormat {
     /// Reasoning delimiter token names `(open, close)`.
     pub fn reasoning_delimiters(self) -> (&'static str, &'static str) {
         match self {
-            ChatFormat::Qwen4 => (crate::vocab::THINK_O, crate::vocab::THINK_C),
+            ChatFormat::Qwen4 | ChatFormat::Qwen3 => (crate::vocab::THINK_O, crate::vocab::THINK_C),
             ChatFormat::Inkling2 => (crate::vocab::CONTENT_THINKING, crate::vocab::END_MESSAGE),
         }
     }
@@ -151,14 +192,14 @@ impl ChatFormat {
     pub fn opens_thinking_in_prompt(self) -> bool {
         match self {
             ChatFormat::Qwen4 => true,
-            ChatFormat::Inkling2 => false,
+            ChatFormat::Inkling2 | ChatFormat::Qwen3 => false,
         }
     }
 
     /// Tool-call delimiter token names `(open, close)`.
     pub fn tool_delimiters(self) -> (&'static str, &'static str) {
         match self {
-            ChatFormat::Qwen4 => (crate::vocab::TOOL_CALL_O, crate::vocab::TOOL_CALL_C),
+            ChatFormat::Qwen4 | ChatFormat::Qwen3 => (crate::vocab::TOOL_CALL_O, crate::vocab::TOOL_CALL_C),
             ChatFormat::Inkling2 => (
                 crate::vocab::CONTENT_INVOKE_TOOL_JSON,
                 crate::vocab::END_MESSAGE,
@@ -170,7 +211,7 @@ impl ChatFormat {
     /// omits `image_token_id` (`<|unused_200054|>` for Inkling2).
     pub fn image_token_name(self) -> Option<&'static str> {
         match self {
-            ChatFormat::Qwen4 => None,
+            ChatFormat::Qwen4 | ChatFormat::Qwen3 => None,
             ChatFormat::Inkling2 => Some(crate::vocab::INKLING_IMAGE_TOKEN),
         }
     }
@@ -180,7 +221,7 @@ impl ChatFormat {
     pub fn vision_end_token(self) -> Option<&'static str> {
         match self {
             ChatFormat::Qwen4 => Some(crate::vocab::VISION_END),
-            ChatFormat::Inkling2 => None,
+            ChatFormat::Inkling2 | ChatFormat::Qwen3 => None,
         }
     }
 }
@@ -394,6 +435,7 @@ impl ChatEncoder {
         match self.format {
             ChatFormat::Qwen4 => qwen4::encode(messages, opts),
             ChatFormat::Inkling2 => inkling2::encode(messages, opts),
+            ChatFormat::Qwen3 => qwen3::encode(messages, opts),
         }
     }
 
@@ -610,6 +652,7 @@ pub fn parse_assistant_response_ids_with_format(
     match format {
         ChatFormat::Qwen4 => qwen4::parse_response_ids(tok, ids),
         ChatFormat::Inkling2 => inkling2::parse_response_ids(tok, ids),
+        ChatFormat::Qwen3 => qwen3::parse_response_ids(tok, ids),
     }
 }
 
@@ -784,17 +827,44 @@ mod tests {
     #[test]
     fn chat_format_is_detected_or_refused() {
         use ChatFormat::*;
-        for (case, want) in [("qwen4", Qwen4), ("inkling2", Inkling2), ("declared-qwen4", Qwen4)] {
+        for (case, want) in [
+            ("qwen4", Qwen4),
+            ("qwen3", Qwen3),
+            ("inkling2", Inkling2),
+            ("declared-qwen4", Qwen4),
+            ("declared-qwen3", Qwen3),
+        ] {
             let f = Fixture::new("accept", case);
-            let tok = crate::Tokenizer::load(&f.0).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let tok = crate::Tokenizer::load_as(&f.0, want).unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_eq!(tok.chat_format(), want, "{case}");
         }
+        // Strict load stays unique-only: Qwen4's and Qwen3's markers overlap.
+        let f = Fixture::new("strict", "qwen4");
+        let e = match crate::Tokenizer::load(&f.0) {
+            Ok(t) => panic!("strict load accepted {:?}", t.chat_format()),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("ambiguous chat format") && e.contains("qwen4") && e.contains("qwen3"), "{e}");
+        let f = Fixture::new("strict-ink", "inkling2");
+        assert_eq!(crate::Tokenizer::load(&f.0).unwrap().chat_format(), Inkling2);
+        let f = Fixture::new("missing", "partial-inkling2");
+        let e = match crate::Tokenizer::load_as(&f.0, Qwen3) {
+            Ok(_) => panic!("load_as accepted a vocabulary missing qwen3 markers"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("qwen3 lacks"), "{e}");
+        let f = Fixture::new("mismatch", "declared-qwen4");
+        let e = match crate::Tokenizer::load_as(&f.0, Qwen3) {
+            Ok(_) => panic!("load_as accepted a declared qwen4 tokenizer as qwen3"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("tenyak_chat_format declares qwen4"), "{e}");
         let refused: &[(&str, &[&str])] = &[
             ("unknown", &["unknown chat format", "<|im_start|>", "<|message_model|>"]),
             ("partial-inkling2", &["inkling2 lacks <|message_model|>"]),
             ("both", &["ambiguous chat format"]),
             ("declared-conflict", &["declares qwen4, but", "inkling2"]),
-            ("declared-unknown", &["\"llama3\"", "qwen4, inkling2"]),
+            ("declared-unknown", &["\"llama3\"", "qwen4, inkling2, qwen3"]),
             ("declared-not-string", &["tenyak_chat_format must be a string"]),
             ("class-only", &["unknown chat format"]),
         ];
@@ -808,6 +878,30 @@ mod tests {
             for want in wants.iter().copied().chain([dir.as_str()]) {
                 assert!(e.contains(want), "{case}: {want:?} not in {e:?}");
             }
+        }
+    }
+
+    #[test]
+    fn real_qwen4_and_qwen3_tokenizers_load_as_their_format() {
+        use ChatFormat::*;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let q4 = root.join("models/qwen4-35b-a3b");
+        if q4.join("tiktoken.model").is_file() {
+            let tok = crate::Tokenizer::load_as(&q4, Qwen4).expect("qwen4 load_as");
+            assert_eq!(tok.chat_format(), Qwen4);
+            let e = match crate::Tokenizer::load(&q4) {
+                Ok(_) => panic!("strict load accepted the Qwen4 tokenizer"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains("ambiguous chat format") && e.contains("qwen4") && e.contains("qwen3"), "{e}");
+        }
+        for dir in [root.join("tools/oracle/tiny-qwen3"), root.join("models/qwen3-0.6b")] {
+            let has = dir.join("tiktoken.model").is_file() || dir.join("tokenizer.json").is_file();
+            if !has {
+                continue;
+            }
+            let tok = crate::Tokenizer::load_as(&dir, Qwen3).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            assert_eq!(tok.chat_format(), Qwen3);
         }
     }
 
@@ -834,7 +928,7 @@ mod tests {
         let (messages, opts) = crate::chat_request_from_json(&request).unwrap();
         for format in ChatFormat::ALL {
             let f = Fixture::new("markers", format.name());
-            let tok = crate::Tokenizer::load(&f.0).unwrap();
+            let tok = crate::Tokenizer::load_as(&f.0, format).unwrap();
             let ids = tok.apply_chat_template(&messages, &opts).unwrap();
             for marker in format.markers() {
                 let id = tok.special_token_id(marker).unwrap();
@@ -896,5 +990,28 @@ mod tests {
             ChatEncoder::normalize_arguments(Some(&serde_json::json!("\"scalar\""))).is_err()
         );
         assert_eq!(from_string["a"], 1);
+    }
+}
+
+#[cfg(test)]
+mod qwen3_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn qwen3_rendering_matches_the_transformers_template() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3_chat.json");
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).expect("fixture")).expect("json");
+        let messages: Vec<Message> = raw["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|m| Message::from_value(m).expect("message"))
+            .collect();
+        let mut opts = ChatOptions::new();
+        opts.add_generation_prompt = raw["add_generation_prompt"].as_bool().unwrap();
+        let enc = ChatEncoder::with_format(ChatFormat::Qwen3);
+        let segs = enc.encode(&messages, &opts).expect("render");
+        let got: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(got, raw["expected"].as_str().unwrap());
     }
 }

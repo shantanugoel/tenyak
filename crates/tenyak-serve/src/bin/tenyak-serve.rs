@@ -700,6 +700,10 @@ fn main() {
                 );
                 (ArchImageProcessor::Inkling2(p.cfg), d)
             }
+            ModelArch::Qwen3Dense => {
+                eprintln!("image processor: Qwen3 has no vision tower");
+                std::process::exit(1);
+            }
         };
         (Arc::new(proc), desc)
     } else {

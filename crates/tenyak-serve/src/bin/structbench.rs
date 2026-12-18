@@ -97,7 +97,7 @@ fn main() {
         "required": ["items"], "additionalProperties": false
     });
     let any = match fmt {
-        ChatFormat::Qwen4 => "start: /(?s:.*)/\n".to_string(),
+        ChatFormat::Qwen4 | ChatFormat::Qwen3 => "start: /(?s:.*)/\n".to_string(),
         ChatFormat::Inkling2 => format!(
             "FREE: /(?s:.*)/\n\
              block: {MESSAGE_MODEL} FREE? ({CONTENT_THINKING} | {CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT} | {CONTENT_INVOKE_TOOL_JSON}) FREE {END_MESSAGE}\n\

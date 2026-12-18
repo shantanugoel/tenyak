@@ -193,6 +193,13 @@ impl StorePolicy {
                     Vec::new()
                 },
             },
+            ModelArch::Qwen3Dense => Self {
+                host_stream_prefixes: Vec::new(),
+                sliceable_markers: Vec::new(),
+                fuse_per_expert: false,
+                fuse_inkling_attn: false,
+                extra_files: Vec::new(),
+            },
         }
     }
 

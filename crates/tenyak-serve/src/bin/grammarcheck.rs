@@ -101,6 +101,7 @@ fn cases(fmt: ChatFormat) -> Vec<Case> {
     match fmt {
         ChatFormat::Qwen4 => qwen4_cases(nested, good),
         ChatFormat::Inkling2 => inkling2_cases(nested, good),
+        ChatFormat::Qwen3 => qwen4_cases(nested, good),
     }
 }
 
@@ -352,7 +353,8 @@ fn main() {
             }
         }
     }
-    let tok = Arc::new(Tokenizer::load(&dir).expect("load the tokenizer"));
+    let cfg = tenyak_model::ModelConfig::from_dir(&dir).expect("model config");
+    let tok = Arc::new(cfg.load_tokenizer(&dir).expect("load the tokenizer"));
     let fmt = tok.chat_format();
     let vocab = vocab.unwrap_or_else(|| config_vocab_size(&dir).unwrap_or_else(|| tok.vocab_size()));
     let eos = tok
@@ -367,6 +369,13 @@ fn main() {
             }
         }
         ChatFormat::Inkling2 => None,
+        ChatFormat::Qwen3 => {
+            let (open_name, close_name) = fmt.tool_delimiters();
+            match (tok.special_token_id(open_name), tok.special_token_id(close_name)) {
+                (Some(open), Some(close)) => Some(ToolTokens { open, close }),
+                _ => None,
+            }
+        }
     };
     let t0 = Instant::now();
     let g = Grammars::new(tok.clone(), vocab, eos);

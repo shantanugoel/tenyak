@@ -81,6 +81,7 @@ impl Api {
                 }
             }
             ChatFormat::Inkling2 => None,
+            ChatFormat::Qwen3 => None,
         };
         let Some(lark) = build_lark(fmt, &spec, toks, thinking)? else {
             return Ok(None);
@@ -317,6 +318,7 @@ impl Api {
                 let count = match self.tok.chat_format() {
                     ChatFormat::Qwen4 => placeholders_for(img.grid, self.spatial_merge),
                     ChatFormat::Inkling2 => img.grid[1] as usize * img.grid[2] as usize,
+                    ChatFormat::Qwen3 => img.grid[1] as usize * img.grid[2] as usize,
                 };
                 out.extend(std::iter::repeat_n(t, count));
                 media.push(img);

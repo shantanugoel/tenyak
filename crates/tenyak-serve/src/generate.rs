@@ -418,6 +418,22 @@ impl ChatStreamState {
                     in_tool_call: false,
                 }
             }
+            ChatFormat::Qwen3 => {
+                let think_open = tok.special_token_id(THINK_O);
+                let think_close = tok.special_token_id(THINK_C);
+                let tool_call_open = if parse_tools {
+                    tok.special_token_id(TOOL_CALL_O)
+                } else {
+                    None
+                };
+                ChatStreamState::Qwen4 {
+                    think_open,
+                    think_close,
+                    tool_call_open,
+                    in_reasoning: starts_in_reasoning && think_close.is_some(),
+                    in_tool_call: false,
+                }
+            }
             ChatFormat::Inkling2 => {
                 let sp = |name: &str| tok.special_token_id(name);
                 match (
