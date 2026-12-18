@@ -525,9 +525,10 @@ class GateModelsTest(unittest.TestCase):
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
         # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row;
-        # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row
+        # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row;
+        # #190 the tiny Inkling batchcheck row
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 83, 4, 7])
+                         [11, 84, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -1758,7 +1759,7 @@ class GateModelsTest(unittest.TestCase):
                     if e[0] != "metric" and e[1] in ("fast", "cpu", "sanitize"):
                         self.assertIn((e[1], e[2]), produced, f"{r['id']} / {mid}: {e[1]} {e[2]}")
                         checked.add((e[1], e[2]))
-        self.assertGreater(len(checked), 80)  # not vacuous: 104 distinct labels today
+        self.assertGreater(len(checked), 80)  # not vacuous: 106 distinct labels today
 
     def test_measure_walks_the_perf_order(self):
         """perf measures the manifest's perf_order, the primary first, and skips an
@@ -2581,6 +2582,38 @@ class GateModelsTest(unittest.TestCase):
         items[at][2]()
         self.assertFalse(g.checks[-1][2])
 
+    def test_batchcheck_tiny_inkling_row(self):
+        """#190: the row's exact argv, and a pattern that needs the control, all four isolation lines
+        and the PASS line, and no FAIL line."""
+        mod = gate_module()
+        g = self._gate(mod, stages=("fast",))
+        g.tiny_items()
+        rows = g.tiny_specs
+        argv, env, pattern = rows["batchcheck tiny Inkling"]
+        self.assertEqual(argv, [f"{mod.T}/batchcheck", mod.TINY_INKLING, "--lens", "5,1,7,3", "--control", "--isolation"])
+        self.assertIsNone(env)
+        self.assertEqual(rows["batchcheck"][0], [f"{mod.T}/batchcheck", mod.TINY_MODELS[0]])
+        control = "negative control: slot 1 token changed: 26 tensors differ -> detected"
+        iso = [f"isolation: slot {p} changed: the other slots bit-identical (900 tensors over 5 calls); "
+               f"slot {p} differs in 60 tensors -> detected" for p in range(4)]
+        worst = "batchcheck: 2068 tensors compared over 4 slots x 6 calls, worst rel 0.000e0 (abs 0.000e0 at )"
+        passed = "batchcheck: PASS (2068 tensors, 3 error paths rejected)"
+        good = "\n".join([control, *iso, worst, passed]) + "\n"
+        self.assertIsNotNone(re.search(pattern, good, re.M))
+        bads = {
+            "an isolation line missing": good.replace(iso[2] + "\n", ""),
+            "not detected": good.replace(iso[3], iso[3].replace("-> detected", "-> NOT DETECTED")),
+            "an isolation failure": good.replace(
+                iso[1], "FAIL isolation v0.attn_out call 1 slot 2 (slot 1 changed): max_abs 1.000e0\n" + iso[1]),
+            "the control missing": good.replace(control + "\n", ""),
+            "FAIL": good.replace(passed, "batchcheck: FAIL"),
+            "a worst rel above 0": good.replace("worst rel 0.000e0", "worst rel 1.000e-3"),
+        }
+        for name, out in bads.items():
+            with self.subTest(bad=name):
+                self.assertNotEqual(out, good)
+                self.assertIsNone(re.search(pattern, out, re.M), name)
+
     # ---- #96: the real Inkling checkpoint's correctness rows -------------
     FWD = (
         "negative control                         ok (rejected) (corrupted v0.moe_out 1.807e1 vs 1.095e0; logits 8.807e0 vs 1.118e1)\n"
@@ -2950,8 +2983,7 @@ class GateModelsTest(unittest.TestCase):
 
     def test_synthetic_all_pass_covers_the_167_cells(self):
         """With synthetic PASS evidence for every row the matrix covers, the
-        #167 cells are PASS or the manifest N/A; the two batchcheck Inkling cells
-        are the documented disabled-row gap."""
+        #167 cells are PASS or the manifest N/A."""
         c = self.catalog()
         rows = gm.matrix_rows(c)
         checks, metrics = [], {}
@@ -2978,12 +3010,8 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(statuses[("fast.tiny_stage", "inkling")], gm.NA)
         self.assertEqual(statuses[("sanitize.memcheck_stage", "inkling")], gm.NA)
         self.assertEqual(statuses[("sanitize.racecheck_stage", "inkling")], gm.NA)
-        # The Inkling batchcheck cells stay a visible gap until the engine issue #190 is fixed
-        self.assertEqual(statuses[("fast.tiny_batch", "inkling")], gm.NOT_RUN)
-        self.assertEqual(statuses[("sanitize.memcheck_batch", "inkling")], gm.NOT_RUN)
         for key, status in statuses.items():
-            if key not in (("fast.tiny_batch", "inkling"), ("sanitize.memcheck_batch", "inkling")):
-                self.assertIn(status, (gm.PASS, gm.NA), f"{key}: {status}")
+            self.assertIn(status, (gm.PASS, gm.NA), f"{key}: {status}")
 
 
 if __name__ == "__main__":

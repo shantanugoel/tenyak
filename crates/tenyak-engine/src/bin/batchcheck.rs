@@ -26,6 +26,10 @@
 //! changed in turn, and requires every other slot's captures and carried state to stay
 //! bit-identical.
 //!
+//! Tiny Inkling's gate row keeps the batched prefill inside the 16-row window (`--lens 5,1,7,3`)
+//! because across it the NVFP4 experts turn the two attention families' bf16-level differences
+//! into whole FP4 steps (docs/DEVELOPING.md, the `batchcheck` paragraph; #190).
+//!
 //! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers; the per-layer
 //! captures still work then, which is how the QSA layer can be skipped while its
 //! kernel is being fixed.  Logits are only compared when the model ran to the end.
@@ -324,7 +328,7 @@ fn main() {
             let per = got.len() / lens.iter().sum::<usize>();
             let g = &got[start * per..(start + len) * per];
             let (m, scale) = diff(g, want);
-            if m / scale.max(1e-6) > 0.02 {
+            if over_bound(rel_err(m, scale)) {
                 control_differ += 1;
             }
         }
@@ -397,11 +401,14 @@ fn diff(got: &[f32], want: &[f32]) -> (f32, f32) {
     assert_eq!(got.len(), want.len(), "length mismatch");
     let mut m = 0f32;
     let mut scale = 0f32;
+    let mut nan = false;
     for (a, b) in got.iter().zip(want) {
-        m = m.max((a - b).abs());
+        let d = (a - b).abs();
+        nan |= d.is_nan();
+        m = m.max(d);
         scale = scale.max(b.abs());
     }
-    (m, scale)
+    (if nan { f32::NAN } else { m }, scale)
 }
 
 fn note(
@@ -414,12 +421,12 @@ fn note(
     m: f32,
     scale: f32,
 ) {
-    let rel = m / scale.max(1e-6);
+    let rel = rel_err(m, scale);
     *checked += 1;
-    if rel > worst.0 {
+    if worse_than(worst.0, rel) {
         *worst = (rel, m, format!("{name} call {call} slot {slot}"));
     }
-    if rel > 0.02 {
+    if over_bound(rel) {
         *ok = false;
         println!(
             "FAIL {name} call {call} slot {slot}: max_abs {m:.3e} vs scale {scale:.3e} (rel {rel:.2e})"
@@ -427,9 +434,28 @@ fn note(
     }
 }
 
-/// Any element whose bits differ.  `diff` cannot say: it reads 0 for -0.0 against 0.0 and for NaN.
+/// Any element whose bits differ, or either side is NaN (a NaN is always a failure).
+/// `diff` cannot say for -0.0 against 0.0: it reads 0.
 fn bits_differ(a: &[f32], b: &[f32]) -> bool {
-    a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits())
+    a.len() != b.len()
+        || a.iter()
+            .zip(b)
+            .any(|(x, y)| x.is_nan() || y.is_nan() || x.to_bits() != y.to_bits())
+}
+
+/// Relative error for `diff`'s output; a NaN difference (either side) or `inf / inf` is NaN.
+fn rel_err(m: f32, scale: f32) -> f32 {
+    m / scale.max(1e-6)
+}
+
+/// The 2 % bound: a NaN relative error fails, and so does anything above 2 %.
+fn over_bound(rel: f32) -> bool {
+    rel.is_nan() || rel > 0.02
+}
+
+/// Whether `rel` replaces `worst`; a NaN worst sticks against later finite values.
+fn worse_than(worst: f32, rel: f32) -> bool {
+    (!worst.is_nan() && rel.is_nan()) || rel > worst
 }
 
 /// Print, for the prefill call, the first float capture (in forward order) of `slot` that differs
@@ -454,11 +480,11 @@ fn first_difference(call: &Call, seq: &Call, slot: usize) {
             continue;
         }
         let (m, scale) = diff(g, want);
-        let rel = m / scale.max(1e-6); // as `note`
+        let rel = rel_err(m, scale); // as `note`
         if first.is_none() {
             first = Some(format!("{name} (max_abs {m:.3e}, rel {rel:.2e})"));
         }
-        if over.is_none() && rel > 0.02 {
+        if over.is_none() && over_bound(rel) {
             over = Some(format!("{name} (rel {rel:.2e})"));
         }
     }
@@ -581,4 +607,34 @@ fn isolation(engine: &mut Engine, vocab: usize, eos: u64) -> bool {
         ok &= detected;
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exceeds(got: &[f32], want: &[f32]) -> bool {
+        let (m, scale) = diff(got, want);
+        over_bound(rel_err(m, scale))
+    }
+
+    #[test]
+    fn nan_and_infinite_differences_fail_the_bound() {
+        assert!(exceeds(&[f32::NAN], &[0.0]), "pure NaN");
+        assert!(exceeds(&[f32::NAN], &[f32::NAN]), "NaN on both sides");
+        assert!(exceeds(&[f32::NAN, 10.0], &[0.0, 1.0]), "NaN plus over 2 %");
+        assert!(exceeds(&[1.0], &[f32::INFINITY]), "finite against infinity");
+        assert!(exceeds(&[f32::INFINITY], &[1.0]), "infinity against finite");
+        assert!(!exceeds(&[1.0, 2.0], &[1.0, 2.0]), "clean tensor");
+        assert!(bits_differ(&[f32::NAN], &[f32::NAN]), "NaN always differs");
+    }
+
+    #[test]
+    fn nan_worst_sticks() {
+        assert!(worse_than(0.0, f32::NAN));
+        assert!(!worse_than(f32::NAN, 0.5));
+        assert!(!worse_than(f32::NAN, f32::NAN));
+        assert!(!worse_than(0.02, 0.02));
+        assert!(worse_than(0.01, 0.03));
+    }
 }

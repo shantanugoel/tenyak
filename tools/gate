@@ -52,7 +52,9 @@ Stages
            forkcheck, kvpoolcheck, graphcheck, rowinv, detcheck) at default and
            quantised KV (forwardcheck at default KV only); inkdecodecheck
            tiny Inkling, logprobcheck tiny Inkling and the serve smoke tiny
-           Inkling row (one streamed chat, /metrics, clean exit); and tiny Qwen
+           Inkling row (one streamed chat, /metrics, clean exit);
+           batchcheck tiny Inkling (batched == sequential inside the 16-row window, slot isolation
+           across it bit for bit); and tiny Qwen
            graphcheck, rowinv T=8/16 and detcheck T=1/32/400
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
@@ -63,7 +65,7 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~11 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck (28 rows, six of them tiny Inkling's: forwardcheck, schedcheck, forkcheck, inkdecodecheck, logprobcheck and the pooled prefixcheck under fp8 KV); racecheck
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck (29 rows, seven of them tiny Inkling's: forwardcheck, schedcheck, forkcheck, inkdecodecheck, logprobcheck, batchcheck and the pooled prefixcheck under fp8 KV); racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
            mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck (14 rows, two of them tiny Inkling's forwardcheck and inkdecodecheck); those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
@@ -1158,9 +1160,15 @@ INK_REAL_DETAIL = {
     "structcheck": r"^(ok   CONTROL: rows of a verify.*)$",
 }
 
-# The tiny Inkling rows added by #167 (inkdecodecheck, logprobcheck and the
-# serve smoke) and the tiny Qwen graph/rowinv/detcheck rows.  The tiny Inkling
-# batchcheck row is disabled pending #190.
+# The tiny Inkling rows added by #167 (inkdecodecheck, logprobcheck and the serve smoke) and #190
+# (batchcheck), and the tiny Qwen graph/rowinv/detcheck rows.
+BATCH_INK_PATTERN = need_lines_no(
+    r"^negative control: slot 1 token changed: [1-9]\d* tensors differ -> detected$",
+    *[rf"^isolation: slot {p} changed: the other slots bit-identical \([1-9]\d* tensors over 5 calls\); "
+      rf"slot {p} differs in [1-9]\d* tensors -> detected$" for p in range(4)],
+    r"^batchcheck: [1-9]\d* tensors compared over 4 slots x 6 calls, worst rel 0\.000e0 ",
+    end=r"^batchcheck: PASS \([1-9]\d* tensors, 3 error paths rejected\)$",
+    forbid=(r"^FAIL",))
 INK_DECODE_PATTERN = need_lines_no(
     r"^ok   input_ids: forward fp32/bf16 and both decode manifests agree \(\d+ prompt tokens\)$",
     r"^ok   decode.input_ids: fp32 and bf16 agree \(\d+ decode steps\)$",
@@ -1349,7 +1357,7 @@ SANITIZE_MEMCHECK += ["skinnycoded selftest small", "hccheck small-coded quick",
                       "decodecheck coded"]
 # tiny Inkling's rows (issue #95): the same set Qwen gets, less kvpoolcheck (172 s, as for Qwen)
 SANITIZE_MEMCHECK += ["forwardcheck tiny Inkling", "schedcheck tiny Inkling", "forkcheck tiny Inkling",
-                      "inkdecodecheck tiny Inkling", "logprobcheck tiny Inkling"] \
+                      "inkdecodecheck tiny Inkling", "logprobcheck tiny Inkling", "batchcheck tiny Inkling"] \
     + [f"prefixcheck tiny Inkling pooled, {dt} KV" for dt in INK_KV_DTYPES]
 # shared-memory hazards: the kernels with cp.async pipelines and block reductions
 SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
@@ -2235,6 +2243,10 @@ class Gate:
             ink(f"detcheck tiny Inkling T=400, {dt} KV", "detcheck",
                 [f"{T}/detcheck", I, "--t", "400", "--control"], engine=kv)
         # ---- #167: tiny Inkling decode/logprob/serve, tiny Qwen graph/rowinv/detcheck ----
+        # batched == sequential inside the 16-row window, and slot isolation across it, bit for bit (#190):
+        # across the window Inkling's NVFP4 expert inputs amplify the kernel families' bf16-level differences
+        check("batchcheck tiny Inkling", [f"{T}/batchcheck", I, "--lens", "5,1,7,3", "--control", "--isolation"],
+              BATCH_INK_PATTERN, detail_re=r"^(isolation: .*)$")
         check("inkdecodecheck tiny Inkling",
               [f"{T}/inkdecodecheck", I, GI["fp32"], GI["bf16"], GI["decode_fp32"], GI["decode_bf16"]],
               INK_DECODE_PATTERN, detail_re=r"^(inkdecodecheck: \d+ checks, all passed)$")

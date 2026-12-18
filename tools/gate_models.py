@@ -807,9 +807,9 @@ def matrix_rows(catalog):
     # ---- fast: the tiny fixture families (one run per family, not per checkpoint)
     add("fast.tiny_stage", "fast · tiny stagecheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck")]}), key="tiny")
-    # Inkling's batchcheck cell stays not run until #190 is fixed (batched-vs-sequential gap > 2%).
     add("fast.tiny_batch", "fast · tiny batchcheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "batchcheck")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("fast", "batchcheck")],
+                               "inkling": [_c("fast", "batchcheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_forward", "fast · tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
                                         _c("fast", "forwardcheck tiny per-expert")],
@@ -893,8 +893,8 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck stagecheck")]}),
         key="tiny")
     add("sanitize.memcheck_batch", "sanitize · memcheck tiny batchcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck batchcheck")]}),
-        key="tiny")  # Inkling: not run pending #190
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck batchcheck")],
+                               "inkling": [_c("sanitize", "memcheck batchcheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_forward", "sanitize · memcheck tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forwardcheck tiny"),
                                         _c("sanitize", "memcheck forwardcheck tiny, coded")],
@@ -1169,7 +1169,7 @@ def coverage(catalog, checks, metric_rows):
 
 LEGEND = (
     "cells: PASS, FAIL, not run, not applicable. `not run` also covers a check the manifest expects that "
-    "no stage ran yet (e.g. the tiny Inkling batchcheck cells disabled pending #190), a reference that "
+    "no stage ran yet, a reference that "
     "was re-seeded or a drift that was allowed, and a metric that was filtered out, is new or was never "
     "measured.",
     "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
