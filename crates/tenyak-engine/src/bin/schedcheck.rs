@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use tenyak_engine::checkkit;
 use tenyak_engine::kvpool::KvPoolCorrupt;
+use tenyak_engine::memplan::{layout::build_layout, meta::open_and_collect, GranularitySource};
 use tenyak_engine::prefix::{CopyFault, PrefixConfig, PrefixCorrupt};
 use tenyak_engine::prefixstore::StoreCorrupt;
 use tenyak_engine::scheduler::{
@@ -110,6 +111,7 @@ fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
 
 /// The driver seed `--invariants` uses when none is given.
 const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+const INVARIANTS_KV_BUDGET_MIB: usize = 64;
 
 /// `--seed <u64>` / `--seed=<u64>` after the model dir; decimal or `0x...`.
 fn parse_seed(args: &[String]) -> u64 {
@@ -149,6 +151,7 @@ fn parse_seed(args: &[String]) -> u64 {
 fn main() {
     knobs::scan();
     let mut args: Vec<String> = std::env::args().collect();
+    let print_options = args.iter().any(|a| a == "--print-options");
     checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: schedcheck <model-dir> [--spec-only | --invariants [--seed <u64>] | --invariants-smoke]");
@@ -172,7 +175,7 @@ fn main() {
     // Passes only when every section holds.
     if args.iter().any(|a| a == "--invariants") {
         let seed = parse_seed(&args);
-        run_invariants(model_dir, &cfg, seed);
+        run_invariants(model_dir, &cfg, seed, print_options);
         return;
     }
 
@@ -1043,10 +1046,21 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
     );
 }
 
+fn invariant_kv_unit(model_dir: &Path) -> Result<u64, String> {
+    let spec = checkkit::options(model_dir, 32, 3, 16384, SPEC_MAX_ROWS)
+        .kv_pool(Some(INVARIANTS_KV_BUDGET_MIB << 20))
+        .resolve()?;
+    let granularity = tenyak_cuda::VmmRange::granularity() as u64;
+    let req = spec.plan_request(granularity, GranularitySource::Driver);
+    let (_, inputs) = open_and_collect(model_dir, spec.model(), &req)?;
+    let layout = build_layout(&inputs).map_err(|e| e.to_string())?;
+    Ok(layout.kv_slot.expect("pooled KV plan").bytes_at(1))
+}
+
 /// `--invariants`: the red tests behind the cancel, fork-slot and fork-KV-sizing
 /// defects.  Every section asserts; a violation prints a `FAIL` line and the
 /// run ends `schedcheck: FAIL`.
-fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
+fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options: bool) {
     let vocab = cfg.common.unpadded_vocab_size;
     // Every section below samples tokens, which a model stopped early cannot
     // produce.  Fail with a message instead of panicking deep in the scheduler.
@@ -1057,6 +1071,20 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
         );
         println!("schedcheck: FAIL");
         std::process::exit(1);
+    }
+
+    if !print_options {
+        let kv_unit = invariant_kv_unit(model_dir).unwrap_or_else(|err| {
+            eprintln!("schedcheck --invariants: cannot plan KV allocation: {err}");
+            std::process::exit(1);
+        });
+        if kv_unit > (INVARIANTS_KV_BUDGET_MIB as u64) << 20 {
+            let unit_mib = kv_unit as f64 / (1 << 20) as f64;
+            eprintln!(
+                "schedcheck --invariants: KV allocation unit {unit_mib:.2} MiB exceeds the {INVARIANTS_KV_BUDGET_MIB} MiB check budget"
+            );
+            std::process::exit(1);
+        }
     }
 
     let no_eos_hooks = |n: usize| no_eos_hooks_for(vocab, n);
@@ -1930,7 +1958,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
 fn run_guard_block(model_dir: &Path, vocab: usize) -> usize {
     use tenyak_engine::memguard::{KV_HARD_FLOOR, OPTIONAL_FLOOR};
     let page = 2u64 << 20;
-    let high = OPTIONAL_FLOOR + (64u64 << 20);
+    let high = OPTIONAL_FLOOR + ((INVARIANTS_KV_BUDGET_MIB as u64) << 20);
     let mut fails = 0usize;
     let mk_sc = || -> Scheduler {
         let mut eng = checkkit::build(checkkit::options(model_dir, 32, 3, 16384, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)))
