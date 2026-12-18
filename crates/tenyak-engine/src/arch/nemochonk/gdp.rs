@@ -3,11 +3,13 @@
 use std::ffi::c_void;
 use std::ptr;
 
+use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{kernels, nemochonk, DeviceBuf, Lt, Stream};
 use tenyak_model::{nemochonk::NemoConfig as C, ModelStore};
 
 const GATE: usize = C::GDP_HEADS * C::GDP_V;
 const CHUNK_STEPS: usize = 32;
+pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
 const PROJECTION: usize = C::CONV_CHANNELS + GATE + C::GDP_HEADS * (1 + C::GDP_UPDATES);
 
 pub(crate) struct GdpWeights<'a> {
@@ -54,7 +56,7 @@ pub(crate) struct GdpPrefillWorkspace {
 }
 
 impl GdpPrefillWorkspace {
-    pub(crate) fn new(capacity: usize) -> Result<Self, String> {
+    pub(crate) fn specs(capacity: usize) -> BufTable {
         let steps = capacity * C::GDP_UPDATES;
         let h = C::GDP_HEADS;
         let q = h * C::GDP_K;
@@ -62,12 +64,36 @@ impl GdpPrefillWorkspace {
         let expanded = steps * (2 * q + 2 * GATE + 2 * h) * size_of::<u16>()
             + 2 * h * size_of::<f32>()
             + steps * size_of::<i32>();
-        let alloc = |bytes| cuda("prefill workspace allocation", DeviceBuf::new(bytes));
-        Ok(Self {
-            expanded: alloc(expanded)?,
-            state_work: alloc(C::GDP_STATE_BYTES)?,
-            chunk: alloc(kernels::gdn_chunk_workspace_bytes_ex(steps, h, CHUNK_STEPS))?,
-        })
+        BufTable::from_rows(
+            "nemochonk GDP prefill",
+            [
+                BufRow::device("expanded", expanded),
+                BufRow::device("state_work", C::GDP_STATE_BYTES),
+                BufRow::device(
+                    "chunk",
+                    kernels::gdn_chunk_workspace_bytes_ex(steps, h, CHUNK_STEPS),
+                ),
+            ],
+        )
+    }
+
+    pub(crate) fn new(capacity: usize) -> Result<Self, String> {
+        assert!((1..=MAX_CHUNK_ROWS).contains(&capacity));
+        let table = Self::specs(capacity);
+        let mut alloc = table.cursor().map_err(|e| e.to_string())?;
+        let workspace = Self {
+            expanded: alloc
+                .alloc_device("expanded", None)
+                .map_err(|e| e.to_string())?,
+            state_work: alloc
+                .alloc_device("state_work", None)
+                .map_err(|e| e.to_string())?,
+            chunk: alloc
+                .alloc_device("chunk", None)
+                .map_err(|e| e.to_string())?,
+        };
+        alloc.finish().map_err(|e| e.to_string())?;
+        Ok(workspace)
     }
 }
 
@@ -95,16 +121,38 @@ fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, St
 }
 
 impl GdpWorkspace {
-    pub(crate) fn new(capacity: usize) -> Result<Self, String> {
-        let bf16 = |rows, width| cuda("workspace allocation", DeviceBuf::new(rows * width * 2));
+    pub(crate) fn specs(capacity: usize) -> BufTable {
+        let bf16 = |rows, width| rows * width * size_of::<u16>();
         let decode_capacity = capacity.min(crate::ROW_INVARIANT_MAX_T);
-        Ok(Self {
+        BufTable::from_rows(
+            "nemochonk GDP",
+            [
+                BufRow::device("projection", bf16(capacity, PROJECTION)),
+                BufRow::device("qkv", bf16(decode_capacity, C::CONV_CHANNELS)),
+                BufRow::device("recurrent", bf16(decode_capacity, GATE)),
+                BufRow::device("normed", bf16(capacity, GATE)),
+            ],
+        )
+    }
+
+    pub(crate) fn new(capacity: usize) -> Result<Self, String> {
+        let table = Self::specs(capacity);
+        let mut alloc = table.cursor().map_err(|e| e.to_string())?;
+        let workspace = Self {
             capacity,
-            projection: bf16(capacity, PROJECTION)?,
-            qkv: bf16(decode_capacity, C::CONV_CHANNELS)?,
-            recurrent: bf16(decode_capacity, GATE)?,
-            normed: bf16(capacity, GATE)?,
-        })
+            projection: alloc
+                .alloc_device("projection", None)
+                .map_err(|e| e.to_string())?,
+            qkv: alloc.alloc_device("qkv", None).map_err(|e| e.to_string())?,
+            recurrent: alloc
+                .alloc_device("recurrent", None)
+                .map_err(|e| e.to_string())?,
+            normed: alloc
+                .alloc_device("normed", None)
+                .map_err(|e| e.to_string())?,
+        };
+        alloc.finish().map_err(|e| e.to_string())?;
+        Ok(workspace)
     }
 
     #[allow(clippy::too_many_arguments)]

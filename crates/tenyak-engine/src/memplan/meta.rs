@@ -238,7 +238,7 @@ pub fn collect_inputs(
     let mut assumptions = req.assumptions.clone();
     if let Some(inv) = store.nemo_inventory() {
         assumptions.push(format!(
-            "Batch 1 excludes {} B of packed vision weights and {} B of packed MTP weights; forward workspace and prefix snapshots are deferred",
+            "Batch 1 excludes {} B of packed vision weights and {} B of packed MTP weights; the plan includes GDP workspace; the rest of the forward workspace and prefix snapshots are deferred",
             inv.vision_bytes, inv.mtp_bytes
         ));
     }

@@ -1804,6 +1804,14 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         base.push(ledger.add("nemochonk kv pool", "mapped_reachable", PlanBacking::Map,
             kv_counted, 1, 0, Lifetime::Boot, RowKind::Required, false));
     }
+    if cfg.blocks.iter().any(|block| block.mixer == tenyak_model::nemochonk::NemoMixer::Gdp) {
+        use crate::arch::nemochonk::gdp::{GdpPrefillWorkspace, GdpWorkspace, MAX_CHUNK_ROWS};
+        let rows = inputs.max_tokens.clamp(1, MAX_CHUNK_ROWS);
+        for table in [GdpWorkspace::specs(rows), GdpPrefillWorkspace::specs(rows)] {
+            base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
+                .map_err(invalid)?);
+        }
+    }
     let state_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
     base.push(ledger.add("model weights", "weights", PlanBacking::Device,
         inputs.weights.warmable.saturating_sub(inputs.weights.resident), 1, 0,
