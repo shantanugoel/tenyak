@@ -1162,7 +1162,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
         if let Err(e) = sc.check_invariants() {
             fail!("1c, after cancelling the queued parent: {e}");
         }
-        eng = sc.into_engine();
+        drop(sc);
     }
     if fails == sec_fails {
         println!("invariants: a cancelled waiting choice frees its group: snap, snap_due, and pre-fork cases ok");
@@ -1345,17 +1345,11 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
 
     // ---- section 3: a failed fork frees its slot ------------------------
     sec_fails = fails;
-    // 3a starts from section 1's engine (nothing is in use and no prefix
-    // cache exists, so it is the same fresh 2-slot dense engine); 3b gets one
-    // of its own: 3a's whole point is that a failed fork leaks its slot, so
-    // 3b must not start from the engine 3a leaves behind.
+    // Each fault case starts with a fresh 2-slot dense engine so 3b
+    // cannot inherit any state left by 3a's failed fork.
     let p3 = inv_prompt(3, 8);
-    let mut spare = Some(eng);
     for (label, fault) in [("3a", ForkFault::SkipRunning), ("3b", ForkFault::None)] {
-        let engine = match spare.take() {
-            Some(e) => e,
-            None => checkkit::build(checkkit::options(model_dir, 16, 2, 256, SPEC_MAX_ROWS)).expect("section 3 engine"),
-        };
+        let engine = checkkit::build(checkkit::options(model_dir, 16, 2, 256, SPEC_MAX_ROWS)).expect("section 3 engine");
         let mut sc = Scheduler::new(engine, 16, 8).expect("scheduler");
         sc.set_fork_fault(fault);
         sc.engine().set_copy_fault(CopyFault::Nth { call: 1, after: 0 });
