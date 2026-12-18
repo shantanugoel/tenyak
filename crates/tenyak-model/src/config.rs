@@ -2148,7 +2148,7 @@ mod tests {
         assert_eq!(c.name, "Inkling2");
         assert_eq!(c.quant_methods, &["inkling2"]);
         assert_eq!(c.chat_format, ChatFormat::Inkling2);
-        assert!(!c.prompt_lookup, "Inkling lookup stays disabled until #134");
+        assert!(!c.prompt_lookup, "Inkling lookup measured NO-GO in #134");
         assert!(c.coded_weights);
         assert!(!c.qsa_indexer);
         assert_eq!(c.drafters, &[DrafterKind::Dspark]);
