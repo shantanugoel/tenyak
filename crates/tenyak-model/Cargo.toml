@@ -34,5 +34,9 @@ path = "src/bin/ngramcheck.rs"
 name = "tenyak-hold"
 path = "src/bin/tenyak-hold.rs"
 
+[[bin]]
+name = "tenyak-tokenize"
+path = "src/bin/tenyak-tokenize.rs"
+
 [lints]
 workspace = true

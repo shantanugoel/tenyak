@@ -1597,24 +1597,25 @@ impl ModelConfig {
         })
     }
 
-    /// The tokenizer in `dir` for this model, refused unless its chat format
-    /// is the architecture's.
+    /// The tokenizer in `dir` for this model, loaded as the architecture's
+    /// chat format (`ModelCaps::chat_format`) and refused unless the
+    /// vocabulary (or a matching declaration) supports it.
     pub fn load_tokenizer(&self, dir: &Path) -> Result<Tokenizer, String> {
-        let tok = Tokenizer::load(dir).map_err(|e| match e {
-            TokenizerError::ChatFormat(m) => m,
-            e => format!("{}: {e}", dir.display()),
-        })?;
         let caps = self.caps();
-        if tok.chat_format() != caps.chat_format {
-            return Err(format!(
-                "{}: the tokenizer's chat format is {}, but {} models use {}",
-                dir.display(),
-                tok.chat_format().name(),
-                caps.name,
-                caps.chat_format.name()
-            ));
-        }
-        Ok(tok)
+        Tokenizer::load_as(dir, caps.chat_format).map_err(|e| match e {
+            TokenizerError::ChatFormat(m) => {
+                let prefix = format!("{}: ", dir.display());
+                let detail = m.strip_prefix(&prefix).unwrap_or(&m);
+                format!(
+                    "{}: the tokenizer's chat format is not {}, but {} models use {}: {detail}",
+                    dir.display(),
+                    caps.chat_format.name(),
+                    caps.name,
+                    caps.chat_format.name()
+                )
+            }
+            e => format!("{}: {e}", dir.display()),
+        })
     }
 
     pub fn kv_bytes_per_token(&self) -> usize {
@@ -2220,7 +2221,10 @@ mod tests {
         assert!(load("tiny-model-stacked", "tiny-qwen4-tokenizer").is_ok());
         assert!(load("tiny-inkling2", "tiny-inkling2-tokenizer").is_ok());
         let e = load("tiny-model-stacked", "tiny-inkling2-tokenizer").err().expect("refused");
-        assert!(e.contains("chat format is inkling2, but Qwen4 models use qwen4"), "{e}");
+        assert!(
+            e.contains("chat format is not qwen4, but Qwen4 models use qwen4") && e.contains("qwen4 lacks"),
+            "{e}"
+        );
     }
 
     #[test]

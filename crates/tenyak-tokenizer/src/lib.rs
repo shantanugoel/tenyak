@@ -45,8 +45,9 @@ use knobs::Ns;
 
 pub use bpe::{CoreBpe, O200K_PAT_STR, PAT_STR};
 pub use chat::{
-    ChatEncoder, ChatFormat, ChatOptions, Message, ParsedResponse, ParsedToolCall, ReasoningEffort,
-    Segment, IGNORE_INDEX,
+    ChatEncoder, ChatFormat, ChatFormatCaps, ChatOptions, GrammarDialect, ImagePlaceholders,
+    Message, ParsedResponse, ParsedToolCall, ReasoningEffort, RoleStartMarkers, Segment,
+    StreamProtocol, IGNORE_INDEX,
 };
 pub use error::{Result, TokenizerError};
 use segcache::SegmentCache;
@@ -62,20 +63,40 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    /// Load a tokenizer from a model directory.
+    /// Load a tokenizer from a model directory, detecting its chat format
+    /// strictly from the vocabulary's control tokens or a declaration.
     ///
     /// Supports Qwen4 `tiktoken.model`, Inkling-2-Mini `tiktoken/tokenizer.model`,
     /// and HuggingFace `tokenizer.json` (ByteLevel BPE) layouts.
+    /// A directory whose vocabulary fits more than one format is refused: use
+    /// [`Self::load_as`] when the model config names the format.
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, None)
+    }
+
+    /// Load a tokenizer for a model whose chat format is `format` (from
+    /// `ModelCaps::chat_format`): the format's markers must all be present, or
+    /// `tenyak_chat_format` must name the same format when the vocabulary
+    /// holds no complete set.  Unlike [`Self::load`], the match need not be
+    /// unique.  There is no fallback to another format.
+    pub fn load_as(dir: &Path, format: ChatFormat) -> Result<Self> {
+        Self::load_inner(dir, Some(format))
+    }
+
+    fn load_inner(dir: &Path, requested: Option<ChatFormat>) -> Result<Self> {
         let loaded = vocab::load_vocab_and_config(dir)?;
+        let has = |m: &str| loaded.specials.iter().any(|(content, _)| content == m);
+        let chat_format = match requested {
+            Some(format) => ChatFormat::detect_as(
+                dir,
+                format,
+                has,
+                loaded.declared_format.as_deref(),
+            )?,
+            None => ChatFormat::detect(dir, has, loaded.declared_format.as_deref())?,
+        };
         let bpe = CoreBpe::with_pattern(loaded.mergeable, loaded.specials, &loaded.pattern)
             .map_err(TokenizerError::Vocab)?;
-        let chat_format = ChatFormat::detect(
-            dir,
-            |m| bpe.special_id(m).is_some(),
-            loaded.declared_format.as_deref(),
-        )?;
-
         let lookup = |token: Option<String>| -> Option<u32> {
             token.and_then(|t| bpe.special_id(&t))
         };
@@ -168,13 +189,7 @@ impl Tokenizer {
         let mut in_system = true;
         self.for_each_segment_ids(&segments, |segment, segment_ids| {
             let is_role_start = segment.tag.ends_with("/role")
-                && match self.chat_format {
-                    ChatFormat::Qwen4 => segment.text.starts_with(vocab::IM_START),
-                    ChatFormat::Inkling2 => {
-                        segment.text.starts_with("<|message_")
-                            || segment.text == vocab::CONTENT_MODEL_END_SAMPLING
-                    }
-                };
+                && self.chat_format.is_role_start(&segment.text);
             if is_role_start {
                 let role = segment.tag.split('/').next().unwrap_or("");
                 if role != "sys" && (in_system || role == "user") {
