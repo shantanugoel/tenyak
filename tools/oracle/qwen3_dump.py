@@ -62,8 +62,8 @@ def main() -> int:
 
         def save_name(name, tensor):
             x = tensor.detach().to(torch.float32)
-            if x.dim() >= 3 and x.shape[0] == 1 and x.shape[1] != x.shape[0]:
-                # [1, T, ...] -> [T, ...] or [1, H, T, D] -> handled by caller
+            if x.dim() >= 3 and x.shape[0] == 1:
+                # [1, T, ...] -> [T, ...]
                 x = x.squeeze(0)
             caps[name] = x.contiguous().cpu().clone()
 

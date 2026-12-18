@@ -71,7 +71,11 @@ fn main() {
             run_inkling2(dir, ref_dir, &mcfg, &args);
             return;
         }
-        ModelArch::Qwen4Moe | ModelArch::Qwen3Dense => {}
+        ModelArch::Qwen4Moe => {}
+        ModelArch::Qwen3Dense => {
+            eprintln!("mmcheck: Qwen3 has no vision tower");
+            std::process::exit(1);
+        }
     }
 
     let g = Golden::open(&ref_dir.join("mm.safetensors")).expect("mm.safetensors");

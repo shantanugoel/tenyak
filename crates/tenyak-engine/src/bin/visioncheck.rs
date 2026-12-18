@@ -365,7 +365,11 @@ fn main() {
             run_inkling2_vision(&mcfg, &args);
             return;
         }
-        ModelArch::Qwen4Moe | ModelArch::Qwen3Dense => {}
+        ModelArch::Qwen4Moe => {}
+        ModelArch::Qwen3Dense => {
+            eprintln!("visioncheck: Qwen3 has no vision tower");
+            std::process::exit(1);
+        }
     }
 
     let t_cfg = Instant::now();

@@ -1110,7 +1110,6 @@ fn run_qwen3(
     fp32_dir: Option<PathBuf>,
 ) {
     let tc = model_cfg.as_qwen3().expect("qwen3 config");
-    let n_layers = tc.num_hidden_layers;
     let v = tc.vocab_size;
     let g = Golden::open(&dump_dir.join("forward.safetensors")).expect("golden");
     let fp32_golden = fp32_dir
@@ -1118,7 +1117,7 @@ fn run_qwen3(
         .and_then(|d| Golden::open(&d.join("forward.safetensors")).ok());
     let ids: Vec<u32> = g.ints("input_ids").unwrap_or_else(|e| panic!("input_ids: {e}")).into_iter().map(|v| v as u32).collect();
     let t = ids.len();
-    let mut engine = checkkit::build(checkkit::options(model_dir, t, 2, 512, t)).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, t, 2, t.max(512), t)).expect("engine");
     engine.set_capture(true);
     let slot = engine.new_sequence().expect("slot");
     let logits = engine.forward(slot, &ids).expect("forward");
@@ -1139,26 +1138,15 @@ fn run_qwen3(
             checked += 1;
             continue;
         }
-        let depth = if name == "final_norm" || name == "logits" {
-            n_layers
-        } else {
-            depth_of(name, n_layers)
-        };
         let scale = want.iter().fold(0f32, |m, w| m.max(w.abs()));
-        let drift = if n_layers <= 8 {
-            0.02 * scale
-        } else {
-            0.02 * (1.0 + depth as f32).sqrt() * scale
-        };
         let floor = fp32_golden
             .as_ref()
             .and_then(|f| f.f32s(name).ok())
             .filter(|b| b.len() == want.len())
             .map(|b| spread(&want, &b));
-        // The fp32 oracle's own bf16 spread widens the depth heuristic: a few
-        // late Qwen3 captures sit just over the 2% heuristic while being as
-        // close to fp32 as the bf16 golden itself.
-        let drift = drift + floor.unwrap_or(0.0);
+        // Oracle-grounded bound used by run_inkling2: 1.5 * the reference's
+        // own bf16-vs-fp32 spread plus 2% of the tensor scale.
+        let drift = 1.5 * floor.unwrap_or(0.0) + 0.02 * scale;
         ok &= compare_terms(name, got, &want, drift, None, None, floor);
         checked += 1;
     }
@@ -1167,13 +1155,13 @@ fn run_qwen3(
     if logits.len() == want_logits.len() {
         let sc = want_logits.iter().fold(0f32, |m, w| m.max(w.abs()));
         let floor = fp32_golden.as_ref().and_then(|f| f.f32s("logits").ok()).filter(|b| b.len() == want_logits.len()).map(|b| spread(&want_logits, &b));
-        let drift = (if n_layers <= 8 { 0.02 * sc } else { 0.02 * (1.0 + n_layers as f32).sqrt() * sc }) + floor.unwrap_or(0.0);
+        let drift = 1.5 * floor.unwrap_or(0.0) + 0.02 * sc;
         ok &= compare_terms("returned logits", &logits, &want_logits, drift, None, None, floor);
-        checked += 1;
     } else {
         println!("returned logits                     FAIL (size {} vs golden {})", logits.len(), want_logits.len());
         ok = false;
     }
+    checked += 1;
     let last = &logits[(t - 1) * v..t * v];
     let next = last.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap();
     let want_row = &want_logits[(t - 1) * v..t * v];

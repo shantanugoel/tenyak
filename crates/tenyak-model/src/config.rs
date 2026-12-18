@@ -1348,11 +1348,13 @@ impl Qwen3TextConfig {
             return Ok(());
         }
         let obj = v.as_object().ok_or_else(|| format!("{key}: must be an object or null"))?;
-        if let Some(rt) = obj.get("rope_type").or_else(|| obj.get("type")) {
-            let s = rt.as_str().ok_or_else(|| format!("{key}.rope_type: must be a string"))?;
-            if s != "default" {
-                return Err(format!("{key}.rope_type: unsupported {s:?}; only default is supported"));
-            }
+        let rt = obj
+            .get("rope_type")
+            .or_else(|| obj.get("type"))
+            .ok_or_else(|| format!("{key}.rope_type: missing; only default is supported"))?;
+        let s = rt.as_str().ok_or_else(|| format!("{key}.rope_type: must be a string"))?;
+        if s != "default" {
+            return Err(format!("{key}.rope_type: unsupported {s:?}; only default is supported"));
         }
         Ok(())
     }
@@ -1794,11 +1796,6 @@ impl ModelConfig {
                 (common, ArchConfig::Qwen3Dense(Box::new(tc)))
             }
         };
-        if model_arch == ModelArch::Qwen3Dense
-            && root.get("vision_config").is_some_and(|v| !v.is_null())
-        {
-            return Err(format!("{}: vision_config is not supported for Qwen3", p.display()));
-        }
 
         let vision = match root.get("vision_config") {
             Some(v) if !v.is_null() => Some(match model_arch {
@@ -2505,6 +2502,12 @@ mod tests {
         n.as_object_mut().unwrap().remove("rope_theta");
         let e = write("q3-no-theta", n);
         assert!(e.contains("rope_theta"), "{e}");
+        let mut sc = base.clone();
+        sc.as_object_mut().unwrap().remove("rope_parameters");
+        sc["rope_theta"] = serde_json::json!(1e6);
+        sc["rope_scaling"] = serde_json::json!({"factor": 4.0});
+        let e = write("q3-scaling-no-type", sc);
+        assert!(e.contains("rope_scaling.rope_type"), "{e}");
         let cfg = ModelConfig::from_dir(&root.join("tools/oracle/tiny-qwen3")).expect("tiny qwen3 loads");
         assert_eq!(cfg.common.arch, ModelArch::Qwen3Dense);
         let caps = cfg.caps();

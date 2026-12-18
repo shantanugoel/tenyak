@@ -59,8 +59,10 @@ impl Qwen3Weights {
         let embed = tensor(store, "model.embed_tokens.weight", &[v, h])?;
         let lm_head = if store.tensor("lm_head.weight").is_some() {
             tensor(store, "lm_head.weight", &[v, h])?
-        } else {
+        } else if cfg.tie_word_embeddings {
             embed
+        } else {
+            return Err("lm_head.weight: missing while tie_word_embeddings is false".into());
         };
         let final_norm = tensor(store, "model.norm.weight", &[h])?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);

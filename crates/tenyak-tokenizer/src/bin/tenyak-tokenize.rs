@@ -121,13 +121,61 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(out)
 }
 
+/// The chat format a model directory declares, when its `config.json` is
+/// readable; a tokenizer-only directory (e.g. `refdata/tokenizer-ref`) has no
+/// config and falls back to strict `Tokenizer::load`, then to this Qwen4 CLI's
+/// default when the vocabulary is ambiguous between Qwen4 and Qwen3 markers.
+fn format_for_dir(dir: &std::path::Path) -> Option<ChatFormat> {
+    let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let text = v.get("text_config").unwrap_or(&v);
+    let mt = v
+        .get("model_type")
+        .and_then(|x| x.as_str())
+        .or_else(|| text.get("model_type").and_then(|x| x.as_str()));
+    match mt {
+        Some("qwen3" | "qwen3_text") => Some(ChatFormat::Qwen3),
+        Some("qwen4_moe" | "qwen4_moe_text") => Some(ChatFormat::Qwen4),
+        Some("inkling2_loop" | "inkling2_loop_text" | "inkling2" | "inkling2_text") => {
+            Some(ChatFormat::Inkling2)
+        }
+        _ => {
+            for a in v.get("architectures").and_then(|x| x.as_array())?.iter().filter_map(|x| x.as_str()) {
+                if a.starts_with("Qwen3") {
+                    return Some(ChatFormat::Qwen3);
+                }
+                if a.starts_with("Qwen4") {
+                    return Some(ChatFormat::Qwen4);
+                }
+                if a.starts_with("Inkling2") {
+                    return Some(ChatFormat::Inkling2);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn load_for_dir(dir: &std::path::Path) -> Result<Tokenizer, String> {
+    if let Some(fmt) = format_for_dir(dir) {
+        return Tokenizer::load_as(dir, fmt).map_err(|e| e.to_string());
+    }
+    match Tokenizer::load(dir) {
+        Ok(tok) => Ok(tok),
+        Err(e) if e.to_string().contains("ambiguous chat format") => {
+            Tokenizer::load_as(dir, ChatFormat::Qwen4).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
         print!("{USAGE}");
         return Err("no command given".to_string());
     };
     let parsed = parse_args(&args[1..])?;
-    let tokenizer = Tokenizer::load_as(&parsed.model_dir, ChatFormat::Qwen4).map_err(|e| e.to_string())?;
+    let tokenizer = load_for_dir(&parsed.model_dir)?;
 
     match command.as_str() {
         "encode" => {
@@ -296,7 +344,7 @@ fn chat_bench(tokenizer: &Tokenizer, args: &Args) -> Result<(), String> {
 
     // The server's cache at its default size, carried from turn to turn.
     let cached = if args.cached {
-        let tok = Tokenizer::load_as(&args.model_dir, ChatFormat::Qwen4).map_err(|e| e.to_string())?;
+        let tok = load_for_dir(&args.model_dir)?;
         Some(tok.with_segment_cache(64 << 20))
     } else {
         None
