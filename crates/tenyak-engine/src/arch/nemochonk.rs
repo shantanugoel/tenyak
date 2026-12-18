@@ -5,6 +5,7 @@ use tenyak_model::nemochonk::{NemoConfig, NemoMixer};
 
 use crate::KvDtype;
 
+pub mod bench;
 pub(crate) mod ffn;
 pub(crate) mod gdp;
 pub(crate) mod head;
