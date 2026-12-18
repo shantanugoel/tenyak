@@ -40,8 +40,7 @@ on short prompts, like Qwen4's chat sets.
 
 ## Verified maximum context
 
-The two max-context rows are the largest `--max-len` (a multiple of 64k, `--slots 4`, daily-preset flags) that ran
-on the real machine with **at least 8 GiB of `MemAvailable` left at the minimum**. Configs that ran with less are
+The two max-context rows are the recommended `--max-len` (a multiple of 64k, `--slots 4`, daily-preset flags). Each ran on the real machine with **at least 8 GiB of `MemAvailable` left at the minimum**; a larger length that passed only narrowly may be published but not recommended. Configs that ran with less are
 listed in each model's file as "absolute max, not recommended". A run is one `tools/maxctx` command under
 `tools/gpu --exclusive`, with nothing else heavy on the box and `MemAvailable` back above the start threshold:
 
@@ -75,16 +74,15 @@ keep dense and to keep HC (`T + U + floor`; the startup forecast `S − (T + U)`
 check and the pack-time re-check decide the effective choice), plus one line per automatic downgrade. Those printed
 minima include the calibrated reserve `U`; the pack-time live check still tests `MemAvailable` directly, so actual
 runs can vary around `U`. The plan-level keep-dense minima at
-U = 3.5625 GiB are **114.66 GiB** for BF16/bf16 320k, **116.38 GiB** for BF16/fp8 640k and **115.80 GiB** for
-FP8/bf16 704k; the measured live start `MemAvailable` needed to keep dense coding is **115.5–117.0 GiB** for
+U = 3.5625 GiB are **114.66 GiB** for BF16/bf16 320k, **116.38 GiB** for BF16/fp8 640k and **110.61 GiB** for
+FP8/bf16 640k; the measured live start `MemAvailable` needed to keep dense coding is **115.5–117.0 GiB** for
 BF16/fp8 640k and **113.7–115.0 GiB** for BF16/bf16 320k (the measured ranges from the #113 runs; the dated #114
 rows in the model docs record the new long-run starts 115.66 / 115.74 / 115.81 GiB and minima). Boot runs record the startup residual
 `R_boot = draw − allocated slab − required_peak` (the `effective_peak` residual is informational), check the
 measured minimum and OOM count, and check coding. The recommended Qwen4 DFlash2 row (Qwen4 BF16, fp8 KV, 576k,
 vision and disk on) boots from 103.35 GiB and its plan-level dense/HC minima are ~113.61/~115.27 GiB; its newest
-long-run minimum `MemAvailable` is 9.18 GiB. The 640k config remains published and still boots, but it may run
-without coded weights below about 117 GiB free. FP8/bf16 704k: Stays recommended. Starts near 116 GiB free have run
-both with and without coded weights; without them decode is about 15% slower. The historical tables below
+long-run minimum `MemAvailable` is 9.18 GiB. The BF16/fp8 640k config remains published and still boots, but it may run
+without coded weights below about 117 GiB free. FP8/bf16 is recommended at 640k, not 704k ([why](qwen4-35b-a3b.md#207-re-verification-2026-12-18)); its newest long-run minimum `MemAvailable` is 14.43 GiB (117.09 GiB start, dense+hc). The historical tables below
 predate #112/#113; their old `memplan` columns
 overstated the real minimum by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and
 buffers the old plan left out), and are kept as dated observations, not as current guarantees. Both models plan

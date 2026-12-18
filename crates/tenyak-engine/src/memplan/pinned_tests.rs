@@ -422,7 +422,7 @@ fn six_recommended_maxima_boot_at_110_gib() {
     let maxima = [
         ("Q", "bf16", 327680, "dflash2", 110425951416u64 + BOOT_DELTA),
         ("Q", "fp8", 589824, "dflash2", 110_970_157_240u64),
-        ("F", "bf16", 720896, "dflash2", 111641769144 + BOOT_DELTA),
+        ("F", "bf16", 655360, "dflash2", 106_071_733_944 + BOOT_DELTA),
         ("F", "fp8", 1048576, "dflash2", 97893887672 + BOOT_DELTA),
         ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA),
         ("I", "fp8", 917504, "dspark", 111751604084 - INKLING_ATTN_COPY + BOOT_DELTA),
@@ -446,7 +446,7 @@ fn recommended_dflash2_presets_boot_time_admission_keeps_dense_and_hc_at_115() {
     let recs = [
         ("Q", "bf16", 327680, "D"),
         ("Q", "fp8", 589824, "D"),
-        ("F", "bf16", 720896, "R"),
+        ("F", "bf16", 655360, "H"),
         ("F", "fp8", 1048576, "H"),
     ];
     for (model, dtype, len, stat) in recs {
@@ -508,7 +508,7 @@ fn recommended_dflash2_presets_boot_time_admission_keeps_dense_and_hc_at_115() {
 #[test]
 fn mtp_at_recommended_lengths_and_published_640k_at_115_pins_dense_vs_raw() {
     let cases = [
-        ("F", "bf16", 720896, "R"),
+        ("F", "bf16", 655360, "H"),
         ("Q", "bf16", 327680, "D"),
         ("Q", "fp8", 589824, "D"),
         ("Q", "fp8", 655360, "R"),

@@ -113,10 +113,10 @@ cold = "inkling_ttft_cold"
 
 # ---- non-gate values, each from one unique source line --------------------
 [nongate.max_context_qwen_fp8_bf16]
-value = "704k"
-display = "704k"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) | 103.4 / 18.3" }
-measured = "96bff14"
+value = "640k"
+display = "640k"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**" }
+measured = "a32d9028"
 
 [nongate.max_context_qwen_fp8_fp8]
 value = "1M"
@@ -149,10 +149,10 @@ source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 896k (917,50
 measured = "96bff14"
 
 [nongate.headroom_qwen_fp8_bf16]
-value = "8.24"
-display = "8.2"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 704k (720,896) | 501ee7e | 115.78 | **8.24**" }
-measured = "501ee7e"
+value = "14.43"
+display = "14.4"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**" }
+measured = "a32d9028"
 
 [nongate.headroom_qwen_fp8_fp8]
 value = "20.39"

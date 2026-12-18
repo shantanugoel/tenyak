@@ -587,8 +587,9 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(sorted(c["models"]), ["inkling", "qwen_bf16", "qwen_fp8"])
         self.assertEqual(sorted(c["presets"]), ["inkling", "qwen_bf16", "qwen_fp8"])
         # D4: the user decided in #113 that Qwen BF16/fp8 uses 576k (589824) as
-        # its recommended maximum; 640k stays published and may run raw.
-        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (720896, 1048576), "inkling": (524288, 917504)}
+        # its recommended maximum; 640k stays published and may run raw.  #207
+        # lowered Qwen FP8/bf16 from 704k to 640k, off the 8 GiB floor.
+        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 917504)}
         for mid, (bf16, fp8) in published.items():
             p = c["presets"][mid]
             self.assertEqual(p["model"], mid)

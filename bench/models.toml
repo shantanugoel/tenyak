@@ -11,7 +11,7 @@
 # `perf_order` the order perf measures in (the primary checkpoint first).
 #
 # Values are the recommended maxima, re-verified by #114 with `tools/maxctx`
-# (docs/bench/README.md).  Nothing here is scheduled from:
+# (docs/bench/README.md); #207 for Qwen FP8/bf16.  Nothing here is scheduled from:
 # the floors are the bar later PRs are judged against, not a job list, and a
 # max-context floor is never a matrix row.
 # `context_policy` states per KV dtype what the preset's verified maximum keeps:
@@ -207,7 +207,7 @@ quality = ["exact.4x", "exact.2x", "exact.1x",
 model = "qwen_fp8"
 slots = 4
 min_mem_available_gib = 8
-max_context_tokens = { bf16 = 720896, fp8 = 1048576 }
+max_context_tokens = { bf16 = 655360, fp8 = 1048576 }
 context_policy = { bf16 = "coded", fp8 = "coded" }
 decode = ["fp8_decode_8k_ms", "fp8_decode_64k_ms"]
 prefill = ["fp8_prefill_8k_tps", "fp8_prefill_64k_tps"]

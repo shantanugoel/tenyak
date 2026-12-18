@@ -87,7 +87,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         # every non-gate display is rendered
         for name, e in cfg["nongate"].items():
             self.assertIn(e["display"], readme, name)
-        self.assertIn("8.2 / 20.4 GiB", readme)
+        self.assertIn("14.4 / 20.4 GiB", readme)
         self.assertIn("9.0 / 9.18 GiB", readme)
         self.assertIn("**0.21 s** (cold: 13.3 s)", readme)
         self.assertIn("_Baseline `96bff14af` recorded 2026-12-16; per-metric commits:", readme)
@@ -116,27 +116,27 @@ class ReadmeNumbersTest(unittest.TestCase):
         # missing anchor
         r = self.tree("missing")
         t = self.read(r, "bench/headlines.toml").replace(
-            'anchor = "| FP8 | bf16 | 704k (720,896) | 501ee7e | 115.78 | **8.24**"', 'anchor = "| NOPE | 704k |"', 1)
+            'anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"', 'anchor = "| NOPE | 640k |"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("missing anchor", r, "not found"))
         # duplicated anchor
         r = self.tree("duplicate")
         t = self.read(r, "bench/headlines.toml").replace(
-            'anchor = "| FP8 | bf16 | 704k (720,896) | 501ee7e | 115.78 | **8.24**"', 'anchor = "**recommended max**"', 1)
+            'anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"', 'anchor = "**recommended max**"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("duplicated anchor", r, "occurs"))
         # value absent from the anchored line
         r = self.tree("absent")
         t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "8.24"\ndisplay = "8.2"',
+            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "14.43"\ndisplay = "14.4"',
             '[nongate.headroom_qwen_fp8_bf16]\nvalue = "99.99"\ndisplay = "100.0"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("value absent", r, "absent from the anchored line"))
         # value does not round to display
         r = self.tree("rounding")
         t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "8.24"\ndisplay = "8.2"',
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "8.24"\ndisplay = "8.3"', 1)
+            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "14.43"\ndisplay = "14.4"',
+            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "14.43"\ndisplay = "14.5"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("wrong display", r, "rounds to"))
         # non-gate name collides with a baseline key
@@ -161,7 +161,7 @@ measured = "x"
         root = self.tree()
         path = "docs/bench/qwen4-35b-a3b.md"
         text = self.read(root, path)
-        anchor = "| FP8 | bf16 | 704k (720,896) | 501ee7e | 115.78 | **8.24**"
+        anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"
         line = next(l for l in text.splitlines() if anchor in l)
         self.write(root, path, text.replace(line, f"{RN.START}\n{line}\n{RN.END}", 1))
         cfg, baseline = RN.load(root)
