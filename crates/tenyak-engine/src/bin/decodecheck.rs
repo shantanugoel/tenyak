@@ -11,14 +11,15 @@
 //!       tools/oracle/goldens/tiny-fp32
 //!
 //! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers; the gate's capped
-//! rows use n=3 to skip the QSA layer.  The uncapped FP32 row runs every layer and
-//! proves every captured integer tensor (including the QSA indexer selections) exactly.
-//! Uncapped BF16 shows one step-0 QSA order difference, tracked in #189.
+//! rows use n=3 to skip the QSA layer.  The uncapped rows run every layer on the FP32
+//! and BF16 fixtures and prove every captured integer tensor.  A QSA row may list the
+//! same groups in another order only where it selects every position the query can see
+//! (`golden::qsa_row`); where the budget binds, the order is compared exactly.
 
 use std::path::Path;
 
 use tenyak_engine::checkkit;
-use tenyak_engine::golden::{compare, Golden};
+use tenyak_engine::golden::{compare, qsa_row, Golden, QsaRow};
 use tenyak_engine::Engine;
 use tenyak_model::Config;
 
@@ -55,6 +56,7 @@ fn main() {
     let k = tc.linear_conv_kernel_dim;
     let nkv = tc.num_key_value_heads;
     let hd = tc.head_dim();
+    let group = tc.indexer_compress_ratio;
 
     let mut engine = checkkit::build(checkkit::options(model_dir, prefill.len().max(2), 1, 512, 1)).expect("engine");
     engine.set_capture(true);
@@ -69,7 +71,8 @@ fn main() {
                      ok: &mut bool,
                      checked: &mut usize,
                      skipped: &mut Vec<String>,
-                     rows: usize| {
+                     rows: usize,
+                     pos0: usize| {
         let (caps, caps_i) = engine.take_captures();
         for (name, got) in caps {
             let full = format!("{prefix}{name}");
@@ -143,6 +146,8 @@ fn main() {
                             want.len()
                         );
                         *ok = false;
+                    } else if name.starts_with("qsa.") && name.ends_with("topk_indices") {
+                        *ok &= qsa_capture(&full, &got, &want, rows, pos0, group);
                     } else {
                         let n_diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
                         let same = n_diff == 0;
@@ -163,7 +168,7 @@ fn main() {
 
     // ---- prefill -------------------------------------------------------
     engine.forward(slot, &prefill).expect("prefill");
-    check("prefill.", &mut engine, &mut ok, &mut checked, &mut skipped, prefill.len());
+    check("prefill.", &mut engine, &mut ok, &mut checked, &mut skipped, prefill.len(), 0);
 
     // ---- one token at a time -------------------------------------------
     for (i, tok) in steps.iter().enumerate() {
@@ -175,6 +180,7 @@ fn main() {
             &mut checked,
             &mut skipped,
             1,
+            prefill.len() + i,
         );
     }
 
@@ -193,4 +199,36 @@ fn main() {
     if !ok {
         std::process::exit(1);
     }
+}
+
+/// One QSA selection capture: `rows` rows, the first for the query at position `pos0`.  Prints its
+/// one line; the caller has already checked `got.len() == want.len()`.
+fn qsa_capture(full: &str, got: &[i64], want: &[i64], rows: usize, pos0: usize, group: usize) -> bool {
+    let len = want.len();
+    if rows == 0 || len == 0 || !len.is_multiple_of(rows) {
+        println!("{full:<40} FAIL ({len} entries are not {rows} rows)");
+        return false;
+    }
+    let width = len / rows;
+    let n_diff = got.iter().zip(want).filter(|(a, b)| a != b).count();
+    let mut order_only = false;
+    for r in 0..rows {
+        let at = r * width..(r + 1) * width;
+        match qsa_row(&got[at.clone()], &want[at], pos0 + r, group) {
+            QsaRow::Same => {}
+            QsaRow::OrderOnly => order_only = true,
+            QsaRow::Differs(why) => {
+                println!("{full:<40} FAIL ({n_diff} of {len} entries differ; row {r}: {why})");
+                return false;
+            }
+        }
+    }
+    if order_only {
+        println!(
+            "{full:<40} ok (immaterial: {n_diff} of {len} entries differ in order only, every causal position selected)"
+        );
+    } else {
+        println!("{full:<40} ok ({n_diff} of {len} entries differ)");
+    }
+    true
 }

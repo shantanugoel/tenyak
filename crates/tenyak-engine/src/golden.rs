@@ -179,3 +179,192 @@ fn measure(got: &[f32], want: &[f32]) -> (f32, f32, f32, usize) {
     }
     (max_abs, max_rel, scale, worst)
 }
+
+/// How one QSA selection row compares with the golden's (#189).  A row is upstream's
+/// `select_compression_indices` layout for a query at position `pos`: `len - (group - 1)`
+/// entries of whole groups (`g*group ..= g*group + group - 1`), padded with -1 at the end, then
+/// `group - 1` tail entries `c*group + j` (`c` = complete groups), -1 past `pos`.
+#[derive(Debug, PartialEq)]
+pub enum QsaRow {
+    Same,
+    /// The same groups in another order, and they cover every position the query can see.
+    OrderOnly,
+    Differs(String),
+}
+
+/// True when `row` holds every position `0..=pos`: the selection then attends every key the
+/// query can see, so its order cannot change the output.
+pub fn qsa_covers_all(row: &[i64], pos: usize) -> bool {
+    (0..=pos).all(|i| row.contains(&(i as i64)))
+}
+
+pub fn qsa_row(got: &[i64], want: &[i64], pos: usize, group: usize) -> QsaRow {
+    let differs = |why: &str| QsaRow::Differs(why.to_string());
+    if got == want {
+        return QsaRow::Same;
+    }
+    if got.len() != want.len() {
+        return QsaRow::Differs(format!("length {} against {}", got.len(), want.len()));
+    }
+    // before `group - 1` and any division by `group`
+    if group == 0 {
+        return differs("not budget + tail");
+    }
+    let tail = group - 1;
+    if got.len() < tail || !(got.len() - tail).is_multiple_of(group) {
+        return differs("not budget + tail");
+    }
+    let budget = got.len() - tail;
+    let complete = (pos + 1) / group;
+    for j in 0..tail {
+        let p = complete * group + j;
+        let expect = if p <= pos { p as i64 } else { -1 };
+        if got[budget + j] != expect {
+            return QsaRow::Differs(format!("wrong tail: entry {j} is {}, expected {expect}", got[budget + j]));
+        }
+    }
+    let mut seen = vec![false; complete];
+    let mut padded = false;
+    for (i, chunk) in got[..budget].chunks_exact(group).enumerate() {
+        if chunk.iter().all(|&x| x == -1) {
+            padded = true;
+            continue;
+        }
+        // a negative or huge first entry fails the conversion or the `< complete` test
+        let g = usize::try_from(chunk[0]).map_or(usize::MAX, |x| x / group);
+        if g >= complete || chunk.iter().enumerate().any(|(k, &x)| x != (g * group + k) as i64) {
+            return QsaRow::Differs(format!("chunk {i} is not a complete group"));
+        }
+        if padded {
+            return differs("padding before a group");
+        }
+        if std::mem::replace(&mut seen[g], true) {
+            return QsaRow::Differs(format!("group {g} twice"));
+        }
+    }
+    let sorted = |row: &[i64]| {
+        let mut v = row.to_vec();
+        v.sort_unstable();
+        v
+    };
+    if sorted(got) != sorted(want) {
+        return differs("selects other groups");
+    }
+    if !qsa_covers_all(got, pos) {
+        return differs("the budget binds: order is compared exactly");
+    }
+    QsaRow::OrderOnly
+}
+
+#[cfg(test)]
+mod qsa_tests {
+    use super::{qsa_covers_all, qsa_row, QsaRow};
+
+    /// `groups` whole groups of 4, padded with -1 to 32 entries, then the 3-entry `tail`.
+    fn row(groups: &[i64], tail: [i64; 3]) -> Vec<i64> {
+        let mut v: Vec<i64> = groups.iter().flat_map(|&g| (0..4).map(move |k| g * 4 + k)).collect();
+        v.resize(32, -1);
+        v.extend(tail);
+        v
+    }
+    // the tiny goldens' own rows: step 0 (pos 32) of each fixture, step 3 (pos 35) of both
+    fn fp32_step0() -> Vec<i64> {
+        row(&[6, 4, 3, 2, 5, 0, 7, 1], [32, -1, -1])
+    }
+    fn bf16_step0() -> Vec<i64> {
+        row(&[6, 4, 3, 5, 2, 0, 7, 1], [32, -1, -1])
+    }
+    fn step3() -> Vec<i64> {
+        row(&[3, 5, 1, 7, 2, 0, 8, 6], [-1, -1, -1])
+    }
+    /// `got`'s chunk `i` replaced.
+    fn with_chunk(mut got: Vec<i64>, i: usize, chunk: [i64; 4]) -> Vec<i64> {
+        got[i * 4..(i + 1) * 4].copy_from_slice(&chunk);
+        got
+    }
+    fn why(got: &[i64], want: &[i64], pos: usize) -> String {
+        match qsa_row(got, want, pos, 4) {
+            QsaRow::Differs(why) => why,
+            other => panic!("expected Differs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_row_is_same() {
+        assert_eq!(qsa_row(&fp32_step0(), &fp32_step0(), 32, 4), QsaRow::Same);
+    }
+
+    #[test]
+    fn step0_reorder_is_order_only() {
+        assert_eq!(fp32_step0().iter().zip(bf16_step0()).filter(|(a, b)| **a != *b).count(), 8);
+        assert_eq!(qsa_row(&fp32_step0(), &bf16_step0(), 32, 4), QsaRow::OrderOnly);
+    }
+
+    #[test]
+    fn changed_group_fails() {
+        // group 8 is not complete at position 32
+        let got = with_chunk(fp32_step0(), 3, [32, 33, 34, 35]);
+        assert_eq!(why(&got, &bf16_step0(), 32), "chunk 3 is not a complete group");
+    }
+
+    #[test]
+    fn duplicate_group_fails() {
+        let got = with_chunk(fp32_step0(), 3, [0, 1, 2, 3]);
+        assert_eq!(why(&got, &bf16_step0(), 32), "group 0 twice");
+    }
+
+    #[test]
+    fn misaligned_group_fails() {
+        for chunk in [[9, 10, 11, 12], [8, 9, 11, 10], [-4, -3, -2, -1], [i64::MAX, 0, 0, 0], [i64::MIN, 0, 0, 0]] {
+            let got = with_chunk(fp32_step0(), 3, chunk);
+            assert_eq!(why(&got, &bf16_step0(), 32), "chunk 3 is not a complete group", "{chunk:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_tail_fails() {
+        let got = row(&[6, 4, 3, 2, 5, 0, 7, 1], [-1, -1, -1]);
+        assert_eq!(why(&got, &bf16_step0(), 32), "wrong tail: entry 0 is -1, expected 32");
+        // not the layout at all: no group size, a short row, a row that is not budget + tail
+        let (a, b) = (fp32_step0(), bf16_step0());
+        assert_eq!(qsa_row(&a, &b, 32, 0), QsaRow::Differs("not budget + tail".into()));
+        assert_eq!(why(&a[..2], &b[1..3], 32), "not budget + tail");
+        assert_eq!(why(&a[..34], &b[..34], 32), "not budget + tail");
+        assert_eq!(why(&a[..34], &b, 32), "length 34 against 35");
+    }
+
+    #[test]
+    fn partial_padding_fails() {
+        let got = with_chunk(fp32_step0(), 3, [8, 9, -1, -1]);
+        assert_eq!(why(&got, &bf16_step0(), 32), "chunk 3 is not a complete group");
+    }
+
+    #[test]
+    fn padding_before_group_fails() {
+        let want = row(&[0, 1], [8, 9, -1]);
+        let mut got = row(&[0], [8, 9, -1]);
+        got[8..12].copy_from_slice(&[4, 5, 6, 7]);
+        assert_eq!(why(&got, &want, 9), "padding before a group");
+        assert_eq!(qsa_row(&row(&[1, 0], [8, 9, -1]), &want, 9, 4), QsaRow::OrderOnly);
+    }
+
+    #[test]
+    fn budget_bound_reorder_fails() {
+        let got = row(&[5, 3, 1, 7, 2, 0, 8, 6], [-1, -1, -1]);
+        assert_eq!(why(&got, &step3(), 35), "the budget binds: order is compared exactly");
+    }
+
+    #[test]
+    fn budget_bound_changed_group_fails() {
+        // group 4 is complete at position 35, and the golden does not select it
+        let got = with_chunk(step3(), 1, [16, 17, 18, 19]);
+        assert_eq!(why(&got, &step3(), 35), "selects other groups");
+    }
+
+    #[test]
+    fn covers_all_matches_forwardcheck() {
+        let rows: [&[i64]; 3] = [&[0, -1, -1], &[1, 0, -1], &[2, 0, 1]];
+        assert!(rows.iter().enumerate().all(|(r, row)| qsa_covers_all(row, r)));
+        assert!(!qsa_covers_all(&[2, 0, -1], 2));
+    }
+}

@@ -525,9 +525,9 @@ class GateModelsTest(unittest.TestCase):
         # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
         # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row;
-        # #117 added the two tiny verifycheck rows
+        # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 82, 4, 7])
+                         [11, 83, 4, 7])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -986,12 +986,15 @@ class GateModelsTest(unittest.TestCase):
         cells, _ = self.cells([("fast", "prefixcheck tiny Inkling faults", True, "faults: all 6 sections passed")])
         self.assertEqual(cells["fast.tiny_prefix_faults"]["cells"]["inkling"], gm.PASS)
         self.assertEqual(cells["fast.tiny_prefix_faults"]["cells"]["qwen_bf16"], gm.NOT_RUN)
-        # fast.tiny_decode needs the uncapped FP32 row too: the two capped rows alone leave it incomplete
+        # fast.tiny_decode needs both uncapped rows too: without either one it is incomplete
         capped = [("fast", "decodecheck", True, "exactly the 3 known failures"),
                   ("fast", "decodecheck coded", True, "exactly the 3 known failures")]
         cells, _ = self.cells(capped)
         self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.NOT_RUN)
-        cells, _ = self.cells(capped + [("fast", "decodecheck uncapped", True, "ok")])
+        fp32 = ("fast", "decodecheck uncapped", True, "ok")
+        cells, _ = self.cells(capped + [fp32])
+        self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        cells, _ = self.cells(capped + [fp32, ("fast", "decodecheck uncapped bf16", True, "ok")])
         self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.PASS)
         cells, _ = self.cells(capped + [("fast", "decodecheck uncapped", False, "rc=101")])
         self.assertEqual(cells["fast.tiny_decode"]["cells"]["qwen_bf16"], gm.FAIL)
@@ -1755,7 +1758,7 @@ class GateModelsTest(unittest.TestCase):
                     if e[0] != "metric" and e[1] in ("fast", "cpu", "sanitize"):
                         self.assertIn((e[1], e[2]), produced, f"{r['id']} / {mid}: {e[1]} {e[2]}")
                         checked.add((e[1], e[2]))
-        self.assertGreater(len(checked), 80)  # not vacuous: 87 distinct labels today
+        self.assertGreater(len(checked), 80)  # not vacuous: 104 distinct labels today
 
     def test_measure_walks_the_perf_order(self):
         """perf measures the manifest's perf_order, the primary first, and skips an
@@ -2514,6 +2517,68 @@ class GateModelsTest(unittest.TestCase):
         # the callback itself marks a bad log as a failed row
         g.run = lambda name, cmd, **kw: (0, "")
         rows[0][2]()
+        self.assertFalse(g.checks[-1][2])
+
+    def test_decodecheck_uncapped_bf16_callback_and_verdict(self):
+        """The BF16 row (#189): exact argv, and a verdict that takes exactly the measured outcome:
+        step 0 order-only, steps 1-7 exact, the FP32 row's three floats and one more."""
+        mod = gate_module()
+        self.assertEqual(mod.DECODECHECK_KNOWN_BF16, [
+            "step.6.deltanet.0.core", "step.7.deltanet.2.core", "step.7.deltanet.2.norm_out",
+            "step.7.deltanet.2.out"])
+        exact = lambda i: f"{f'step.{i}.qsa.3.topk_indices':<40} ok (0 of 35 entries differ)"
+        order = lambda i, n=8: (f"{f'step.{i}.qsa.3.topk_indices':<40} ok (immaterial: {n} of 35 entries differ "
+                                f"in order only, every causal position selected)")
+        all_exact = self._dc_good(488, failures=mod.DECODECHECK_KNOWN_BF16, status="SOME FAILED")
+        good = all_exact.replace(exact(0), order(0))
+        g = self._gate(mod, stages=("fast",))
+        items = g.tiny_items()
+        names = [i[1] for i in items]
+        self.assertEqual(names.count("decodecheck uncapped bf16"), 1)
+        at = names.index("decodecheck uncapped bf16")
+        self.assertEqual(at, names.index("decodecheck uncapped") + 1)
+        calls = []
+
+        def run(name, cmd, env=None, real=False, timeout=3600, cwd=None, hold="default"):
+            calls.append((name, list(cmd), env))
+            return 1, good
+
+        g.run = run
+        items[at][2]()
+        self.assertEqual(calls, [(
+            "decodecheck uncapped bf16",
+            [f"{mod.T}/decodecheck", mod.TINY_MODELS[0], mod.TINY_QWEN["goldens"]["bf16"]],
+            None)])
+        self.assertEqual(g.checks[-1][:3], ("fast", "decodecheck uncapped bf16", True))
+        v = mod.decodecheck_uncapped_verdict
+        self.assertEqual(v(1, good, "bf16"), (
+            True, "488 checks; 8 QSA (step 0 order-only) + 32 router integer tensors proven; pinned floats only"))
+        fp32_only = self._dc_good(488, failures=mod.DECODECHECK_KNOWN, status="SOME FAILED")
+        bads = {
+            "all exact": all_exact,
+            "the FP32 row's three floats only": fp32_only.replace(exact(0), order(0)),
+            "order-only at step 1": good.replace(exact(1), order(1)),
+            "4 of 35 at step 0": good.replace(order(0), order(0, 4)),
+            "0 of 35 order-only at step 0": good.replace(order(0), order(0, 0)),
+            "a QSA FAIL": good.replace(exact(3), f"{'step.3.qsa.3.topk_indices':<40} FAIL (8 of 35 entries differ; "
+                                       "row 0: the budget binds: order is compared exactly)"),
+            "step 0 twice": good + order(0) + "\n",
+            "step 0 missing": good.replace(order(0) + "\n", ""),
+            "a fifth float": good.replace(
+                "\n\n", f"\n{'step.6.deltanet.0.norm_out':<40} FAIL (max abs 0.5 > 0.02)\n\n", 1),
+        }
+        for name, out in bads.items():
+            with self.subTest(bad=name):
+                self.assertNotEqual(out, good)
+                self.assertFalse(v(1, out, "bf16")[0], name)
+        self.assertFalse(v(0, good, "bf16")[0])
+        # the FP32 row stays exact, and an unknown golden is an error, not a default
+        self.assertFalse(v(1, fp32_only.replace(exact(0), order(0)))[0])
+        self.assertFalse(v(1, good, "fp32")[0])
+        with self.assertRaises(ValueError):
+            v(1, good, "bf-16")
+        g.run = lambda name, cmd, **kw: (0, "")
+        items[at][2]()
         self.assertFalse(g.checks[-1][2])
 
     # ---- #96: the real Inkling checkpoint's correctness rows -------------
