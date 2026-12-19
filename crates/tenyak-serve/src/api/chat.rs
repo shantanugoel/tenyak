@@ -72,15 +72,7 @@ impl Api {
         let tools = tools.iter().map(ToolDef::from_value).collect::<Result<Vec<_>, _>>()?;
         let spec = Spec { json, tools, choice, parallel: req.parallel_tool_calls.unwrap_or(true) };
         let fmt = self.tok.chat_format();
-        let toks = if fmt.caps().grammar_tool_tokens {
-            let (open_name, close_name) = fmt.tool_delimiters();
-            match (self.tok.special_token_id(open_name), self.tok.special_token_id(close_name)) {
-                (Some(open), Some(close)) => Some(ToolTokens { open, close }),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let toks = ToolTokens::for_tokenizer(&self.tok);
         let Some(lark) = build_lark(fmt, &spec, toks, thinking)? else {
             return Ok(None);
         };

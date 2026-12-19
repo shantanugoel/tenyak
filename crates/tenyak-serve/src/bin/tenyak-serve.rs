@@ -509,7 +509,6 @@ fn main() {
         std::process::exit(1);
     });
     let caps = model_cfg.caps();
-    let text_completions_only = !caps.chat_format.has_chat_template();
     if !caps.sequence_fork {
         if a.prefix_cache_gb.is_some() || a.prefix_store_dir.is_some() {
             eprintln!("{} does not support prefix caching yet", caps.name);
@@ -724,7 +723,6 @@ fn main() {
         (Arc::new(NoVideoProcessor), "none".to_string())
     };
     let mut api = Api::new(handle, tok, a.model_id.clone(), processor);
-    api.text_completions_only = text_completions_only;
     api.video = video;
     api.media = MediaPolicy {
         allow_remote: !a.no_remote_media,

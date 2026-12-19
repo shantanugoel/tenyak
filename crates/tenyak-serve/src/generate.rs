@@ -1429,6 +1429,137 @@ mod tests {
     }
 
     #[test]
+    fn mistral_streaming_matches_reference_for_every_byte_split() {
+        use std::collections::{HashMap, HashSet};
+
+        let tok = crate::test_tok::mistral();
+        let eos = tok.special_token_id("</s>").unwrap();
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json");
+        let fixture: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&fixture_path)
+                .unwrap_or_else(|e| panic!("{}: {e}", fixture_path.display())),
+        )
+        .expect("mistral chat fixture is valid JSON");
+        let specials: HashSet<u32> =
+            tok.special_tokens().into_iter().map(|(_, id)| id).collect();
+        let single: HashMap<u8, u32> = (0..tok.vocab_size() as u32)
+            .filter(|id| !specials.contains(id))
+            .filter_map(|id| {
+                let b = tok.core().token_bytes(id)?;
+                (b.len() == 1).then_some((b[0], id))
+            })
+            .collect();
+        assert_eq!(single.len(), 256, "every byte has a one-byte token");
+        // Split every ordinary token into one token per byte; control tokens stay
+        // atomic, as the model emits them.
+        let byte_split = |ids: &[u32]| -> Vec<u32> {
+            let mut out = Vec::new();
+            for &t in ids {
+                if specials.contains(&t) {
+                    out.push(t);
+                    continue;
+                }
+                for &b in tok.core().token_bytes(t).expect("token bytes") {
+                    out.push(*single.get(&b).expect("one-byte token"));
+                }
+            }
+            out
+        };
+        let fields = |ev: &GenEvent| match ev {
+            GenEvent::Done { finish, content, reasoning, tool_text, .. } => {
+                (*finish, content.clone(), reasoning.clone(), tool_text.clone())
+            }
+            _ => panic!("expected Done"),
+        };
+
+        let responses = fixture["responses"].as_array().expect("fixture responses");
+        assert!(!responses.is_empty());
+        for case in responses {
+            let name = case["name"].as_str().unwrap();
+            let ids: Vec<u32> = case["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let byte_ids = byte_split(&ids);
+            assert_eq!(
+                tok.decode(&byte_ids),
+                tok.decode(&ids),
+                "{name}: byte split changes no text"
+            );
+
+            let (deltas, done) = drive(tok.clone(), &ids, true, false, true, vec![eos], None);
+            let (byte_deltas, byte_done) =
+                drive(tok.clone(), &byte_ids, true, false, true, vec![eos], None);
+            let joined = |deltas: &[(String, String)]| -> (String, String) {
+                (
+                    deltas.iter().map(|(c, _)| c.as_str()).collect(),
+                    deltas.iter().map(|(_, r)| r.as_str()).collect(),
+                )
+            };
+            let (streamed_content, streamed_reasoning) = joined(&deltas);
+            let (byte_content, byte_reasoning) = joined(&byte_deltas);
+            assert_eq!(streamed_content, byte_content, "{name}: streamed content at every byte");
+            assert_eq!(streamed_reasoning, byte_reasoning, "{name}: streamed reasoning at every byte");
+            assert_eq!(
+                fields(&done),
+                fields(&byte_done),
+                "{name}: Done fields at every byte"
+            );
+
+            let want_reasoning = case["reasoning_content"].as_str().unwrap_or("");
+            let want_content = case["content"].as_str().unwrap_or("");
+            assert_eq!(streamed_reasoning, want_reasoning, "{name}: reasoning");
+            assert_eq!(streamed_content, want_content, "{name}: content");
+
+            for (done, tag) in [(&done, "whole"), (&byte_done, "byte-split")] {
+                let ids = match done {
+                    GenEvent::Done { token_ids, .. } => token_ids,
+                    _ => unreachable!(),
+                };
+                let parsed = tok
+                    .parse_assistant_response_ids(ids)
+                    .unwrap_or_else(|e| panic!("{name} ({tag}): parse: {e}"));
+                assert_eq!(
+                    parsed.reasoning_content.as_deref(),
+                    case["reasoning_content"].as_str(),
+                    "{name} ({tag}): parsed reasoning"
+                );
+                assert_eq!(
+                    parsed.content.as_deref(),
+                    case["content"].as_str(),
+                    "{name} ({tag}): parsed content"
+                );
+                let want_calls = case["tool_calls"].as_array().unwrap();
+                assert_eq!(
+                    parsed.tool_calls.len(),
+                    want_calls.len(),
+                    "{name} ({tag}): tool call count"
+                );
+                for (got, want) in parsed.tool_calls.iter().zip(want_calls) {
+                    assert_eq!(
+                        got.id.as_deref(),
+                        want["id"].as_str(),
+                        "{name} ({tag}): tool id"
+                    );
+                    assert_eq!(
+                        got.name,
+                        want["name"].as_str().unwrap(),
+                        "{name} ({tag}): tool name"
+                    );
+                    assert_eq!(
+                        serde_json::Value::Object(got.arguments.clone()),
+                        want["arguments"],
+                        "{name} ({tag}): tool arguments"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn qwen4_streaming_preserves_think_and_tool_call_behavior() {
         let tok = crate::test_tok::qwen4();
         let eos = tok.special_token_id(ChatFormat::Qwen4.end_of_turn_token()).unwrap();

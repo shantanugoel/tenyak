@@ -226,15 +226,7 @@ fn main() {
     ];
 
     let grammars = Grammars::new(tok.clone(), vocab, im_end);
-    let tool_tokens = if fmt.caps().grammar_tool_tokens {
-        let (open_name, close_name) = fmt.tool_delimiters();
-        Some(ToolTokens {
-            open: tok.special_token_id(open_name).expect("tool open"),
-            close: tok.special_token_id(close_name).expect("tool close"),
-        })
-    } else {
-        None
-    };
+    let tool_tokens = ToolTokens::for_tokenizer(&tok);
     let larks: Vec<String> = cases
         .iter()
         .map(|c| build_lark(fmt, &c.spec, tool_tokens, c.thinking).expect("grammar").expect("a grammar"))

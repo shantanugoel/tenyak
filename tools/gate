@@ -857,6 +857,7 @@ def _project(c):
         mixed_engine[pre] = dict(c["drafters"][presets[mid]["mixed_drafter"]]["engine"])
     mixed_tol = gate_models.mixed_tol(c)
     fp8_mid, ink_mid = owner("fp8"), owner("inkling")
+    nemo_mid = next(mid for mid in order if models[mid]["arch"] == "nemochonk")
     # the two prompt sets the recipes index directly
     need("2x" in models[primary]["sets"], f"models.{primary}.sets",
          "the gate's KV rows run a 2-stream multibench of the primary checkpoint")
@@ -868,6 +869,7 @@ def _project(c):
         "MODEL": models[primary]["path"],
         "FP8_MODEL": models[fp8_mid]["path"],
         "INK_MODEL": models[ink_mid]["path"],
+        "NEMO_MODEL": models[nemo_mid]["path"],
         "DFLASH": dflash["path"],
         "OPTIONAL": {models[mid]["exact_stage"]: models[mid]["path"] for mid in order if models[mid]["optional"]},
         "CHAT": fixtures["chat_dir"],
@@ -909,7 +911,7 @@ except gate_models.ManifestError as x:
     sys.stderr.write(f"gate: {x}\n")
     sys.exit(2)
 
-MODEL, FP8_MODEL, INK_MODEL, DFLASH = _P["MODEL"], _P["FP8_MODEL"], _P["INK_MODEL"], _P["DFLASH"]
+MODEL, FP8_MODEL, INK_MODEL, NEMO_MODEL, DFLASH = _P["MODEL"], _P["FP8_MODEL"], _P["INK_MODEL"], _P["NEMO_MODEL"], _P["DFLASH"]
 # stages the default run may skip: each needs its optional checkpoint
 OPTIONAL = _P["OPTIONAL"]
 CHAT = _P["CHAT"]
@@ -1227,6 +1229,8 @@ FILE_TEST = {
                      FIX["essay_ids"], FIX["essay_txt"], FIX["prompt_16k"])},
         **{f"{CHAT}/{n}{e}": "saved_ids_and_retokenized_sources"
            for n in ("write", "code", "zh") for e in (".ids", ".json")},
+        "refdata/nemochonk/hf/tekken.json": "mistral_chat_matches_reference_and_rejects_offset_999",
+        "refdata/nemochonk/hf/params.json": "nemo_chonk_sampling_defaults_follow_the_model_card",
         FIX["test_image"]: "enum_dispatch_and_real_test_assets",
         "refdata/jpeg/orient6.jpg": "enum_dispatch_and_real_test_assets",
         **{f"refdata/jpeg/{n}": "matches_hf_oracle_goldens_bit_exact"
@@ -1256,7 +1260,7 @@ NEEDS = {
              _P["TINY_INKLING_TABLE"]["goldens"]["decode_fp32"],
              _P["TINY_INKLING_TABLE"]["goldens"]["decode_bf16"],
              TINY_NEMO_TABLE["paths"]["default"], TINY_NEMO_TABLE["goldens"]["served"]],
-    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
+    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL, NEMO_MODEL],
     "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
                 _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
                 _P["ORACLES_QWEN"]["vision_fp32"], _P["ORACLES_QWEN"]["image"], _P["ORACLES_QWEN"]["video"],
@@ -2478,6 +2482,8 @@ class Gate:
         if os.path.isdir(os.path.join(ROOT, INK_MODEL)):  # CPU only; the one run of Inkling's grammar cases
             check("grammarcheck inkling", [f"{T}/grammarcheck", INK_MODEL], r"grammarcheck: PASS",
                   detail_re=r"^(all cases: .*?);")
+        check("grammarcheck nemochonk", [f"{T}/grammarcheck", NEMO_MODEL], r"grammarcheck: PASS",
+              detail_re=r"^(all cases: .*?);")
         check("README headline", ["python3", "tools/readme-numbers", "--check"],
               r"^readme-numbers: README headline matches$",
               detail_re=r"^(readme-numbers: README headline matches)$")

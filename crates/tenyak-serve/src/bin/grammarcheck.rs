@@ -421,15 +421,7 @@ fn main() {
     let eos = tok
         .special_token_id(fmt.end_of_turn_token())
         .expect("end-of-turn special token");
-    let tools = if fmt.caps().grammar_tool_tokens {
-        let (open_name, close_name) = fmt.tool_delimiters();
-        match (tok.special_token_id(open_name), tok.special_token_id(close_name)) {
-            (Some(open), Some(close)) => Some(ToolTokens { open, close }),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let tools = ToolTokens::for_tokenizer(&tok);
     let t0 = Instant::now();
     let g = Grammars::new(tok.clone(), vocab, eos);
     let _ = g.compile("start: \"x\"").expect("a trivial grammar");

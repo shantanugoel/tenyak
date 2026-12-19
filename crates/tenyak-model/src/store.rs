@@ -1396,7 +1396,7 @@ impl ModelStore {
                     && dir.join(filename).exists()
             })
         };
-        let stem = if dir.join("params.json").is_file() && !dir.join("config.json").exists() {
+        let stem = if crate::config::params_without_config(dir) {
             "consolidated"
         } else {
             "model"

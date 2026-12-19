@@ -1535,13 +1535,18 @@ fn checkpoint_quant(
     }
 }
 
+/// Whether `dir` is a NemoChonk checkpoint: `params.json` with no `config.json`.
+pub fn params_without_config(dir: &Path) -> bool {
+    dir.join("params.json").is_file() && !dir.join("config.json").exists()
+}
+
 impl ModelConfig {
     /// Load a checkpoint config directory, supporting both nested `text_config`
     /// and flat text-only `config.json`, plus auto-loading `hf_quant_config.json`.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let p = dir.join("config.json");
         let s = match std::fs::read_to_string(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join("params.json").is_file() => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && params_without_config(dir) => {
                 let path = dir.join("params.json");
                 let params = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let params = serde_json::from_str::<serde_json::Value>(&params)

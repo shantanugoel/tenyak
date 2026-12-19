@@ -56,7 +56,7 @@ fn main() {
         }
     }
     let t0 = Instant::now();
-    let store = if dir.join("config.json").exists() || dir.join("params.json").exists() {
+    let store = if dir.join("config.json").exists() || tenyak_model::config::params_without_config(dir) {
         let cfg = ModelConfig::from_dir(dir).unwrap_or_else(|e| {
             eprintln!("tenyak-hold: {e}");
             std::process::exit(1);

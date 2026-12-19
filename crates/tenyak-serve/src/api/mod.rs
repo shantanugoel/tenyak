@@ -98,7 +98,6 @@ pub struct Api {
     pub worker: WorkerHandle,
     pub tok: Arc<Tokenizer>,
     pub model_id: String,
-    pub text_completions_only: bool,
     pub processor: Arc<dyn ImageProcessor>,
     pub video: Arc<dyn VideoProcessor>,
     /// Where media may be fetched from.
@@ -183,20 +182,33 @@ impl Default for ModelDefaults {
 }
 
 impl ModelDefaults {
-    /// Read `<model-dir>/generation_config.json`.
+    /// The checkpoint's own defaults before `generation_config.json` or the
+    /// server's flags.  NemoChonk ships no `generation_config.json`; its model
+    /// card's recommended sampling is `temperature=1.0`, `top_p=1.0` and
+    /// `min_p=0.005` for every reasoning effort.
+    fn checkpoint_defaults(model_dir: &std::path::Path) -> Self {
+        if tenyak_model::config::params_without_config(model_dir) {
+            ModelDefaults { temperature: 1.0, top_p: 1.0, min_p: 0.005, ..Self::default() }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Read `<model-dir>/generation_config.json`, over the checkpoint's own defaults.
     ///
-    /// A missing or malformed file is not an error: the OpenAI defaults are a
-    /// reasonable fallback, and refusing to serve because of an optional
-    /// metadata file would be worse than serving with them.
+    /// A missing or malformed file is not an error: the checkpoint's defaults
+    /// (or OpenAI's when it declares none) are a reasonable fallback, and
+    /// refusing to serve because of an optional metadata file would be worse
+    /// than serving with them.
     pub fn load(model_dir: &std::path::Path) -> Self {
+        let d = Self::checkpoint_defaults(model_dir);
         let path = model_dir.join("generation_config.json");
         let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self::default();
+            return d;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Self::default();
+            return d;
         };
-        let d = Self::default();
         let f = |k: &str, dflt: f32| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(dflt);
         ModelDefaults {
             temperature: f("temperature", d.temperature),
@@ -291,7 +303,6 @@ impl Api {
             worker,
             tok,
             model_id,
-            text_completions_only: false,
             processor,
             video: Arc::new(NoVideoProcessor),
             media: MediaPolicy::default(),
@@ -782,11 +793,6 @@ impl Handler for Api {
         if !public && !self.authorised(req) {
             return conn.send(&shape(error(401, "authentication_error", "missing or wrong API key")));
         }
-        if self.text_completions_only && req.method == "POST"
-            && matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses")
-        {
-            return conn.send(&shape(error(400, "invalid_request_error", "This model does not support chat completions, messages or responses yet; use /v1/completions")));
-        }
         let generate = req.method == "POST"
             && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses");
         // counted before the draining check, so a drain that finds none in
@@ -1150,6 +1156,38 @@ mod tests {
         assert!(d.sampling(&r.sampling).is_err());
         let r = chat(json!({"messages": [], "min_p": 1.5}));
         assert!(d.sampling(&r.sampling).is_err());
+    }
+
+    #[test]
+    fn nemo_chonk_sampling_defaults_follow_the_model_card() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../refdata/nemochonk/hf");
+        assert!(
+            dir.join("params.json").is_file(),
+            "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+            dir.join("params.json").display()
+        );
+        let d = ModelDefaults::load(&dir);
+        assert_eq!(
+            d,
+            ModelDefaults {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.005,
+                ..Default::default()
+            }
+        );
+        let r = chat(json!({"messages": []}));
+        let p = d.sampling(&r.sampling).unwrap();
+        assert_eq!(
+            (p.temperature, p.top_p, p.top_k, p.min_p),
+            (1.0, 1.0, 0, 0.005)
+        );
+        // A request's own values win over the checkpoint's defaults.
+        let r = chat(json!({"messages": [], "temperature": 0.0, "min_p": 0.0}));
+        let p = d.sampling(&r.sampling).unwrap();
+        assert_eq!((p.temperature, p.min_p), (0.0, 0.0));
     }
 
     #[test]

@@ -34,9 +34,6 @@ pub struct PromptLoader {
     /// only saved ids can be read, checked against the vocabulary.
     tok: Option<Tokenizer>,
     vocab: usize,
-    /// NemoChonk has no chat template yet; its benchmarks pass saved ids
-    /// tokenized with its own tokenizer (checked against the vocabulary).
-    saved_ids: bool,
 }
 
 impl PromptLoader {
@@ -57,11 +54,7 @@ impl PromptLoader {
         };
         // the unpadded vocabulary: rows past it are padding the logits never
         // carry
-        Ok(Self {
-            tok,
-            vocab: cfg.common.unpadded_vocab_size,
-            saved_ids: !cfg.caps().chat_format.has_chat_template(),
-        })
+        Ok(Self { tok, vocab: cfg.common.unpadded_vocab_size })
     }
 
     pub fn tokenizer(&self) -> Option<&Tokenizer> {
@@ -72,11 +65,9 @@ impl PromptLoader {
     /// tokenizer is Qwen4's (its chat format *and* its vocabulary; the tiny
     /// test tokenizer has the format but 532 tokens), or there is none.
     pub fn takes_saved_ids(&self) -> bool {
-        self.saved_ids
-            || self
-                .tok
-                .as_ref()
-                .is_none_or(|t| t.chat_format() == ChatFormat::Qwen4 && t.vocab_size() == SAVED_IDS_VOCAB)
+        self.tok
+            .as_ref()
+            .is_none_or(|t| t.chat_format() == ChatFormat::Qwen4 && t.vocab_size() == SAVED_IDS_VOCAB)
     }
 
     fn tok(&self, path: &Path) -> Result<&Tokenizer, String> {

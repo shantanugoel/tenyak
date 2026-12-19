@@ -352,7 +352,6 @@ impl ImageProcessor {
                 );
                 Ok((Self::NemoChonk(cfg), desc))
             }
-            _ => Err(format!("{} checkpoints do not support this operation", model.caps().name)),
         }
     }
 

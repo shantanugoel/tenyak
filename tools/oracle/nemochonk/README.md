@@ -61,7 +61,8 @@ deferred MTP and vision weights. Forward workspace sizing comes with the runner.
 `Dockerfile` builds Mistral's vLLM fork for GB10 (`docker build -t tenyak-nemochonk-ref tools/oracle/nemochonk`).
 `real/run.sh` runs it on the published checkpoint and saves tokens, logits and
 the values between layers; `real/realcheck.py` feeds those values through
-`tiny.py`'s math one layer at a time:
+`tiny.py`'s math one layer at a time (`real/refmodel.py` holds the shared
+real-weight model setup of the `real/` scripts):
 
 ```bash
 refdata/venv-oracle/bin/python tools/oracle/nemochonk/real/realcheck.py \

@@ -221,6 +221,22 @@ pub struct ToolTokens {
     pub close: u32,
 }
 
+impl ToolTokens {
+    /// The tool-call control tokens of `tok`'s chat format, or `None` when the
+    /// format's grammar does not use control tokens or the vocabulary lacks them.
+    pub fn for_tokenizer(tok: &Tokenizer) -> Option<Self> {
+        let fmt = tok.chat_format();
+        if !fmt.caps().grammar_tool_tokens {
+            return None;
+        }
+        let (open_name, close_name) = fmt.tool_delimiters();
+        Some(Self {
+            open: tok.special_token_id(open_name)?,
+            close: tok.special_token_id(close_name)?,
+        })
+    }
+}
+
 /// The Lark grammar for `spec` in `format`, or `None` when nothing is
 /// constrained (no `response_format`, no strict tool, `tool_choice` `auto`).
 ///

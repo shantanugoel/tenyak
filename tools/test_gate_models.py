@@ -502,7 +502,7 @@ class GateModelsTest(unittest.TestCase):
             if p.startswith("refdata/oracle/"):
                 self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
         # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 16, 4, 16, 11, 7, 10, 22, 10])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [32, 16, 5, 16, 11, 7, 10, 22, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
@@ -529,7 +529,7 @@ class GateModelsTest(unittest.TestCase):
         # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row;
         # #190 the tiny Inkling batchcheck row
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 85, 4, 7])
+                         [11, 85, 4, 8])
         self.assertEqual(len(mod.MULTI_KEYS), 24)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
