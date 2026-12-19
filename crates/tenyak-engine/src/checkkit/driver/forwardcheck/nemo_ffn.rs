@@ -576,12 +576,18 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         _ => unreachable!(),
     };
     let dense = FfnWeights::resolve(store, &format!("layers.{layer0}.ffn.ffn")).unwrap();
+    let dense_block = find_block(cfg, b0);
     let dense_x = forward
-        .f32s(&format!("block.{}.ffn_input", find_block(cfg, b0)))
+        .f32s(&format!("block.{dense_block}.ffn_input"))
+        .unwrap();
+    let dense_want = forward
+        .f32s(&format!("block.{dense_block}.mlp_output"))
         .unwrap();
     let mut batch_out = Vec::new();
+    let mut solo_ok = true;
     for r in 0..4 {
         let slice = &dense_x[r * fx.hidden..(r + 1) * fx.hidden];
+        let want = &dense_want[r * fx.hidden..(r + 1) * fx.hidden];
         fx.upload(&fx.input, slice);
         fx.ffn
             .decode(
@@ -593,9 +599,34 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
             )
             .unwrap();
         fx.stream.sync().unwrap();
-        let solo = download(&fx.output, fx.hidden);
-        compare_bits("dense solo", &solo, &solo);
-        batch_out.push(solo);
+        let solo1 = download(&fx.output, fx.hidden);
+        fx.ffn
+            .decode(
+                &fx.stream,
+                &dense,
+                fx.input.as_ptr(),
+                fx.output.as_ptr(),
+                1,
+            )
+            .unwrap();
+        fx.stream.sync().unwrap();
+        let solo2 = download(&fx.output, fx.hidden);
+        compare_bits("dense solo repeat", &solo1, &solo2);
+        let e1 = relative_l2(&solo1, want);
+        let e2 = relative_l2(&solo2, want);
+        let good = solo1.iter().all(|v| v.is_finite())
+            && solo2.iter().all(|v| v.is_finite())
+            && e1.is_finite()
+            && e2.is_finite()
+            && e1 <= BF16_OUT_BOUND
+            && e2 <= BF16_OUT_BOUND;
+        if !good {
+            solo_ok = false;
+            println!(
+                "NemoChonk tiny dense solo row {r}: rel L2 {e1:.3e} / {e2:.3e} > {BF16_OUT_BOUND:.1e}"
+            );
+        }
+        batch_out.push(solo1);
     }
     fx.upload(&fx.input, &dense_x[..4 * fx.hidden]);
     fx.ffn
@@ -615,8 +646,17 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
             &batch_out[r],
             &batch[r * fx.hidden..(r + 1) * fx.hidden],
         );
+        let want = &dense_want[r * fx.hidden..(r + 1) * fx.hidden];
+        let e = relative_l2(&batch[r * fx.hidden..(r + 1) * fx.hidden], want);
+        if !e.is_finite() || e > BF16_OUT_BOUND {
+            solo_ok = false;
+            println!(
+                "NemoChonk tiny dense batch row {r}: rel L2 {e:.3e} > {BF16_OUT_BOUND:.1e}"
+            );
+        }
     }
     let exact = inv
+        && solo_ok
         && batch
             .chunks_exact(fx.hidden)
             .zip(&batch_out)
@@ -637,9 +677,10 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
     fx.stream.sync().unwrap();
     let negative = relative_l2(
         &download(&fx.output, fx.hidden),
-        &dense_x[..fx.hidden],
+        &dense_want[..fx.hidden],
     );
     let negative_ok = negative.is_finite() && negative > BF16_OUT_BOUND;
+    let negs = ffn_negative_controls(cfg, store, &forward, &mut fx);
 
     errs.report("tiny");
     let ok = errs.ok
@@ -647,6 +688,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         && exact
         && raw_w1
         && negative_ok
+        && negs
         && fx.fp8_checked > 0
         && fx.fp8_blocks > 0;
     println!(
@@ -671,6 +713,135 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         if ok { "PASS" } else { "FAIL" }
     );
     ok
+}
+
+fn ffn_negative_controls(
+    cfg: &C,
+    store: &ModelStore,
+    forward: &Golden,
+    fx: &mut TinyFixture,
+) -> bool {
+    let block = cfg
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.ffn == Some(NemoFfn::Moe))
+        .map(|(i, _)| i)
+        .unwrap();
+    let prefix = format!("block.{block}");
+    let f = |name: &str| forward.f32s(&format!("{prefix}.{name}")).unwrap();
+    let spec = &cfg.blocks[block];
+    let layer = spec.sublayer;
+    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+    let hidden = fx.hidden;
+    let latent = cfg.expert_latent;
+    let topk = cfg.expert_topk;
+    let rows = forward
+        .shape(&format!("{prefix}.entry.shortcut_normed"))
+        .unwrap()[0];
+    assert!(rows >= 2, "negative controls need two rows");
+
+    // Router: a different row's shortcut as row 0 must miss both bounds.
+    let shortcut = f("entry.shortcut_normed");
+    fx.upload(&fx.input, &shortcut[hidden..2 * hidden]);
+    fx.moe
+        .router_latent_decode(
+            &fx.stream,
+            &moe,
+            fx.input.as_ptr(),
+            fx.moe.router_logits.as_ptr() as *mut f32,
+            fx.moe.latent_in.as_ptr(),
+            1,
+        )
+        .unwrap();
+    fx.stream.sync().unwrap();
+    let bad_logits = fx.download_f32(&fx.moe.router_logits, cfg.experts);
+    let want_logits = f("router_logits");
+    let logit_err = relative_l2(&bad_logits, &want_logits[..cfg.experts]);
+    let bias = store
+        .host_bytes(store.require(&format!("layers.{layer}.router_biases")).unwrap().id)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect::<Vec<_>>();
+    let bad_keys: Vec<f32> = bad_logits
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| 1.0f32 / (1.0f32 + (-l).exp()) + bias[i])
+        .collect();
+    let want_keys = f("router_keys");
+    let key_err = relative_l2(&bad_keys, &want_keys[..cfg.experts]);
+    let router_ok = logit_err.is_finite()
+        && key_err.is_finite()
+        && logit_err > F32_DOT_BOUND
+        && key_err > ROUTER_SCORE_BOUND;
+    println!(
+        "NemoChonk tiny negative control router (row 1 as row 0): logits rel L2 {logit_err:.3e} > {F32_DOT_BOUND:.1e}, keys {key_err:.3e} > {ROUTER_SCORE_BOUND:.1e}: {}",
+        if router_ok { "DETECTED" } else { "MISSED" }
+    );
+
+    // Experts: a different row's latent input with the golden route must miss
+    // the routed-weighted bound.
+    let routed_in = f("routed_input");
+    fx.upload(&fx.latent_input, &routed_in[latent..2 * latent]);
+    let want_ids = forward.i32s(&format!("{prefix}.topk_ids")).unwrap();
+    fx.upload_i32(&fx.ids, &want_ids[..topk]);
+    let want_w = f("topk_weights");
+    fx.wts.copy_from_host(&want_w[..topk]).unwrap();
+    fx.moe.fill_table(&moe).unwrap();
+    fx.moe
+        .experts_decode(
+            &fx.stream,
+            &moe,
+            fx.latent_input.as_ptr(),
+            fx.ids.as_ptr() as *const i32,
+            fx.wts.as_ptr() as *const f32,
+            fx.moe.latent_sum.as_ptr() as *mut f32,
+            fx.moe.normed.as_ptr(),
+            1,
+        )
+        .unwrap();
+    fx.stream.sync().unwrap();
+    let bad_sum = fx.download_f32(&fx.moe.latent_sum, latent);
+    let want_sum = f("routed_weighted");
+    let exp_err = relative_l2(&bad_sum, &want_sum[..latent]);
+    let experts_ok = bad_sum.iter().all(|v| v.is_finite())
+        && exp_err.is_finite()
+        && exp_err > BF16_OUT_BOUND;
+    println!(
+        "NemoChonk tiny negative control experts (row 1 latent input): rel L2 {exp_err:.3e} > {BF16_OUT_BOUND:.1e}: {}",
+        if experts_ok { "DETECTED" } else { "MISSED" }
+    );
+
+    // Head: a different row's hidden state as row 0 must miss the logits bound.
+    let head = HeadWeights::resolve(store).unwrap();
+    let fin = forward.f32s("final_hidden").unwrap();
+    fx.upload(&fx.input, &fin[hidden..2 * hidden]);
+    let order = [0usize];
+    fx.head
+        .logits(
+            &fx.stream,
+            &fx.lt,
+            &head,
+            fx.input.as_ptr(),
+            1,
+            &order,
+            fx.logits.as_ptr() as *mut f32,
+        )
+        .unwrap();
+    fx.stream.sync().unwrap();
+    let bad_head = fx.download_f32(&fx.logits, cfg.vocab);
+    let want_head = forward.f32s("logits").unwrap();
+    let head_err = relative_l2(&bad_head, &want_head[..cfg.vocab]);
+    let head_ok = bad_head.iter().all(|v| v.is_finite())
+        && head_err.is_finite()
+        && head_err > F32_DOT_BOUND;
+    println!(
+        "NemoChonk tiny negative control head (row 1 hidden state): rel L2 {head_err:.3e} > {F32_DOT_BOUND:.1e}: {}",
+        if head_ok { "DETECTED" } else { "MISSED" }
+    );
+    router_ok && experts_ok && head_ok
 }
 
 fn find_block(cfg: &C, spec: &tenyak_model::nemochonk::NemoBlock) -> usize {
