@@ -546,15 +546,15 @@ fn mistral_tool_rules(
 }
 
 /// A JSON schema for Mistral's `%json`: a whitespace run between JSON tokens
-/// is bounded to 8 bytes (a pretty-printing line still fits), so a model that
+/// is bounded to 64 bytes (nested pretty-printing still fits), so a model that
 /// wants to continue prose after a key (and is masked to JSON syntax there)
-/// cannot stall on a whitespace token instead of the required `:`.  An
+/// cannot stall on whitespace instead of the required `:`.  An
 /// explicit `x-guidance` in the schema is kept as given.
 fn mistral_json(schema: &Value) -> String {
     let mut s = schema.clone();
     if let Some(m) = s.as_object_mut() {
         if !m.contains_key("x-guidance") {
-            m.insert("x-guidance".to_string(), json!({"whitespace_pattern": r"[\x20\x0A\x0D\x09]{1,8}"}));
+            m.insert("x-guidance".to_string(), json!({"whitespace_pattern": r"[\x20\x0A\x0D\x09]{1,64}"}));
         }
     }
     json_text(&s)
@@ -1200,7 +1200,9 @@ mod tests {
         // A whitespace run between JSON tokens is bounded so a prose-seeking
         // model cannot stall on whitespace before the required colon; a user's
         // own x-guidance still wins.
-        assert!(!accepts(&lark, "{\n         \"a\": 1}"));
+        let indented = |n: usize| format!("{{\n{}\"a\": 1}}", " ".repeat(n));
+        assert!(accepts(&lark, &indented(63)));
+        assert!(!accepts(&lark, &indented(64)));
         let mut explicit = schema.clone();
         explicit.as_object_mut().unwrap().insert("x-guidance".into(), json!({"whitespace_flexible": false}));
         let lark_explicit = build_lark(ChatFormat::Mistral, &schema_spec(explicit), None, true)
