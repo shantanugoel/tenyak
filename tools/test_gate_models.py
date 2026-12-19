@@ -529,9 +529,9 @@ class GateModelsTest(unittest.TestCase):
         # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row;
         # #190 the tiny Inkling batchcheck row; batch 2 added the tiny NemoChonk rows
         # (sched, prefix incl. pooled/faults, fork, kvpool, graph, rowinv, detcheck, batch
-        # at fp8 and bf16 KV)
+        # at fp8 and bf16 KV) and nemoheadcheck
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 115, 4, 8])
+                         [11, 116, 4, 8])
         self.assertEqual(len(mod.MULTI_KEYS), 24)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])

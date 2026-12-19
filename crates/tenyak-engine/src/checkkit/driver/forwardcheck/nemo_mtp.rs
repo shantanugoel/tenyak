@@ -72,7 +72,7 @@ fn extract(
     cache_len: usize,
 ) -> Result<Captures, String> {
     let vocab = cols;
-    let logits = engine.nemo_mtp_head_logits(rows, vocab)?;
+    let (tok_ids, _probs, cand_scores, cand_ids) = engine.nemo_mtp_debug_head(rows, vocab)?;
     sync(engine)?;
     let (rt, n) = engine.split_nemo();
     let mtp = n
@@ -136,10 +136,12 @@ fn extract(
         .map(|(i, &x)| sigmoid(x) + bias[i % cfg.experts])
         .collect();
     f.insert("router_keys".into(), Field::F(keys));
-    f.insert("logits".into(), Field::F(logits.clone()));
-    let greedy: Vec<i64> = (0..rows)
-        .map(|r| crate::pick::argmax(&logits[r * vocab..(r + 1) * vocab]) as i64)
-        .collect();
+    f.insert("logits".into(), Field::F(cand_scores));
+    f.insert(
+        "head_ids".into(),
+        Field::I(cand_ids.into_iter().map(i64::from).collect()),
+    );
+    let greedy: Vec<i64> = tok_ids.into_iter().map(i64::from).collect();
     f.insert("greedy_token".into(), Field::I(greedy));
 
     // Indexer fields.
@@ -372,6 +374,24 @@ fn row_caps(caps: &Captures, golden: &Golden, prefix: &str) -> Captures {
             }
             continue;
         }
+        if rest == "logits" {
+            let shape = golden.shape(key).unwrap();
+            let want_elems = shape.iter().product::<usize>().max(1);
+            let vocab = shape.last().copied().unwrap_or(want_elems).max(1);
+            let nrows = (want_elems / vocab).max(1);
+            let n = nrows * crate::arch::nemochonk::mtp::HEAD_CAND;
+            if let Some(Field::F(v)) = caps.fields.get("logits") {
+                if let Some(s) = slice_last(v, n, true) {
+                    fields.insert("logits".to_string(), Field::F(s));
+                }
+            }
+            if let Some(Field::I(v)) = caps.fields.get("head_ids") {
+                if let Some(s) = slice_last(v, n, true) {
+                    fields.insert("head_ids".to_string(), Field::I(s));
+                }
+            }
+            continue;
+        }
         let Some(got) = caps.fields.get(rest) else { continue };
         let shape = golden.shape(key).unwrap();
         let want_elems = shape.iter().product::<usize>().max(1);
@@ -465,6 +485,44 @@ fn compare(
                         obs,
                     );
                 }
+            }
+            "logits" => {
+                let (Field::F(got_scores), Some(Field::I(got_ids))) =
+                    (got, caps.fields.get("head_ids"))
+                else {
+                    say!("FAIL {tag} logits: no candidate scores");
+                    ok = false;
+                    continue;
+                };
+                let want = golden.f32s(key).unwrap();
+                let rows = got_ids.len() / crate::arch::nemochonk::mtp::HEAD_CAND;
+                if rows == 0 || !want.len().is_multiple_of(rows) {
+                    say!("FAIL {tag} logits: candidate shape differs");
+                    ok = false;
+                    continue;
+                }
+                let vocab = want.len() / rows;
+                let mut got_v = Vec::new();
+                let mut want_v = Vec::new();
+                for r in 0..rows {
+                    for j in 0..crate::arch::nemochonk::mtp::HEAD_CAND {
+                        let id = got_ids[r * crate::arch::nemochonk::mtp::HEAD_CAND + j];
+                        if id < 0 || id as usize >= vocab {
+                            continue;
+                        }
+                        got_v.push(got_scores[r * crate::arch::nemochonk::mtp::HEAD_CAND + j]);
+                        want_v.push(want[r * vocab + id as usize]);
+                    }
+                }
+                let bound = bounds.get(rest).copied().unwrap_or(default_bound);
+                ok &= check_float(
+                    &format!("{tag} {rest}"),
+                    &got_v,
+                    &want_v,
+                    bound,
+                    worst,
+                    obs,
+                );
             }
             _ => match got {
                 Field::F(v) => {

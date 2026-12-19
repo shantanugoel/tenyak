@@ -60,6 +60,73 @@ impl<'a> SparseWeights<'a> {
     }
 }
 
+
+/// The resolved weight ids of one sparse layer, owned so a drafter can keep
+/// them beyond the store borrow it resolved them with.
+#[derive(Clone, Copy)]
+pub(crate) struct SparseWeightIds {
+    pub(crate) wq: usize,
+    pub(crate) wq_s: usize,
+    pub(crate) wk: usize,
+    pub(crate) wk_s: usize,
+    pub(crate) wv: usize,
+    pub(crate) wv_s: usize,
+    pub(crate) wo: usize,
+    pub(crate) wo_s: usize,
+    pub(crate) wq_b: usize,
+    pub(crate) wq_b_s: usize,
+    pub(crate) kw: usize,
+    pub(crate) q_norm: usize,
+    pub(crate) q_norm_b: usize,
+    pub(crate) k_norm: usize,
+    pub(crate) k_norm_b: usize,
+}
+
+impl SparseWeights<'_> {
+    pub(crate) fn ids(&self) -> SparseWeightIds {
+        SparseWeightIds {
+            wq: self.wq,
+            wq_s: self.wq_s,
+            wk: self.wk,
+            wk_s: self.wk_s,
+            wv: self.wv,
+            wv_s: self.wv_s,
+            wo: self.wo,
+            wo_s: self.wo_s,
+            wq_b: self.wq_b,
+            wq_b_s: self.wq_b_s,
+            kw: self.kw,
+            q_norm: self.q_norm,
+            q_norm_b: self.q_norm_b,
+            k_norm: self.k_norm,
+            k_norm_b: self.k_norm_b,
+        }
+    }
+}
+
+impl SparseWeightIds {
+    pub(crate) fn bind<'a>(&self, store: &'a ModelStore) -> SparseWeights<'a> {
+        SparseWeights {
+            store,
+            wq: self.wq,
+            wq_s: self.wq_s,
+            wk: self.wk,
+            wk_s: self.wk_s,
+            wv: self.wv,
+            wv_s: self.wv_s,
+            wo: self.wo,
+            wo_s: self.wo_s,
+            wq_b: self.wq_b,
+            wq_b_s: self.wq_b_s,
+            kw: self.kw,
+            q_norm: self.q_norm,
+            q_norm_b: self.q_norm_b,
+            k_norm: self.k_norm,
+            k_norm_b: self.k_norm_b,
+        }
+    }
+}
+
 pub(crate) struct SparseWorkspace {
     pub(crate) capacity: usize,
     pub(crate) hidden: usize,

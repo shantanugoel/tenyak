@@ -1,19 +1,19 @@
 //! NemoChonk's built-in MTP drafter: one sparse-attention MoE layer applied up
-//! to three times, plus its KV/indexer rows in the ninth sparse-bank slice.
+//! to three times, with its own sparse bank and a 4-bit draft head copy.
 
 use std::ffi::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
-use tenyak_cuda::{dflash, nemochonk, ops, DeviceBuf};
+use tenyak_cuda::{dflash, nemochonk, ops, DeviceBuf, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
-use super::ffn::FfnWeights;
+use super::ffn::{FfnWeightIds, FfnWeights};
 use super::head::HeadWeights;
-use super::moe::{MoeWeights, MoeWorkspace};
+use super::moe::{MoeWeightIds, MoeWeights, MoeWorkspace};
 use super::runner::{NemoRunner, Workspace};
-use super::sparse::SparseWeights;
+use super::sparse::{SparseWeightIds, SparseWeights};
 use super::state::{SparseBank, SparsePlan, SparseStateView};
 use crate::forward::Engine;
 use crate::spec::{DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft, MTP_CHAIN_MIN};
@@ -31,6 +31,12 @@ pub(crate) fn max_rows(max_tokens: usize) -> usize {
 /// English/code/Chinese/tool-JSON sample (and keep the share past it under the
 /// scheduler's 5% fallback threshold for three of the four).
 pub(crate) const DRAFT_PREFIX: usize = 131_072;
+
+/// Candidate rows the low-bit head copy sends to the exact BF16 rescore, and
+/// the partial-top-k fan-out of that screen.
+pub(crate) const HEAD_CAND: usize = 64;
+pub(crate) const HEAD_CHUNKS: usize = 64;
+pub(crate) const HEAD_ROWS: usize = ROW_INVARIANT_MAX_T;
 
 /// Every per-drafter buffer, in allocation order. Pure: no GPU, no environment.
 pub(crate) fn specs(cfg: &C, slots: usize, max_rows: usize) -> BufTable {
@@ -64,6 +70,23 @@ pub(crate) fn specs(cfg: &C, slots: usize, max_rows: usize) -> BufTable {
     push("inp2h", rows * 2 * h * 2);
     push("quant_q", rows * 2 * h);
     push("quant_s", rows * (2 * h / 32));
+    // Draft head: the 4-bit copy of the BF16 output head built at load, then
+    // the screen, top-k and exact-rescore scratch.
+    assert!(h >= 64 && h.is_multiple_of(64), "NemoChonk draft head needs hidden % 64 == 0");
+    push("head_q", cfg.vocab * (h / 2));
+    push("head_s", cfg.vocab * (h / 64) * size_of::<f32>());
+    push("tk_part_v", HEAD_ROWS * HEAD_CHUNKS * HEAD_CAND * size_of::<f32>());
+    push("tk_part_i", HEAD_ROWS * HEAD_CHUNKS * HEAD_CAND * size_of::<i32>());
+    push("tk_part_m", HEAD_ROWS * HEAD_CHUNKS * size_of::<f32>());
+    push("tk_part_s", HEAD_ROWS * HEAD_CHUNKS * size_of::<f32>());
+    push("cand_i", HEAD_ROWS * HEAD_CAND * size_of::<i32>());
+    push("cand_v", HEAD_ROWS * HEAD_CAND * size_of::<f32>());
+    push("cand_scores", HEAD_ROWS * HEAD_CAND * size_of::<f32>());
+    push("sm_m", HEAD_ROWS * size_of::<f32>());
+    push("sm_s", HEAD_ROWS * size_of::<f32>());
+    push("head_tok", HEAD_ROWS * size_of::<i32>());
+    push("head_prob", HEAD_ROWS * size_of::<f32>());
+    push("draft_ids", HEAD_ROWS * size_of::<i32>());
     BufTable::from_rows("nemochonk MTP", rows_out)
 }
 
@@ -108,6 +131,25 @@ pub(crate) struct NemoMtp {
     pub(crate) final_hidden: DeviceBuf,
     pub(crate) quant_q: DeviceBuf,
     pub(crate) quant_s: DeviceBuf,
+    pub(crate) head_weight: usize,
+    pub(crate) head_vocab: usize,
+    pub(crate) sparse_w: SparseWeightIds,
+    pub(crate) moe_w: MoeWeightIds,
+    pub(crate) shared_w: FfnWeightIds,
+    pub(crate) head_q: DeviceBuf,
+    pub(crate) head_s: DeviceBuf,
+    pub(crate) tk_part_v: DeviceBuf,
+    pub(crate) tk_part_i: DeviceBuf,
+    pub(crate) tk_part_m: DeviceBuf,
+    pub(crate) tk_part_s: DeviceBuf,
+    pub(crate) cand_i: DeviceBuf,
+    pub(crate) cand_v: DeviceBuf,
+    pub(crate) cand_scores: DeviceBuf,
+    pub(crate) sm_m: DeviceBuf,
+    pub(crate) sm_s: DeviceBuf,
+    pub(crate) head_tok: DeviceBuf,
+    pub(crate) head_prob: DeviceBuf,
+    pub(crate) draft_ids: DeviceBuf,
 }
 
 impl NemoMtp {
@@ -117,6 +159,7 @@ impl NemoMtp {
         slots: usize,
         max_rows: usize,
         sparse_plan: SparsePlan,
+        stream: &Stream,
     ) -> Result<Self, String> {
         let state = SparseBank::new(sparse_plan, "nemochonk MTP state")?;
         let table = specs(cfg, slots, max_rows);
@@ -146,10 +189,43 @@ impl NemoMtp {
         let inp2h = alloc("inp2h")?;
         let quant_q = alloc("quant_q")?;
         let quant_s = alloc("quant_s")?;
+        let head_q = alloc("head_q")?;
+        let head_s = alloc("head_s")?;
+        let tk_part_v = alloc("tk_part_v")?;
+        let tk_part_i = alloc("tk_part_i")?;
+        let tk_part_m = alloc("tk_part_m")?;
+        let tk_part_s = alloc("tk_part_s")?;
+        let cand_i = alloc("cand_i")?;
+        let cand_v = alloc("cand_v")?;
+        let cand_scores = alloc("cand_scores")?;
+        let sm_m = alloc("sm_m")?;
+        let sm_s = alloc("sm_s")?;
+        let head_tok = alloc("head_tok")?;
+        let head_prob = alloc("head_prob")?;
+        let draft_ids = alloc("draft_ids")?;
         cur.finish().map_err(|e| e.to_string())?;
         let id = |name: &str| store.require(name).map(|t| t.id);
-        let weights = MoeWeights::resolve(store, "mtp_layers.0", cfg)?;
-        MoeWorkspace::fill_table(&weights, &expert_table)?;
+        let sparse_w = SparseWeights::resolve(store, "mtp_layers.0.attention")?.ids();
+        let moe_w = MoeWeights::resolve(store, "mtp_layers.0", cfg)?.ids();
+        let shared_w = FfnWeights::resolve(store, "mtp_layers.0.shared_experts")?.ids();
+        MoeWorkspace::fill_table(&moe_w.bind(store), &expert_table)?;
+        let head = HeadWeights::resolve(store)?;
+        if head.hidden != cfg.hidden || head.vocab != cfg.vocab {
+            return Err("NemoChonk MTP: output head shape differs from the config".into());
+        }
+        let head_ptr = store.device_ptr(head.weight)?;
+        nemochonk::head_quantize(
+            stream,
+            head_ptr,
+            head_q.as_ptr(),
+            head_s.as_ptr(),
+            cfg.vocab,
+            cfg.hidden,
+        )
+        .map_err(|e| format!("NemoChonk MTP head quantize: CUDA error {e}"))?;
+        stream
+            .sync()
+            .map_err(|e| format!("NemoChonk MTP head quantize sync: {e}"))?;
         Ok(Self {
             depth: cfg.mtp_depth.max(1),
             h: cfg.hidden,
@@ -188,6 +264,25 @@ impl NemoMtp {
             final_hidden,
             quant_q,
             quant_s,
+            head_weight: head.weight,
+            head_vocab: head.vocab,
+            sparse_w,
+            moe_w,
+            shared_w,
+            head_q,
+            head_s,
+            tk_part_v,
+            tk_part_i,
+            tk_part_m,
+            tk_part_s,
+            cand_i,
+            cand_v,
+            cand_scores,
+            sm_m,
+            sm_s,
+            head_tok,
+            head_prob,
+            draft_ids,
         })
     }
 
@@ -205,6 +300,83 @@ impl NemoMtp {
         self.rows[slot] = 0;
         self.filled[slot] = 0;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn head_round(
+        &self,
+        store: &ModelStore,
+        stream: &Stream,
+        logits: *mut f32,
+        hidden: *const c_void,
+        rows: usize,
+        cols: usize,
+        out_tok: *mut i32,
+        out_prob: *mut f32,
+    ) -> Result<(), String> {
+        if rows == 0 || rows > HEAD_ROWS {
+            return Err(format!(
+                "NemoChonk MTP: {rows} draft rows outside 1..={HEAD_ROWS}"
+            ));
+        }
+        if cols == 0 || cols > self.head_vocab {
+            return Err(format!(
+                "NemoChonk MTP: {cols} draft columns outside 1..={}",
+                self.head_vocab
+            ));
+        }
+        let cuda = |op: &'static str, r: tenyak_cuda::CudaResult<()>| {
+            r.map_err(|e| format!("NemoChonk MTP head {op}: CUDA error {e}"))
+        };
+        let w = store.device_ptr(self.head_weight)?;
+        cuda(
+            "score",
+            nemochonk::head_score(
+                stream,
+                hidden,
+                self.head_q.as_ptr(),
+                self.head_s.as_ptr(),
+                logits,
+                rows,
+                cols,
+                self.h,
+            ),
+        )?;
+        cuda(
+            "topk",
+            nemochonk::head_topk(
+                stream,
+                logits,
+                self.tk_part_v.as_ptr().cast(),
+                self.tk_part_i.as_ptr().cast(),
+                self.tk_part_m.as_ptr().cast(),
+                self.tk_part_s.as_ptr().cast(),
+                self.cand_i.as_ptr().cast(),
+                self.cand_v.as_ptr().cast(),
+                self.sm_m.as_ptr().cast(),
+                self.sm_s.as_ptr().cast(),
+                rows,
+                cols,
+            ),
+        )?;
+        cuda(
+            "rescore",
+            nemochonk::head_rescore(
+                stream,
+                hidden,
+                w,
+                self.cand_i.as_ptr().cast(),
+                self.cand_v.as_ptr().cast(),
+                self.sm_m.as_ptr().cast(),
+                self.sm_s.as_ptr().cast(),
+                self.cand_scores.as_ptr().cast(),
+                out_tok,
+                out_prob,
+                rows,
+                cols,
+                self.h,
+            ),
+        )
     }
 
     pub(crate) fn per_slot_bytes(&self) -> (usize, usize) {
@@ -350,12 +522,25 @@ fn checkpoint<T>(op: &'static str, r: Result<T, String>) -> Result<T, String> {
     r.map_err(|e| format!("NemoChonk MTP {op}: {e}"))
 }
 
+enum LayerTokens<'a> {
+    Host(&'a [u32]),
+    Device(*const i32),
+}
+
 enum LayerMode<'a> {
-    Fill { slot: usize, pos0: usize },
+    Fill {
+        slot: usize,
+        pos0: usize,
+    },
     Full {
         positions: &'a [usize],
         slots: &'a [usize],
         prefill: bool,
+    },
+    FullDevice {
+        positions: *const i32,
+        slots: *const i32,
+        max_vis: usize,
     },
 }
 
@@ -367,14 +552,13 @@ fn layer_core(
     n: &NemoRunner,
     mtp: &NemoMtp,
     rows: usize,
-    tokens: &[u32],
+    tokens: LayerTokens<'_>,
     hidden: *const c_void,
     mode: LayerMode<'_>,
 ) -> Result<(), String> {
-    if rows == 0 || rows > mtp.max_rows || tokens.len() != rows {
+    if rows == 0 || rows > mtp.max_rows {
         return Err(format!(
-            "NemoChonk MTP: {rows} rows (tokens {}) outside 1..={}",
-            tokens.len(),
+            "NemoChonk MTP: {rows} rows outside 1..={}",
             mtp.max_rows
         ));
     }
@@ -383,12 +567,25 @@ fn layer_core(
     let h = cfg.hidden;
     let eps = 1e-5f32;
     let ws: &Workspace = &n.ws;
-    let prefill = match &mode {
+    let prefill = match mode {
         LayerMode::Fill { .. } => true,
-        LayerMode::Full { prefill, .. } => *prefill || rows > ROW_INVARIANT_MAX_T,
+        LayerMode::Full { prefill, .. } => prefill || rows > ROW_INVARIANT_MAX_T,
+        LayerMode::FullDevice { .. } => false,
     };
-    let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
-    mtp.ids.copy_from_host(&ids).map_err(|e| e.to_string())?;
+    let ids_ptr: *const c_void = match tokens {
+        LayerTokens::Host(tokens) => {
+            if tokens.len() != rows {
+                return Err(format!(
+                    "NemoChonk MTP: {rows} rows but {} tokens",
+                    tokens.len()
+                ));
+            }
+            let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+            mtp.ids.copy_from_host(&ids).map_err(|e| e.to_string())?;
+            mtp.ids.as_ptr().cast_const()
+        }
+        LayerTokens::Device(ids) => ids.cast(),
+    };
     let w = |id: usize| rt.store.device_ptr(id);
     // emb = embed(token)
     cuda(
@@ -396,7 +593,7 @@ fn layer_core(
         ops::gather_rows(
             s,
             w(n.embed)?,
-            mtp.ids.as_ptr(),
+            ids_ptr,
             mtp.emb.as_ptr(),
             rows,
             h,
@@ -506,13 +703,13 @@ fn layer_core(
     )?;
 
     let state: SparseStateView = mtp.state.sparse_state(0, 0);
-    let sparse_weights = SparseWeights::resolve(&rt.store, "mtp_layers.0.attention")?;
+    let sparse_weights = mtp.sparse_w.bind(&rt.store);
     let sparse = ws
         .sparse
         .as_ref()
         .ok_or("NemoChonk MTP needs the sparse workspace")?;
-    let moe_weights = MoeWeights::resolve(&rt.store, "mtp_layers.0", cfg)?;
-    let shared_weights = FfnWeights::resolve(&rt.store, "mtp_layers.0.shared_experts")?;
+    let moe_weights = mtp.moe_w.bind(&rt.store);
+    let shared_weights = mtp.shared_w.bind(&rt.store);
     let moe = ws.moe.as_ref().ok_or("NemoChonk MTP needs the MoE workspace")?;
     let ffn = ws.ffn.as_ref().ok_or("NemoChonk MTP needs the FFN workspace")?;
 
@@ -533,7 +730,7 @@ fn layer_core(
                     true,
                 ),
             )?;
-            Ok(())
+            return Ok(());
         }
         LayerMode::Full { positions, slots, .. } => {
             if positions.len() != rows || slots.len() != rows {
@@ -580,116 +777,123 @@ fn layer_core(
                     ),
                 )?;
             }
-            cuda(
-                "ffn norm",
-                nemochonk::mtp_add_norm(
+        }
+        LayerMode::FullDevice {
+            positions,
+            slots,
+            max_vis,
+        } => {
+            checkpoint(
+                "attention decode",
+                sparse.decode(
                     s,
+                    &sparse_weights,
+                    state,
+                    mtp.normed_attn.as_ptr(),
                     mtp.mixer_out.as_ptr(),
-                    mtp.x0.as_ptr(),
-                    w(mtp.ffn_norm)?,
-                    mtp.residual_attn.as_ptr(),
-                    mtp.normed_ffn.as_ptr(),
                     rows,
-                    h,
-                    eps,
+                    slots,
+                    positions,
+                    max_vis,
                 ),
             )?;
-            cuda(
-                "shortcut norm",
-                nemochonk::mtp_norm(
-                    s,
-                    mtp.x0.as_ptr(),
-                    w(mtp.shortcut_norm)?,
-                    mtp.routed_in.as_ptr(),
-                    rows,
-                    h,
-                    eps,
-                ),
-            )?;
-            if !prefill {
-                checkpoint(
-                    "routed decode",
-                    moe.routed_decode(
-                        s,
-                        &moe_weights,
-                        &mtp.expert_table,
-                        mtp.routed_in.as_ptr(),
-                        rows,
-                    ),
-                )?;
-                checkpoint(
-                    "shared decode",
-                    ffn.decode(
-                        s,
-                        &shared_weights,
-                        mtp.normed_ffn.as_ptr(),
-                        mtp.shared_out.as_ptr(),
-                        rows,
-                    ),
-                )?;
-            } else {
-                checkpoint(
-                    "routed prefill",
-                    moe.routed_prefill(
-                        s,
-                        &rt.lt,
-                        &moe_weights,
-                        &mtp.expert_table,
-                        mtp.routed_in.as_ptr(),
-                        rows,
-                    ),
-                )?;
-                checkpoint(
-                    "shared prefill",
-                    ffn.prefill(
-                        s,
-                        &shared_weights,
-                        mtp.normed_ffn.as_ptr(),
-                        mtp.shared_out.as_ptr(),
-                        rows,
-                    ),
-                )?;
-            }
-            cuda(
-                "ffn out",
-                ops::add(
-                    s,
-                    moe.routed_out.as_ptr(),
-                    mtp.shared_out.as_ptr(),
-                    mtp.ffn_out.as_ptr(),
-                    rows * h,
-                ),
-            )?;
-            cuda(
-                "final norm",
-                nemochonk::mtp_add_norm(
-                    s,
-                    mtp.ffn_out.as_ptr(),
-                    mtp.residual_attn.as_ptr(),
-                    w(mtp.norm)?,
-                    mtp.final_sum.as_ptr(),
-                    mtp.final_hidden.as_ptr(),
-                    rows,
-                    h,
-                    eps,
-                ),
-            )?;
-            Ok(())
         }
     }
-}
-
-fn argmax_conf(row: &[f32], need_conf: bool) -> (u32, f32) {
-    let d = crate::pick::argmax(row);
-    if !need_conf {
-        return (d, 1.0);
+    cuda(
+        "ffn norm",
+        nemochonk::mtp_add_norm(
+            s,
+            mtp.mixer_out.as_ptr(),
+            mtp.x0.as_ptr(),
+            w(mtp.ffn_norm)?,
+            mtp.residual_attn.as_ptr(),
+            mtp.normed_ffn.as_ptr(),
+            rows,
+            h,
+            eps,
+        ),
+    )?;
+    cuda(
+        "shortcut norm",
+        nemochonk::mtp_norm(
+            s,
+            mtp.x0.as_ptr(),
+            w(mtp.shortcut_norm)?,
+            mtp.routed_in.as_ptr(),
+            rows,
+            h,
+            eps,
+        ),
+    )?;
+    if !prefill {
+        checkpoint(
+            "routed decode",
+            moe.routed_decode(
+                s,
+                &moe_weights,
+                &mtp.expert_table,
+                mtp.routed_in.as_ptr(),
+                rows,
+            ),
+        )?;
+        checkpoint(
+            "shared decode",
+            ffn.decode(
+                s,
+                &shared_weights,
+                mtp.normed_ffn.as_ptr(),
+                mtp.shared_out.as_ptr(),
+                rows,
+            ),
+        )?;
+    } else {
+        checkpoint(
+            "routed prefill",
+            moe.routed_prefill(
+                s,
+                &rt.lt,
+                &moe_weights,
+                &mtp.expert_table,
+                mtp.routed_in.as_ptr(),
+                rows,
+            ),
+        )?;
+        checkpoint(
+            "shared prefill",
+            ffn.prefill(
+                s,
+                &shared_weights,
+                mtp.normed_ffn.as_ptr(),
+                mtp.shared_out.as_ptr(),
+                rows,
+            ),
+        )?;
     }
-    let m = row.get(d as usize).copied().unwrap_or(f32::NEG_INFINITY);
-    if !m.is_finite() {
-        return (d, 0.0);
-    }
-    let z: f32 = row.iter().map(|&x| (x - m).exp()).sum();
-    (d, if z > 0.0 { 1.0 / z } else { 0.0 })
+    cuda(
+        "ffn out",
+        ops::add(
+            s,
+            moe.routed_out.as_ptr(),
+            mtp.shared_out.as_ptr(),
+            mtp.ffn_out.as_ptr(),
+            rows * h,
+        ),
+    )?;
+    cuda(
+        "final norm",
+        nemochonk::mtp_add_norm(
+            s,
+            mtp.ffn_out.as_ptr(),
+            mtp.residual_attn.as_ptr(),
+            w(mtp.norm)?,
+            mtp.final_sum.as_ptr(),
+            mtp.final_hidden.as_ptr(),
+            rows,
+            h,
+            eps,
+        ),
+    )?;
+    Ok(())
 }
 
 impl Engine {
@@ -704,33 +908,88 @@ impl Engine {
         }
     }
 
-    pub(crate) fn nemo_mtp_head_logits(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
-        let (rt, n) = self.split_nemo_mut();
+    fn nemo_head_round_from(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        row_off: usize,
+        out_tok: *mut i32,
+        out_prob: *mut f32,
+    ) -> Result<(), String> {
+        let (rt, n) = self.split_nemo();
         let mtp = n
             .drafter
             .get::<NemoMtp>()
             .ok_or("this checkpoint has no MTP drafter")?;
-        if cols == 0 || cols > n.cfg.vocab {
-            return Err(format!("NemoChonk MTP: {cols} draft columns outside 1..={}", n.cfg.vocab));
+        if row_off + rows > mtp.max_rows {
+            return Err(format!(
+                "NemoChonk MTP: head rows {row_off}+{rows} exceed {}",
+                mtp.max_rows
+            ));
         }
-        let idx: Vec<usize> = (0..rows).collect();
-        n.ws.head.stage_rows(&idx)?;
-        let weights = HeadWeights::resolve(&rt.store)?;
-        n.ws.head.project_cols(
+        let hidden = unsafe {
+            (mtp.final_hidden.as_ptr() as *const u8).add(row_off * mtp.h * 2)
+        }
+        .cast();
+        mtp.head_round(
+            &rt.store,
             &rt.stream,
-            &rt.lt,
-            &weights,
-            mtp.final_hidden.as_ptr(),
-            rows,
             n.ws.logits.as_ptr().cast(),
+            hidden,
+            rows,
             cols,
-        )?;
-        rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-        rt.download_f32_logits_ptr(
-            n.ws.logits.as_ptr(),
-            rows * cols,
-            "NemoChonk MTP logits",
+            out_tok,
+            out_prob,
         )
+    }
+
+    /// Debug view of the draft head: chosen tokens, confidences and the exact
+    /// rescored candidate scores and ids of every row.
+    pub(crate) fn nemo_mtp_debug_head(
+        &mut self,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(Vec<i32>, Vec<f32>, Vec<f32>, Vec<i32>), String> {
+        let mut toks = Vec::with_capacity(rows);
+        let mut probs = Vec::with_capacity(rows);
+        let mut scores = Vec::with_capacity(rows * HEAD_CAND);
+        let mut ids = Vec::with_capacity(rows * HEAD_CAND);
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let n = (rows - r0).min(HEAD_ROWS);
+            let (tok_ptr, prob_ptr) = {
+                let (_, nr) = self.split_nemo();
+                let mtp = nr
+                    .drafter
+                    .get::<NemoMtp>()
+                    .ok_or("this checkpoint has no MTP drafter")?;
+                (
+                    mtp.head_tok.as_ptr() as *mut i32,
+                    mtp.head_prob.as_ptr() as *mut f32,
+                )
+            };
+            self.nemo_head_round_from(n, cols, r0, tok_ptr, prob_ptr)?;
+            let (rt, nr) = self.split_nemo();
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            let mtp = nr
+                .drafter
+                .get::<NemoMtp>()
+                .ok_or("this checkpoint has no MTP drafter")?;
+            let mut t = vec![0i32; n];
+            mtp.head_tok.copy_to_host(&mut t[..n]).map_err(|e| e.to_string())?;
+            let mut p = vec![0f32; n];
+            mtp.head_prob.copy_to_host(&mut p[..n]).map_err(|e| e.to_string())?;
+            let mut i = vec![0i32; n * HEAD_CAND];
+            mtp.cand_i.copy_to_host(&mut i[..]).map_err(|e| e.to_string())?;
+            let mut s = vec![0f32; n * HEAD_CAND];
+            mtp.cand_scores.copy_to_host(&mut s[..]).map_err(|e| e.to_string())?;
+            toks.extend(t);
+            probs.extend(p);
+            ids.extend(i);
+            scores.extend(s);
+            r0 += n;
+        }
+        Ok((toks, probs, scores, ids))
     }
 
     pub(crate) fn nemo_mtp_debug_full(
@@ -749,7 +1008,7 @@ impl Engine {
             n,
             mtp,
             rows,
-            tokens,
+            LayerTokens::Host(tokens),
             hidden,
             LayerMode::Full { positions, slots, prefill },
         )
@@ -783,6 +1042,117 @@ impl Engine {
         let max_k = items.iter().map(|&(_, _, k)| k.min(depth_limit)).max().unwrap_or(0);
         if max_k == 0 {
             return Ok(drafts.into_iter().zip(chains).collect());
+        }
+        if n_items == 1 && adaptive.is_none() {
+            let (slot, anchor, k) = items[0];
+            let k = k.min(depth_limit);
+            if k > HEAD_ROWS {
+                return Err(format!(
+                    "NemoChonk MTP: {k} draft rows exceed the {HEAD_ROWS}-row head scratch"
+                ));
+            }
+            if k == 0 {
+                return Ok(vec![(Vec::new(), Vec::new())]);
+            }
+            let len = {
+                let (_, n) = self.split_nemo();
+                let mtp = n
+                    .drafter
+                    .get::<NemoMtp>()
+                    .ok_or("this checkpoint has no MTP drafter")?;
+                let len = n.state.seq_len[slot];
+                if len == 0 {
+                    return Err(format!("slot {slot}: cannot draft before the trunk has run"));
+                }
+                if !mtp.pending_valid[slot] || mtp.filled[slot] + 1 != len {
+                    return Err(format!(
+                        "slot {slot}: the MTP pending hidden state is not at row {} (filled {}, len {len})",
+                        len - 1,
+                        mtp.filled[slot]
+                    ));
+                }
+                let pos: Vec<i32> = (0..k).map(|d| (len - 1 + d) as i32).collect();
+                mtp.positions
+                    .copy_from_host(&pos)
+                    .map_err(|e| e.to_string())?;
+                mtp.slots
+                    .copy_from_host(&[slot as i32])
+                    .map_err(|e| e.to_string())?;
+                len
+            };
+            for depth in 0..k {
+                {
+                    let (rt, n) = self.split_nemo();
+                    let mtp = n
+                        .drafter
+                        .get::<NemoMtp>()
+                        .ok_or("this checkpoint has no MTP drafter")?;
+                    let hidden = if depth == 0 {
+                        mtp.pending_ptr(slot)
+                    } else {
+                        mtp.final_hidden.as_ptr().cast_const()
+                    };
+                    let tokens = if depth == 0 {
+                        LayerTokens::Host(&[anchor])
+                    } else {
+                        LayerTokens::Device(unsafe {
+                            (mtp.draft_ids.as_ptr() as *const i32).add(depth - 1)
+                        })
+                    };
+                    let pos_ptr = unsafe {
+                        (mtp.positions.as_ptr() as *const i32).add(depth)
+                    };
+                    let slot_ptr = mtp.slots.as_ptr() as *const i32;
+                    layer_core(
+                        rt,
+                        n,
+                        mtp,
+                        1,
+                        tokens,
+                        hidden,
+                        LayerMode::FullDevice {
+                            positions: pos_ptr,
+                            slots: slot_ptr,
+                            max_vis: len + depth,
+                        },
+                    )?;
+                }
+                let (out_tok, out_prob) = {
+                    let (_, n) = self.split_nemo();
+                    let mtp = n
+                        .drafter
+                        .get::<NemoMtp>()
+                        .ok_or("this checkpoint has no MTP drafter")?;
+                    (
+                        unsafe { (mtp.draft_ids.as_ptr() as *mut i32).add(depth) },
+                        mtp.head_prob.as_ptr() as *mut f32,
+                    )
+                };
+                self.nemo_head_round_from(1, cols, 0, out_tok, out_prob)?;
+            }
+            {
+                let (rt, n) = self.split_nemo();
+                rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+                let mtp = n
+                    .drafter
+                    .get::<NemoMtp>()
+                    .ok_or("this checkpoint has no MTP drafter")?;
+                let mut toks = vec![0i32; k];
+                mtp.draft_ids
+                    .copy_to_host(&mut toks[..k])
+                    .map_err(|e| e.to_string())?;
+                let (_, n) = self.split_nemo_mut();
+                let mtp = n
+                    .drafter
+                    .get_mut::<NemoMtp>()
+                    .ok_or("this checkpoint has no MTP drafter")?;
+                let last = len - 1 + (k - 1);
+                mtp.rows[slot] = mtp.rows[slot].max(last + 1);
+                mtp.filled[slot] = mtp.filled[slot].max(last + 1);
+                let drafts: Vec<u32> = toks.into_iter().map(|x| x as u32).collect();
+                let chains = vec![1.0f64; k];
+                return Ok(vec![(drafts, chains)]);
+            }
         }
         let mut active: Vec<usize> = (0..n_items).filter(|&j| items[j].2 > 0).collect();
         for depth in 0..max_k {
@@ -853,12 +1223,45 @@ impl Engine {
                     n,
                     mtp,
                     rows,
-                    &toks,
+                    LayerTokens::Host(&toks),
                     mtp.hidden_in.as_ptr(),
                     LayerMode::Full { positions: &positions, slots: &slots, prefill: false },
                 )?;
             }
-            let logits = self.nemo_mtp_head_logits(rows, cols)?;
+            let (tok_ptr, prob_ptr) = {
+                let (_, n) = self.split_nemo();
+                let mtp = n
+                    .drafter
+                    .get::<NemoMtp>()
+                    .ok_or("this checkpoint has no MTP drafter")?;
+                (
+                    mtp.head_tok.as_ptr() as *mut i32,
+                    mtp.head_prob.as_ptr() as *mut f32,
+                )
+            };
+            self.nemo_head_round_from(rows, cols, 0, tok_ptr, prob_ptr)?;
+            let (toks_out, probs_out) = {
+                let (rt, n) = self.split_nemo();
+                rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+                let mtp = n
+                    .drafter
+                    .get::<NemoMtp>()
+                    .ok_or("this checkpoint has no MTP drafter")?;
+                let mut toks_out = vec![0i32; rows];
+                mtp.head_tok
+                    .copy_to_host(&mut toks_out[..rows])
+                    .map_err(|e| e.to_string())?;
+                let probs_out = if adaptive.is_some() {
+                    let mut p = vec![0f32; rows];
+                    mtp.head_prob
+                        .copy_to_host(&mut p[..rows])
+                        .map_err(|e| e.to_string())?;
+                    p
+                } else {
+                    Vec::new()
+                };
+                (toks_out, probs_out)
+            };
             {
                 let (_, n) = self.split_nemo_mut();
                 let mtp = n
@@ -866,8 +1269,8 @@ impl Engine {
                     .get_mut::<NemoMtp>()
                     .ok_or("this checkpoint has no MTP drafter")?;
                 for (r, &item) in active.iter().enumerate() {
-                    let row = &logits[r * cols..(r + 1) * cols];
-                    let (tok, conf) = argmax_conf(row, adaptive.is_some());
+                    let tok = toks_out[r] as u32;
+                    let conf = if adaptive.is_some() { probs_out[r] } else { 1.0 };
                     drafts[item].push(tok);
                     let p = ((conf as f64) * calib).min(1.0);
                     let chain = if depth == 0 {
@@ -938,7 +1341,7 @@ impl Engine {
                     n,
                     mtp,
                     1,
-                    &tokens[..1],
+                    LayerTokens::Host(&tokens[..1]),
                     ptr,
                     LayerMode::Fill { slot, pos0: a - 1 },
                 )?;
@@ -962,7 +1365,7 @@ impl Engine {
                     n,
                     mtp,
                     rows,
-                    tok_slice,
+                    LayerTokens::Host(tok_slice),
                     hidden,
                     LayerMode::Fill { slot, pos0 },
                 )?;

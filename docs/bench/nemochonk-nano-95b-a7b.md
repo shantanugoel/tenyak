@@ -38,16 +38,31 @@ tok/s), 70.3 tok/s at 4 streams, and 2,995 / 3,002 tok/s prefill (logs
 
 ### MTP drafter
 
-One sparse-attention MoE layer (`mtp_layers.0`, its KV/indexer rows are the
-ninth sparse slice), applied up to depth 3 with the shared target embedding and
-head. The draft head scores the first 131,072 token ids (95.9% of tokens on a
-measured English/code/Chinese/tool-JSON sample; `tmp/nemo-mtp/draft-prefix-share.log`);
-when a sequence's recent share past that prefix is over 5% (25% with several
-streams) the scheduler falls back to the full vocabulary. Norms match the
-reference's two-round bf16 semantics (including the unrounded FP32 sums for
-the fused post-attention and final norms). `--spec-k` sets a fixed depth for one
-stream (default 2); several streams use the scheduler's shared MTP cap (2 at
-≤ 2 streams, 1 above, `TENYAK_SPEC_MTP_K` overrides) with per-sequence adaptive
+One sparse-attention MoE layer (`mtp_layers.0`, with its own sparse KV/indexer
+bank as an `AuxId::MtpKv` aux bank), applied up to depth 3 with the shared
+target embedding and head. The draft head is a 4-bit copy of the BF16 output
+head (blocks of 64, fp32 scales) built on the GPU at load when the drafter is
+on, from the BF16 weights (no file on disk). Each depth scores the draft
+columns with that copy, takes its approximate top 64, rescores those rows
+exactly with the BF16 head, takes the argmax from the exact scores (ties to the
+lowest id), and computes confidence as the softmax over the exact candidate
+scores and the approximate scores for the rest, all on the GPU. A fixed-depth
+single-stream round keeps the next token on the GPU across depths and reads
+back once; multi-stream adaptive rounds read the small token/confidence pair
+per depth.
+
+The default draft columns remain the first 131,072 token ids (95.9% of tokens
+on a measured English/code/Chinese/tool-JSON sample;
+`tmp/nemo-mtp/draft-prefix-share.log`); when a sequence's recent share past
+that prefix is over 5% (25% with several streams) the scheduler falls back to
+all 262,144 ids, which the full copy supports. A 4-bit copy over the full
+vocabulary was left in the fallback because scoring it costs about 2.2 ms
+against about 0.9 ms for the prefix (the offline screen and the 2- versus
+4-bit table are in the Batch 2 report). Norms match the reference's two-round
+bf16 semantics (including the unrounded FP32 sums for the fused
+post-attention and final norms). `--spec-k` sets a fixed depth for one stream
+(default 2); several streams use the scheduler's shared MTP cap (2 at ≤ 2
+streams, 1 above, `TENYAK_SPEC_MTP_K` overrides) with per-sequence adaptive
 planning. Step cost is the measured verify time for 1/2/4/8/16 rows at 8k
 (41.8/46.2/51.0/60.6/74.6 ms; `tmp/nemo-mtp/engine/verify-times-8k.log`).
 
@@ -55,27 +70,32 @@ planning. Step cost is the measured verify time for 1/2/4/8/16 rows at 8k
 1x `write`; 2x `write,code`; 4x `analyze,zh,longdoc,write`. "fixed" holds the
 requested depth with `TENYAK_SPEC_CALIB=1e6`; "adaptive" is `--spec-k 3` with
 default calibration (the 1-stream path has no multi-stream planner and stays
-at depth 3). Outputs were token-identical to plain in every row.
+at depth 3). Outputs were token-identical to plain in every row
+(`tmp/nemo-draft2/mbB/`).
 
 | streams | plain | default (2 / 2 / 1) | fixed k=1 | fixed k=2 | fixed k=3 | adaptive cap 3 |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 | 24.93 | 32.39 | 32.62 | 33.78 | 32.54 | 32.57 |
-| 2 | 44.26 | 53.40 | 53.78 | 53.92 | 49.44 | 53.00 |
-| 4 | 72.52 | 76.52 | 77.34 | 71.96 | 65.25 | 73.39 |
+| 1 | 24.33 | 35.49 | 33.39 | 35.46 | 35.50 | 35.58 |
+| 2 | 43.12 | 58.54 | 57.24 | 57.45 | 57.13 | 58.41 |
+| 4 | 70.94 | 80.60 | 79.89 | 79.78 | 79.84 | 80.30 |
 
 Default per-spec-step split (verify / rollback / head sync / draft, ms) and
-accepted draft tokens: 1 stream 48.62 / 0.84 / 0.79 / 8.87, 122 accepted over
-133 steps; 2 streams 58.46 / 1.39 / 1.49 / 9.79, 246 accepted of 453 drafted;
-4 streams 66.91 / 1.44 / 2.72 / 6.11, 370 accepted of 584 drafted. Fixed-depth
-acceptance rates per drafted token were 1 stream 62.8 / 48.1 / 38.1% and
-4 streams 59.2 / 42.2 / 32.5% for k=1/2/3 (`multibench-mtp-*.log`).
+accepted draft tokens: 1 stream 48.54 / 0.15 / 1.17 / 4.10, 122 accepted over
+133 steps; 2 streams 58.04 / 0.45 / 1.94 / 4.45, 246 accepted of 453 drafted;
+4 streams 66.75 / 0.54 / 3.09 / 2.86, 370 accepted of 584 drafted
+(`tmp/nemo-draft2/mbB/{1x,2x,4x}.default.log`). Fixed-depth acceptance rates
+per drafted token were 1 stream 62.8 / 48.1 / 38.1% and 4 streams
+59.2 / 42.2 / 32.5% for k=1/2/3. The cheaper head leaves the defaults
+unchanged: over the six text types (512 tokens, k=1/2/3 before/after,
+`tmp/nemo-draft2/speed/`) k=2 still led single-stream tok/s (mean 37.8 against
+37.2 for k=3), and at four streams the default cap 1 measured 80.60 tok/s
+against 81.35 with `TENYAK_SPEC_MTP_K=2` (within noise, not adopted). A draft
+depth now costs about 2.15 ms instead of ~4.6 ms: ~1.1 ms reading the 0.23 GB
+4-bit copy, ~0.13 ms top-k and exact rescore, and ~0.9 ms for the MTP layer.
 
 Two other prompt sets (agent chat prompts at 1-3k context and `ctx8k-a..d` at
-7-8k, decode 128) confirm there is no single best depth: the agent set favoured
-k=3 (1x 36.76, 2x 48.00) and k=2 at 4 streams (83.08) over the default
-(34.83 / 46.64 / 78.04); `ctx8k` favoured k=1 (32.05 / 53.97 / 80.94) over the
-default (30.62 / 51.56 / 80.94). The defaults above are kept until the cheaper
-draft head changes the balance; `TENYAK_SPEC_MTP_K` and `--spec-k` remain the
+7-8k, decode 128) confirmed no single best depth before the cheaper head; the
+defaults stay as above and `TENYAK_SPEC_MTP_K` and `--spec-k` remain the
 existing knobs. Prefill with the drafter on adds only the MTP KV fill: on the
 7-8k set pass-2 prefill+first-token times were 2,400.9 vs 2,403.5 ms (1x),
 4,932.6 vs 4,915.1 ms (2x, +0.36%) and 9,815.3 vs 9,835.0 ms (4x).
@@ -113,17 +133,17 @@ numbers hidden in the prompt.
 
 | | planned peak | measured |
 |---|---:|---:|
-| 4 × 256k, every slot filled, `ctxbench` with a 32,768-row budget, drafter on | 72.36 GiB | 72.41 GiB, 44.1 GiB still free |
+| 4 × 256k, every slot filled, `ctxbench` with a 32,768-row budget, drafter on | 72.78 GiB | not re-measured (72.41 GiB before the draft-head copy) |
 
 `memplan` without the drafter plans 70.00 GiB (conv history has two banks per
 slot, and the prefix cache pool is included); with the MTP drafter on it plans
-72.36 GiB: +1.68 GiB MTP weights, +0.64 GiB state (the appended sparse
-KV/indexer slice), and +0.04 GiB for the verify record, MTP workspace and
-pending state (`tmp/nemo-mtp/engine/memplan-4x256k-{off,mtp}.log`,
-`boot-4x256k-mtp.{log,json}`).  The 0.05 GiB difference is memory the plan
-cannot itemise (CUDA context and libraries); the shared 3.56 GiB startup
-allowance covers it.
-At the server's default of 16,384 rows the same configuration plans 64.5 GiB.
+72.78 GiB: +1.68 GiB MTP weights, +0.64 GiB state (its own sparse KV/indexer
+bank, the same rows as before), +0.04 GiB for the verify record, MTP workspace
+and pending state, and +0.42 GiB for the 4-bit draft-head copy and its top-k
+scratch (`tmp/nemo-draft2/memplan-afterB-4x256k-{mtp,off}-32k.log`). The
+0.05 GiB difference is memory the plan cannot itemise (CUDA context and
+libraries); the shared 3.56 GiB startup allowance covers it.
+At the server's default of 16,384 rows the same configuration plans 67.72 GiB.
 
 ## Correctness
 
@@ -140,7 +160,7 @@ by layer and by likelihood, not by token.
 | prefill in chunks of 1,024 or 8,192 | same NLL and same top token at all 16,384 positions |
 | last 512 tokens decoded one by one | mean NLL 2.1643; same top token as prefill at 479 of 512 |
 | prefix cache, store, snapshots, forks (`prefixcheck`, `forkcheck` on the real weights) | pass, bit-identical to cold/split references |
-| tiny MTP goldens (`forwardcheck` on `tiny-mtp`: prefill/decode/partial, with deliberate fault) | pass; 48/48 draft tokens, 311/311 greedy tokens; KV, indexer, scores, top-k and scales bit-exact; worst rel L2 3.49e-2 (`shared_output`, bound 4.3e-2) and 6.84e-3 logits (bound 4.9e-2); verify rows == 1-row decoding and accept-1 rollback == plain state, bit-identical (oracle verify target greedy 3/4; the tiny random model amplifies one bf16 embedding ulp to 0.08-0.23 rel L2 logits) |
+| tiny MTP goldens (`forwardcheck` on `tiny-mtp`: prefill/decode/partial, with deliberate fault) | pass; 48/48 draft tokens, 311/311 greedy tokens; KV, indexer, scores, top-k and scales bit-exact; the 4-bit head path runs its exact-rescored candidate scores against the golden BF16 logits (worst rel L2 4.36e-3, bound 4.9e-2); worst layer rel L2 3.49e-2 (`shared_output`, bound 4.3e-2); verify rows == 1-row decoding and accept-1 rollback == plain state, bit-identical (oracle verify target greedy 3/4; the tiny random model amplifies one bf16 embedding ulp to 0.08-0.23 rel L2 logits); `nemoheadcheck` CPU reference covers quantise/score/top-k/rescore with a deliberate fault |
 | MTP verify / scheduler / prefix / fork (`verifycheck`, `schedcheck`, `prefixcheck`, `forkcheck` tiny-mtp, both KV formats) | pass; speculative output token-identical to plain; every cache hit and fork keeps the MTP head in step |
 | `serve_e2e.py` real model, drafter on | pass (204 draft tokens, 128 accepted; JSON schema whitespace cases) |
 

@@ -347,6 +347,7 @@ impl NemoRunner {
         paged: bool,
         kv_dtype: KvDtype,
         include_mtp: bool,
+        stream: &tenyak_cuda::Stream,
     ) -> Result<Self, String> {
         let ArchConfig::NemoChonk(cfg) = &model.arch else {
             unreachable!()
@@ -440,6 +441,7 @@ impl NemoRunner {
                 slots,
                 mtp::max_rows(max_tokens),
                 plan,
+                stream,
             )?),
             None => ActiveDrafter::default(),
         };

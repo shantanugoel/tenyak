@@ -2280,6 +2280,11 @@ class Gate:
         check("moedcheck", [f"{T}/moedcheck", "--bench", "0"], r"^moedcheck: PASS$")
         check("qsatccheck", [f"{T}/qsatccheck", "--bench", "0"], r"^qsatccheck: PASS$")
         check("skinnyfp8", [f"{T}/skinnyfp8", "--bench", "1"], r"fp8 vs bf16-on-dequantised: 0 of [1-9]\d* outputs differ")
+        # NemoChonk's draft-head kernels against a CPU reference: quantise, score, top-k
+        # (ties to lower id), exact rescore and confidence, row independence and a
+        # deliberate fault in the packed copy.
+        check("nemoheadcheck", [f"{T}/nemoheadcheck"], r"^nemoheadcheck: PASS$",
+              detail_re=r"^(nemoheadcheck deliberate fault .*)$")
         # ngramcheck counts a missing golden or tensor as a failure; expect() has no forbid=, so
         # the row also pins the exact count and rejects any `skip` line
         check("ngramcheck", [f"{T}/ngramcheck", tiny, gold["bf16"]],

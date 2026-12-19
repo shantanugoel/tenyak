@@ -89,6 +89,15 @@ int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *
 int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *topk_w,
                              const void *norm_w, float *latent_sum, void *normed, int rows,
                              int topk, int latent, void *stream);
+int ty_nemo_head_quantize(const void *w, void *q, void *s, int n, int k, void *stream);
+int ty_nemo_head_score(const void *x, const void *q, const void *s, float *logits, int rows,
+                       int cols, int k, void *stream);
+int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i, float *part_m,
+                      float *part_s, int *cand_i, float *cand_v, float *sm_m, float *sm_s,
+                      int rows, int cols, void *stream);
+int ty_nemo_head_rescore(const void *x, const void *w, const int *cand_i, const float *cand_v,
+                         const float *sm_m, const float *sm_s, float *cand_scores,
+                         int *out_tok, float *out_prob, int rows, int cols, int h, void *stream);
 
 /* ---- tenyak_nemochonk_sparse.cu ---- */
 int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const void *wq, const void *ws,

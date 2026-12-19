@@ -179,6 +179,7 @@ impl Engine {
         let runner = match common_cfg.arch {
             ModelArch::NemoChonk => ModelRunner::Nemo(Box::new(crate::arch::nemochonk::runner::NemoRunner::build(
                 &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype, include_mtp,
+                &stream,
             )?)),
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
                 &model_cfg,

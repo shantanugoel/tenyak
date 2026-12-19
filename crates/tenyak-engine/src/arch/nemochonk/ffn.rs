@@ -40,6 +40,44 @@ impl<'a> FfnWeights<'a> {
     }
 }
 
+
+#[derive(Clone, Copy)]
+pub(crate) struct FfnWeightIds {
+    pub(crate) w1: usize,
+    pub(crate) w1_scale: usize,
+    pub(crate) w2: usize,
+    pub(crate) w2_scale: usize,
+    pub(crate) hidden: usize,
+    pub(crate) inter: usize,
+}
+
+impl FfnWeights<'_> {
+    pub(crate) fn ids(&self) -> FfnWeightIds {
+        FfnWeightIds {
+            w1: self.w1,
+            w1_scale: self.w1_scale,
+            w2: self.w2,
+            w2_scale: self.w2_scale,
+            hidden: self.hidden,
+            inter: self.inter,
+        }
+    }
+}
+
+impl FfnWeightIds {
+    pub(crate) fn bind<'a>(&self, store: &'a ModelStore) -> FfnWeights<'a> {
+        FfnWeights {
+            store,
+            w1: self.w1,
+            w1_scale: self.w1_scale,
+            w2: self.w2,
+            w2_scale: self.w2_scale,
+            hidden: self.hidden,
+            inter: self.inter,
+        }
+    }
+}
+
 pub(crate) struct FfnWorkspace {
     pub(crate) capacity: usize,
     pub(crate) hidden: usize,

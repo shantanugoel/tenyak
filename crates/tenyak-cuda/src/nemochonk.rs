@@ -184,6 +184,53 @@ extern "C" {
         latent: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_head_quantize(
+        w: *const c_void,
+        q: *mut c_void,
+        s: *mut c_void,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_score(
+        x: *const c_void,
+        q: *const c_void,
+        s: *const c_void,
+        logits: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_topk(
+        logits: *const f32,
+        part_v: *mut f32,
+        part_i: *mut c_int,
+        part_m: *mut f32,
+        part_s: *mut f32,
+        cand_i: *mut c_int,
+        cand_v: *mut f32,
+        sm_m: *mut f32,
+        sm_s: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_rescore(
+        x: *const c_void,
+        w: *const c_void,
+        cand_i: *const c_int,
+        cand_v: *const f32,
+        sm_m: *const f32,
+        sm_s: *const f32,
+        cand_scores: *mut f32,
+        out_tok: *mut c_int,
+        out_prob: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        h: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_expert_w1_mxfp4(
         xq: *const c_void,
         xs: *const c_void,
@@ -1244,6 +1291,116 @@ pub fn attention_decode(
             partial,
             ml,
             out,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn head_quantize(
+    stream: &Stream,
+    w: *const c_void,
+    q: *mut c_void,
+    s: *mut c_void,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_quantize(w, q, s, n as c_int, k as c_int, stream.as_ptr())
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_score(
+    stream: &Stream,
+    x: *const c_void,
+    q: *const c_void,
+    s: *const c_void,
+    logits: *mut f32,
+    rows: usize,
+    cols: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_score(
+            x,
+            q,
+            s,
+            logits,
+            rows as c_int,
+            cols as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_topk(
+    stream: &Stream,
+    logits: *const f32,
+    part_v: *mut f32,
+    part_i: *mut i32,
+    part_m: *mut f32,
+    part_s: *mut f32,
+    cand_i: *mut i32,
+    cand_v: *mut f32,
+    sm_m: *mut f32,
+    sm_s: *mut f32,
+    rows: usize,
+    cols: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_topk(
+            logits,
+            part_v,
+            part_i,
+            part_m,
+            part_s,
+            cand_i,
+            cand_v,
+            sm_m,
+            sm_s,
+            rows as c_int,
+            cols as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_rescore(
+    stream: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    cand_i: *const i32,
+    cand_v: *const f32,
+    sm_m: *const f32,
+    sm_s: *const f32,
+    cand_scores: *mut f32,
+    out_tok: *mut i32,
+    out_prob: *mut f32,
+    rows: usize,
+    cols: usize,
+    h: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_rescore(
+            x,
+            w,
+            cand_i,
+            cand_v,
+            sm_m,
+            sm_s,
+            cand_scores,
+            out_tok,
+            out_prob,
+            rows as c_int,
+            cols as c_int,
+            h as c_int,
             stream.as_ptr(),
         )
     };

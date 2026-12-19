@@ -59,6 +59,65 @@ impl<'a> MoeWeights<'a> {
     }
 }
 
+
+#[derive(Clone, Copy)]
+pub(crate) struct MoeWeightIds {
+    pub(crate) input: usize,
+    pub(crate) bias: usize,
+    pub(crate) routed_norm: usize,
+    pub(crate) up: usize,
+    pub(crate) w1_q: usize,
+    pub(crate) w1_s: usize,
+    pub(crate) w2_q: usize,
+    pub(crate) w2_s: usize,
+    pub(crate) hidden: usize,
+    pub(crate) experts: usize,
+    pub(crate) topk: usize,
+    pub(crate) inter: usize,
+    pub(crate) latent: usize,
+}
+
+impl MoeWeights<'_> {
+    pub(crate) fn ids(&self) -> MoeWeightIds {
+        MoeWeightIds {
+            input: self.input,
+            bias: self.bias,
+            routed_norm: self.routed_norm,
+            up: self.up,
+            w1_q: self.w1_q,
+            w1_s: self.w1_s,
+            w2_q: self.w2_q,
+            w2_s: self.w2_s,
+            hidden: self.hidden,
+            experts: self.experts,
+            topk: self.topk,
+            inter: self.inter,
+            latent: self.latent,
+        }
+    }
+}
+
+impl MoeWeightIds {
+    pub(crate) fn bind<'a>(&self, store: &'a ModelStore) -> MoeWeights<'a> {
+        MoeWeights {
+            store,
+            input: self.input,
+            bias: self.bias,
+            routed_norm: self.routed_norm,
+            up: self.up,
+            w1_q: self.w1_q,
+            w1_s: self.w1_s,
+            w2_q: self.w2_q,
+            w2_s: self.w2_s,
+            hidden: self.hidden,
+            experts: self.experts,
+            topk: self.topk,
+            inter: self.inter,
+            latent: self.latent,
+        }
+    }
+}
+
 pub(crate) struct MoeWorkspace {
     pub(crate) capacity: usize,
     pub(crate) hidden: usize,

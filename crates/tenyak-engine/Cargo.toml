@@ -18,6 +18,10 @@ name = "tenyak_engine"
 path = "src/lib.rs"
 
 [[bin]]
+name = "nemoheadcheck"
+path = "src/bin/nemoheadcheck.rs"
+
+[[bin]]
 name = "stagecheck"
 path = "src/bin/stagecheck.rs"
 
