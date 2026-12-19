@@ -26,6 +26,10 @@
 //! turn's TTFT and cached tokens per conversation, and the memory the prefix
 //! cache holds (`--kv-cache-gb` pools the KV cache, as elsewhere).
 //!
+//! `--snapshot-copy N` times the production `Engine::copy_running` snapshot
+//! copy (the live recurrent state, `prefix_snapshot_bytes()`) N times between
+//! two slots and prints the mean per copy.
+//!
 //! `--agent a|b|a,b` reproduces issue #59 (agent clients with long prompts), in
 //! two separate phases, each on `--slots` slots (default 4):
 //!
@@ -593,6 +597,7 @@ fn main() {
     let sizing = checkkit::sizing();
     let nslots = sizing.slots.unwrap_or(4);
     let (mut interleave, mut turns, mut store_gb) = (0usize, 3usize, 0.0f64);
+    let mut snapshot_copy = 0usize;
     let mut store_dir: Option<std::path::PathBuf> = None;
     let mut store_disk_gb: f64 = 64.0;
     let mut ag = AgentArgs {
@@ -628,6 +633,7 @@ fn main() {
             "--store-gb" => store_gb = v.parse().expect("--store-gb"),
             "--store-dir" => store_dir = Some(std::path::PathBuf::from(v)),
             "--store-disk-gb" => store_disk_gb = v.parse().expect("--store-disk-gb"),
+            "--snapshot-copy" => snapshot_copy = v.parse().expect("--snapshot-copy"),
             "--agent" => ag.phases = v.clone(),
             "--agent-hist" => ag.hist = v.split(',').map(|x| x.parse().expect("--agent-hist")).collect(),
             "--agent-sys" => ag.sys = v.parse().expect("--agent-sys"),
@@ -684,7 +690,9 @@ fn main() {
     };
     let max_len = max_len_for(sizing.max_len, longest);
     let budget = 16384;
-    let slots = if interleave > 0 {
+    let slots = if snapshot_copy > 0 {
+        2
+    } else if interleave > 0 {
         nslots
     } else if shared.is_empty() {
         sizing.slots.unwrap_or(1)
@@ -696,6 +704,37 @@ fn main() {
         std::process::exit(2);
     }
     let engine = checkkit::build(checkkit::serving(dir, slots, max_len, budget)).expect("engine");
+    if snapshot_copy > 0 {
+        let mut e = engine;
+        for _ in 0..8 {
+            e.copy_running(0, 1).expect("copy_running warmup");
+        }
+        e.slot_digest(0).expect("sync warmup");
+        let t0 = Instant::now();
+        for _ in 0..snapshot_copy {
+            e.copy_running(0, 1).expect("copy_running");
+        }
+        e.slot_digest(0).expect("sync copies");
+        let total = t0.elapsed().as_secs_f64();
+        // The digest itself copies the state to the host and hashes it: time it
+        // once with the stream idle and take it out of the per-copy figure.
+        let t1 = Instant::now();
+        e.slot_digest(0).expect("digest baseline");
+        let digest = t1.elapsed().as_secs_f64();
+        let dt = (total - digest).max(0.0);
+        let bytes = e.prefix_snapshot_bytes();
+        println!(
+            "snapshot copy: {} calls x {} B ({} MiB): {:.3} ms/call, {:.1} GB/s (total {:.1} ms incl. sync, digest baseline {:.1} ms)",
+            snapshot_copy,
+            bytes,
+            bytes as f64 / 1048576.0,
+            dt / snapshot_copy as f64 * 1e3,
+            bytes as f64 * snapshot_copy as f64 / dt.max(1e-9) / 1e9,
+            total * 1e3,
+            digest * 1e3
+        );
+        return;
+    }
     let mut eng = Some(engine);
     // warm-up: the first prefill of a process pays the weight promotion
     {
