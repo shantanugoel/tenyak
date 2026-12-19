@@ -58,7 +58,7 @@ fn driver(arch: ModelArch) -> &'static Driver {
                 decode_window: Some(crate::ROW_INVARIANT_MAX_T),
                 verdict: "new key per group count in the decode window, longer calls ungraphable, as expected",
             }),
-            verify_window: None,
+            verify_window: Some(|_| None),
         },
         ModelArch::Qwen4Moe => &Driver {
             forward: Some(forwardcheck::run_qwen4),

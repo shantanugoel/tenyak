@@ -854,7 +854,9 @@ def matrix_rows(catalog):
                                              for pool in ("", " pooled")]}), key="tiny")
     add("fast.tiny_verify", "fast · tiny verifycheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "verifycheck tiny")],
-                               "inkling": [_c("fast", "verifycheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "verifycheck tiny Inkling")],
+                               "nemochonk": [_c("fast", f"verifycheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_pool", "fast · tiny kvpoolcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")],
                                "inkling": [_c("fast", "kvpoolcheck tiny Inkling")],

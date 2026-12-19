@@ -125,6 +125,12 @@ pub(in crate::checkkit::driver) fn run(
     super::nemo_residual::run(cfg_nemo, &store, golden_dir);
     let tiny_ffn_ok = super::nemo_ffn::run_tiny(cfg_nemo, &store, golden_dir);
     let tiny_sparse_ok = super::nemo_sparse::run_tiny(cfg_nemo, &store, golden_dir);
+    if Path::new(golden_dir).join("mtp.safetensors").is_file() {
+        let tiny_mtp_ok = super::nemo_mtp::run(cfg_nemo, model_dir, golden_dir);
+        if !tiny_mtp_ok {
+            std::process::exit(1);
+        }
+    }
     let forward =
         Golden::open(&golden_dir.join("forward.safetensors")).expect("served forward goldens");
     let decode =

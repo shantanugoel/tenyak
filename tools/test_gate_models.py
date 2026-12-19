@@ -516,7 +516,7 @@ class GateModelsTest(unittest.TestCase):
             "tools/oracle/tiny-inkling2-tokenizer",
             "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode",
             "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode",
-            "refdata/nemochonk/tiny", "refdata/nemochonk/tiny/goldens/served"]))
+            "refdata/nemochonk/tiny-mtp", "refdata/nemochonk/tiny-mtp/goldens/served"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
@@ -531,7 +531,7 @@ class GateModelsTest(unittest.TestCase):
         # (sched, prefix incl. pooled/faults, fork, kvpool, graph, rowinv, detcheck, batch
         # at fp8 and bf16 KV)
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 113, 4, 8])
+                         [11, 115, 4, 8])
         self.assertEqual(len(mod.MULTI_KEYS), 24)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -2944,7 +2944,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(cells["sanitize.memcheck_stage"]["cells"]["qwen_bf16"], gm.NOT_RUN)
         self.assertEqual(cells["sanitize.racecheck_stage"]["cells"]["inkling"], gm.NA)
         notes = m["manifest_na"]
-        self.assertEqual(len(notes), 14)
+        self.assertEqual(len(notes), 13)
         md = "\n".join(gm.matrix_markdown(m))
         self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / Inkling:", md)
         self.assertIn("not applicable (bench/models.toml): sanitize · memcheck tiny stagecheck (shared by arch) / Inkling:", md)
@@ -3009,7 +3009,7 @@ class GateModelsTest(unittest.TestCase):
         tn = c["tiny"]["nemochonk"]
         self.assertEqual(sorted(tn["not_applicable"]), sorted([
             "fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage",
-            "fast.tiny_decode", "fast.tiny_verify", "fast.tiny_logprob", "fast.tiny_serve",
+            "fast.tiny_decode", "fast.tiny_logprob", "fast.tiny_serve",
             "sanitize.memcheck_decode", "sanitize.racecheck_decode", "sanitize.memcheck_logprob",
             "sanitize.racecheck_forward"]))
 

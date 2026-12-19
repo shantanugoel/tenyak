@@ -1007,7 +1007,7 @@ fn main() {
     let mut eng = checkkit::build(checkkit::options(dir, budget, 4, max_len, SPEC_MAX_ROWS)).expect("engine");
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
-    let has_head = eng.mtp().is_some();
+    let has_head = eng.drafter_caps().name == "mtp";
     let has_dspark = eng.drafter_caps().name == "dspark";
     let has_aux = eng.has_prefix_aux();
     let has_spec = has_head || has_dspark;
@@ -1628,8 +1628,11 @@ fn main() {
             let mut exact_ok = 0usize;
             for (s, dg) in &disk_steps {
                 let (cold, dc) = ctx.cold_spec(s, k_head);
-                if cold.hashes == s.out.hashes && dg.iter().zip(&dc).all(|(a, b)| a.1 == b.1) {
+                let diff: Vec<&str> = dg.iter().zip(&dc).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+                if cold.hashes == s.out.hashes && diff.is_empty() {
                     exact_ok += 1;
+                } else {
+                    println!("disk tier mismatch {}: rows same {}, parts differ {:?}", s.name, cold.hashes == s.out.hashes, diff);
                 }
             }
             let mut total_resident = 0usize;

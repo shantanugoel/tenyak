@@ -83,7 +83,7 @@ MODEL_TABLE = {
         "can_disable_thinking": False,
         "vision": False,
         "video": False,
-        "speculative": False,
+        "speculative": True,
         "max_len": 16384,
         "think_off": {"reasoning_effort": "low"},
         "think_low": {"reasoning_effort": "low"},

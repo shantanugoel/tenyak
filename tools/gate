@@ -1208,8 +1208,10 @@ SERVE_SMOKE_PATTERN = need_lines_no(
 NEMO_SCHED_PATTERN = need_lines_no(
     r"^scheduler: 7 requests in [1-9]\d* steps, max \d+ rows/step, [1-9]\d* tokens emitted$",
     *[rf"^request {i}: [1-9]\d* tokens, identical to solo run$" for i in range(7)],
-    r"^speculative: the checkpoint has no MTP head, skipped$",
+    r"^speculative \(mtp\): k=3, greedy and sampled, identical to plain decoding \([1-9]\d* steps, \d+ drafts accepted\)$",
+    r"^multi-sequence speculative \(mtp\): 3 and 2 requests, greedy and sampled, identical to plain decoding \([1-9]\d* steps, \d+ drafts accepted\)$",
     r"^prompt lookup: not applicable: the model does not support it$",
+    r"^speculation alongside a prefill \(mtp\): greedy and sampled, identical to plain decoding with the interleave on and off \(",
     end=r"^schedcheck: PASS$",
     forbid=(r"^FAIL",))
 NEMO_SCHED_INV_PATTERN = need_lines_no(
@@ -1235,8 +1237,9 @@ NEMO_PREFIX_PATTERN = need_lines_no(
     r"^plain reply snapshots: B resumed at Q\+12 \(reply\), copied from busy slot 0 ",
     r"^pool pressure \(fair\): 3 of 3 conversations resumed at their prompt end ",
     r"^NEGATIVE CONTROL lru: .*\(ok\)$",
-    r"^store, conversation 0 turn 2: slot 0, resumed at \d+ of \d+ \(live end, from the store\), 12 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
-    r"^store, conversation 0 turn 3: slot 0, resumed at \d+ of \d+ \(prompt end, from the store\), 12 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^conversation 2, same system prompt: resumed at 40 \(message boundary\), copied from slot 0 into slot 1, MTP k=1, head in step: true, 12 logits rows bit-identical to the cold run split there, state at the end identical \(every part\)$",
+    r"^store, conversation 0 turn 2: slot 0, resumed at \d+ of \d+ \(live end, from the store, MTP k=1, head in step: true\), 12 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^store, conversation 0 turn 3: slot 0, resumed at \d+ of \d+ \(prompt end, from the store, MTP k=1, head in step: true\), 12 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
     r"^store: 10 of 10 later turns resumed from the store \(10 checked against cold runs\); ",
     r"^store at 84 MiB: 10 of 10 later turns resumed from the store; ",
     r"^disk tier \(two-tier\): 8 disk hits \(8/8 bit-identical rows\+state\)",
@@ -1244,6 +1247,12 @@ NEMO_PREFIX_PATTERN = need_lines_no(
     r"^15 hits checked against cold references$",
     r"^no store: the slot's 32 tokens past the boundary are discarded ",
     r"^with a store: nothing discarded \(0 discards\), and the holder's next turn resumes from the store at \d+$",
+    r"^MTP k=1: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
+    r"^MTP k=1: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
+    r"^MTP k=3: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
+    r"^MTP k=3: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
+    r"^MTP k=1 sampled: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
+    r"^MTP k=1 sampled: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
     end=r"^prefixcheck: PASS$",
     forbid=(r"^FAIL",))
 NEMO_FAULTS_PATTERN = need_lines_no(
@@ -1272,6 +1281,8 @@ NEMO_FORK_PATTERN = need_lines_no(
     r"^n=3 with max_new_tokens 0: every choice ended without a token after \d+ rows: true$",
     r"^NEGATIVE CONTROL fork without the running state: 3 of 3 copies differ from their references, state differs in ",
     r"^NEGATIVE CONTROL waiting choice started without the saved state: 2 of 2 differ, the others unchanged: true \(ok\)$",
+    r"^MTP k=1: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain \(\d+ \+ \d+ speculative steps\)$",
+    r"^MTP k=3: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain \(\d+ \+ \d+ speculative steps\)$",
     end=r"^forkcheck: PASS$",
     forbid=(r"^FAIL",))
 NEMO_DETAIL = {"sched": r"^(scheduler: .*)$", "sched_inv": r"^(invariants: seed .*, .*0 violations)$",
@@ -2314,9 +2325,9 @@ class Gate:
                TINY_NEMO_TABLE["goldens"]["served"],
                os.path.join(self.dir, "forwardcheck-inject-tiny-nemochonk")],
               need_lines_no(r"NemoChonk whole tiny forwardcheck: PASS$",
+                            r"NemoChonk MTP tiny golden check: .*: PASS$",
                             end=r"NemoChonk GDP forwardcheck: PASS$",
-                            forbid=(r"^.*FAIL",)),
-              engine={"drafter": "off"})
+                            forbid=(r"^.*FAIL",)))
         N = TINY_NEMO_TABLE["paths"]["default"]
         for dt in ("fp8", "bf16"):
             kv = {"kv_dtype": dt}
@@ -2336,6 +2347,8 @@ class Gate:
                   NEMO_FORK_PATTERN, engine={**kv, **POOLED}, detail_re=NEMO_DETAIL["fork"])
             check(f"kvpoolcheck tiny NemoChonk, {dt} KV", [f"{T}/kvpoolcheck", N],
                   INK_REQUIRE["kvpoolcheck"], engine=kv, detail_re=INK_DETAIL["kvpoolcheck"])
+            check(f"verifycheck tiny NemoChonk, {dt} KV", [f"{T}/verifycheck", N],
+                  verify_lines("head rewind"), engine=kv, detail_re=r"^(head rewind: .*)$")
             check(f"graphcheck tiny NemoChonk, {dt} KV", [f"{T}/graphcheck", N],
                   INK_REQUIRE["graphcheck"]("nemochonk"), engine=kv, detail_re=INK_DETAIL["graphcheck"])
             for t in (8, 16):
