@@ -49,7 +49,7 @@ typedef struct TyLt TyLt;
 /* ---- tenyak_nemochonk.cu ---- */
 int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const void *a_log,
                        const void *dt_bias, const void *norm_weight, const int *slots,
-                       void *conv_state, const float *state_in, float *state_out, void *qkv,
+                       const int *positions, void *conv_state, float *state_in, float *state_out, void *qkv,
                        void *recurrent, void *out, float *g_capture, float *beta_capture,
                        int rows, void *stream);
 

@@ -49,8 +49,12 @@ impl HeadWorkspace {
     pub(crate) fn new(max_rows: usize, hidden: usize) -> Result<Self, String> {
         let table = Self::specs(max_rows, hidden);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
-        let indices = cur.alloc_device("indices", None).map_err(|e| e.to_string())?;
-        let gathered = cur.alloc_device("gathered", None).map_err(|e| e.to_string())?;
+        let indices = cur
+            .alloc_device("indices", None)
+            .map_err(|e| e.to_string())?;
+        let gathered = cur
+            .alloc_device("gathered", None)
+            .map_err(|e| e.to_string())?;
         cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             max_rows,
@@ -82,16 +86,33 @@ impl HeadWorkspace {
         for &r in row_indices {
             assert!(r < hidden_rows);
         }
-        let idx: Vec<i32> = row_indices.iter().map(|&r| r as i32).collect();
+        self.stage_rows(row_indices)?;
+        self.project(stream, lt, weights, hidden, row_indices.len(), out)
+    }
+
+    pub(crate) fn stage_rows(&self, rows: &[usize]) -> Result<(), String> {
+        assert!(rows.len() <= self.max_rows);
+        let idx: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
         self.indices
             .copy_from_host(&idx)
-            .map_err(|e| format!("NemoChonk head indices: {e}"))?;
+            .map_err(|e| format!("NemoChonk head indices: {e}"))
+    }
+
+    pub(crate) fn project(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &HeadWeights<'_>,
+        hidden: *const c_void,
+        count: usize,
+        out: *mut f32,
+    ) -> Result<(), String> {
         nemochonk::gather_rows(
             stream,
             hidden,
             self.indices.as_ptr() as *const i32,
             self.gathered.as_ptr(),
-            row_indices.len(),
+            count,
             self.hidden,
         )
         .map_err(|e| format!("NemoChonk head gather: CUDA error {e}"))?;
@@ -99,7 +120,6 @@ impl HeadWorkspace {
             .store
             .device_ptr(weights.weight)
             .map_err(|e| format!("NemoChonk head weight: {e}"))?;
-        let count = row_indices.len();
         if count <= crate::ROW_INVARIANT_MAX_T {
             inkling2::lm_head_f32_softcap(
                 stream,

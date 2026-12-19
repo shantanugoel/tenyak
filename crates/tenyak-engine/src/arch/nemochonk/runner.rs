@@ -1,0 +1,782 @@
+//! Batch 1 text trunk. One GPU workspace serves all blocks and slots.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
+use tenyak_cuda::nemochonk::{self, ResidualRead, ResidualWrite};
+use tenyak_cuda::{ops, DeviceBuf};
+use tenyak_model::config::ArchConfig;
+use tenyak_model::nemochonk::{NemoConfig as C, NemoFfn, NemoMixer};
+use tenyak_model::{ModelConfig, ModelStore};
+
+use super::{
+    ffn::{FfnWeights, FfnWorkspace},
+    gdp::{GdpBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
+    head::{HeadWeights, HeadWorkspace},
+    moe::{MoeWeights, MoeWorkspace},
+    sparse::{SparseWeights, SparseWorkspace},
+    StatePlan, StatePool,
+};
+use crate::profile::Stage;
+use crate::runner::{DraftVocabPolicy, GraphKey, Group, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
+use crate::spec::ActiveDrafter;
+use crate::{Engine, KvDtype, ROW_INVARIANT_MAX_T};
+
+const SCORE_BYTES: usize = 128 << 20;
+
+pub(crate) fn capacity(max_tokens: usize) -> usize {
+    max_tokens.min(super::gdp::MAX_CHUNK_ROWS)
+}
+
+struct Read {
+    logit: usize,
+    norm: usize,
+}
+struct Write {
+    logit: usize,
+    retention: usize,
+}
+
+fn id(store: &ModelStore, weight: &str) -> Result<usize, String> {
+    store.require(weight).map(|w| w.id)
+}
+
+impl Read {
+    fn resolve(store: &ModelStore, logit: &str, norm: &str) -> Result<Self, String> {
+        Ok(Self {
+            logit: id(store, logit)?,
+            norm: id(store, norm)?,
+        })
+    }
+
+    fn launch(&self, rt: &Runtime, output: *mut c_void) -> Result<ResidualRead, String> {
+        Ok(ResidualRead {
+            logit: rt.store.device_ptr(self.logit)?,
+            weight: rt.store.device_ptr(self.norm)?,
+            output,
+            mix_capture: ptr::null_mut(),
+        })
+    }
+}
+
+impl Write {
+    fn resolve(store: &ModelStore, connection: &str) -> Result<Self, String> {
+        Ok(Self {
+            logit: id(store, &format!("{connection}.writer.write_logit"))?,
+            retention: id(
+                store,
+                &format!("{connection}.writer.discount.retention_logit"),
+            )?,
+        })
+    }
+
+    fn launch(
+        &self,
+        rt: &Runtime,
+        update: *const c_void,
+        extra: *const c_void,
+    ) -> Result<ResidualWrite, String> {
+        Ok(ResidualWrite {
+            logit: rt.store.device_ptr(self.logit)?,
+            retention_logit: rt.store.device_ptr(self.retention)?,
+            update,
+            extra,
+        })
+    }
+}
+
+struct Block {
+    mixer_read: Read,
+    mixer_write: Write,
+    shortcut: Option<Read>,
+    ffn: Option<(Read, Write)>,
+    expert_table: Option<DeviceBuf>,
+}
+
+pub(crate) struct Workspace {
+    pub max_tokens: usize,
+    pub logits_rows: usize,
+    ids: DeviceBuf,
+    slots: DeviceBuf,
+    positions: DeviceBuf,
+    streams: DeviceBuf,
+    input: DeviceBuf,
+    shortcut: DeviceBuf,
+    update: DeviceBuf,
+    hidden: DeviceBuf,
+    logits: DeviceBuf,
+    gdp: Option<(GdpWorkspace, GdpPrefillWorkspace)>,
+    sparse: Option<SparseWorkspace>,
+    ffn: Option<FfnWorkspace>,
+    moe: Option<MoeWorkspace>,
+    head: HeadWorkspace,
+    bytes: usize,
+}
+
+fn trunk_rows(cfg: &C, max_tokens: usize, logits_rows: usize) -> BufTable {
+    let h = cfg.hidden * 2;
+    BufTable::from_rows(
+        "nemochonk trunk",
+        [
+            BufRow::device("ids", max_tokens * 4),
+            BufRow::device("slots", max_tokens * 4),
+            BufRow::device("positions", max_tokens * 4),
+            BufRow::device("streams", max_tokens * C::STREAMS * h),
+            BufRow::device("input", max_tokens * h),
+            BufRow::device("shortcut", max_tokens * h),
+            BufRow::device("update", max_tokens * h),
+            BufRow::device("hidden", max_tokens * h),
+            BufRow::device("logits", logits_rows.max(EXTRA_LOGITS_ROWS) * cfg.vocab * 4),
+        ],
+    )
+}
+
+pub(crate) fn workspace_tables(
+    cfg: &C,
+    max_tokens: usize,
+    max_len: usize,
+    logits_rows: usize,
+) -> Vec<BufTable> {
+    let mut tables = vec![
+        trunk_rows(cfg, max_tokens, logits_rows),
+        HeadWorkspace::specs(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden),
+    ];
+    if cfg.blocks.iter().any(|b| b.mixer == NemoMixer::Gdp) {
+        tables.extend([
+            GdpWorkspace::specs(max_tokens),
+            GdpPrefillWorkspace::specs(max_tokens),
+        ]);
+    }
+    if cfg.attention_layers().next().is_some() {
+        tables.push(SparseWorkspace::specs(
+            max_tokens,
+            cfg.hidden,
+            max_len,
+            cfg.index_topk,
+            SCORE_BYTES,
+        ));
+    }
+    if cfg.blocks.iter().any(|b| b.ffn.is_some()) {
+        tables.push(FfnWorkspace::specs(
+            max_tokens,
+            cfg.hidden,
+            cfg.dense.max(cfg.expert_hidden),
+        ));
+    }
+    let moe_layers = cfg
+        .blocks
+        .iter()
+        .filter(|b| b.ffn == Some(NemoFfn::Moe))
+        .count();
+    if moe_layers > 0 {
+        tables.push(MoeWorkspace::specs(cfg, max_tokens));
+        tables.push(BufTable::from_rows(
+            "nemochonk expert tables",
+            (0..moe_layers)
+                .map(|i| BufRow::device_at("table", i, cfg.experts * 4 * size_of::<u64>())),
+        ));
+    }
+    tables
+}
+
+impl Workspace {
+    fn new(cfg: &C, max_tokens: usize, max_len: usize, logits_rows: usize) -> Result<Self, String> {
+        let table = trunk_rows(cfg, max_tokens, logits_rows);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut alloc = |name| cur.alloc_device(name, None).map_err(|e| e.to_string());
+        let ws = Self {
+            max_tokens,
+            logits_rows,
+            ids: alloc("ids")?,
+            slots: alloc("slots")?,
+            positions: alloc("positions")?,
+            streams: alloc("streams")?,
+            input: alloc("input")?,
+            shortcut: alloc("shortcut")?,
+            update: alloc("update")?,
+            hidden: alloc("hidden")?,
+            logits: alloc("logits")?,
+            gdp: cfg
+                .blocks
+                .iter()
+                .any(|b| b.mixer == NemoMixer::Gdp)
+                .then(|| {
+                    Ok::<_, String>((
+                        GdpWorkspace::new(max_tokens)?,
+                        GdpPrefillWorkspace::new(max_tokens)?,
+                    ))
+                })
+                .transpose()?,
+            sparse: cfg
+                .attention_layers()
+                .next()
+                .map(|_| {
+                    SparseWorkspace::new(
+                        max_tokens,
+                        cfg.hidden,
+                        max_len,
+                        cfg.index_topk,
+                        SCORE_BYTES,
+                    )
+                })
+                .transpose()?,
+            ffn: cfg
+                .blocks
+                .iter()
+                .any(|b| b.ffn.is_some())
+                .then(|| {
+                    FfnWorkspace::new(max_tokens, cfg.hidden, cfg.dense.max(cfg.expert_hidden))
+                })
+                .transpose()?,
+            moe: cfg
+                .blocks
+                .iter()
+                .any(|b| b.ffn == Some(NemoFfn::Moe))
+                .then(|| MoeWorkspace::new(cfg, max_tokens))
+                .transpose()?,
+            head: HeadWorkspace::new(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden)?,
+            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows)
+                .iter()
+                .map(|t| {
+                    t.total(BufBacking::Device)
+                        .expect("NemoChonk workspace bytes")
+                })
+                .sum(),
+        };
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(ws)
+    }
+
+    pub(crate) fn device_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+pub struct NemoRunner {
+    cfg: C,
+    blocks: Vec<Block>,
+    embed: usize,
+    readout: Read,
+    expert_tables_ready: bool,
+    last_rows: usize,
+    pub(crate) state: StatePool,
+    pub(crate) ws: Workspace,
+    pub(crate) drafter: ActiveDrafter,
+}
+
+#[derive(Clone, Copy)]
+struct Batch {
+    start: usize,
+    rows: usize,
+    /// Contiguous prefill uses an explicit cache origin. Decode reads the
+    /// staged slot and position arrays, which may change on graph replay.
+    origin: Option<(usize, usize)>,
+    max_vis: usize,
+}
+
+fn cuda<T>(op: &str, r: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
+    r.map_err(|e| format!("NemoChonk {op}: CUDA error {e}"))
+}
+
+impl NemoRunner {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        model: &ModelConfig,
+        store: &ModelStore,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        let ArchConfig::NemoChonk(cfg) = &model.arch else {
+            unreachable!()
+        };
+        if max_tokens == 0 || logits_rows == 0 {
+            return Err("NemoChonk needs nonzero row budgets".into());
+        }
+        let max_tokens = capacity(max_tokens);
+        let state = StatePool::build(cfg, &StatePlan::new(cfg, slots, max_len, paged, kv_dtype)?)?;
+        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows)?;
+        let mut blocks = Vec::with_capacity(cfg.blocks.len());
+        for block in &cfg.blocks {
+            let l = block.sublayer;
+            let attn = format!("layers.{l}.attention_connection");
+            let is_moe = block.ffn == Some(NemoFfn::Moe);
+            let ffn = match block.ffn {
+                Some(NemoFfn::Moe) => Some(l),
+                Some(NemoFfn::Dense(f)) => Some(f),
+                None => None,
+            }
+            .map(|f| {
+                let conn = format!("layers.{f}.ffn_connection");
+                Ok::<_, String>((
+                    Read::resolve(
+                        store,
+                        &format!("{conn}.reader.read_logit"),
+                        &format!("layers.{f}.ffn_norm.weight"),
+                    )?,
+                    Write::resolve(store, &conn)?,
+                ))
+            })
+            .transpose()?;
+            blocks.push(Block {
+                mixer_read: Read::resolve(
+                    store,
+                    &format!("{attn}.reader.read_logit"),
+                    &format!("layers.{l}.attention_norm.weight"),
+                )?,
+                mixer_write: Write::resolve(store, &attn)?,
+                shortcut: is_moe
+                    .then(|| {
+                        Read::resolve(
+                            store,
+                            &format!("layers.{l}.shortcut_moe_reader.read_logit"),
+                            &format!("layers.{l}.shortcut_moe_pre_norm.weight"),
+                        )
+                    })
+                    .transpose()?,
+                ffn,
+                expert_table: is_moe
+                    .then(|| {
+                        cuda(
+                            "expert table allocation",
+                            DeviceBuf::new(cfg.experts * 4 * size_of::<u64>()),
+                        )
+                    })
+                    .transpose()?,
+            });
+        }
+        Ok(Self {
+            cfg: (**cfg).clone(),
+            blocks,
+            readout: Read::resolve(store, "wide_residual_readout.read_logit", "norm.weight")?,
+            embed: id(store, "tok_embeddings.weight")?,
+            state,
+            ws,
+            drafter: ActiveDrafter::default(),
+            expert_tables_ready: false,
+            last_rows: 0,
+        })
+    }
+
+    pub(crate) fn step_cost(&self, rows: usize) -> f64 {
+        1.0 + rows as f64 * 0.1
+    }
+
+    pub(crate) fn draft_vocab_policy(&self) -> DraftVocabPolicy {
+        DraftVocabPolicy {
+            draft_prefix: 0,
+            special_first: 0,
+            unpadded_vocab: self.cfg.vocab,
+        }
+    }
+
+    fn residual(
+        &self,
+        rt: &Runtime,
+        rows: usize,
+        write: Option<ResidualWrite>,
+        first: &Read,
+        second: Option<&Read>,
+        output: *mut c_void,
+    ) -> Result<(), String> {
+        cuda(
+            "residual",
+            nemochonk::residual(
+                &rt.stream,
+                self.ws.streams.as_ptr(),
+                write,
+                first.launch(rt, output)?,
+                second
+                    .map(|r| r.launch(rt, self.ws.shortcut.as_ptr()))
+                    .transpose()?,
+                rows,
+                self.cfg.hidden,
+            ),
+        )
+    }
+
+    fn next_reads(
+        &self,
+        rt: &Runtime,
+        batch: Batch,
+        next: usize,
+        write: Option<ResidualWrite>,
+    ) -> Result<(), String> {
+        if let Some(block) = self.blocks.get(next) {
+            self.residual(
+                rt,
+                batch.rows,
+                write,
+                &block.mixer_read,
+                block.shortcut.as_ref(),
+                self.ws.input.as_ptr(),
+            )
+        } else {
+            let output = self
+                .ws
+                .hidden
+                .as_ptr()
+                .wrapping_byte_add(batch.start * self.cfg.hidden * 2);
+            self.residual(rt, batch.rows, write, &self.readout, None, output)
+        }
+    }
+
+    fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
+        let s = &rt.stream;
+        let h = self.cfg.hidden;
+        let t = batch.rows;
+        let ids = self.ws.ids.as_ptr().wrapping_byte_add(batch.start * 4);
+        let slots = self
+            .ws
+            .slots
+            .as_ptr()
+            .wrapping_byte_add(batch.start * 4)
+            .cast();
+        let positions = self
+            .ws
+            .positions
+            .as_ptr()
+            .wrapping_byte_add(batch.start * 4)
+            .cast();
+        let input = self.ws.input.as_ptr();
+        let update = self.ws.update.as_ptr();
+        cuda(
+            "embedding",
+            ops::gather_rows(s, rt.store.device_ptr(self.embed)?, ids, input, t, h),
+        )?;
+        rt.cap("embedding", input, t * h);
+        cuda(
+            "embedding streams",
+            ops::repeat_streams(s, input, self.ws.streams.as_ptr(), t, h, C::STREAMS),
+        )?;
+        self.next_reads(rt, batch, 0, None)?;
+        let (mut gdp_index, mut sparse_index) = (0, 0);
+        for (i, (spec, block)) in self.cfg.blocks.iter().zip(&self.blocks).enumerate() {
+            let sub = spec.sublayer;
+            rt.cap(&format!("block.{i}.entry.mixer_normed"), input, t * h);
+            if block.shortcut.is_some() {
+                rt.cap(
+                    &format!("block.{i}.entry.shortcut_normed"),
+                    self.ws.shortcut.as_ptr(),
+                    t * h,
+                );
+            }
+            match spec.mixer {
+                NemoMixer::Gdp => {
+                    let (workspace, prefill) = self.ws.gdp.as_ref().unwrap();
+                    let weights = GdpWeights::resolve(&rt.store, sub)?;
+                    if let Some((slot, pos)) = batch.origin {
+                        let banks = [
+                            self.state.gdp_input(gdp_index, slot),
+                            self.state.gdp_output(gdp_index, slot),
+                        ];
+                        let state = GdpBanks {
+                            conv: self.state.conv(gdp_index, slot),
+                            input: banks[pos % 2],
+                            output: banks[(pos + t) % 2],
+                        };
+                        workspace.prefill_slot(
+                            s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
+                        )?;
+                    } else {
+                        let state = GdpBanks {
+                            conv: self.state.conv(gdp_index, 0),
+                            input: self.state.gdp_input(gdp_index, 0),
+                            output: self.state.gdp_output(gdp_index, 0),
+                        };
+                        workspace.decode_slots(
+                            s, &weights, state, slots, positions, input, update, t, h, None,
+                        )?;
+                    }
+                    gdp_index += 1;
+                    rt.gmark(Stage::DeltaNet);
+                }
+                NemoMixer::Sparse => {
+                    let ws = self.ws.sparse.as_ref().unwrap();
+                    let weights = SparseWeights::resolve(&rt.store, sub, &self.cfg)?;
+                    let state = self.state.sparse_layer(sparse_index);
+                    if let Some((slot, pos)) = batch.origin {
+                        ws.prefill(s, &rt.lt, &weights, state, slot, input, update, pos, t)?;
+                    } else {
+                        ws.decode(
+                            s,
+                            &rt.lt,
+                            &weights,
+                            state,
+                            input,
+                            update,
+                            t,
+                            slots,
+                            positions,
+                            batch.max_vis,
+                        )?;
+                    }
+                    sparse_index += 1;
+                    rt.gmark(Stage::QsaAttention);
+                }
+            }
+            rt.cap(&format!("block.{i}.mixer_out"), update, t * h);
+            let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
+            if let Some((ffn_read, ffn_write)) = &block.ffn {
+                self.residual(rt, t, mixer_write, ffn_read, None, input)?;
+                rt.cap(
+                    &format!("block.{i}.streams_after_mixer"),
+                    self.ws.streams.as_ptr(),
+                    t * C::STREAMS * h,
+                );
+                rt.cap(&format!("block.{i}.ffn_input"), input, t * h);
+                let (prefix, extra) = match spec.ffn.expect("FFN connection") {
+                    NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
+                    NemoFfn::Moe => {
+                        let moe = self.ws.moe.as_ref().unwrap();
+                        let weights = MoeWeights::resolve(&rt.store, sub, &self.cfg)?;
+                        let shortcut = self.ws.shortcut.as_ptr();
+                        if batch.origin.is_some() {
+                            moe.routed_prefill(s, &rt.lt, &weights, shortcut, t)?;
+                        } else {
+                            moe.routed_decode_table(
+                                s,
+                                &weights,
+                                block.expert_table.as_ref().unwrap(),
+                                shortcut,
+                                t,
+                            )?;
+                        }
+                        rt.cap_f32(
+                            &format!("block.{i}.router_logits"),
+                            moe.router_logits.as_ptr(),
+                            t * self.cfg.experts,
+                        );
+                        rt.cap_i32(
+                            &format!("block.{i}.topk_ids"),
+                            moe.topk_ids.as_ptr(),
+                            t * self.cfg.expert_topk,
+                        );
+                        rt.cap_f32(
+                            &format!("block.{i}.topk_weights"),
+                            moe.topk_weights.as_ptr(),
+                            t * self.cfg.expert_topk,
+                        );
+                        rt.cap(
+                            &format!("block.{i}.routed_input"),
+                            moe.latent_in.as_ptr(),
+                            t * self.cfg.expert_latent,
+                        );
+                        rt.cap_f32(
+                            &format!("block.{i}.routed_weighted"),
+                            moe.latent_sum.as_ptr(),
+                            t * self.cfg.expert_latent,
+                        );
+                        rt.cap(
+                            &format!("block.{i}.routed_output"),
+                            moe.routed_out.as_ptr(),
+                            t * h,
+                        );
+                        (
+                            format!("layers.{sub}.shared_experts"),
+                            moe.routed_out.as_ptr(),
+                        )
+                    }
+                };
+                let weights = FfnWeights::resolve(&rt.store, &prefix)?;
+                let ffn = self.ws.ffn.as_ref().unwrap();
+                if batch.origin.is_some() {
+                    ffn.prefill(s, &weights, input, update, t)?;
+                } else {
+                    ffn.decode(s, &weights, input, update, t)?;
+                }
+                rt.gmark(Stage::Moe);
+                let capture = if extra.is_null() {
+                    "mlp_output"
+                } else {
+                    "shared_output"
+                };
+                rt.cap(&format!("block.{i}.{capture}"), update, t * h);
+                self.next_reads(rt, batch, i + 1, Some(ffn_write.launch(rt, update, extra)?))?;
+                rt.cap(
+                    &format!("block.{i}.streams_after_ffn"),
+                    self.ws.streams.as_ptr(),
+                    t * C::STREAMS * h,
+                );
+            } else {
+                self.next_reads(rt, batch, i + 1, mixer_write)?;
+                rt.cap(
+                    &format!("block.{i}.streams_after_mixer"),
+                    self.ws.streams.as_ptr(),
+                    t * C::STREAMS * h,
+                );
+            }
+        }
+        rt.cap(
+            "final_hidden",
+            self.ws
+                .hidden
+                .as_ptr()
+                .wrapping_byte_add(batch.start * h * 2),
+            t * h,
+        );
+        Ok(())
+    }
+
+    fn project(&self, rt: &Runtime, rows: usize) -> Result<(), String> {
+        self.ws.head.project(
+            &rt.stream,
+            &rt.lt,
+            &HeadWeights::resolve(&rt.store)?,
+            self.ws.hidden.as_ptr(),
+            rows,
+            self.ws.logits.as_ptr().cast(),
+        )?;
+        rt.gmark(Stage::LmHead);
+        rt.cap_f32("logits", self.ws.logits.as_ptr(), rows * self.cfg.vocab);
+        Ok(())
+    }
+
+    pub(crate) fn forward_impl_inner(
+        &mut self,
+        rt: &mut Runtime,
+        tokens: &[u32],
+        slots: &[usize],
+        rows: &[usize],
+        images: &[ImageInput],
+    ) -> Result<Vec<f32>, String> {
+        let t = tokens.len();
+        if !images.is_empty() {
+            return Err("NemoChonk supports text inputs in Batch 1".into());
+        }
+        if t == 0 || t > self.ws.max_tokens {
+            return Err(format!(
+                "{t} tokens outside NemoChonk workspace of 1..={}",
+                self.ws.max_tokens
+            ));
+        }
+        if rows.is_empty() || rows.len() > self.ws.logits_rows || rows.iter().any(|&r| r >= t) {
+            return Err("NemoChonk invalid logits rows".into());
+        }
+        if tokens.iter().any(|&id| id as usize >= self.cfg.vocab) {
+            return Err("NemoChonk token outside vocabulary".into());
+        }
+        let groups = Engine::groups(t, slots)?;
+        let mut positions = Vec::with_capacity(t);
+        for g in &groups {
+            let start = *self
+                .state
+                .seq_len
+                .get(g.slot)
+                .ok_or_else(|| format!("slot {} out of range", g.slot))?;
+            if start + g.len > self.state.max_len {
+                return Err(format!(
+                    "NemoChonk slot {} exceeds context {}",
+                    g.slot, self.state.max_len
+                ));
+            }
+            positions.extend((start..start + g.len).map(|p| p as i32));
+        }
+        rt.cap_slot = groups[0].slot;
+        let max_vis = |pos: usize| {
+            if pos <= self.cfg.index_topk {
+                self.cfg.index_topk.min(self.state.max_len)
+            } else {
+                pos.next_power_of_two().min(self.state.max_len)
+            }
+        };
+        let decode = t <= ROW_INVARIANT_MAX_T && groups.len() == t;
+        if (decode || groups.iter().any(|g| g.len == 1)) && !self.expert_tables_ready {
+            for (spec, block) in self.cfg.blocks.iter().zip(&self.blocks) {
+                if let Some(table) = &block.expert_table {
+                    MoeWorkspace::fill_table_into(
+                        &MoeWeights::resolve(&rt.store, spec.sublayer, &self.cfg)?,
+                        table,
+                    )?;
+                }
+            }
+            self.expert_tables_ready = true;
+        }
+        cuda("token upload", self.ws.ids.copy_from_host(tokens))?;
+        let slot_ids: Vec<_> = slots.iter().map(|&x| x as i32).collect();
+        cuda("slot upload", self.ws.slots.copy_from_host(&slot_ids))?;
+        cuda(
+            "position upload",
+            self.ws.positions.copy_from_host(&positions),
+        )?;
+        self.ws.head.stage_rows(rows)?;
+        if decode {
+            let visible = max_vis((*positions.iter().max().unwrap() + 1) as usize);
+            let batch = Batch {
+                start: 0,
+                rows: t,
+                origin: None,
+                max_vis: visible,
+            };
+            let key = GraphKey {
+                t,
+                ngroups: groups.len(),
+                gdn_chunked: false,
+                nrows: rows.len(),
+                rec: false,
+                mrope: false,
+                context_bucket: visible,
+            };
+            rt.graph_pass("NemoChonk", key, true, self.expert_tables_ready, |rt| {
+                self.trunk(rt, batch)?;
+                self.project(rt, rows.len())?;
+                Ok(false)
+            })?;
+        } else {
+            for &Group { slot, start, len } in &groups {
+                let pos = positions[start] as usize;
+                self.trunk(
+                    rt,
+                    Batch {
+                        start,
+                        rows: len,
+                        origin: (len > 1).then_some((slot, pos)),
+                        max_vis: max_vis(pos + len),
+                    },
+                )?;
+            }
+            self.project(rt, rows.len())?;
+        }
+        cuda("forward sync", rt.stream.sync())?;
+        rt.store.release_expert_warmer();
+        for g in &groups {
+            self.state.seq_len[g.slot] += g.len;
+            rt.last_rows[g.slot] = g.len;
+            rt.last_off[g.slot] = g.start;
+        }
+        self.last_rows = t;
+        rt.download_f32_logits_ptr(
+            self.ws.logits.as_ptr(),
+            rows.len() * self.cfg.vocab,
+            "NemoChonk logits",
+        )
+    }
+
+    pub(crate) fn logits_of_rows(
+        &self,
+        rt: &mut Runtime,
+        rows: &[usize],
+        out: &mut Vec<u16>,
+    ) -> Result<(), String> {
+        if rows.iter().any(|&row| row >= self.last_rows) {
+            return Err("NemoChonk prompt logit row out of range".into());
+        }
+        out.clear();
+        for batch in rows.chunks(EXTRA_LOGITS_ROWS) {
+            self.ws.head.stage_rows(batch)?;
+            self.project(rt, batch.len())?;
+            cuda("prompt logits sync", rt.stream.sync())?;
+            let f32s = rt.download_f32_logits_ptr(
+                self.ws.logits.as_ptr(),
+                batch.len() * self.cfg.vocab,
+                "NemoChonk prompt logits",
+            )?;
+            out.extend(f32s.into_iter().map(tenyak_cuda::f32_to_bf16));
+        }
+        Ok(())
+    }
+}

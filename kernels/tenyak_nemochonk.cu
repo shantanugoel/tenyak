@@ -57,7 +57,7 @@ static_assert(KeyPerLane == 4 && Dv % Tile == 0);
 
 __global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
     const bf16 *projection, const bf16 *qkv, const bf16 *a_log, const bf16 *dt_bias,
-    const int *slots, const float *state_in, float *state_out, bf16 *recurrent,
+    const int *slots, const int *positions, float *state_in, float *state_out, bf16 *recurrent,
     float *g_capture, float *beta_capture) {
     const int hv = blockIdx.x;
     const int row = blockIdx.y;
@@ -68,6 +68,13 @@ __global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
     qkv += (size_t)row * Conv;
     projection += (size_t)row * Projection + Conv + Gate;
     const size_t state_base = (((size_t)slots[row] * Heads + hv) * Dv + v0) * Dk + d;
+
+    // Odd positions read the second bank, even positions read the first.
+    if (positions && (positions[row] & 1)) {
+        float *first = state_in;
+        state_in = state_out;
+        state_out = first;
+    }
 
     __shared__ float directions[1 + Updates][Dk];
     __shared__ float beta[Updates], decay;
@@ -313,7 +320,7 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
 
 extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weight,
                                    const void *a_log, const void *dt_bias, const void *norm_weight,
-                                   const int *slots, void *conv_state, const float *state_in,
+                                   const int *slots, const int *positions, void *conv_state, float *state_in,
                                    float *state_out, void *qkv, void *recurrent, void *out,
                                    float *g_capture, float *beta_capture, int rows, void *stream) {
     if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T) return -1;
@@ -324,7 +331,7 @@ extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weigh
     TY_CHECK(cudaGetLastError());
     gdp_decode_state<<<dim3(Heads, rows, Dv / Tile), 32 * DecodeWarps, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)qkv, (const bf16 *)a_log, (const bf16 *)dt_bias,
-        slots, state_in, state_out, (bf16 *)recurrent, g_capture, beta_capture);
+        slots, positions, state_in, state_out, (bf16 *)recurrent, g_capture, beta_capture);
     TY_CHECK(cudaGetLastError());
     gdp_gate_norm<<<dim3(Heads, rows), 32, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)recurrent, (const bf16 *)norm_weight,

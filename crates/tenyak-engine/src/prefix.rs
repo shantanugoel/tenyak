@@ -2221,6 +2221,9 @@ impl Engine {
     /// [`Self::prepare_prefix_on_plan`] on this engine's retained plan, logging
     /// any new downgrade lines and updating its effective peak.
     pub(crate) fn prepare_prefix_config(&mut self, cfg: &PrefixConfig) -> Result<PrefixConfig, String> {
+        if self.arch() == tenyak_model::ModelArch::NemoChonk {
+            return Err("NemoChonk prefix cache unavailable in Batch 1".into());
+        }
         let pending_warm = self.rt.store.pending_warm_bytes();
         let mapped = self.kv_used() as u64;
         let available = crate::memguard::mem_available();
@@ -2451,6 +2454,9 @@ impl Engine {
     }
 
     pub fn fork_sequence(&mut self, src: usize, dst: usize) -> Result<(), String> {
+        if self.arch() == tenyak_model::ModelArch::NemoChonk {
+            return Err("NemoChonk sequence forks unavailable in Batch 1".into());
+        }
         if src >= self.slots() || !self.is_slot_in_use(src) {
             return Err(format!("fork_sequence: slot {src} holds no sequence"));
         }

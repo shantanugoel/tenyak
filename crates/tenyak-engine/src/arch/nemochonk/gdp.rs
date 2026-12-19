@@ -103,6 +103,27 @@ pub(crate) struct GdpState<'a> {
     pub(crate) output: &'a DeviceBuf,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GdpBanks {
+    pub(crate) conv: *mut c_void,
+    pub(crate) input: *mut c_void,
+    pub(crate) output: *mut c_void,
+}
+
+impl GdpState<'_> {
+    fn at(&self, slot: usize) -> GdpBanks {
+        let offset = |buf: &DeviceBuf, stride| {
+            assert!((slot + 1) * stride <= buf.bytes());
+            buf.as_ptr().wrapping_byte_add(slot * stride)
+        };
+        GdpBanks {
+            conv: offset(self.conv, C::CONV_STATE_BYTES),
+            input: offset(self.input, C::GDP_STATE_BYTES),
+            output: offset(self.output, C::GDP_STATE_BYTES),
+        }
+    }
+}
+
 pub(crate) struct GdpCapture<'a> {
     pub(crate) g: &'a DeviceBuf,
     pub(crate) beta: &'a DeviceBuf,
@@ -168,6 +189,34 @@ impl GdpWorkspace {
         hidden: usize,
         capture: Option<GdpCapture<'_>>,
     ) -> Result<(), String> {
+        self.decode_slots(
+            stream,
+            weights,
+            state.at(0),
+            slots.as_ptr().cast(),
+            ptr::null(),
+            input,
+            output,
+            rows,
+            hidden,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_slots(
+        &self,
+        stream: &Stream,
+        weights: &GdpWeights<'_>,
+        state: GdpBanks,
+        slots: *const i32,
+        positions: *const i32,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        capture: Option<GdpCapture<'_>>,
+    ) -> Result<(), String> {
         assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
         let w = |id| weights.store.device_ptr(id);
         cuda(
@@ -192,10 +241,11 @@ impl GdpWorkspace {
                 w(weights.a_log)?,
                 w(weights.dt_bias)?,
                 w(weights.norm)?,
-                slots.as_ptr().cast(),
-                state.conv.as_ptr(),
-                state.input.as_ptr().cast(),
-                state.output.as_ptr().cast(),
+                slots,
+                positions,
+                state.conv,
+                state.input.cast(),
+                state.output.cast(),
                 self.qkv.as_ptr(),
                 self.recurrent.as_ptr(),
                 self.normed.as_ptr(),
@@ -233,6 +283,34 @@ impl GdpWorkspace {
         hidden: usize,
         capture: Option<GdpCapture<'_>>,
     ) -> Result<(), String> {
+        self.prefill_slot(
+            stream,
+            lt,
+            weights,
+            workspace,
+            state.at(slot),
+            input,
+            output,
+            rows,
+            hidden,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_slot(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &GdpWeights<'_>,
+        workspace: &GdpPrefillWorkspace,
+        state: GdpBanks,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        capture: Option<GdpCapture<'_>>,
+    ) -> Result<(), String> {
         assert!((1..=self.capacity).contains(&rows));
         let w = |id| weights.store.device_ptr(id);
         cuda(
@@ -251,10 +329,6 @@ impl GdpWorkspace {
         let chunk_bytes =
             kernels::gdn_chunk_workspace_bytes_ex(rows * C::GDP_UPDATES, C::GDP_HEADS, CHUNK_STEPS);
         assert!(chunk_bytes <= workspace.chunk.bytes());
-        let offset = |buf: &DeviceBuf, stride| {
-            assert!((slot + 1) * stride <= buf.bytes());
-            buf.as_ptr().wrapping_byte_add(slot * stride)
-        };
         cuda(
             "prefill",
             nemochonk::gdp_prefill(
@@ -264,9 +338,9 @@ impl GdpWorkspace {
                 w(weights.a_log)?,
                 w(weights.dt_bias)?,
                 w(weights.norm)?,
-                offset(state.conv, C::CONV_STATE_BYTES),
-                offset(state.input, C::GDP_STATE_BYTES).cast(),
-                offset(state.output, C::GDP_STATE_BYTES).cast(),
+                state.conv,
+                state.input.cast(),
+                state.output.cast(),
                 workspace.expanded.as_ptr(),
                 workspace.state_work.as_ptr().cast(),
                 workspace.chunk.as_ptr(),

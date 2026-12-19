@@ -201,6 +201,9 @@ pub struct SparseLayerView {
 pub struct StatePool {
     pub plan: StatePlan,
     pub slots: usize,
+    pub max_len: usize,
+    pub paged: bool,
+    pub(crate) seq_len: Vec<usize>,
     pub sparse_layers: usize,
     kv: Option<Layered>,
     k: Option<Layered>,
@@ -261,6 +264,9 @@ impl StatePool {
         Ok(Self {
             plan: *plan,
             slots: plan.slots,
+            max_len: plan.max_len,
+            paged: plan.paged,
+            seq_len: vec![0; plan.slots],
             sparse_layers: plan.sparse_layers,
             kv,
             k,
@@ -324,11 +330,7 @@ impl StatePool {
 
     /// Bytes per token across the sparse layers/banks.
     pub fn per_token_bytes(&self) -> usize {
-        let banks = match self.plan.dtype {
-            KvDtype::Fp8 => self.plan.kv_row * 2,
-            KvDtype::Bf16 => self.plan.kv_row * 2,
-            KvDtype::Nvfp4 => 0,
-        };
+        let banks = if self.plan.dtype == KvDtype::Fp8 { self.plan.kv_row } else { self.plan.kv_row * 2 };
         self.sparse_layers * (banks + self.plan.index_row)
     }
 
@@ -392,6 +394,11 @@ impl StatePool {
         self.conv[gdp_index].at(0, slot)
     }
 
+    pub(crate) fn per_slot_bytes(&self) -> (usize, usize) {
+        let fixed = self.gdp_layers.len() * (2 * NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES);
+        (fixed, self.per_token_bytes())
+    }
+
     pub fn device_bytes(&self) -> usize {
         let sparse = self
             .banks_for_commit()
@@ -421,6 +428,25 @@ impl StatePool {
         }
         v.push(("indexer", self.indexer.backing(), self.indexer.requested_bytes(), self.indexer.base()));
         v
+    }
+}
+
+impl crate::slots::SlotState for StatePool {
+    fn claim(&mut self, slot: usize, keep: bool, _: &crate::slots::SlotCx) {
+        if !keep { self.seq_len[slot] = 0; }
+    }
+
+    fn reset(&mut self, slot: usize, _: crate::slots::ResetScope) -> Result<(), String> {
+        for bank in self.gdp_input.iter().chain(&self.conv) {
+            // Only the even bank is read at position zero. GPU writes replace the odd bank.
+            tenyak_cuda::memset(bank.at(0, slot), 0, bank.per)
+                .map_err(|e| format!("reset NemoChonk slot {slot}: CUDA error {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn free(&mut self, slot: usize) {
+        self.seq_len[slot] = 0;
     }
 }
 

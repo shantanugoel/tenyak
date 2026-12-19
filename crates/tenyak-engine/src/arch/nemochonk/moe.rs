@@ -222,6 +222,10 @@ impl MoeWorkspace {
     }
 
     pub(crate) fn fill_table(&self, weights: &MoeWeights<'_>) -> Result<(), String> {
+        Self::fill_table_into(weights, &self.table)
+    }
+
+    pub(crate) fn fill_table_into(weights: &MoeWeights<'_>, table: &DeviceBuf) -> Result<(), String> {
         let base = |id: usize| -> Result<u64, String> {
             Ok(weights.store.device_ptr(id)? as usize as u64)
         };
@@ -242,7 +246,7 @@ impl MoeWorkspace {
             ptrs.push(w2q + e * s2q);
             ptrs.push(w2s + e * s2s);
         }
-        self.table.copy_from_host(&ptrs).map_err(|e| e.to_string())
+        table.copy_from_host(&ptrs).map_err(|e| e.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -350,6 +354,22 @@ impl MoeWorkspace {
         normed_out: *mut c_void,
         rows: usize,
     ) -> Result<(), String> {
+        self.experts_decode_table(stream, weights, &self.table, latent_input, ids, wts, latent_sum_out, normed_out, rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn experts_decode_table(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        table: &DeviceBuf,
+        latent_input: *const c_void,
+        ids: *const i32,
+        wts: *const f32,
+        latent_sum_out: *mut f32,
+        normed_out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
         self.check(
             weights,
             rows,
@@ -387,7 +407,7 @@ impl MoeWorkspace {
                 stream,
                 self.xq.as_ptr(),
                 self.xs.as_ptr(),
-                self.table.as_ptr(),
+                table.as_ptr(),
                 self.dst2src.as_ptr() as *const i32,
                 self.pair_token.as_ptr() as *const i32,
                 self.expert_list.as_ptr() as *const i32,
@@ -405,7 +425,7 @@ impl MoeWorkspace {
                 stream,
                 self.mid_q.as_ptr(),
                 self.mid_s.as_ptr(),
-                self.table.as_ptr(),
+                table.as_ptr(),
                 self.dst2src.as_ptr() as *const i32,
                 self.expert_list.as_ptr() as *const i32,
                 self.used_count.as_ptr() as *const i32,
@@ -587,6 +607,17 @@ impl MoeWorkspace {
         rows: usize,
     ) -> Result<(), String> {
         self.fill_table(weights)?;
+        self.routed_decode_table(stream, weights, &self.table, shortcut, rows)
+    }
+
+    pub(crate) fn routed_decode_table(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        table: &DeviceBuf,
+        shortcut: *const c_void,
+        rows: usize,
+    ) -> Result<(), String> {
         self.router_latent_decode(
             stream,
             weights,
@@ -603,9 +634,10 @@ impl MoeWorkspace {
             self.topk_weights.as_ptr() as *mut f32,
             rows,
         )?;
-        self.experts_decode(
+        self.experts_decode_table(
             stream,
             weights,
+            table,
             self.latent_in.as_ptr(),
             self.topk_ids.as_ptr() as *const i32,
             self.topk_weights.as_ptr() as *const f32,

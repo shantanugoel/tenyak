@@ -445,6 +445,7 @@ pub(crate) fn prompt_logits_specs(h: usize, vocab: usize) -> BufTable {
 pub enum ModelRunner {
     Qwen4(Box<Qwen4Runner>),
     Inkling2(Box<Inkling2Runner>),
+    Nemo(Box<crate::arch::nemochonk::runner::NemoRunner>),
 }
 
 /// Apply the same operation to each concrete runner. Keep model-specific
@@ -454,6 +455,7 @@ macro_rules! delegate_runner {
         match $runner {
             $crate::runner::ModelRunner::Qwen4($inner) => $body,
             $crate::runner::ModelRunner::Inkling2($inner) => $body,
+            $crate::runner::ModelRunner::Nemo($inner) => $body,
         }
     };
 }
@@ -464,6 +466,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(_) => ModelArch::Qwen4Moe,
             Self::Inkling2(_) => ModelArch::Inkling2Loop,
+            Self::Nemo(_) => ModelArch::NemoChonk,
         }
     }
 
@@ -514,6 +517,12 @@ impl ModelRunner {
                 }
                 Ok(())
             }
+            Self::Nemo(n) => {
+                if n.state.slots != tracked || n.state.seq_len.len() != tracked {
+                    return Err(format!("kvpool/slot-vectors: NemoChonk does not have {tracked} slots"));
+                }
+                Ok(())
+            }
             Self::Inkling2(i) => {
                 let slots = i.state.slots;
                 if tracked != slots || i.state.seq_len.len() != slots {
@@ -551,6 +560,7 @@ impl ModelRunner {
                 Some(h) => f(&[&q.state.qsa, h]),
                 None => f(&[&q.state.qsa]),
             },
+            Self::Nemo(_) => f(&[]),
             Self::Inkling2(i) => match i.drafter.kv_bank() {
                 Some(fk) => f(&[&i.state.global_kv, fk]),
                 None => f(&[&i.state.global_kv]),
@@ -572,6 +582,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.state.kv_remap_for_test(qi, slot, row),
             Self::Inkling2(i) => i.state.global_kv.kv_remap_for_test(qi, slot, row),
+            Self::Nemo(_) => Err("NemoChonk KV remap check is unavailable".into()),
         }
     }
 
@@ -582,6 +593,7 @@ impl ModelRunner {
     pub fn ws_device_bytes(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.ws.device_bytes(),
+            Self::Nemo(n) => n.ws.device_bytes(),
             Self::Inkling2(i) => {
                 i.ws.device_bytes() + i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>().map_or(0, |d| d.ws_device_bytes())
             }
@@ -591,6 +603,7 @@ impl ModelRunner {
     pub fn per_slot_bytes(&self) -> (usize, usize) {
         match self {
             Self::Qwen4(q) => q.state.per_slot_bytes(),
+            Self::Nemo(n) => n.state.per_slot_bytes(),
             Self::Inkling2(i) => {
                 let (mut fixed, mut per_tok) = i.state.per_slot_bytes();
                 if let Some(ds) = i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>() {
@@ -625,7 +638,11 @@ impl ModelRunner {
     }
 
     pub fn has_vision(&self) -> bool {
-        delegate_runner!(self, runner => runner.vision.is_some())
+        match self {
+            Self::Qwen4(q) => q.vision.is_some(),
+            Self::Inkling2(i) => i.vision.is_some(),
+            Self::Nemo(_) => false,
+        }
     }
 
     pub fn is_vision_placeholder(&self, tok: u32) -> bool {
@@ -634,35 +651,44 @@ impl ModelRunner {
                 q.image_token_id == Some(tok as u64) || q.video_token_id == Some(tok as u64)
             }
             Self::Inkling2(i) => i.image_token_id == Some(tok as u64),
+            Self::Nemo(_) => false,
         }
     }
 
     pub fn video_token_id(&self) -> Option<u64> {
         match self {
             Self::Qwen4(q) => q.video_token_id,
-            Self::Inkling2(_) => None,
+            Self::Inkling2(_) | Self::Nemo(_) => None,
         }
     }
 
     pub fn image_token_id(&self) -> Option<u64> {
-        delegate_runner!(self, runner => runner.image_token_id)
+        match self {
+            Self::Qwen4(q) => q.image_token_id,
+            Self::Inkling2(i) => i.image_token_id,
+            Self::Nemo(_) => None,
+        }
     }
 
     pub fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
-        delegate_runner!(self, runner => runner.prefix_fingerprint(rt))
+        match self {
+            Self::Qwen4(q) => q.prefix_fingerprint(rt),
+            Self::Inkling2(i) => i.prefix_fingerprint(rt),
+            Self::Nemo(_) => [0; 32],
+        }
     }
 
     pub fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
         match self {
             Self::Qwen4(q) => q.capture_point_meta(slot),
-            Self::Inkling2(_) => Vec::new(),
+            Self::Inkling2(_) | Self::Nemo(_) => Vec::new(),
         }
     }
 
     pub fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
         match self {
             Self::Qwen4(q) => q.restore_point_meta(slot, meta),
-            Self::Inkling2(_) => {}
+            Self::Inkling2(_) | Self::Nemo(_) => {}
         }
     }
 
@@ -675,11 +701,19 @@ impl ModelRunner {
     }
 
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        delegate_runner!(self, runner => runner.prefix_pieces(slot))
+        match self {
+            Self::Qwen4(q) => q.prefix_pieces(slot),
+            Self::Inkling2(i) => i.prefix_pieces(slot),
+            Self::Nemo(_) => Vec::new(),
+        }
     }
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
-        delegate_runner!(self, runner => runner.prefix_kv_token_bytes())
+        match self {
+            Self::Qwen4(q) => q.prefix_kv_token_bytes(),
+            Self::Inkling2(i) => i.prefix_kv_token_bytes(),
+            Self::Nemo(_) => 0,
+        }
     }
 
     /// The trunk's ranges, then the drafter's aux banks'.
@@ -689,7 +723,11 @@ impl ModelRunner {
         r: usize,
         aux_rows: usize,
     ) -> Vec<(*mut c_void, usize, Part)> {
-        let mut v = delegate_runner!(self, runner => runner.prefix_store_ranges(slot, r));
+        let mut v = match self {
+            Self::Qwen4(q) => q.prefix_store_ranges(slot, r),
+            Self::Inkling2(i) => i.prefix_store_ranges(slot, r),
+            Self::Nemo(_) => Vec::new(),
+        };
         v.extend(aux_ranges(self.drafter(), slot, r, aux_rows));
         v
     }
@@ -697,27 +735,28 @@ impl ModelRunner {
     pub fn has_mrope(&self, slot: usize) -> bool {
         match self {
             Self::Qwen4(q) => !q.mrope_spans[slot].is_empty(),
-            Self::Inkling2(_) => false,
+            Self::Inkling2(_) | Self::Nemo(_) => false,
         }
     }
 
     pub fn clear_mrope(&mut self, slot: usize) {
         match self {
             Self::Qwen4(q) => q.mrope_spans[slot].clear(),
-            Self::Inkling2(_) => {}
+            Self::Inkling2(_) | Self::Nemo(_) => {}
         }
     }
 
     pub fn retain_mrope(&mut self, slot: usize, pos: usize) {
         match self {
             Self::Qwen4(q) => q.mrope_spans[slot].retain(|sp| sp.end <= pos),
-            Self::Inkling2(_) => {}
+            Self::Inkling2(_) | Self::Nemo(_) => {}
         }
     }
 
     pub fn prefix_skip_recurrent_pieces(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.state.n_linear,
+            Self::Nemo(_) => 0,
             Self::Inkling2(i) => {
                 i.state.num_swa_visits * 4
                     + i.state.num_global_visits * 2
@@ -753,6 +792,7 @@ impl ModelRunner {
                 ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, idx_copy)));
                 ranges
             }
+            Self::Nemo(_) => Vec::new(),
             Self::Inkling2(i) => i
                 .state
                 .positional_ranges(src, r)
@@ -789,6 +829,7 @@ impl ModelRunner {
                 parts.extend(q.drafter.digest_parts(slot));
                 parts
             }
+            Self::Nemo(_) => Vec::new(),
             Self::Inkling2(i) => {
                 let mut parts = vec![("trunk kv", i.state.positional_ranges(slot, len))];
                 parts.extend(aux_digest_parts(&i.drafter, slot, len));

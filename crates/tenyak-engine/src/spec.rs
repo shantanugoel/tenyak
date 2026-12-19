@@ -690,6 +690,7 @@ impl Engine {
         pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
     ) -> Result<Vec<SpecStep>, String> {
         match &self.runner {
+            crate::runner::ModelRunner::Nemo(_) => Err("NemoChonk draft verification is unavailable in Batch 1".into()),
             crate::runner::ModelRunner::Qwen4(_) => {
                 self.spec_verify_with::<Qwen4Verify>(seqs, draft_s, pick)
             }

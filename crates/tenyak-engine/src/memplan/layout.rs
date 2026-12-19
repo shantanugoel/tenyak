@@ -1807,13 +1807,16 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         base.push(ledger.add("nemochonk kv pool", "mapped_reachable", PlanBacking::Map,
             kv_counted, 1, 0, Lifetime::Boot, RowKind::Required, false));
     }
-    if cfg.blocks.iter().any(|block| block.mixer == tenyak_model::nemochonk::NemoMixer::Gdp) {
-        use crate::arch::nemochonk::gdp::{GdpPrefillWorkspace, GdpWorkspace, MAX_CHUNK_ROWS};
-        let rows = inputs.max_tokens.clamp(1, MAX_CHUNK_ROWS);
-        for table in [GdpWorkspace::specs(rows), GdpPrefillWorkspace::specs(rows)] {
-            base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
-                .map_err(invalid)?);
-        }
+    use crate::arch::nemochonk::runner::{capacity, workspace_tables};
+    for table in workspace_tables(cfg, capacity(inputs.max_tokens).max(1), inputs.max_len, inputs.logits_rows.max(1)) {
+        base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
+            .map_err(invalid)?);
+    }
+    for table in [
+        tenyak_cuda::Lt::specs(64).expect("Lt workspace"),
+        crate::runner::logits_stage_specs(inputs.logits_rows.max(crate::runner::EXTRA_LOGITS_ROWS) * cfg.vocab * 4),
+    ] {
+        base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false).map_err(invalid)?);
     }
     let state_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
     base.push(ledger.add("model weights", "weights", PlanBacking::Device,

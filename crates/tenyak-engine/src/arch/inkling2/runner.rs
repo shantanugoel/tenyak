@@ -2515,6 +2515,7 @@ impl Inkling2Runner {
             .map_err(|e| format!("row_idx: {e}"))?;
 
         let key = GraphKey {
+            context_bucket: 0,
             t,
             ngroups: 0,
             gdn_chunked: false,
