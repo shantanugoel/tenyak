@@ -528,8 +528,8 @@ impl Api {
                 if f.add_generation_prompt.is_some() || f.continue_final_message.is_some() {
                     return conn.send(&bad("add_generation_prompt and continue_final_message go with messages, not prompt"));
                 }
-                // this tokenizer adds no BOS/EOS, so add_special_tokens changes nothing
-                self.tok.encode_ordinary(text)
+                self.tok
+                    .encode_prompt(text, f.add_special_tokens.unwrap_or(true))
             }
             (Some(_), false) => return conn.send(&bad("prompt must be a string")),
             (None, true) => {
@@ -876,9 +876,9 @@ impl SamplingFields {
 struct TokenizeFields {
     #[serde(default)]
     prompt: Option<Value>,
-    /// Accepted for vLLM compatibility: this tokenizer adds no BOS or EOS.
+    /// Whether a text prompt gets the tokenizer family's leading BOS (default
+    /// true; Qwen4 and Inkling-2 add none, Mistral adds `<s>`).
     #[serde(default)]
-    #[allow(dead_code)]
     add_special_tokens: Option<bool>,
     #[serde(default)]
     add_generation_prompt: Option<bool>,

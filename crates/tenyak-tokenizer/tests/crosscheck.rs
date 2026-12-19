@@ -474,6 +474,13 @@ fn tekken_matches_mistral_common_and_rejects_offset_999() {
     }
     assert_eq!(mismatches, 0, "tekken fixture mismatches");
 
+    // Text prompts for completions/tokenize get BOS unless add_special_tokens is false.
+    let hello = tok.encode_ordinary("hello");
+    assert_eq!(tok.encode_prompt("hello", true)[0], 1);
+    assert_eq!(&tok.encode_prompt("hello", true)[1..], hello.as_slice());
+    assert_eq!(tok.encode_prompt("hello", false), hello);
+    assert_eq!(tok.encode_prompt("", true), vec![1]);
+
     // Rendering refuses clearly until the Mistral chat template lands.
     let messages = [Message::new("user", "hello")];
     let refused = tok

@@ -97,6 +97,9 @@ pub struct ChatFormatCaps {
     pub grammar_tool_tokens: bool,
     pub stream: StreamProtocol,
     pub image_placeholders: ImagePlaceholders,
+    /// Whether a plain text prompt (`/v1/completions`, `/tokenize`) gets a
+    /// leading BOS token unless `add_special_tokens` is false.
+    pub text_prompt_bos: bool,
 }
 
 static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
@@ -121,6 +124,7 @@ static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
     grammar_tool_tokens: true,
     stream: StreamProtocol::ThinkToolTags,
     image_placeholders: ImagePlaceholders::SpatialMerge,
+    text_prompt_bos: false,
 };
 
 static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
@@ -151,6 +155,7 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
     grammar_tool_tokens: false,
     stream: StreamProtocol::MessagePhases,
     image_placeholders: ImagePlaceholders::GridCells,
+    text_prompt_bos: false,
 };
 
 static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
@@ -168,6 +173,7 @@ static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
     grammar_tool_tokens: false,
     stream: StreamProtocol::Unsupported,
     image_placeholders: ImagePlaceholders::GridCells,
+    text_prompt_bos: true,
 };
 
 impl std::str::FromStr for ChatFormat {
@@ -1000,6 +1006,19 @@ mod tests {
             assert_eq!(f.name().parse::<ChatFormat>().unwrap(), f);
         }
         assert!("Qwen4".parse::<ChatFormat>().is_err());
+    }
+
+    #[test]
+    fn text_prompt_bos_is_mistral_only() {
+        assert!(!ChatFormat::Qwen4.caps().text_prompt_bos);
+        assert!(!ChatFormat::Inkling2.caps().text_prompt_bos);
+        assert!(ChatFormat::Mistral.caps().text_prompt_bos);
+        for case in ["qwen4", "inkling2"] {
+            let f = Fixture::new("prompt-bos", case);
+            let tok = crate::Tokenizer::load(&f.0).unwrap();
+            assert_eq!(tok.encode_prompt("hello", true), tok.encode_ordinary("hello"), "{case}");
+            assert_eq!(tok.encode_prompt("hello", false), tok.encode_ordinary("hello"), "{case}");
+        }
     }
 
     /// Every marker a format is detected by is one its template writes.

@@ -149,6 +149,20 @@ impl Tokenizer {
         self.bpe.encode_ordinary(text)
     }
 
+    /// Encode a plain text prompt for `/v1/completions` and `/tokenize`:
+    /// tokenizers of this family (Mistral) put BOS in front unless
+    /// `add_special_tokens` is false; Qwen4 and Inkling-2 add nothing.
+    pub fn encode_prompt(&self, text: &str, add_special_tokens: bool) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if add_special_tokens && self.chat_format.caps().text_prompt_bos {
+            if let Some(bos) = self.bos_id {
+                ids.push(bos);
+            }
+        }
+        ids.extend(self.encode_ordinary(text));
+        ids
+    }
+
     /// Encode one protocol segment.
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Vec<u32> {
         if allow_special {
