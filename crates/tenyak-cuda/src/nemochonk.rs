@@ -401,11 +401,7 @@ pub fn gdp_decode(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 /// Chunked GDP for a contiguous sequence. All state pointers refer to that
@@ -451,11 +447,7 @@ pub fn gdp_prefill(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[derive(Default)]
@@ -464,6 +456,14 @@ pub struct ResidualRead {
     pub weight: *const c_void,
     pub output: *mut c_void,
     pub mix_capture: *mut f32,
+}
+
+fn check(rc: c_int) -> CudaResult<()> {
+    if rc != 0 {
+        Err(rc)
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -506,11 +506,7 @@ pub fn residual(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -523,11 +519,7 @@ pub fn mxfp8_quant(
     k: usize,
 ) -> CudaResult<()> {
     let rc = unsafe { ty_nemo_mxfp8_quant(x, q, s, rows as c_int, k as c_int, stream.as_ptr()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,11 +545,7 @@ pub fn act_quant(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,11 +575,7 @@ pub fn fp8_linear_decode(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -619,11 +603,7 @@ pub fn stacked_decode(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 pub fn stacked_split(
@@ -646,11 +626,7 @@ pub fn stacked_split(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 pub fn gather_rows(
@@ -671,11 +647,7 @@ pub fn gather_rows(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,11 +685,7 @@ pub fn experts_decode_w1(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -749,11 +717,7 @@ pub fn experts_decode_w2(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -783,11 +747,7 @@ pub fn moe_combine_norm(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -823,11 +783,7 @@ pub fn expert_w1_mxfp4(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -859,11 +815,7 @@ pub fn expert_w2_mxfp4(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,11 +843,7 @@ pub fn decode_group(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 /// Dense MXFP8 prefill GEMM: `out[m,n] = dequant(x)[m,k] * dequant(w)[n,k]^T`,
@@ -925,11 +873,7 @@ pub fn fp8_prefill_gemm(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,11 +899,7 @@ pub fn layer_norm(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -989,11 +929,7 @@ pub fn indexer_prep(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1035,11 +971,7 @@ pub fn sparse_cache_write(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,11 +1009,7 @@ pub fn score_decode(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1113,11 +1041,7 @@ pub fn select_rows(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1145,11 +1069,7 @@ pub fn fp8_linear_serial(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1173,11 +1093,7 @@ pub fn bf16_linear_serial(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,11 +1133,7 @@ pub fn score_prefill(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1257,11 +1169,7 @@ pub fn attention_prefill(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1301,9 +1209,5 @@ pub fn attention_decode(
             stream.as_ptr(),
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    check(rc)
 }
