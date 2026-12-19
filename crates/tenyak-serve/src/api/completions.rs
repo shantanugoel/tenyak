@@ -56,10 +56,20 @@ impl Api {
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
         let add_special_tokens = parsed.add_special_tokens.unwrap_or(true);
-        let prompts = match self.prompt_list(&parsed.prompt, add_special_tokens) {
+        let prompt_pairs = match self.prompt_list(&parsed.prompt, add_special_tokens) {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
+        let prompts: Vec<Vec<u32>> = prompt_pairs.iter().map(|(t, _)| t.clone()).collect();
+        let strip_bos: Vec<bool> = prompt_pairs
+            .iter()
+            .map(|(t, text)| {
+                *text
+                    && add_special_tokens
+                    && self.tok.chat_format().caps().text_prompt_bos
+                    && self.tok.bos_id().is_some_and(|bos| t.first() == Some(&bos))
+            })
+            .collect();
         let stream = parsed.stream.unwrap_or(false);
         if stream && prompts.len() > 1 {
             return conn.send(&error(400, "invalid_request_error", "a streamed completion takes one prompt"));
@@ -123,9 +133,10 @@ impl Api {
         }
         if stream {
             let (id, rx) = submitted.pop().expect("one prompt");
-            self.stream_completion(conn, id, rx, &parsed, &prompts[0]).inspect_err(|_| self.worker.cancel(id))
+            self.stream_completion(conn, id, rx, &parsed, &prompts[0], strip_bos[0])
+                .inspect_err(|_| self.worker.cancel(id))
         } else {
-            self.complete_completion(conn, submitted, &parsed, &prompts)
+            self.complete_completion(conn, submitted, &parsed, &prompts, &strip_bos)
         }
     }
 
@@ -167,9 +178,12 @@ impl Api {
         })
     }
 
-    /// The text and `logprobs` of an echoed prompt (completions).
-    fn echo_prompt(&self, prompt: &[u32], plp: Option<&[Option<TokenLogprob>]>, req: &CompletionRequest, offsets: &mut Offsets) -> (String, Option<Value>) {
-        let text = self.tok.decode(prompt);
+    /// The text and `logprobs` of an echoed prompt (completions).  `strip_bos`
+    /// omits a BOS the server prepended to a text prompt (Mistral's `<s>`):
+    /// echo repeats the client's prompt text, while the prompt's own token
+    /// logprobs still cover the token the model was fed.
+    fn echo_prompt(&self, prompt: &[u32], strip_bos: bool, plp: Option<&[Option<TokenLogprob>]>, req: &CompletionRequest, offsets: &mut Offsets) -> (String, Option<Value>) {
+        let text = self.tok.decode(if strip_bos { &prompt[1..] } else { prompt });
         let lp = req.lp.sampled.map(|k| {
             let items: Vec<(u32, Option<&TokenLogprob>)> = prompt
                 .iter()
@@ -187,6 +201,7 @@ impl Api {
         submitted: Vec<(u64, Receiver<GenEvent>)>,
         req: &CompletionRequest,
         prompts: &[Vec<u32>],
+        strip_bos: &[bool],
     ) -> io::Result<()> {
         let n = req.choices.max(1);
         let mut choices = Vec::with_capacity(submitted.len() * n);
@@ -194,7 +209,7 @@ impl Api {
         let mut last_timings = None;
         let mut reasoning_total = 0usize;
         let ids: Vec<u64> = submitted.iter().map(|s| s.0).collect();
-        for (p, ((id, rx), prompt)) in submitted.into_iter().zip(prompts).enumerate() {
+        for (p, ((id, rx), (prompt, &strip))) in submitted.into_iter().zip(prompts.iter().zip(strip_bos)).enumerate() {
             let (dones, plp) = match self.collect(conn, id, rx, n) {
                 Ok(v) => v,
                 Err(resp) => {
@@ -218,7 +233,7 @@ impl Api {
                 }
                 let mut offsets = Offsets::default();
                 let (mut text, mut lp) = if req.lp.echo {
-                    self.echo_prompt(prompt, plp.as_deref(), req, &mut offsets)
+                    self.echo_prompt(prompt, strip, plp.as_deref(), req, &mut offsets)
                 } else {
                     (String::new(), None)
                 };
@@ -274,6 +289,7 @@ impl Api {
         rx: Receiver<GenEvent>,
         req: &CompletionRequest,
         prompt: &[u32],
+        strip_bos: bool,
     ) -> io::Result<()> {
         let id_str = self.next_id("cmpl");
         let n = req.choices.max(1);
@@ -313,7 +329,7 @@ impl Api {
         // logprobs waits for the prompt's
         if req.lp.echo && req.lp.prompt_top().is_none() {
             for (index, off) in offsets.iter_mut().enumerate() {
-                let (text, lp) = self.echo_prompt(prompt, None, req, off);
+                let (text, lp) = self.echo_prompt(prompt, strip_bos, None, req, off);
                 chunk(conn, index, &text, lp, None, None)?;
             }
         }
@@ -340,7 +356,7 @@ impl Api {
                     for (index, off) in offsets.iter_mut().enumerate() {
                         let extra = req.lp.prompt.map(|k| ("prompt_logprobs", self.vllm_prompt_logprobs(&logprobs, k)));
                         let (text, lp) = if req.lp.echo {
-                            self.echo_prompt(prompt, Some(&logprobs), req, off)
+                            self.echo_prompt(prompt, strip_bos, Some(&logprobs), req, off)
                         } else {
                             (String::new(), None)
                         };
@@ -457,8 +473,9 @@ impl Api {
     }
 
     /// A completions `prompt`: one prompt, or a list of them (strings or
-    /// token-id lists), each answered as its own choice.
-    fn prompt_list(&self, prompt: &Value, add_special_tokens: bool) -> Result<Vec<Vec<u32>>, String> {
+    /// token-id lists), each answered as its own choice.  The flag is true
+    /// for a text prompt, so a BOS the server prepended is not echoed.
+    fn prompt_list(&self, prompt: &Value, add_special_tokens: bool) -> Result<Vec<(Vec<u32>, bool)>, String> {
         match prompt {
             Value::Array(items) if items.len() > 1 && items.iter().all(|v| v.is_string() || v.is_array()) => {
                 if items.len() > 256 {
@@ -473,13 +490,16 @@ impl Api {
         }
     }
 
-    fn prompt_tokens(&self, prompt: &Value, add_special_tokens: bool) -> Result<Vec<u32>, String> {
+    fn prompt_tokens(&self, prompt: &Value, add_special_tokens: bool) -> Result<(Vec<u32>, bool), String> {
         match prompt {
-            Value::String(s) => Ok(self.tok.encode_prompt(s, add_special_tokens)),
+            Value::String(s) => Ok((self.tok.encode_prompt(s, add_special_tokens), true)),
             Value::Array(items) if items.len() == 1 && items[0].is_string() => {
-                Ok(self.tok.encode_prompt(
-                    items[0].as_str().unwrap_or_default(),
-                    add_special_tokens,
+                Ok((
+                    self.tok.encode_prompt(
+                        items[0].as_str().unwrap_or_default(),
+                        add_special_tokens,
+                    ),
+                    true,
                 ))
             }
             Value::Array(items) => {
@@ -495,7 +515,7 @@ impl Api {
                         }
                         out.push(t as u32);
                     }
-                    Ok(out)
+                    Ok((out, false))
                 } else {
                     Err("a prompt is a string, an array of token ids, or a list of either".into())
                 }

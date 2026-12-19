@@ -509,7 +509,10 @@ its token tables built from this tokenizer, `src/grammar.rs`):
   or unsatisfiable schema is a 400 when the request is submitted, never a
   failure mid-generation.  Whitespace between JSON tokens is the model's
   choice; `"x-guidance": {"whitespace_flexible": false}` in the schema forces
-  compact JSON.
+  compact JSON.  On Mistral (NemoChonk) a whitespace run between JSON tokens
+  is bounded to 8 bytes so a greedy model that wants to continue prose after a
+  key cannot stall on whitespace before the required colon; a schema's own
+  `x-guidance` overrides this.
 * **Speculative decoding** stays exact: the verify offers its rows to the
   sampler in order, and row `i` is only sampled once rows `0..i` committed
   their drafts, so each row is masked with the grammar state after the tokens

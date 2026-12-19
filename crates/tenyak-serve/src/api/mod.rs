@@ -183,14 +183,19 @@ impl Default for ModelDefaults {
 
 impl ModelDefaults {
     /// The checkpoint's own defaults before `generation_config.json` or the
-    /// server's flags.  NemoChonk ships no `generation_config.json`; its model
-    /// card's recommended sampling is `temperature=1.0`, `top_p=1.0` and
-    /// `min_p=0.005` for every reasoning effort.
+    /// server's flags: the architecture's `ModelCaps::sampling_defaults`.
     fn checkpoint_defaults(model_dir: &std::path::Path) -> Self {
-        if tenyak_model::config::params_without_config(model_dir) {
-            ModelDefaults { temperature: 1.0, top_p: 1.0, min_p: 0.005, ..Self::default() }
-        } else {
-            Self::default()
+        match tenyak_model::ModelConfig::from_dir(model_dir) {
+            Ok(model) => match model.caps().sampling_defaults {
+                Some(d) => ModelDefaults {
+                    temperature: d.temperature,
+                    top_p: d.top_p,
+                    min_p: d.min_p,
+                    ..Self::default()
+                },
+                None => Self::default(),
+            },
+            Err(_) => Self::default(),
         }
     }
 
@@ -1167,14 +1172,16 @@ mod tests {
             "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
             dir.join("params.json").display()
         );
+        let caps = tenyak_model::ModelConfig::from_dir(&dir).expect("NemoChonk config").caps();
+        let sd = caps.sampling_defaults.expect("a ModelCaps sampling_defaults row");
         let d = ModelDefaults::load(&dir);
         assert_eq!(
             d,
             ModelDefaults {
-                temperature: 1.0,
-                top_p: 1.0,
+                temperature: sd.temperature,
+                top_p: sd.top_p,
                 top_k: 0,
-                min_p: 0.005,
+                min_p: sd.min_p,
                 ..Default::default()
             }
         );

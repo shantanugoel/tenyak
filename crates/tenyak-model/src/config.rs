@@ -552,10 +552,19 @@ pub enum DrafterKind {
     Dspark,
 }
 
+/// A model's recommended sampling defaults when it ships no
+/// `generation_config.json` (the model card's values).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+}
+
 /// What a model architecture supports. Pure, allocation-free and derived from
 /// the architecture alone; loaded heads, processor availability and active
 /// options stay independent checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelCaps {
     pub name: &'static str,
     /// Stable, append-only architecture tag in the prefix-store fingerprint.
@@ -578,6 +587,9 @@ pub struct ModelCaps {
     pub default_kv_dtype: KvDtype,
     pub kv_dtypes: &'static [KvDtype],
     pub uses_moed_threshold: bool,
+    /// The model card's sampling defaults when the checkpoint has no
+    /// `generation_config.json` (`None`: OpenAI's defaults).
+    pub sampling_defaults: Option<SamplingDefaults>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,6 +659,7 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: QWEN4_KV,
                 uses_moed_threshold: false,
+                sampling_defaults: None,
             },
             ModelArch::Inkling2Loop => ModelCaps {
                 name: "Inkling2",
@@ -670,6 +683,7 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: true,
+                sampling_defaults: None,
             },
             ModelArch::NemoChonk => ModelCaps {
                 name: "NemoChonk",
@@ -693,6 +707,11 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Fp8,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: false,
+                sampling_defaults: Some(SamplingDefaults {
+                    temperature: 1.0,
+                    top_p: 1.0,
+                    min_p: 0.005,
+                }),
             },
         }
     }
@@ -2227,6 +2246,7 @@ mod tests {
         assert!(c.video);
         assert!(c.mrope);
         assert_eq!(c.kv_dtypes, QWEN4_KV);
+        assert_eq!(c.sampling_defaults, None);
         assert!(c.supports_kv(KvDtype::Bf16));
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(c.supports_kv(KvDtype::Nvfp4));
@@ -2249,6 +2269,7 @@ mod tests {
         assert!(!c.video);
         assert!(!c.mrope);
         assert_eq!(c.kv_dtypes, INKLING2_KV);
+        assert_eq!(c.sampling_defaults, None);
         assert!(c.supports_kv(KvDtype::Bf16));
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(!c.supports_kv(KvDtype::Nvfp4), "Inkling refuses NVFP4 KV");
@@ -2260,6 +2281,10 @@ mod tests {
         assert_qwen4_caps(ModelArch::Qwen4Moe.caps());
         assert_inkling2_caps(ModelArch::Inkling2Loop.caps());
         assert!(!ModelArch::NemoChonk.caps().supports_sequence_fork());
+        assert_eq!(
+            ModelArch::NemoChonk.caps().sampling_defaults,
+            Some(SamplingDefaults { temperature: 1.0, top_p: 1.0, min_p: 0.005 })
+        );
         let refused = ModelArch::Inkling2Loop.caps().kv_refusal(KvDtype::Nvfp4);
         assert_eq!(refused, "Inkling2 supports bf16 and fp8 KV caches (got nvfp4)");
     }

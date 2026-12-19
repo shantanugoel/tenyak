@@ -39,6 +39,70 @@ KEY = "e2e-key"
 VIDEO = os.path.join(ROOT, "refdata/video/testsrc2-640x360-24fps-5s.mp4")
 FAILS = []
 
+# What each real checkpoint's chat surface supports.  The tests below read
+# these instead of assuming Qwen4's switches: Qwen4 can turn thinking off,
+# NemoChonk's Mistral v15 template always thinks (off folds onto low), Inkling
+# has its own phases, and a checkpoint without a vision tower or drafter has
+# no video parts or speculative drafts to expect.
+MODEL_TABLE = {
+    "qwen4-35b-a3b": {
+        "key": "qwen4",
+        "can_disable_thinking": True,
+        "vision": True,
+        "video": True,
+        "speculative": True,
+        "max_len": 16384,
+        "think_off": {"chat_template_kwargs": {"enable_thinking": False}},
+        "think_low": {"reasoning_effort": "low"},
+        "think_high": {"reasoning_effort": "high"},
+    },
+    "qwen4-35b-a3b-fp8": {
+        "key": "qwen4",
+        "can_disable_thinking": True,
+        "vision": True,
+        "video": True,
+        "speculative": True,
+        "max_len": 16384,
+        "think_off": {"chat_template_kwargs": {"enable_thinking": False}},
+        "think_low": {"reasoning_effort": "low"},
+        "think_high": {"reasoning_effort": "high"},
+    },
+    "inkling-2-mini": {
+        "key": "inkling",
+        "can_disable_thinking": False,
+        "vision": True,
+        "video": False,
+        "speculative": True,
+        "max_len": 16384,
+        "think_off": {"reasoning_effort": "low"},
+        "think_low": {"reasoning_effort": "low"},
+        "think_high": {"reasoning_effort": "high"},
+    },
+    "nemochonk-nano-95b-a7b": {
+        "key": "nemochonk",
+        "can_disable_thinking": False,
+        "vision": False,
+        "video": False,
+        "speculative": False,
+        "max_len": 16384,
+        "think_off": {"reasoning_effort": "low"},
+        "think_low": {"reasoning_effort": "low"},
+        "think_high": {"reasoning_effort": "high"},
+    },
+}
+
+
+def model_profile(model):
+    """The model table row for --model (the default is Qwen4 BF16)."""
+    path = (model or "models/qwen4-35b-a3b").rstrip("/")
+    base = os.path.basename(path)
+    if base in MODEL_TABLE:
+        return MODEL_TABLE[base]
+    for name, row in MODEL_TABLE.items():
+        if name in path:
+            return row
+    return MODEL_TABLE["qwen4-35b-a3b"]
+
 
 def call(base, path, body=None, key=KEY, stream=False, timeout=900):
     req = urllib.request.Request(base + path, method="POST" if body is not None else "GET")
@@ -202,14 +266,16 @@ def main():
     base = f"http://127.0.0.1:{port}"
     os.makedirs("tmp/logs", exist_ok=True)
     log = open("tmp/logs/serve-e2e-stderr.log", "w")
+    model = args.model or ("tools/oracle/tiny-model-mtp" if args.tiny else "models/qwen4-35b-a3b")
+    profile = model_profile(model)
     if args.tiny:
-        cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "tools/oracle/tiny-qwen4-tokenizer",
+        cmd = [args.server, "--model", model, "--tokenizer", "tools/oracle/tiny-qwen4-tokenizer",
                "--no-vision", "--slots", "2", "--max-len", "512", "--row-budget", "32", "--prefill-chunk", "16",
                "--prefix-min-split", "96",
                "--max-max-tokens", "64", "--listen", f"127.0.0.1:{port}", "--api-key", KEY]
     else:
-        cmd = [args.server, "--model", args.model or "models/qwen4-35b-a3b", "--listen", f"127.0.0.1:{port}",
-               "--max-len", "16384", "--api-key", KEY, "--allowed-local-media-path", os.path.join(ROOT, "refdata/video"),
+        cmd = [args.server, "--model", model, "--listen", f"127.0.0.1:{port}",
+               "--max-len", str(profile["max_len"]), "--api-key", KEY, "--allowed-local-media-path", os.path.join(ROOT, "refdata/video"),
                "--no-remote-media"]
     srv = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
@@ -226,12 +292,14 @@ def main():
             time.sleep(1)
         print(f"server up in {time.time() - t0:.0f}s")
         if not args.tiny:
-            run(base)
-        run_metrics(base, args.tiny)
-        run_shared_system(base, args.tiny)
+            run(base, profile)
+            if profile["key"] == "nemochonk":
+                run_nemochonk(base, profile)
+        run_metrics(base, args.tiny, profile)
+        run_shared_system(base, args.tiny, profile)
         # after the metrics checks, which want histograms with empty buckets
-        run_structured(base, args.tiny)
-        run_logprobs(base, args.tiny)
+        run_structured(base, args.tiny, profile)
+        run_logprobs(base, args.tiny, profile)
         if args.tiny:
             run_basics_tiny(base)
             run_cors_off(base)
@@ -240,7 +308,7 @@ def main():
             run_responses_tiny(base)
             run_n_tiny(base)
         else:
-            run_n(base)
+            run_n(base, profile)
     finally:
         srv.terminate()
         code = srv.wait(30)
@@ -251,14 +319,14 @@ def main():
     return 1 if FAILS else 0
 
 
-def run(base):
+def run(base, profile):
     # ---- auth -------------------------------------------------------------
     s, _ = call(base, "/v1/models", key=None)
     check("no API key is 401", s == 401, str(s))
     s, _ = call(base, "/v1/models", key="wrong")
     check("a wrong API key is 401", s == 401, str(s))
     s, m = call(base, "/v1/models")
-    check("/v1/models with the key", s == 200 and m["data"][0].get("max_model_len") == 16384, json.dumps(m)[:200])
+    check("/v1/models with the key", s == 200 and m["data"][0].get("max_model_len") == profile["max_len"], json.dumps(m)[:200])
 
     # ---- thinking ---------------------------------------------------------
     q = user("What is 17 * 23? Answer with just the number.")
@@ -268,29 +336,32 @@ def run(base):
           s == 200 and len(msg.get("reasoning_content") or "") > 0 and "391" in (msg.get("content") or ""),
           f"{s} content={msg.get('content')!r} reasoning={len(msg.get('reasoning_content') or '')} chars")
 
-    for how, extra in [("chat_template_kwargs.enable_thinking=false", {"chat_template_kwargs": {"enable_thinking": False}}),
-                       ("reasoning_effort=none", {"reasoning_effort": "none"}),
-                       ("chat_template_kwargs.reasoning_effort=off", {"chat_template_kwargs": {"reasoning_effort": "off"}})]:
-        s, ch = call(base, "/v1/chat/completions",
-                     {"messages": q, "max_tokens": 64, "temperature": 0, "stream": True, **extra}, stream=True)
-        content, reasoning = (joined(ch, "content"), joined(ch, "reasoning_content")) if s == 200 else ("", "x")
-        check(f"thinking off ({how}), streamed: answer in content, no reasoning",
-              s == 200 and "391" in content and reasoning == "", f"content={content!r} reasoning={reasoning!r}")
+    if profile["can_disable_thinking"]:
+        for how, extra in [("chat_template_kwargs.enable_thinking=false", {"chat_template_kwargs": {"enable_thinking": False}}),
+                           ("reasoning_effort=none", {"reasoning_effort": "none"}),
+                           ("chat_template_kwargs.reasoning_effort=off", {"chat_template_kwargs": {"reasoning_effort": "off"}})]:
+            s, ch = call(base, "/v1/chat/completions",
+                         {"messages": q, "max_tokens": 64, "temperature": 0, "stream": True, **extra}, stream=True)
+            content, reasoning = (joined(ch, "content"), joined(ch, "reasoning_content")) if s == 200 else ("", "x")
+            check(f"thinking off ({how}), streamed: answer in content, no reasoning",
+                  s == 200 and "391" in content and reasoning == "", f"content={content!r} reasoning={reasoning!r}")
 
-    # A stop string that fires inside a token ("5" in " 5"): the non-streamed
-    # response re-parses the whole tokens, and must cut it as the stream does.
-    # Control: without the stop the count goes on past 5.
-    body = {"messages": user("Count from 1 to 10, separated by spaces."), "max_tokens": 64, "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": False}}
-    s, r = call(base, "/v1/chat/completions", {**body, "stop": ["5"]})
-    plain = r["choices"][0]["message"]["content"] if s == 200 else None
-    s, ch = call(base, "/v1/chat/completions", {**body, "stop": ["5"], "stream": True}, stream=True)
-    streamed = joined(ch, "content") if s == 200 else None
-    s, r = call(base, "/v1/chat/completions", body)
-    free = r["choices"][0]["message"]["content"] if s == 200 else ""
-    check("a stop string inside a token is cut from the non-streamed content as from the stream (control: without it, 5 follows)",
-          plain is not None and plain == streamed and "4" in plain and "5" not in plain and "5" in free,
-          f"non-streamed {plain!r}, streamed {streamed!r}, no stop {free!r}")
+        # A stop string that fires inside a token ("5" in " 5"): the non-streamed
+        # response re-parses the whole tokens, and must cut it as the stream does.
+        # Control: without the stop the count goes on past 5.
+        body = {"messages": user("Count from 1 to 10, separated by spaces."), "max_tokens": 64, "temperature": 0,
+                "chat_template_kwargs": {"enable_thinking": False}}
+        s, r = call(base, "/v1/chat/completions", {**body, "stop": ["5"]})
+        plain = r["choices"][0]["message"]["content"] if s == 200 else None
+        s, ch = call(base, "/v1/chat/completions", {**body, "stop": ["5"], "stream": True}, stream=True)
+        streamed = joined(ch, "content") if s == 200 else None
+        s, r = call(base, "/v1/chat/completions", body)
+        free = r["choices"][0]["message"]["content"] if s == 200 else ""
+        check("a stop string inside a token is cut from the non-streamed content as from the stream (control: without it, 5 follows)",
+              plain is not None and plain == streamed and "4" in plain and "5" not in plain and "5" in free,
+              f"non-streamed {plain!r}, streamed {streamed!r}, no stop {free!r}")
+    else:
+        print("thinking off: this model's chat template always reasons (off folds onto low); checked below")
 
     s, r = call(base, "/v1/chat/completions",
                 {"messages": q, "max_tokens": 2048, "temperature": 0, "reasoning_effort": "low"})
@@ -304,8 +375,9 @@ def run(base):
 
     # ---- sampling parameters ---------------------------------------------
     poem = user("Write one sentence about the sea.")
-    base_req = {"messages": poem, "max_tokens": 40, "chat_template_kwargs": {"enable_thinking": False}}
+    base_req = {"messages": poem, "max_tokens": 40 if profile["can_disable_thinking"] else 96, **profile["think_off"]}
     outs = {}
+    msg_text = lambda m: ((m.get("reasoning_content") or "") + (m.get("content") or "")) if not profile["can_disable_thinking"] else (m.get("content") or "")
     for name, p in [("seed 7 a", {"seed": 7}), ("seed 7 b", {"seed": 7}), ("seed 8", {"seed": 8}),
                     ("min_p", {"seed": 7, "min_p": 0.1, "top_k": -1, "top_p": 1.0}),
                     ("min_p again", {"seed": 7, "min_p": 0.1, "top_k": -1, "top_p": 1.0}),
@@ -313,18 +385,20 @@ def run(base):
                                    "frequency_penalty": 0.5, "temperature": 0.7, "top_p": 0.8, "top_k": 20}),
                     ("llama.cpp names", {"seed": 7, "repeat_penalty": 1.1})]:
         s, r = call(base, "/v1/chat/completions", {**base_req, **p})
-        outs[name] = r["choices"][0]["message"]["content"] if s == 200 else None
+        outs[name] = msg_text(r["choices"][0]["message"]) if s == 200 else None
         check(f"sampling: {name}", s == 200, repr(outs[name])[:100])
-    check("the same seed gives the same text", outs["seed 7 a"] == outs["seed 7 b"] is not None)
+    check("the same seed gives the same text", outs["seed 7 a"] == outs["seed 7 b"] is not None and outs["seed 7 a"] != "")
     check("another seed gives other text", outs["seed 7 a"] != outs["seed 8"])
     check("min_p with a seed is reproducible", outs["min_p"] == outs["min_p again"] is not None)
 
-    s, r = call(base, "/v1/chat/completions", {**base_req, "temperature": 0, "min_tokens": 30, "max_tokens": 30,
+    hold = 30 if profile["can_disable_thinking"] else 64
+    s, r = call(base, "/v1/chat/completions", {**base_req, "temperature": 0, "min_tokens": hold, "max_tokens": hold,
                                                "messages": user("Reply with only the word OK.")})
     check("min_tokens holds the end-of-turn back",
-          s == 200 and r["usage"]["completion_tokens"] == 30, json.dumps(r.get("usage")))
-    s, r = call(base, "/v1/chat/completions", {**base_req, "temperature": 0, "messages": user("Reply with only the word OK.")})
-    check("... and without it the reply is short", s == 200 and r["usage"]["completion_tokens"] < 30,
+          s == 200 and r["usage"]["completion_tokens"] == hold, json.dumps(r.get("usage")))
+    s, r = call(base, "/v1/chat/completions", {**base_req, "temperature": 0, "max_tokens": hold,
+                                               "messages": user("Reply with only the word OK.")})
+    check("... and without it the reply is short", s == 200 and r["usage"]["completion_tokens"] < hold,
           json.dumps(r.get("usage")))
 
     for name, body in [("min_p out of range", {"min_p": 2}), ("top_k -2", {"top_k": -2}),
@@ -362,46 +436,49 @@ def run(base):
         check(f"tool call ({'streamed' if stream else 'whole'}): one get_weather(Paris), finish tool_calls, no raw markup",
               ok, json.dumps(calls)[:200] + f" finish={finish} content={content[:80]!r}")
     s, r = call(base, "/v1/chat/completions", {"messages": tq, "tools": tools, "tool_choice": "none", "temperature": 0,
-                                               "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}})
+                                               "max_tokens": 1024, **profile["think_off"]})
     check("tool_choice none: no tool call", s == 200 and not r["choices"][0]["message"].get("tool_calls"))
 
     # ---- video ------------------------------------------------------------
-    vq = "This is a test pattern video. What number does the counter show at the start, and at the end?"
-    no_think = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "max_tokens": 200}
-    s, r = call(base, "/v1/chat/completions", {
-        "messages": user(vq, {"type": "video_url", "video_url": {"url": "file://" + VIDEO}}), **no_think})
-    text = r["choices"][0]["message"]["content"] if s == 200 else str(r)
-    check("video by file:// path: answered", s == 200 and r["usage"]["prompt_tokens"] > 1100, text[:300])
-    by_path = text
+    if profile["video"]:
+        vq = "This is a test pattern video. What number does the counter show at the start, and at the end?"
+        no_think = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "max_tokens": 200}
+        s, r = call(base, "/v1/chat/completions", {
+            "messages": user(vq, {"type": "video_url", "video_url": {"url": "file://" + VIDEO}}), **no_think})
+        text = r["choices"][0]["message"]["content"] if s == 200 else str(r)
+        check("video by file:// path: answered", s == 200 and r["usage"]["prompt_tokens"] > 1100, text[:300])
+        by_path = text
 
-    b64 = base64.b64encode(open(VIDEO, "rb").read()).decode()
-    s, r = call(base, "/v1/chat/completions", {
-        "messages": user(vq, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + b64}}), **no_think})
-    check("video by data URL: the same answer as by path",
-          s == 200 and r["choices"][0]["message"]["content"] == by_path, (r["choices"][0]["message"]["content"] if s == 200 else str(r))[:200])
+        b64 = base64.b64encode(open(VIDEO, "rb").read()).decode()
+        s, r = call(base, "/v1/chat/completions", {
+            "messages": user(vq, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + b64}}), **no_think})
+        check("video by data URL: the same answer as by path",
+              s == 200 and r["choices"][0]["message"]["content"] == by_path, (r["choices"][0]["message"]["content"] if s == 200 else str(r))[:200])
 
-    s, r1 = call(base, "/v1/chat/completions", {
-        "messages": user(vq, {"type": "video", "video": VIDEO}), "mm_processor_kwargs": {"fps": 1}, **no_think})
-    s2, r2 = call(base, "/v1/chat/completions", {
-        "messages": user(vq, {"type": "video", "video": VIDEO, "num_frames": 4}), **no_think})
-    check("fewer frames, fewer prompt tokens (mm_processor_kwargs fps / part num_frames)",
-          s == 200 and s2 == 200 and r2["usage"]["prompt_tokens"] < r1["usage"]["prompt_tokens"] < 1100 + 200,
-          f"fps1 {r1.get('usage', {}).get('prompt_tokens')} nf4 {r2.get('usage', {}).get('prompt_tokens')}")
+        s, r1 = call(base, "/v1/chat/completions", {
+            "messages": user(vq, {"type": "video", "video": VIDEO}), "mm_processor_kwargs": {"fps": 1}, **no_think})
+        s2, r2 = call(base, "/v1/chat/completions", {
+            "messages": user(vq, {"type": "video", "video": VIDEO, "num_frames": 4}), **no_think})
+        check("fewer frames, fewer prompt tokens (mm_processor_kwargs fps / part num_frames)",
+              s == 200 and s2 == 200 and r2["usage"]["prompt_tokens"] < r1["usage"]["prompt_tokens"] < 1100 + 200,
+              f"fps1 {r1.get('usage', {}).get('prompt_tokens')} nf4 {r2.get('usage', {}).get('prompt_tokens')}")
 
-    s, ch = call(base, "/v1/chat/completions", {
-        "messages": user("Describe the video in one sentence.", {"type": "video_url", "video_url": {"url": VIDEO}}),
-        "stream": True, "max_tokens": 1024, "temperature": 0}, stream=True)
-    check("video with thinking on, streamed", s == 200 and joined(ch, "content"), joined(ch, "content")[:200])
+        s, ch = call(base, "/v1/chat/completions", {
+            "messages": user("Describe the video in one sentence.", {"type": "video_url", "video_url": {"url": VIDEO}}),
+            "stream": True, "max_tokens": 1024, "temperature": 0}, stream=True)
+        check("video with thinking on, streamed", s == 200 and joined(ch, "content"), joined(ch, "content")[:200])
 
-    s, r = call(base, "/v1/chat/completions", {
-        "messages": user("x", {"type": "video_url", "video_url": {"url": "file:///etc/hostname"}}), **no_think})
-    check("refused: a video outside the allowed directory", s == 400, str(r)[:150])
-    s, r = call(base, "/v1/chat/completions", {
-        "messages": user("x", {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}), **no_think})
-    check("refused: a remote URL with --no-remote-media", s == 400, str(r)[:150])
-    s, r = call(base, "/v1/chat/completions", {
-        "messages": user("x", {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,aGVsbG8="}}), **no_think})
-    check("refused: a data URL that is not a video", s == 400, str(r)[:150])
+        s, r = call(base, "/v1/chat/completions", {
+            "messages": user("x", {"type": "video_url", "video_url": {"url": "file:///etc/hostname"}}), **no_think})
+        check("refused: a video outside the allowed directory", s == 400, str(r)[:150])
+        s, r = call(base, "/v1/chat/completions", {
+            "messages": user("x", {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}), **no_think})
+        check("refused: a remote URL with --no-remote-media", s == 400, str(r)[:150])
+        s, r = call(base, "/v1/chat/completions", {
+            "messages": user("x", {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,aGVsbG8="}}), **no_think})
+        check("refused: a data URL that is not a video", s == 400, str(r)[:150])
+    else:
+        print("video inputs: this checkpoint has no vision/video tower, skipped")
 
     # ---- prefix cache --------------------------------------------------------
     # turn 2 of a chat (the previous turn sent back as the client got it)
@@ -445,11 +522,19 @@ def run(base):
           s == 200 and isinstance(rt, int) and 0 <= rt <= u.get("completion_tokens", -1), json.dumps(u))
     # (`run` is the real-checkpoint path: `tiny` was a leftover name here that raised a NameError)
     check("... and counts the thinking block when thinking is on", rt > 0, json.dumps(u))
-    s, r = call(base, "/v1/chat/completions", {"messages": user("What is 17 times 23?"), "max_tokens": 32, "temperature": 0,
-                                               "chat_template_kwargs": {"enable_thinking": False}})
-    u = r.get("usage", {}) if s == 200 else {}
-    check("... and is 0 when thinking is off",
-          s == 200 and u.get("completion_tokens_details", {}).get("reasoning_tokens", -1) == 0, json.dumps(u))
+    if profile["can_disable_thinking"]:
+        s, r = call(base, "/v1/chat/completions", {"messages": user("What is 17 times 23?"), "max_tokens": 32, "temperature": 0,
+                                                   "chat_template_kwargs": {"enable_thinking": False}})
+        u = r.get("usage", {}) if s == 200 else {}
+        check("... and is 0 when thinking is off",
+              s == 200 and u.get("completion_tokens_details", {}).get("reasoning_tokens", -1) == 0, json.dumps(u))
+    else:
+        s, r = call(base, "/v1/chat/completions", {"messages": user("What is 17 times 23?"), "max_tokens": 32, "temperature": 0,
+                                                   "reasoning_effort": "low"})
+        u = r.get("usage", {}) if s == 200 else {}
+        rtl = u.get("completion_tokens_details", {}).get("reasoning_tokens", -1)
+        check("... and still counts the reasoning at low effort (this model cannot turn it off)",
+              s == 200 and isinstance(rtl, int) and 0 < rtl <= u.get("completion_tokens", -1), json.dumps(u))
     s, r = call(base, "/v1/completions", {"prompt": "2 + 2 =", "max_tokens": 8, "temperature": 0})
     u = r.get("usage", {}) if s == 200 else {}
     check("... and is 0 for a raw completion (present, not absent)",
@@ -476,6 +561,286 @@ def run(base):
 
     s, h = call(base, "/health", key=None)
     check("health after everything", s == 200 and h.get("failed_requests") == 0, json.dumps(h))
+
+
+# ---- NemoChonk: Mistral v15 chat on the real model --------------------------------
+
+def message_text(m):
+    return (m.get("content") or "") if isinstance(m.get("content"), str) else ""
+
+
+def run_nemochonk(base, profile):
+    """The NemoChonk real-checkpoint protocol checks: low/high/max reasoning,
+    stream parity, earlier-turn reasoning against the mistral-common reference,
+    tool calls and their follow-up, schema output, Responses and Messages, and
+    stop/max_tokens inside the reasoning block."""
+    low, high, max_eff = profile["think_low"], profile["think_high"], {"reasoning_effort": "max"}
+    q = user("What is 17 * 23? Answer with just the number.")
+
+    # ---- plain chat at low, high and max ------------------------------------
+    base_high = None
+    for name, extra in [("low", low), ("high", high), ("max", max_eff)]:
+        s, r = call(base, "/v1/chat/completions",
+                    {"messages": q, "max_tokens": 512, "temperature": 0, **extra})
+        cc = r["choices"][0] if s == 200 else {}
+        m = cc.get("message", {})
+        u = r.get("usage", {}) if s == 200 else {}
+        rt = u.get("completion_tokens_details", {}).get("reasoning_tokens", -1)
+        ok = (s == 200 and "391" in message_text(m) and len(m.get("reasoning_content") or "") > 0
+              and cc.get("finish_reason") == "stop" and isinstance(rt, int) and 0 < rt <= u.get("completion_tokens", -1))
+        if name == "high" and s == 200:
+            base_high = (r, m, u)
+        check(f"nemo chat reasoning_effort={name}: reasoning block, answer 391, finish stop, reasoning_tokens counted",
+              ok, f"{s} finish={cc.get('finish_reason')} content={message_text(m)!r} "
+                  f"reasoning={len(m.get('reasoning_content') or '')} chars usage={u}")
+
+    # ---- streaming equals non-streaming -------------------------------------
+    s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 256, "temperature": 0, **high})
+    m = r["choices"][0]["message"] if s == 200 else {}
+    fin = r["choices"][0].get("finish_reason") if s == 200 else None
+    s2, ch = call(base, "/v1/chat/completions",
+                  {"messages": q, "max_tokens": 256, "temperature": 0, "stream": True, **high}, stream=True)
+    sc = joined(ch, "content") if s2 == 200 else None
+    sr = joined(ch, "reasoning_content") if s2 == 200 else None
+    sfin = [c["choices"][0].get("finish_reason") for c in ch
+            if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+    check("nemo chat streaming equals non-streaming (content, reasoning, finish_reason)",
+          s == s2 == 200 and sc == (m.get("content") or "") and sr == (m.get("reasoning_content") or "")
+          and sfin == [fin], f"content {sc!r} vs {m.get('content')!r}; reasoning {len(sr or '')} vs "
+          f"{len(m.get('reasoning_content') or '')}; finish {sfin} vs {fin}")
+
+    # ---- earlier-turn reasoning as mistral-common renders it ----------------
+    fixture = json.load(open(os.path.join(ROOT, "crates/tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json")))
+    by_name = {c["name"]: c for c in fixture["chats"]}
+    ref_ok = 0
+    ref_names = ["multi_turn", "reasoning_tool_call_and_result", "tools_declared_max",
+                 "multiple_tool_calls_and_result_order", "assistant_thinking_chunks",
+                 "thinking_off_maps_low", "preserve_thinking_false", "consecutive_messages_aggregate"]
+    for name in ref_names:
+        case = by_name[name]
+        body = {"messages": case["messages"]}
+        for k in ("tools", "reasoning_effort", "enable_thinking", "preserve_thinking"):
+            if case.get(k) is not None:
+                body[k] = case[k]
+        s, t = call(base, "/tokenize", body)
+        if s == 200 and t.get("tokens") == case["ids"]:
+            ref_ok += 1
+        else:
+            check(f"nemo /tokenize vs mistral-common reference {name}", False,
+                  f"{s} tokens={str(t.get('tokens'))[:160] if s == 200 else str(t)[:160]} want={str(case['ids'])[:160]}")
+    check(f"nemo /tokenize matches the mistral-common reference on {len(ref_names)} multi-turn/tool/reasoning chats",
+          ref_ok == len(ref_names), f"{ref_ok}/{len(ref_names)}")
+
+    if base_high:
+        r, m, u = base_high
+        msgs = q + [{"role": "assistant", "content": m.get("content"),
+                     "reasoning_content": m.get("reasoning_content")},
+                    {"role": "user", "content": "Now add 1 to that."}]
+        s, r2 = call(base, "/v1/chat/completions", {"messages": msgs, "max_tokens": 256, "temperature": 0, **low})
+        m2 = r2["choices"][0]["message"] if s == 200 else {}
+        s3, tok = call(base, "/tokenize", {"messages": msgs, **low})
+        s4, tok_alias = call(base, "/tokenize", {"messages": q + [
+            {"role": "assistant", "content": m.get("content"), "reasoning": m.get("reasoning_content")},
+            {"role": "user", "content": "Now add 1 to that."}], **low})
+        s5, tok_drop = call(base, "/tokenize", {"messages": msgs, **low, "preserve_thinking": False})
+        check("nemo multi-turn: earlier reasoning is in the prompt (matches /tokenize, alias agrees, preserve_thinking=false drops it), answer 392",
+              s == 200 and "392" in message_text(m2)
+              and s3 == 200 and u.get("prompt_tokens", -1) < tok.get("count", -1)
+              and r2.get("usage", {}).get("prompt_tokens") == tok.get("count")
+              and s4 == 200 and tok_alias.get("tokens") == tok.get("tokens")
+              and s5 == 200 and tok_drop.get("count", 1 << 30) < tok.get("count", -1),
+              f"{s} content={message_text(m2)!r} prompt={r2.get('usage', {}).get('prompt_tokens') if s == 200 else '?'} "
+              f"tok={tok.get('count')} alias={tok_alias.get('count')} drop={tok_drop.get('count')}")
+
+    # ---- tool calls: one and several tools, auto/required/named, follow-up ----
+    weather = {"type": "function", "function": {
+        "name": "get_weather", "description": "Current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+    clock = {"type": "function", "function": {
+        "name": "get_time", "description": "Local time in a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+
+    def tool_calls(r, stream):
+        if stream:
+            return [tc for c in r if c.get("choices")
+                    for tc in (c["choices"][0].get("delta", {}).get("tool_calls") or [])]
+        return r["choices"][0]["message"].get("tool_calls") or []
+
+    def finish_of(r, stream):
+        if stream:
+            fs = [c["choices"][0].get("finish_reason") for c in r
+                  if c.get("choices") and c["choices"][0].get("finish_reason")]
+            return fs[-1] if fs else None
+        return r["choices"][0].get("finish_reason")
+
+    def args_of(c):
+        try:
+            return json.loads(c["function"]["arguments"])
+        except Exception:
+            return {}
+
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("What's the weather in Paris? Use the tool."), "tools": [weather],
+        "max_tokens": 256, "temperature": 0, **low})
+    calls = tool_calls(r, False) if s == 200 else []
+    check("nemo tool call, one tool, auto: one get_weather(Paris), finish tool_calls",
+          s == 200 and len(calls) == 1 and calls[0]["function"]["name"] == "get_weather"
+          and "paris" in str(args_of(calls[0]).get("city", "")).lower() and finish_of(r, False) == "tool_calls",
+          f"{s} {json.dumps(calls)[:240]}")
+
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("What's the weather in Paris and the local time in Oslo? Use the tools."),
+        "tools": [weather, clock], "max_tokens": 256, "temperature": 0, **low})
+    calls = tool_calls(r, False) if s == 200 else []
+    names = sorted(c["function"]["name"] for c in calls)
+    check("nemo tool call, several tools, auto: parallel get_weather and get_time calls",
+          s == 200 and names == ["get_time", "get_weather"] and finish_of(r, False) == "tool_calls"
+          and any("paris" in str(args_of(c).get("city", "")).lower() for c in calls if c["function"]["name"] == "get_weather")
+          and any("oslo" in str(args_of(c).get("city", "")).lower() for c in calls if c["function"]["name"] == "get_time"),
+          f"{s} {json.dumps(calls)[:300]}")
+
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("Hi! How are you today?"), "tools": [weather, clock], "tool_choice": "required",
+        "max_tokens": 256, "temperature": 0, **low})
+    calls = tool_calls(r, False) if s == 200 else []
+    check("nemo tool_choice required on a greeting: a valid forced call",
+          s == 200 and len(calls) >= 1 and all(c["function"]["name"] in ("get_weather", "get_time") for c in calls)
+          and finish_of(r, False) == "tool_calls", f"{s} {json.dumps(calls)[:240]}")
+
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("What's the weather in Paris for the next three days?"),
+        "tools": [weather, clock], "tool_choice": {"type": "function", "function": {"name": "get_time"}},
+        "max_tokens": 256, "temperature": 0, **low})
+    calls = tool_calls(r, False) if s == 200 else []
+    check("nemo tool_choice named get_time on a weather question: exactly one get_time call",
+          s == 200 and len(calls) == 1 and calls[0]["function"]["name"] == "get_time"
+          and finish_of(r, False) == "tool_calls", f"{s} {json.dumps(calls)[:240]}")
+
+    # follow-up with the tool results
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("What's the weather in Paris and the local time in Oslo? Use the tools."),
+        "tools": [weather, clock], "max_tokens": 256, "temperature": 0, **low})
+    cc = r["choices"][0] if s == 200 else {}
+    calls = cc.get("message", {}).get("tool_calls") or []
+    follow = [{"role": "user", "content": "What's the weather in Paris and the local time in Oslo? Use the tools."},
+              {"role": "assistant", "content": None,
+               "reasoning_content": cc.get("message", {}).get("reasoning_content"), "tool_calls": calls}]
+    for c in calls:
+        follow.append({"role": "tool", "tool_call_id": c.get("id"),
+                       "content": "Paris: sunny, 20 C" if c["function"]["name"] == "get_weather" else "Oslo: 12:00"})
+    follow.append({"role": "user", "content": "Summarise those results in one sentence."})
+    s2, tok = call(base, "/tokenize", {"messages": follow, "tools": [weather, clock], **low})
+    s2, rf = call(base, "/v1/chat/completions", {"messages": follow, "tools": [weather, clock],
+                                                  "max_tokens": 256, "temperature": 0, **low})
+    mf = rf["choices"][0] if s2 == 200 else {}
+    text = message_text(mf.get("message", {}))
+    check("nemo tool follow-up: the result turns render (/tokenize matches) and the model answers from them",
+          s2 == 200 and len(calls) == 2 and rf.get("usage", {}).get("prompt_tokens") == tok.get("count")
+          and mf.get("finish_reason") == "stop" and ("20" in text or "12:00" in text or "12" in text),
+          f"{s2} prompt={rf.get('usage', {}).get('prompt_tokens') if s2 == 200 else '?'} tok={tok.get('count')} "
+          f"finish={mf.get('finish_reason')} content={text!r}")
+
+    # ---- JSON-schema output -------------------------------------------------
+    schema = {"type": "object", "properties": {"answer": {"type": "integer"}, "even": {"type": "boolean"}},
+              "required": ["answer", "even"], "additionalProperties": False}
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("What is 6 * 7? Answer in JSON."), "max_tokens": 256, "temperature": 0,
+        "response_format": json_schema_format("answer", schema), **low})
+    m = r["choices"][0]["message"] if s == 200 else {}
+    err = parses_and_validates(m.get("content"), schema) if s == 200 else str(r)[:200]
+    check("nemo json_schema: the output parses, validates and holds the answer",
+          s == 200 and err is None and r["choices"][0].get("finish_reason") == "stop"
+          and json.loads(m.get("content")).get("answer") == 42,
+          f"{err or ''} {message_text(m)[:160]!r}")
+
+    # ---- /v1/responses and Anthropic /v1/messages ---------------------------
+    resp_body = {"input": "What is 12 * 12? Answer briefly.", "max_output_tokens": 256,
+                 "temperature": 0, "reasoning": {"effort": "low"}}
+    s, r = call(base, "/v1/responses", resp_body)
+    items = r.get("output", []) if s == 200 else []
+    msg = next((o for o in items if o.get("type") == "message"), None)
+    text = (msg or {}).get("content", [{}])[0].get("text", "") if msg else ""
+    check("nemo /v1/responses: completed response with a reasoning item and a message containing 144",
+          s == 200 and r.get("status") == "completed" and any(o.get("type") == "reasoning" for o in items)
+          and msg is not None and "144" in text,
+          f"{s} status={r.get('status') if s == 200 else str(r)[:160]} items={[o.get('type') for o in items]} text={text!r}")
+    st = Stream(base, "/v1/responses", resp_body)
+    st.ended.wait(120)
+    kinds = [d.get("type") for _, d in st.named]
+    final = st.named[-1][1].get("response", {}) if st.named else {}
+    fmsg = next((o for o in final.get("output", []) if o.get("type") == "message"), None)
+    ftext = (fmsg or {}).get("content", [{}])[0].get("text", "") if fmsg else ""
+    check("nemo /v1/responses streamed: completed, the same message text as non-streamed",
+          st.status == 200 and kinds and kinds[-1] == "response.completed" and responses_text(st.named) == text
+          and ftext == text and final.get("status") == "completed",
+          f"{st.status} kinds={kinds[:3]}...{kinds[-2:]} text={responses_text(st.named)!r} vs {text!r}")
+
+    msg_body = {"model": "claude-any-name", "max_tokens": 256, "temperature": 0,
+                "reasoning": {"effort": "low"}, "system": "You are terse.", "messages": user("What is 12 * 12? Answer briefly.")}
+    s, _, r = anth(base, "/v1/messages", msg_body)
+    blocks = r.get("content", []) if isinstance(r, dict) else []
+    text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    s_tok, _, cnt = anth(base, "/v1/messages/count_tokens",
+                         {"model": "x", "system": "You are terse.",
+                          "messages": user("What is 12 * 12? Answer briefly.")})
+    u = r.get("usage", {}) if isinstance(r, dict) else {}
+    check("nemo /v1/messages: thinking + text blocks, stop end_turn, count_tokens matches the prompt",
+          s == 200 and r.get("stop_reason") == "end_turn"
+          and any(b.get("type") == "thinking" and b.get("thinking") for b in blocks)
+          and "144" in text and s_tok == 200 and cnt.get("input_tokens") == u.get("input_tokens", -1) + u.get("cache_read_input_tokens", 0),
+          f"{s} stop={r.get('stop_reason') if s == 200 else str(r)[:160]} blocks={[b.get('type') for b in blocks]} "
+          f"text={text!r} count={cnt} usage={u}")
+    st = Stream(base, "/v1/messages", msg_body, key=None, headers={"x-api-key": KEY})
+    st.ended.wait(120)
+    kinds = [d.get("type") for _, d in st.named]
+    check("nemo /v1/messages streamed: the same text as non-streamed, message_stop with end_turn",
+          st.status == 200 and kinds and kinds[-1] == "message_stop" and messages_text(st.named) == text,
+          f"{st.status} kinds={kinds[:3]}...{kinds[-2:]} text={messages_text(st.named)!r} vs {text!r}")
+
+    # ---- max_tokens and stop inside reasoning --------------------------------
+    s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 8, "temperature": 0, **high})
+    m = r["choices"][0]["message"] if s == 200 else {}
+    fin = r["choices"][0].get("finish_reason") if s == 200 else None
+    s2, ch = call(base, "/v1/chat/completions",
+                  {"messages": q, "max_tokens": 8, "temperature": 0, "stream": True, **high}, stream=True)
+    sc = joined(ch, "content") if s2 == 200 else None
+    sr = joined(ch, "reasoning_content") if s2 == 200 else None
+    sfin = [c["choices"][0].get("finish_reason") for c in ch
+            if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+    check("nemo max_tokens inside reasoning: finish length, reasoning non-empty, content empty, streaming matches",
+          s == s2 == 200 and fin == "length" and sfin == ["length"]
+          and len(m.get("reasoning_content") or "") > 0 and sr == m.get("reasoning_content")
+          and (m.get("content") or "") == "" and (sc or "") == "",
+          f"{s}/{s2} finish={fin}/{sfin} reasoning={len(m.get('reasoning_content') or '')}/{len(sr or '')} "
+          f"content={m.get('content')!r}/{sc!r}")
+
+    if base_high:
+        _, mh, _ = base_high
+        reason = mh.get("reasoning_content") or ""
+        _, tok = call(base, "/tokenize", {"prompt": reason, "return_token_strs": True})
+        strs = tok.get("token_strs") or []
+        stop = next((x for x in strs[:max(1, len(strs) // 2)]
+                     if x and len(x.strip()) >= 2 and x in reason and not x.isspace()), None)
+        check("nemo stop inside reasoning: found a token-aligned stop string", stop is not None, repr(reason[:120]))
+        if stop is not None:
+            s, r = call(base, "/v1/chat/completions",
+                        {"messages": q, "max_tokens": 256, "temperature": 0, "stop": [stop], **high})
+            ms = r["choices"][0]["message"] if s == 200 else {}
+            fin = r["choices"][0].get("finish_reason") if s == 200 else None
+            s2, ch = call(base, "/v1/chat/completions",
+                          {"messages": q, "max_tokens": 256, "temperature": 0, "stop": [stop], "stream": True, **high},
+                          stream=True)
+            sc = joined(ch, "content") if s2 == 200 else None
+            sr = joined(ch, "reasoning_content") if s2 == 200 else None
+            sfin = [c["choices"][0].get("finish_reason") for c in ch
+                    if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+            rtext = ms.get("reasoning_content") or ""
+            check("nemo stop inside reasoning: cuts the reasoning before the stop, no content, streaming matches",
+                  s == s2 == 200 and fin == "stop" and sfin == ["stop"]
+                  and stop not in rtext and len(rtext) < len(reason)
+                  and (ms.get("content") or "") == "" and (sc or "") == "" and sr == rtext,
+                  f"{s}/{s2} stop={stop!r} finish={fin}/{sfin} reasoning_len={len(rtext)}<{len(reason)} "
+                  f"content={ms.get('content')!r}/{sc!r} stream_eq={sr == rtext}")
 
 
 # ---- structured outputs -----------------------------------------------------------
@@ -603,23 +968,25 @@ def json_schema_format(name, schema):
                                                    "schema": schema, "strict": True}}
 
 
-def run_structured(base, tiny):
+def run_structured(base, tiny, profile):
     if tiny:
         return run_structured_tiny(base)
     print(f"structured outputs: validating with {'jsonschema' if _jsonschema else 'the built-in validator'}")
     # ---- the schema suite, thinking off and on ----------------------------------
     for name, schema in SCHEMAS.items():
         for think in (False, True):
-            extra = {"reasoning_effort": "low"} if think else {"chat_template_kwargs": {"enable_thinking": False}}
+            extra = profile["think_high"] if think and not profile["can_disable_thinking"] else (
+                {"reasoning_effort": "low"} if think else profile["think_off"])
             s, r = call(base, "/v1/chat/completions", {
                 "messages": user(PROMPTS[name] + " Answer in JSON."), "temperature": 0, "max_tokens": 4096,
                 "response_format": json_schema_format(name, schema), **extra})
             m = r["choices"][0]["message"] if s == 200 else {}
             err = parses_and_validates(m.get("content"), schema) if s == 200 else str(r)[:200]
             reasoned = bool(m.get("reasoning_content"))
+            want_reasoned = think if profile["can_disable_thinking"] else True
             check(f"json_schema {name}, thinking {'on' if think else 'off'}: the output parses and validates"
                   + (", after a reasoning block" if think else ""),
-                  s == 200 and err is None and reasoned == think and r["choices"][0]["finish_reason"] == "stop",
+                  s == 200 and err is None and reasoned == want_reasoned and r["choices"][0]["finish_reason"] == "stop",
                   f"{err or ''} {(m.get('content') or '')[:160]!r} reasoning {len(m.get('reasoning_content') or '')} chars")
 
     schema = SCHEMAS["enums"]
@@ -634,7 +1001,7 @@ def run_structured(base, tiny):
     # the mask does the work: prose asked for, JSON delivered; control: without
     # response_format the same request is prose
     haiku = user("Write a haiku about autumn leaves.")
-    no_think = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "max_tokens": 400}
+    no_think = {**profile["think_off"], "temperature": 0, "max_tokens": 400}
     s, r = call(base, "/v1/chat/completions", {"messages": haiku, "response_format": {"type": "json_object"}, **no_think})
     c = r["choices"][0]["message"]["content"] if s == 200 else ""
     err = parses_and_validates(c, {"type": "object"})
@@ -687,7 +1054,8 @@ def run_structured(base, tiny):
 
     hello = user("Hi! How are you today?")
     for think in (False, True):
-        extra = {"reasoning_effort": "low"} if think else {"chat_template_kwargs": {"enable_thinking": False}}
+        extra = profile["think_high"] if think and not profile["can_disable_thinking"] else (
+            {"reasoning_effort": "low"} if think else profile["think_off"])
         for stream in (False, True):
             s, r = call(base, "/v1/chat/completions", {"messages": hello, "tools": [weather, clock], "tool_choice": "required",
                                                        "temperature": 0, "max_tokens": 4096, "stream": stream, **extra},
@@ -698,7 +1066,7 @@ def run_structured(base, tiny):
                   f"{', streamed' if stream else ''}: a valid call anyway",
                   err is None and fin == "tool_calls", f"{err or ''} {json.dumps(calls)[:200]} finish={fin}")
     s, r = call(base, "/v1/chat/completions", {"messages": hello, "tools": [weather, clock], "temperature": 0,
-                                               "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}})
+                                               "max_tokens": 1024, **profile["think_off"]})
     check("CONTROL: the same greeting with tool_choice auto calls nothing",
           s == 200 and not r["choices"][0]["message"].get("tool_calls"), str(r)[:160])
 
@@ -706,7 +1074,7 @@ def run_structured(base, tiny):
     s, r = call(base, "/v1/chat/completions", {
         "messages": tq, "tools": [weather, clock], "temperature": 0, "max_tokens": 2048,
         "tool_choice": {"type": "function", "function": {"name": "get_time"}},
-        "chat_template_kwargs": {"enable_thinking": False}})
+        **profile["think_off"]})
     calls, fin = calls_of(s, r, False)
     err = calls_ok(calls, ["get_time"]) if calls is not None else str(r)[:200]
     check("tool_choice naming get_time on a weather question: exactly one get_time call",
@@ -721,7 +1089,7 @@ def run_structured(base, tiny):
     s, r = call(base, "/v1/chat/completions", {
         "messages": user("Weather in Paris and in Oslo, one day, celsius."), "tools": [weather, clock],
         "tool_choice": "required", "parallel_tool_calls": False, "temperature": 0, "max_tokens": 2048,
-        "chat_template_kwargs": {"enable_thinking": False}})
+        **profile["think_off"]})
     calls, fin = calls_of(s, r, False)
     check("parallel_tool_calls false: one call", s == 200 and calls is not None and len(calls) == 1,
           json.dumps(calls)[:200])
@@ -830,8 +1198,8 @@ def lmeval_loglikelihood(choice, ctxlen):
     return sum(lps), all(x == max(t.values()) for x, t in zip(lps, tops))
 
 
-def run_logprobs(base, tiny):
-    no_think = {} if tiny else {"chat_template_kwargs": {"enable_thinking": False}}
+def run_logprobs(base, tiny, profile):
+    no_think = {} if tiny else profile["think_off"]
     n = 16 if tiny else 32
     q = user("Name three colours and three animals.")
     # ---- chat ------------------------------------------------------------------------
@@ -985,7 +1353,7 @@ def run_logprobs(base, tiny):
 
 
 # ---- conversations sharing a system prompt -------------------------------------
-def run_shared_system(base, tiny):
+def run_shared_system(base, tiny, profile):
     # four chats with one system prompt and different questions, sent at
     # once: the first prefills the system prompt (its end is a cache point),
     # the others reuse it, copied from its slot (cached_tokens past the
@@ -998,7 +1366,7 @@ def run_shared_system(base, tiny):
     else:
         sys_prompt = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()[2000:14000]
         qs = ["Who wrote this?", "Summarise the first paragraph.", "Name one claim it makes.", "Is it persuasive?"]
-        body = {"max_tokens": 16, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+        body = {"max_tokens": 16, "temperature": 0, **profile["think_off"]}
         least = 2048
     s, h0 = call(base, "/health", key=None)
     pc0 = h0.get("prefix_cache", {}) if s == 200 else {}
@@ -1146,7 +1514,7 @@ def finish_chunks(ch):
     return [c for c in ch if c.get("choices") and c["choices"][0].get("finish_reason")]
 
 
-def run_metrics(base, tiny):
+def run_metrics(base, tiny, profile):
     # ---- the exposition itself -----------------------------------------------------
     s, ctype, text = scrape(base)
     check("/metrics is open without the API key, as text/plain 0.0.4", s == 200 and "version=0.0.4" in ctype, ctype)
@@ -1190,7 +1558,7 @@ def run_metrics(base, tiny):
         print("promtool not found (PATH, tmp/promtool/): checked with the strict reader only")
 
     # ---- per-request timings -----------------------------------------------------------
-    no_think = {} if tiny else {"chat_template_kwargs": {"enable_thinking": False}}
+    no_think = {} if tiny else profile["think_off"]
     n_tok = 12 if tiny else 48
     q = user("Count from one to twenty in words, separated by commas.")
     got = []  # (usage, timings) of every request in the window
@@ -1297,8 +1665,14 @@ def run_metrics(base, tiny):
           0 < itl <= sc - n and d("vllm:time_per_output_token_seconds_count") == itl,
           f"{itl:g} observations for {sc} tokens over {n} requests")
     nd = d("vllm:spec_decode_num_drafts_total")
-    check("speculative drafts were counted" if not tiny else "draft proposals are consistent with draft tokens",
-          (sd > 0 and 0 < nd <= sd) if not tiny else nd <= sd, f"{nd:g} proposals, {sd} draft tokens, {sa} accepted")
+    if tiny:
+        check("draft proposals are consistent with draft tokens", nd <= sd, f"{nd:g} proposals, {sd} draft tokens, {sa} accepted")
+    elif profile["speculative"]:
+        check("speculative drafts were counted", sd > 0 and 0 < nd <= sd,
+              f"{nd:g} proposals, {sd} draft tokens, {sa} accepted")
+    else:
+        check("no speculative drafts counted for a plain model", nd == 0 and sd == 0 and sa == 0,
+              f"{nd:g} proposals, {sd} draft tokens, {sa} accepted")
     idle = [(k, val(after, k)) for k in ("vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:kv_cache_usage_perc")]
     check("idle: nothing running or waiting, no KV in use", all(v == 0 for _, v in idle), str(idle))
 
@@ -1919,14 +2293,15 @@ def run_n_tiny(base):
           len(outs) == 3 and errs == [None] * 3 and all(c["finish_reason"] == "stop" for c in r["choices"]), str(outs))
 
 
-def run_n(base):
+def run_n(base, profile):
     """n > 1 on the real model."""
     q = user("Write one sentence about the sea.")
-    body = {"messages": q, "max_tokens": 40, "chat_template_kwargs": {"enable_thinking": False}}
+    body = {"messages": q, "max_tokens": 40 if profile["can_disable_thinking"] else 96, **profile["think_off"]}
+    text_of = lambda m: (m.get("content") or "") if profile["can_disable_thinking"] else ((m.get("reasoning_content") or "") + (m.get("content") or ""))
     s, r = call(base, "/v1/chat/completions", {**body, "n": 4, "seed": 21})
-    a = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
+    a = [text_of(c["message"]) for c in r.get("choices", [])] if s == 200 else []
     s, r2 = call(base, "/v1/chat/completions", {**body, "n": 4, "seed": 21})
-    b = [c["message"]["content"] for c in r2.get("choices", [])] if s == 200 else []
+    b = [text_of(c["message"]) for c in r2.get("choices", [])] if s == 200 else []
     check("n=4 with a seed: four choices, reproducible, not all the same",
           len(a) == 4 and a == b and len(set(a)) > 1, f"{len(set(a))} distinct: {a}"[:400])
     u, t = r.get("usage", {}), r.get("timings", {})
@@ -1935,14 +2310,16 @@ def run_n(base):
           and u.get("total_tokens") == u.get("prompt_tokens", 0) + u.get("completion_tokens", 0), json.dumps({"usage": u, "timings": t}))
     s, ch = call(base, "/v1/chat/completions", {**body, "n": 4, "seed": 21, "stream": True}, stream=True)
     per = by_index(ch) if s == 200 else {}
-    st = ["".join(x["delta"].get("content") or "" for x in per.get(i, [])) for i in range(4)]
+    st = ["".join((x["delta"].get("reasoning_content") or "") + (x["delta"].get("content") or "")
+                  for x in per.get(i, [])) for i in range(4)] if not profile["can_disable_thinking"] else [
+        "".join(x["delta"].get("content") or "" for x in per.get(i, [])) for i in range(4)]
     check("n=4 streamed: the same four texts, by index", st == a, str(st)[:300])
     s, r = call(base, "/v1/chat/completions", {**body, "n": 2, "temperature": 0})
-    g = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
+    g = [text_of(c["message"]) for c in r.get("choices", [])] if s == 200 else []
     check("greedy n=2: two identical choices", len(g) == 2 and g[0] == g[1] and g[0], str(g)[:200])
     schema = SCHEMAS["enums"]
     s, r = call(base, "/v1/chat/completions", {"messages": user(PROMPTS["enums"]), "max_tokens": 200, "n": 3, "seed": 2,
-                                               "chat_template_kwargs": {"enable_thinking": False},
+                                               **profile["think_off"],
                                                "response_format": json_schema_format("enums", schema)})
     outs = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
     check("json_schema n=3: every choice validates", len(outs) == 3 and all(parses_and_validates(o, schema) is None for o in outs),
