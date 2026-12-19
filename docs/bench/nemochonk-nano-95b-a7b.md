@@ -31,10 +31,11 @@ numbers hidden in the prompt.
 
 | | planned peak | measured |
 |---|---:|---:|
-| 4 × 256k, every slot filled | 69.5 GiB | 71.0 GiB, 45.9 GiB still free |
+| 4 × 256k, every slot filled, `ctxbench` with a 32,768-row budget | 69.5 GiB | 71.0 GiB, 45.9 GiB still free |
 
 The difference is memory the plan cannot itemise (the CUDA context and libraries);
 the shared 3.56 GiB startup allowance covers it.
+At the server's default of 16,384 rows the same configuration plans 64.5 GiB.
 
 ## Correctness
 
