@@ -1,7 +1,7 @@
 //! NemoChonk state geometry. A sparse layer owns its KV and indexer banks.
 
 pub mod state;
-pub use state::{SparseLayerView, SparseStateView, StatePlan, StatePool};
+pub use state::{SparseStateView, StatePlan, StatePool};
 
 pub(crate) mod ffn;
 pub(crate) mod gdp;

@@ -48,12 +48,6 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-
 __device__ __forceinline__ float reduce_v4u4_lane(float lane_sum, int lane) {
     const int v = lane & 3;
     const float u0 = __shfl_sync(0xffffffffu, lane_sum, v);
@@ -236,8 +230,7 @@ __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
 // Serial-K BF16 linear for the indexer [wk; weights_proj] projection: the
 // ascending K fma order keeps the bf16 rows byte-identical to the reference,
 // so the indexer rows and the cut selection keep their exact checks. MR=64
-// reuses each weight tile across 64 rows (the old MR=8 reloaded the 0.8 MB
-// matrix for every 8 rows: 56 ms per 8192-row chunk).
+// reuses each weight tile across 64 rows.
 template <int MR, int NC, int Threads>
 __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out,
@@ -428,12 +421,6 @@ __global__ __launch_bounds__(128) void k_nemo_sparse_cache_write(
     }
 }
 
-__device__ __forceinline__ unsigned nemo_key(float f) {
-    const uint32_t b = __float_as_uint(f);
-    if (f == 0.f) return 0x80000000u;
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-
 __device__ __forceinline__ int nemo_block_sum(int v, int *sw, int nwarps, int tid, int lane,
                                               int warp) {
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
@@ -593,7 +580,7 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
             for (int h = 0; h < IdxHeads; ++h)
                 if (dot[h] > 0.f) score += sw[h] * dot[h];
             scores[(size_t)row * score_stride + pos] = score;
-            gmx = max(gmx, nemo_key(score));
+            gmx = max(gmx, nemo::sortable_key(score));
         }
     }
 #pragma unroll
@@ -994,7 +981,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
                 for (int j = 0; j < 4; ++j) {
                     const int pos = p4[u] + j;
                     if (p4[u] >= 0 && pos < vis) {
-                        const unsigned key = nemo_key(vals[j]);
+                        const unsigned key = nemo::sortable_key(vals[j]);
                         const bool match = ((key & vmask) == v);
                         sel_hist_add(hist, (key >> sh) & bm, match);
                     }
@@ -1041,7 +1028,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int pos = p4[u] + j;
-                    if (p4[u] >= 0 && pos < vis && nemo_key(vals[j]) >= v) {
+                    if (p4[u] >= 0 && pos < vis && nemo::sortable_key(vals[j]) >= v) {
                         const int slot = atomicAdd(&meta[1], 1);
                         outb[slot] = pos;
                     }
@@ -1077,7 +1064,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
                 for (int j = 0; j < 4; ++j) {
                     const int pos = p4[u] + j;
                     if (p4[u] < 0 || pos >= vis) continue;
-                    const unsigned key = nemo_key(vals[j]);
+                    const unsigned key = nemo::sortable_key(vals[j]);
                     if (key > v) {
                         const int slot = atomicAdd(&meta[1], 1);
                         outb[slot] = pos;
@@ -1111,7 +1098,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
             if (e < whi) {
                 const int pos = cpos(e);
                 if (pos < vis) {
-                    const unsigned key = nemo_key(srow[pos]);
+                    const unsigned key = nemo::sortable_key(srow[pos]);
                     if (key > v) {
                         const int slot = atomicAdd(&meta[1], 1);
                         outb[slot] = pos;
@@ -1133,7 +1120,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
             bool is_tie = false;
             if (e < whi) {
                 const int pos = cpos(e);
-                if (pos < vis) is_tie = nemo_key(srow[pos]) == v;
+                if (pos < vis) is_tie = nemo::sortable_key(srow[pos]) == v;
             }
             const unsigned mask = __ballot_sync(0xffffffffu, is_tie);
             if (is_tie) {
@@ -1161,10 +1148,13 @@ extern "C" int ty_nemo_select_rows(const float *scores, const int *tmax,
     if (rows <= 0) return 0;
     if (topk <= 0 || topk > 2048 || idx_width < topk) return -1;
     const size_t smem = select_smem_bytes(topk);
+    // The limit must cover every top-k, not just the first call's.
+    const size_t max_smem = select_smem_bytes(2048);
     static bool attr = false;
     if (!attr) {
         TY_CHECK(cudaFuncSetAttribute(k_nemo_select_rows,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      (int)max_smem));
         attr = true;
     }
     const int threads = (rows <= 8 || topk >= 512) ? 512 : 256;

@@ -4,6 +4,7 @@
 #include "tenyak_api.h"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
+#include "tenyak_nemochonk.cuh"
 #include <cuda_fp8.h>
 #include <math_constants.h>
 #include <stdint.h>
@@ -12,30 +13,6 @@ namespace {
 constexpr int IdxHeads = 4;
 constexpr int IdxD = 128;
 constexpr int TileKeys = 64;
-
-template <int BID>
-__device__ __forceinline__ void mma_m16n8k32_mxfp8(float *d, const uint32_t *a,
-                                                   const uint32_t *b, uint32_t sfa,
-                                                   uint32_t sfb) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X."
-        "f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, 0}, %11, {%12, 0};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "r"(sfb),
-          "n"(BID));
-}
-
-__device__ __forceinline__ float2 nemo_fp8x2(uint16_t raw) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
-    return __half22float2(*reinterpret_cast<const __half2 *>(&h));
-}
-
-__device__ __forceinline__ unsigned sortable_key(float f) {
-    const uint32_t b = __float_as_uint(f);
-    if (f == 0.f) return 0x80000000u;
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
 
 // Prefill indexer scorer: a block owns 64 queries and a chunk of 64-key tiles.
 // Q is (query, head) rows against key rows on MXFP8 tensor cores; q scale is
@@ -57,10 +34,9 @@ __host__ __device__ __forceinline__ size_t score_prefill_smem() {
 
 __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
     const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
-    const uint8_t *__restrict__ index_base, const float *__restrict__ scope_unused, float *__restrict__ scores,
+    const uint8_t *__restrict__ index_base, float *__restrict__ scores,
     unsigned *__restrict__ tmax, int nrows, int pos0, int max_vis, int ntiles, int chunk_tiles,
     int score_stride, int ntile_max) {
-    (void)scope_unused;
     const int chunk = blockIdx.y;
     const int tile_start = chunk * chunk_tiles;
     const int tile_end = min(ntiles, tile_start + chunk_tiles);
@@ -171,7 +147,7 @@ __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
 #pragma unroll
                 for (int ni = 0; ni < SNI; ++ni) {
                     const uint32_t bv[2] = {bf[ni][0], bf[ni][1]};
-                    mma_m16n8k32_mxfp8<BID>(acc[h][ni], af, bv, sfa, sfb[ni]);
+                    nemo::mma_m16n8k32_mxfp8<BID>(acc[h][ni], af, bv, sfa, sfb[ni]);
                 }
             }
         };
@@ -238,7 +214,7 @@ __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
                 for (int st = 0; st < 8; ++st) {
                     if (tile * SBN + st * 8 <= vis) {
                         const float mxl = sMax[st * SBM + tid];
-                        tmax[(size_t)qr * ntile_max + tile * 8 + st] = sortable_key(mxl);
+                        tmax[(size_t)qr * ntile_max + tile * 8 + st] = nemo::sortable_key(mxl);
                     }
                 }
             }
@@ -326,8 +302,8 @@ __device__ __forceinline__ void load_kv_tile_fp8(const AttnSmem &s, const uint8_
             uint32_t outw[8];
 #pragma unroll
             for (int wi = 0; wi < 4; ++wi) {
-                const float2 lo = nemo_fp8x2((uint16_t)(wv[wi] & 0xffffu));
-                const float2 hi = nemo_fp8x2((uint16_t)(wv[wi] >> 16));
+                const float2 lo = nemo::fp8x2_to_f32((uint16_t)(wv[wi] & 0xffffu));
+                const float2 hi = nemo::fp8x2_to_f32((uint16_t)(wv[wi] >> 16));
                 const __nv_bfloat162 p0 = __floats2bfloat162_rn(lo.x * scale, lo.y * scale);
                 const __nv_bfloat162 p1 = __floats2bfloat162_rn(hi.x * scale, hi.y * scale);
                 outw[2 * wi] = *reinterpret_cast<const uint32_t *>(&p0);
@@ -497,7 +473,7 @@ extern "C" int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w,
     const uint8_t *index_base =
         (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
     k_nemo_score_prefill<<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
-        (const uint8_t *)q_fp8, scaled_w, index_base, nullptr, scores,
+        (const uint8_t *)q_fp8, scaled_w, index_base, scores,
         reinterpret_cast<unsigned *>(tmax), nrows, pos0, max_vis, ntiles, chunk_tiles, score_stride,
         ntile_max);
     return (int)cudaGetLastError();

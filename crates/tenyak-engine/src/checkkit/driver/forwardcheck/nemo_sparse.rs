@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hasher};
 
 use tenyak_cuda::testutil::to_bf16;
-use tenyak_cuda::{bf16_to_f32, DeviceBuf, Lt, Stream};
+use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
 use tenyak_model::nemochonk::{NemoConfig as C, NemoMixer};
 use tenyak_model::ModelStore;
 
@@ -69,14 +69,12 @@ fn setup<'a>(
     slots: usize,
 ) -> (
     Stream,
-    Lt,
     StatePlan,
     StatePool,
     SparseWorkspace,
     Vec<SparseWeights<'a>>,
 ) {
     let stream = Stream::new().unwrap();
-    let lt = Lt::new(32).unwrap();
     let plan = StatePlan::with_granularity(
         cfg,
         slots,
@@ -95,7 +93,7 @@ fn setup<'a>(
             weights.push(SparseWeights::resolve(store, block.sublayer, cfg).unwrap());
         }
     }
-    (stream, lt, plan, pool, ws, weights)
+    (stream, plan, pool, ws, weights)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,7 +108,6 @@ fn check_block(
     pool: &StatePool,
     ws: &SparseWorkspace,
     stream: &Stream,
-    lt: &Lt,
     negative: bool,
 ) -> bool {
     let rows = golden
@@ -131,7 +128,6 @@ fn check_block(
     // Prefill in one chunk.
     ws.prefill(
         stream,
-        lt,
         weights,
         state,
         0,
@@ -229,7 +225,6 @@ fn check_block(
         sel_buf.copy_from_host(&sel_last).unwrap();
         ws.finish_prefill(
             stream,
-            lt,
             weights,
             state,
             0,
@@ -275,7 +270,6 @@ fn check_block(
         let out_ptr = offset_ptr::<c_void>(output2.as_ptr(), offset * hidden * 2);
         ws.prefill(
             stream,
-            lt,
             weights,
             state2,
             0,
@@ -358,7 +352,6 @@ fn check_block(
         positions.copy_from_host(&[pos as i32]).unwrap();
         ws.decode(
             stream,
-            lt,
             weights,
             state,
             input.as_ptr(),
@@ -445,7 +438,6 @@ fn paged_check(
     let hidden = cfg.hidden;
     let topk = cfg.index_topk;
     let stream = Stream::new().unwrap();
-    let lt = Lt::new(32).unwrap();
     let x = golden
         .f32s(&format!("block.{block_index}.entry.mixer_normed"))
         .unwrap();
@@ -459,7 +451,6 @@ fn paged_check(
     let dense_pool = StatePool::build(cfg, &dense_plan).unwrap();
     ws.prefill(
         &stream,
-        &lt,
         weights,
         dense_pool.sparse_layer(0),
         0,
@@ -479,7 +470,6 @@ fn paged_check(
     let mut ok = need == mapped && mapped == committed && mapped > 0;
     ws.prefill(
         &stream,
-        &lt,
         weights,
         paged_pool.sparse_layer(0),
         0,
@@ -503,7 +493,6 @@ fn paged_check(
     let remapped = paged_pool.commit(0, rows).unwrap();
     ws.prefill(
         &stream,
-        &lt,
         weights,
         paged_pool.sparse_layer(0),
         0,
@@ -540,7 +529,6 @@ fn bf16_check(
         .unwrap()[0];
     let hidden = cfg.hidden;
     let stream = Stream::new().unwrap();
-    let lt = Lt::new(32).unwrap();
     let plan =
         StatePlan::with_granularity(cfg, 1, ws.max_len, false, tenyak_cuda::kernels::KvDtype::Bf16, 1)
             .unwrap();
@@ -554,7 +542,6 @@ fn bf16_check(
     input.copy_from_host(&to_bf16(&x)).unwrap();
     ws.prefill(
         &stream,
-        &lt,
         weights,
         state,
         0,
@@ -623,7 +610,6 @@ fn bf16_check(
     input.copy_from_host(&to_bf16(&x[..short * hidden])).unwrap();
     ws.prefill(
         &stream,
-        &lt,
         weights,
         poison_state,
         0,
@@ -643,7 +629,6 @@ fn bf16_check(
     positions.copy_from_host(&[short as i32]).unwrap();
     ws.decode(
         &stream,
-        &lt,
         weights,
         poison_state,
         input.as_ptr(),
@@ -691,7 +676,6 @@ fn decode_invariance(
     let topk = cfg.index_topk;
     let max_len = ws.max_len;
     let stream = Stream::new().unwrap();
-    let lt = Lt::new(32).unwrap();
     let plan = StatePlan::with_granularity(
         cfg,
         4,
@@ -715,7 +699,6 @@ fn decode_invariance(
         for pool in [&batch_pool, &solo_pool] {
             ws.prefill(
                 &stream,
-                &lt,
                 weights,
                 pool.sparse_layer(0),
                 slot,
@@ -746,7 +729,6 @@ fn decode_invariance(
     let out_batch = DeviceBuf::new(4 * hidden * 2).unwrap();
     ws.decode(
         &stream,
-        &lt,
         weights,
         batch_pool.sparse_layer(0),
         input.as_ptr(),
@@ -794,7 +776,6 @@ fn decode_invariance(
         let in_ptr = offset_ptr::<c_void>(input.as_ptr(), slot * hidden * 2);
         ws.decode(
             &stream,
-            &lt,
             weights,
             solo_pool.sparse_layer(0),
             in_ptr.cast(),
@@ -905,7 +886,6 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
     let hidden = cfg.hidden;
     let max_len = rows + 8;
     let stream = Stream::new().unwrap();
-    let lt = Lt::new(32).unwrap();
     let plan = StatePlan::with_granularity(
         cfg,
         1,
@@ -930,9 +910,6 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
         if block.mixer != NemoMixer::Sparse {
             continue;
         }
-        if block_index == 3 {
-            // continue below with block3 as usual
-        }
         let w = SparseWeights::resolve(store, block.sublayer, cfg).unwrap();
         let state = pool.sparse_layer(sparse_index);
         let pref = format!("call0.block{block_index}");
@@ -943,7 +920,6 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
         input.copy_from_host(raw_in).unwrap();
         ws.prefill(
             &stream,
-            &lt,
             &w,
             state,
             0,
@@ -970,7 +946,6 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
             positions.copy_from_host(&[pos as i32]).unwrap();
             ws.decode(
                 &stream,
-                &lt,
                 &w,
                 state,
                 input.as_ptr(),
@@ -997,7 +972,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                 let mut selected = vec![0; cfg.index_topk];
                 ws.selected.copy_to_host(&mut selected).unwrap();
                 let (exact, fork_rule) = attention_references(&q, &cache, &selected);
-                ws.finish_prefill(&stream, &lt, &w, state, 0, ws.selected.as_ptr().cast(), 1, output.as_ptr()).unwrap();
+                ws.finish_prefill(&stream, &w, state, 0, ws.selected.as_ptr().cast(), 1, output.as_ptr()).unwrap();
                 stream.sync().unwrap();
                 let prefill_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
                 let pre_mixer = tenyak_cuda::testutil::download(&output, hidden);
@@ -1051,7 +1026,6 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
             let chunk = 1024usize;
             let topk = cfg.index_topk;
             let long_stream = Stream::new().unwrap();
-            let long_lt = Lt::new(32).unwrap();
             let long_plan = StatePlan::with_granularity(
                 cfg,
                 1,
@@ -1089,7 +1063,6 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                 long_ws
                     .prefill(
                         &long_stream,
-                        &long_lt,
                         &w,
                         state,
                         0,
@@ -1322,7 +1295,7 @@ pub(in crate::checkkit::driver) fn run_tiny(
 ) -> bool {
     let rows = 256usize;
     let max_len = rows + 16;
-    let (stream, lt, plan, pool, ws, weights) = setup(cfg, store, rows, max_len, 1);
+    let (stream, plan, pool, ws, weights) = setup(cfg, store, rows, max_len, 1);
     let golden = Golden::open(&dir.join("forward.safetensors")).unwrap();
     let decode = Golden::open(&dir.join("decode.safetensors")).unwrap();
     let mut ok = true;
@@ -1345,7 +1318,6 @@ pub(in crate::checkkit::driver) fn run_tiny(
             &pool,
             &ws,
             &stream,
-            &lt,
             sparse_index == last_index,
         );
         sparse_index += 1;

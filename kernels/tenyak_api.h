@@ -75,8 +75,6 @@ int ty_nemo_stacked_split(const float *tmp, float *router, void *latent, int row
                           int latent_n, void *stream);
 int ty_nemo_gather_rows(const void *src, const int *indices, void *dst, int rows, int h,
                         void *stream);
-int ty_nemo_expert_list(const int *expert_count, const int *expert_offset, int *list,
-                        int *used_count, int experts, void *stream);
 int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair_token, int *list,
                          int *used_count, int rows, int topk, int experts, void *stream);
 int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const void *table,

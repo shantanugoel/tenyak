@@ -170,23 +170,11 @@ impl StatePlan {
     }
 }
 
-/// Pointers of one `(sparse layer, slot)`'s banks.
+/// Pointers of a sparse layer's banks: the whole `[slots, ...]` array from
+/// [`StatePool::sparse_layer`], or one `(layer, slot)` slice from
+/// [`StatePool::sparse_state`].
 #[derive(Clone, Copy, Debug)]
 pub struct SparseStateView {
-    pub kv: *mut c_void,
-    pub k: *mut c_void,
-    pub v: *mut c_void,
-    pub indexer: *mut c_void,
-    pub kv_slot_bytes: usize,
-    pub index_slot_bytes: usize,
-    pub kv_row: usize,
-    pub index_row: usize,
-    pub dtype: KvDtype,
-}
-
-/// Pointers of one sparse layer's whole `[slots, ...]` banks.
-#[derive(Clone, Copy, Debug)]
-pub struct SparseLayerView {
     pub kv: *mut c_void,
     pub k: *mut c_void,
     pub v: *mut c_void,
@@ -344,12 +332,12 @@ impl StatePool {
             .min(self.plan.max_len)
     }
 
-    pub fn sparse_layer(&self, sparse_index: usize) -> SparseLayerView {
+    pub fn sparse_layer(&self, sparse_index: usize) -> SparseStateView {
         assert!(sparse_index < self.sparse_layers);
         let kv = self.kv.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, 0));
         let k = self.k.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, 0));
         let v = self.v.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, 0));
-        SparseLayerView {
+        SparseStateView {
             kv,
             k,
             v,

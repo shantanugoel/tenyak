@@ -605,22 +605,6 @@ __global__ void k_nemo_gather_rows(const bf16 *__restrict__ src, const int *__re
     }
 }
 
-__global__ void k_nemo_expert_list(const int *__restrict__ count,
-                                   const int *__restrict__ offset, int *__restrict__ list,
-                                   int *__restrict__ used_count, int experts) {
-    if (threadIdx.x != 0) return;
-    int u = 0;
-    for (int e = 0; e < experts; ++e) {
-        if (count[e] > 0) {
-            list[3 * u] = e;
-            list[3 * u + 1] = offset[e];
-            list[3 * u + 2] = count[e];
-            ++u;
-        }
-    }
-    used_count[0] = u;
-}
-
 // Decode grouping for rows <= 16: expert -> (start, count) and pair -> sorted
 // slot, in one block without tile metadata.
 __global__ __launch_bounds__(256) void k_nemo_decode_group(
@@ -1140,14 +1124,6 @@ extern "C" int ty_nemo_gather_rows(const void *src, const int *indices, void *ds
     if (h <= 0 || (h % 8) != 0) return -1;
     k_nemo_gather_rows<<<rows, 256, 0, (cudaStream_t)stream>>>(
         (const bf16 *)src, indices, (bf16 *)dst, rows, h);
-    return (int)cudaGetLastError();
-}
-
-extern "C" int ty_nemo_expert_list(const int *expert_count, const int *expert_offset, int *list,
-                                   int *used_count, int experts, void *stream) {
-    if (experts <= 0) return -1;
-    k_nemo_expert_list<<<1, 1, 0, (cudaStream_t)stream>>>(expert_count, expert_offset, list,
-                                                         used_count, experts);
     return (int)cudaGetLastError();
 }
 

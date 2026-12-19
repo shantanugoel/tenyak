@@ -18,6 +18,25 @@ struct ExpertPtrs {
     const uint8_t *w2_s;
 };
 
+template <int BID>
+__device__ __forceinline__ void mma_m16n8k32_mxfp8(float *d, const uint32_t *a,
+                                                   const uint32_t *b, uint32_t sfa,
+                                                   uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X."
+        "f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, 0}, %11, {%12, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "r"(sfb),
+          "n"(BID));
+}
+
+__device__ __forceinline__ unsigned sortable_key(float f) {
+    const uint32_t b = __float_as_uint(f);
+    if (f == 0.f) return 0x80000000u;
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
 __device__ __forceinline__ uint16_t e4m3x2(float lo, float hi) {
     unsigned short s;
     asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; mov.b16 %0, t; }"

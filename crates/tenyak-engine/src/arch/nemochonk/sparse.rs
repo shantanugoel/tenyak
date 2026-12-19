@@ -4,11 +4,11 @@
 use std::ffi::c_void;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
-use tenyak_cuda::{nemochonk, DeviceBuf, Lt, Stream};
+use tenyak_cuda::{nemochonk, DeviceBuf, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
-use super::state::SparseLayerView;
+use super::state::SparseStateView;
 
 pub(crate) const DECODE_TILE: usize = 8;
 pub(crate) const PREFILL_TILE: usize = 8;
@@ -225,7 +225,6 @@ impl SparseWorkspace {
     fn fp8_linear(
         &self,
         stream: &Stream,
-        lt: Option<&Lt>,
         weights: &SparseWeights<'_>,
         w: usize,
         w_s: usize,
@@ -253,23 +252,20 @@ impl SparseWorkspace {
                     false,
                 ),
             ),
-            (true, false) => {
-                let _ = lt;
-                Self::cuda(
-                    "fp8 linear prefill",
-                    nemochonk::fp8_prefill_gemm(
-                        stream,
-                        self.quant_q.as_ptr(),
-                        self.quant_s.as_ptr(),
-                        wq,
-                        ws,
-                        out,
-                        rows,
-                        n,
-                        k,
-                    ),
-                )
-            }
+            (true, false) => Self::cuda(
+                "fp8 linear prefill",
+                nemochonk::fp8_prefill_gemm(
+                    stream,
+                    self.quant_q.as_ptr(),
+                    self.quant_s.as_ptr(),
+                    wq,
+                    ws,
+                    out,
+                    rows,
+                    n,
+                    k,
+                ),
+            ),
         }
     }
 
@@ -308,9 +304,8 @@ impl SparseWorkspace {
     pub(crate) fn prepare(
         &self,
         stream: &Stream,
-        lt: &Lt,
         weights: &SparseWeights<'_>,
-        state: SparseLayerView,
+        state: SparseStateView,
         input: *const c_void,
         rows: usize,
         slot0: i32,
@@ -326,9 +321,9 @@ impl SparseWorkspace {
         let q = self.q.as_ptr();
         let k = self.k.as_ptr();
         let v = self.v.as_ptr();
-        self.fp8_linear(stream, Some(lt), weights, weights.wq, weights.wq_s, q, rows, 4096, h, prefill)?;
-        self.fp8_linear(stream, Some(lt), weights, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
-        self.fp8_linear(stream, Some(lt), weights, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, weights, weights.wq, weights.wq_s, q, rows, 4096, h, prefill)?;
+        self.fp8_linear(stream, weights, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, weights, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
 
         // Indexer: LayerNorm then wq_b (FP8), and [wk; weights_proj] in bf16.
         let w = |id| Self::w(weights, id);
@@ -388,14 +383,14 @@ impl SparseWorkspace {
         Ok(())
     }
 
-    /// Score and select for a contiguous prefill chunk in row batches. Uses
-    /// the tile-max threshold path; the final MMA scorer replaces the scorer
-    /// call but keeps the same score/tmax layout.
+    /// Score and select for a contiguous prefill chunk in row batches: the
+    /// tensor-core prefill scorer writes scores/tmax, then the threshold
+    /// selector picks each row's positions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_prefill(
         &self,
         stream: &Stream,
-        state: SparseLayerView,
+        state: SparseStateView,
         slot: usize,
         offset: usize,
         rows: usize,
@@ -467,7 +462,7 @@ impl SparseWorkspace {
     pub(crate) fn select_decode(
         &self,
         stream: &Stream,
-        state: SparseLayerView,
+        state: SparseStateView,
         rows: usize,
         slots: *const i32,
         positions: *const i32,
@@ -516,7 +511,7 @@ impl SparseWorkspace {
     pub(crate) fn attention_decode(
         &self,
         stream: &Stream,
-        state: SparseLayerView,
+        state: SparseStateView,
         rows: usize,
         slots: *const i32,
     ) -> Result<(), String> {
@@ -547,9 +542,8 @@ impl SparseWorkspace {
     pub(crate) fn prefill(
         &self,
         stream: &Stream,
-        lt: &Lt,
         weights: &SparseWeights<'_>,
-        state: SparseLayerView,
+        state: SparseStateView,
         slot: usize,
         input: *const c_void,
         output: *mut c_void,
@@ -558,7 +552,6 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         self.prepare(
             stream,
-            lt,
             weights,
             state,
             input,
@@ -572,7 +565,6 @@ impl SparseWorkspace {
         self.select_prefill(stream, state, slot, offset, rows)?;
         self.finish_prefill(
             stream,
-            lt,
             weights,
             state,
             slot,
@@ -588,9 +580,8 @@ impl SparseWorkspace {
     pub(crate) fn finish_prefill(
         &self,
         stream: &Stream,
-        lt: &Lt,
         weights: &SparseWeights<'_>,
-        state: SparseLayerView,
+        state: SparseStateView,
         slot: usize,
         selected: *const i32,
         rows: usize,
@@ -618,7 +609,6 @@ impl SparseWorkspace {
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
             stream,
-            Some(lt),
             weights,
             weights.wo,
             weights.wo_s,
@@ -634,9 +624,8 @@ impl SparseWorkspace {
     pub(crate) fn decode(
         &self,
         stream: &Stream,
-        lt: &Lt,
         weights: &SparseWeights<'_>,
-        state: SparseLayerView,
+        state: SparseStateView,
         input: *const c_void,
         output: *mut c_void,
         rows: usize,
@@ -646,7 +635,6 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         self.prepare(
             stream,
-            lt,
             weights,
             state,
             input,
@@ -662,7 +650,6 @@ impl SparseWorkspace {
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
             stream,
-            Some(lt),
             weights,
             weights.wo,
             weights.wo_s,

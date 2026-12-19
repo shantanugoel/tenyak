@@ -547,11 +547,10 @@ impl NemoRunner {
                 let weights = SparseWeights::resolve(&rt.store, sub, &self.cfg)?;
                 let state = self.state.sparse_layer(bank);
                 if let Some((slot, pos)) = batch.origin {
-                    ws.prefill(s, &rt.lt, &weights, state, slot, input, update, pos, t)?;
+                    ws.prefill(s, &weights, state, slot, input, update, pos, t)?;
                 } else {
                     ws.decode(
                         s,
-                        &rt.lt,
                         &weights,
                         state,
                         input,

@@ -119,14 +119,6 @@ extern "C" {
         h: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_nemo_expert_list(
-        expert_count: *const c_int,
-        expert_offset: *const c_int,
-        list: *mut c_int,
-        used_count: *mut c_int,
-        experts: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
     fn ty_nemo_decode_group(
         topk_ids: *const c_int,
         dst2src: *mut c_int,
@@ -676,31 +668,6 @@ pub fn gather_rows(
             dst,
             rows as c_int,
             h as c_int,
-            stream.as_ptr(),
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
-}
-
-pub fn expert_list(
-    stream: &Stream,
-    expert_count: *const i32,
-    expert_offset: *const i32,
-    list: *mut i32,
-    used_count: *mut i32,
-    experts: usize,
-) -> CudaResult<()> {
-    let rc = unsafe {
-        ty_nemo_expert_list(
-            expert_count,
-            expert_offset,
-            list,
-            used_count,
-            experts as c_int,
             stream.as_ptr(),
         )
     };
