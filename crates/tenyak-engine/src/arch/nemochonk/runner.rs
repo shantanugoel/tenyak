@@ -436,11 +436,14 @@ impl NemoRunner {
         }
     }
 
-    fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
+    fn mixer(&self, rt: &Runtime, batch: Batch, index: usize, bank: usize) -> Result<(), String> {
         let s = &rt.stream;
         let h = self.cfg.hidden;
         let t = batch.rows;
-        let ids = self.ws.ids.as_ptr().wrapping_byte_add(batch.start * 4);
+        let spec = &self.cfg.blocks[index];
+        let sub = spec.sublayer;
+        let input = self.ws.input.as_ptr();
+        let update = self.ws.update.as_ptr();
         let slots = self
             .ws
             .slots
@@ -453,6 +456,102 @@ impl NemoRunner {
             .as_ptr()
             .wrapping_byte_add(batch.start * 4)
             .cast();
+        match spec.mixer {
+            NemoMixer::Gdp => {
+                let (workspace, prefill) = self.ws.gdp.as_ref().unwrap();
+                let weights = GdpWeights::resolve(&rt.store, sub)?;
+                if let Some((slot, pos)) = batch.origin {
+                    let banks = [
+                        self.state.gdp_input(bank, slot),
+                        self.state.gdp_output(bank, slot),
+                    ];
+                    let state = GdpBanks {
+                        conv: self.state.conv(bank, slot),
+                        input: banks[pos % 2],
+                        output: banks[(pos + t) % 2],
+                    };
+                    workspace.prefill_slot(
+                        s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
+                    )?;
+                } else {
+                    let state = GdpBanks {
+                        conv: self.state.conv(bank, 0),
+                        input: self.state.gdp_input(bank, 0),
+                        output: self.state.gdp_output(bank, 0),
+                    };
+                    workspace.decode_slots(
+                        s, &weights, state, slots, positions, input, update, t, h, None,
+                    )?;
+                }
+                rt.gmark(Stage::DeltaNet);
+            }
+            NemoMixer::Sparse => {
+                let ws = self.ws.sparse.as_ref().unwrap();
+                let weights = SparseWeights::resolve(&rt.store, sub, &self.cfg)?;
+                let state = self.state.sparse_layer(bank);
+                if let Some((slot, pos)) = batch.origin {
+                    ws.prefill(s, &rt.lt, &weights, state, slot, input, update, pos, t)?;
+                } else {
+                    ws.decode(
+                        s,
+                        &rt.lt,
+                        &weights,
+                        state,
+                        input,
+                        update,
+                        t,
+                        slots,
+                        positions,
+                        batch.max_vis,
+                    )?;
+                }
+                rt.gmark(Stage::QsaAttention);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay the mixer on the exact inputs captured by a different partition.
+    pub(crate) fn replay_mixer(
+        &self,
+        rt: &Runtime,
+        index: usize,
+        bank: usize,
+        slot: usize,
+        pos: usize,
+        input: &[u16],
+        prefill: bool,
+    ) -> Result<Vec<f32>, String> {
+        let rows = input.len() / self.cfg.hidden;
+        assert_eq!(input.len(), rows * self.cfg.hidden);
+        cuda("check mixer input", self.ws.input.copy_from_host(input))?;
+        if !prefill {
+            assert_eq!(rows, 1);
+            cuda("check slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
+            cuda(
+                "check position",
+                self.ws.positions.copy_from_host(&[pos as i32]),
+            )?;
+        }
+        self.mixer(
+            rt,
+            Batch {
+                start: 0,
+                rows,
+                origin: prefill.then_some((slot, pos)),
+                max_vis: pos + rows,
+            },
+            index,
+            bank,
+        )?;
+        Ok(rt.download_bf16(self.ws.update.as_ptr(), input.len()))
+    }
+
+    fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
+        let s = &rt.stream;
+        let h = self.cfg.hidden;
+        let t = batch.rows;
+        let ids = self.ws.ids.as_ptr().wrapping_byte_add(batch.start * 4);
         let input = self.ws.input.as_ptr();
         let update = self.ws.update.as_ptr();
         cuda(
@@ -477,60 +576,19 @@ impl NemoRunner {
                     t * h,
                 );
             }
-            match spec.mixer {
+            let bank = match spec.mixer {
                 NemoMixer::Gdp => {
-                    let (workspace, prefill) = self.ws.gdp.as_ref().unwrap();
-                    let weights = GdpWeights::resolve(&rt.store, sub)?;
-                    if let Some((slot, pos)) = batch.origin {
-                        let banks = [
-                            self.state.gdp_input(gdp_index, slot),
-                            self.state.gdp_output(gdp_index, slot),
-                        ];
-                        let state = GdpBanks {
-                            conv: self.state.conv(gdp_index, slot),
-                            input: banks[pos % 2],
-                            output: banks[(pos + t) % 2],
-                        };
-                        workspace.prefill_slot(
-                            s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
-                        )?;
-                    } else {
-                        let state = GdpBanks {
-                            conv: self.state.conv(gdp_index, 0),
-                            input: self.state.gdp_input(gdp_index, 0),
-                            output: self.state.gdp_output(gdp_index, 0),
-                        };
-                        workspace.decode_slots(
-                            s, &weights, state, slots, positions, input, update, t, h, None,
-                        )?;
-                    }
+                    let bank = gdp_index;
                     gdp_index += 1;
-                    rt.gmark(Stage::DeltaNet);
+                    bank
                 }
                 NemoMixer::Sparse => {
-                    let ws = self.ws.sparse.as_ref().unwrap();
-                    let weights = SparseWeights::resolve(&rt.store, sub, &self.cfg)?;
-                    let state = self.state.sparse_layer(sparse_index);
-                    if let Some((slot, pos)) = batch.origin {
-                        ws.prefill(s, &rt.lt, &weights, state, slot, input, update, pos, t)?;
-                    } else {
-                        ws.decode(
-                            s,
-                            &rt.lt,
-                            &weights,
-                            state,
-                            input,
-                            update,
-                            t,
-                            slots,
-                            positions,
-                            batch.max_vis,
-                        )?;
-                    }
+                    let bank = sparse_index;
                     sparse_index += 1;
-                    rt.gmark(Stage::QsaAttention);
+                    bank
                 }
-            }
+            };
+            self.mixer(rt, batch, i, bank)?;
             self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
             let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
             if let Some((ffn_read, ffn_write)) = &block.ffn {
