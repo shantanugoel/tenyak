@@ -91,9 +91,9 @@ int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *t
                              int topk, int latent, void *stream);
 
 /* ---- tenyak_nemochonk_sparse.cu ---- */
-int ty_nemo_fp8_linear_kahan(const void *xq, const void *xs, const void *wq, const void *ws,
-                             void *out, int M, int N, int K, void *stream);
-int ty_nemo_bf16_linear_kahan(const void *x, const void *w, void *out, int M, int N, int K,
+int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const void *wq, const void *ws,
+                              void *out, int M, int N, int K, void *stream);
+int ty_nemo_bf16_linear_serial(const void *x, const void *w, void *out, int M, int N, int K,
                               void *stream);
 int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void *out, int rows,
                        int width, float eps, void *stream);

@@ -142,103 +142,128 @@ __device__ __forceinline__ float e8m0_val(uint8_t e) {
     return __uint_as_float((uint32_t)e << 23);
 }
 
-// Serial-K FP8 linear for the indexer q projection: its bf16 output feeds
-// per-head FP8 rounding, where an accumulation-order ulp can flip a boundary
-// code; matching the CPU reference's ascending K order removes those flips.
-__global__ __launch_bounds__(256) void k_nemo_fp8_linear_kahan(
+// Serial-K FP8 linear for the indexer query projection: its bf16 output feeds
+// per-head FP8 rounding, where another accumulation order flips boundary codes
+// and moves the cut selection (4 of 6000 text6000 rows). Tiling 64 rows and 256
+// output channels per block keeps the exact ascending-K order while replaying
+// each weight tile 64 times fewer (the old kernel took 11.5 ms per decode step
+// and 199 ms per 8192-row prefill chunk).
+template <int MR, int NC, int Threads>
+__global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
-    const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws, bf16 *__restrict__ out,
-    int M, int N, int K) {
-    constexpr int MR = 8;
+    const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws,
+    bf16 *__restrict__ out, int M, int N, int K) {
     constexpr int BK = 64;
-    __shared__ __align__(16) uint8_t swq[512][BK];
-    __shared__ uint8_t sws[512][2];
+    __shared__ __align__(16) uint8_t swq[NC][BK];
+    __shared__ uint8_t sws[NC][2];
     __shared__ float sx[MR][BK];
     const int tid = threadIdx.x;
     const int m0 = blockIdx.x * MR;
+    const int n0 = blockIdx.y * NC;
     const int nr = min(MR, M - m0);
+    const int nc = min(NC, N - n0);
     const int K32 = K >> 5;
-    float sum[MR][2];
-#pragma unroll
-    for (int r = 0; r < MR; ++r)
-#pragma unroll
-        for (int j = 0; j < 2; ++j) sum[r][j] = 0.f;
+    float sum[MR] = {};
     for (int k0 = 0; k0 < K; k0 += BK) {
         const int ks0 = k0 >> 5;
-        for (int idx = tid; idx < N * 4; idx += blockDim.x) {
+        for (int idx = tid; idx < nc * 4; idx += Threads) {
             const int n = idx >> 2, ch = idx & 3;
             *reinterpret_cast<uint4 *>(&swq[n][ch * 16]) =
-                *reinterpret_cast<const uint4 *>(wq + (size_t)n * K + k0 + ch * 16);
+                *reinterpret_cast<const uint4 *>(wq + (size_t)(n0 + n) * K + k0 + ch * 16);
         }
-        for (int idx = tid; idx < N * 2; idx += blockDim.x) {
+        for (int idx = tid; idx < nc * 2; idx += Threads) {
             const int n = idx >> 1, b = idx & 1;
-            sws[n][b] = ws[(size_t)n * K32 + ks0 + b];
+            sws[n][b] = ws[(size_t)(n0 + n) * K32 + ks0 + b];
         }
-        for (int idx = tid; idx < MR * BK; idx += blockDim.x) {
-            const int r = idx / BK, c = idx % BK;
-            float v = 0.f;
+        for (int task = tid; task < MR * 2; task += Threads) {
+            const int r = task >> 1, half = task & 1;
+            const int c0 = half * 32;
             if (r < nr) {
-                const uint8_t code = xs[(size_t)(m0 + r) * K32 + ks0 + (c >> 5)];
-                v = e4m3_one(xq[(size_t)(m0 + r) * K + k0 + c]) * e8m0_val(code);
+                const float sc = e8m0_val(xs[(size_t)(m0 + r) * K32 + ks0 + half]);
+                const uint8_t *src = xq + (size_t)(m0 + r) * K + k0 + c0;
+                const uint4 raw0 = *reinterpret_cast<const uint4 *>(src);
+                const uint4 raw1 = *reinterpret_cast<const uint4 *>(src + 16);
+                const uint16_t *p0 = reinterpret_cast<const uint16_t *>(&raw0);
+                const uint16_t *p1 = reinterpret_cast<const uint16_t *>(&raw1);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 f = nemo::fp8x2_to_f32(p0[i]);
+                    sx[r][c0 + 2 * i] = f.x * sc;
+                    sx[r][c0 + 2 * i + 1] = f.y * sc;
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 f = nemo::fp8x2_to_f32(p1[i]);
+                    sx[r][c0 + 16 + 2 * i] = f.x * sc;
+                    sx[r][c0 + 16 + 2 * i + 1] = f.y * sc;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 32; ++i) sx[r][c0 + i] = 0.f;
             }
-            sx[r][c] = v;
         }
         __syncthreads();
-        const int n0 = tid * 2;
+        if (tid < nc) {
+            const float ws0 = e8m0_val(sws[tid][0]);
+            const float ws1 = e8m0_val(sws[tid][1]);
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int n = n0 + j;
-            if (n >= N) continue;
-            for (int c = 0; c < BK; ++c) {
-                const float wv = e4m3_one(swq[n][c]) * e8m0_val(sws[n][c >> 5]);
+            for (int c = 0; c < BK; c += 2) {
+                const float ws = c < 32 ? ws0 : ws1;
+                const uint16_t raw =
+                    *reinterpret_cast<const uint16_t *>(&swq[tid][c]);
+                const float2 fw = nemo::fp8x2_to_f32(raw);
+                const float w0 = fw.x * ws, w1 = fw.y * ws;
 #pragma unroll
                 for (int r = 0; r < MR; ++r) {
-                    if (r < nr) sum[r][j] = fmaf(sx[r][c], wv, sum[r][j]);
+                    if (r < nr) {
+                        sum[r] = fmaf(sx[r][c], w0, sum[r]);
+                        sum[r] = fmaf(sx[r][c + 1], w1, sum[r]);
+                    }
                 }
             }
         }
         __syncthreads();
     }
-    const int n0 = tid * 2;
+    if (tid < nc) {
+        const int n = n0 + tid;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int n = n0 + j;
-        if (n >= N) continue;
-        for (int r = 0; r < nr; ++r)
-            out[(size_t)(m0 + r) * N + n] = __float2bfloat16_rn(sum[r][j]);
+        for (int r = 0; r < MR; ++r)
+            if (r < nr)
+                out[(size_t)(m0 + r) * N + n] = __float2bfloat16_rn(sum[r]);
     }
 }
-// Serial-K BF16 linear for the indexer [wk; weights_proj] projection: matching
-// the CPU reference's ascending K fma order keeps its bf16 LayerNorm input on
-// the same side of the FP8 rounding boundaries.
-__global__ __launch_bounds__(256) void k_nemo_bf16_linear_kahan(
-    const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out, int M, int N,
-    int K) {
+
+// Serial-K BF16 linear for the indexer [wk; weights_proj] projection: the
+// ascending K fma order keeps the bf16 rows byte-identical to the reference,
+// so the indexer rows and the cut selection keep their exact checks. MR=64
+// reuses each weight tile across 64 rows (the old MR=8 reloaded the 0.8 MB
+// matrix for every 8 rows: 56 ms per 8192-row chunk).
+template <int MR, int NC, int Threads>
+__global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
+    const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out,
+    int M, int N, int K) {
     constexpr int BK = 64;
-    constexpr int MR = 8;
     __shared__ bf16 sx[MR][BK];
-    __shared__ bf16 sw[136][BK];
+    __shared__ bf16 sw[NC][BK];
     const int tid = threadIdx.x;
-    const int m0 = blockIdx.x * MR;
-    const int nr = min(MR, M - m0);
-    float sum[MR];
-#pragma unroll
-    for (int r = 0; r < MR; ++r) sum[r] = 0.f;
+    const int m0 = blockIdx.x * MR, n0 = blockIdx.y * NC;
+    const int nr = min(MR, M - m0), nc = min(NC, N - n0);
+    float sum[MR] = {};
     for (int k0 = 0; k0 < K; k0 += BK) {
-        for (int e = tid; e < MR * BK; e += blockDim.x) {
+        const int nk = min(BK, K - k0);
+        for (int e = tid; e < MR * BK; e += Threads) {
             const int r = e / BK, c = e % BK;
-            sx[r][c] = r < nr ? x[(size_t)(m0 + r) * K + k0 + c] : ty_to_b(0.f);
+            sx[r][c] = r < nr && c < nk ? x[(size_t)(m0 + r) * K + k0 + c] : ty_to_b(0.f);
         }
-        for (int e = tid; e < N * BK; e += blockDim.x) {
+        for (int e = tid; e < nc * BK; e += Threads) {
             const int n = e / BK, c = e % BK;
-            sw[n][c] = w[(size_t)n * K + k0 + c];
+            sw[n][c] = c < nk ? w[(size_t)(n0 + n) * K + k0 + c] : ty_to_b(0.f);
         }
         __syncthreads();
-        if (tid < N) {
-            const bf16 *wr = &sw[tid][0];
+        if (tid < nc) {
 #pragma unroll
             for (int c = 0; c < BK; ++c) {
-                const float wv = ty_to_f(wr[c]);
+                const float wv = ty_to_f(sw[tid][c]);
 #pragma unroll
                 for (int r = 0; r < MR; ++r) {
                     if (r < nr) sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
@@ -247,9 +272,9 @@ __global__ __launch_bounds__(256) void k_nemo_bf16_linear_kahan(
         }
         __syncthreads();
     }
-    if (tid < N) {
+    if (tid < nc) {
         for (int r = 0; r < nr; ++r)
-            out[(size_t)(m0 + r) * N + tid] = __float2bfloat16_rn(sum[r]);
+            out[(size_t)(m0 + r) * N + n0 + tid] = ty_to_b(sum[r]);
     }
 }
 // One block per row: four warps quantise q per (row, head) and one warp does
@@ -1129,25 +1154,39 @@ extern "C" int ty_nemo_select_rows(const float *scores, const int *tmax,
     return (int)cudaGetLastError();
 }
 
-extern "C" int ty_nemo_fp8_linear_kahan(const void *xq, const void *xs, const void *wq,
+extern "C" int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const void *wq,
                                          const void *ws, void *out, int M, int N, int K,
                                          void *stream) {
     if (M <= 0) return 0;
-    if (N <= 0 || N > 512 || K <= 0 || (K % 64) != 0) return -1;
-    const int blocks = (M + 7) / 8;
-    k_nemo_fp8_linear_kahan<<<blocks, 256, 0, (cudaStream_t)stream>>>(
-        (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq, (const uint8_t *)ws,
-        (bf16 *)out, M, N, K);
+    if (N <= 0 || K <= 0 || (K % 64) != 0) return -1;
+    const auto s = (cudaStream_t)stream;
+    // Keep the ascending-K fma order; tile rows and output channels for reuse.
+    if (M <= TY_ROW_INVARIANT_MAX_T) {
+        k_nemo_fp8_linear_serial<1, 128, 128><<<dim3(M, (N + 127) / 128), 128, 0, s>>>(
+            (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
+            (const uint8_t *)ws, (bf16 *)out, M, N, K);
+    } else {
+        k_nemo_fp8_linear_serial<64, 256, 256><<<dim3((M + 63) / 64, (N + 255) / 256), 256, 0, s>>>(
+            (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
+            (const uint8_t *)ws, (bf16 *)out, M, N, K);
+    }
     return (int)cudaGetLastError();
 }
 
-extern "C" int ty_nemo_bf16_linear_kahan(const void *x, const void *w, void *out, int M, int N,
+extern "C" int ty_nemo_bf16_linear_serial(const void *x, const void *w, void *out, int M, int N,
                                          int K, void *stream) {
     if (M <= 0) return 0;
     if (N <= 0 || N > 136 || K <= 0) return -1;
-    const int blocks = (M + 7) / 8;
-    k_nemo_bf16_linear_kahan<<<blocks, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
+    const auto s = (cudaStream_t)stream;
+    // Decode parallelizes over rows without splitting K; prefill tiles 64 rows
+    // per block so the 132-row weight matrix is loaded once per 64 rows.
+    if (M <= TY_ROW_INVARIANT_MAX_T) {
+        k_nemo_bf16_linear_serial<1, 136, 256><<<dim3(M, 1), 256, 0, s>>>(
+            (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
+    } else {
+        k_nemo_bf16_linear_serial<64, 136, 256><<<dim3((M + 63) / 64, 1), 256, 0, s>>>(
+            (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
+    }
     return (int)cudaGetLastError();
 }
 

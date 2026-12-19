@@ -207,7 +207,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
-    fn ty_nemo_fp8_linear_kahan(
+    fn ty_nemo_fp8_linear_serial(
         xq: *const c_void,
         xs: *const c_void,
         wq: *const c_void,
@@ -218,7 +218,8 @@ extern "C" {
         k: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_nemo_bf16_linear_kahan(
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_bf16_linear_serial(
         x: *const c_void,
         w: *const c_void,
         out: *mut c_void,
@@ -1150,7 +1151,39 @@ pub fn select_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn bf16_linear_kahan(
+pub fn fp8_linear_serial(
+    stream: &Stream,
+    xq: *const c_void,
+    xs: *const c_void,
+    wq: *const c_void,
+    ws: *const c_void,
+    out: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_fp8_linear_serial(
+            xq,
+            xs,
+            wq,
+            ws,
+            out,
+            m as c_int,
+            n as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_linear_serial(
     stream: &Stream,
     x: *const c_void,
     w: *const c_void,
@@ -1160,7 +1193,7 @@ pub fn bf16_linear_kahan(
     k: usize,
 ) -> CudaResult<()> {
     let rc = unsafe {
-        ty_nemo_bf16_linear_kahan(
+        ty_nemo_bf16_linear_serial(
             x,
             w,
             out,
@@ -1295,38 +1328,6 @@ pub fn attention_decode(
             partial,
             ml,
             out,
-            stream.as_ptr(),
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(rc)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn fp8_linear_kahan(
-    stream: &Stream,
-    xq: *const c_void,
-    xs: *const c_void,
-    wq: *const c_void,
-    ws: *const c_void,
-    out: *mut c_void,
-    m: usize,
-    n: usize,
-    k: usize,
-) -> CudaResult<()> {
-    let rc = unsafe {
-        ty_nemo_fp8_linear_kahan(
-            xq,
-            xs,
-            wq,
-            ws,
-            out,
-            m as c_int,
-            n as c_int,
-            k as c_int,
             stream.as_ptr(),
         )
     };

@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
-use tenyak_cuda::{kernels, nemochonk, DeviceBuf, Lt, Stream};
+use tenyak_cuda::{nemochonk, DeviceBuf, Lt, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
@@ -273,61 +273,32 @@ impl SparseWorkspace {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fp8_linear_kahan(
-        &self,
-        stream: &Stream,
-        weights: &SparseWeights<'_>,
-        w: usize,
-        w_s: usize,
-        out: *mut c_void,
-        rows: usize,
-        n: usize,
-        k: usize,
+    fn indexer_q_projection(
+        &self, stream: &Stream, weights: &SparseWeights<'_>, rows: usize,
     ) -> Result<(), String> {
         Self::cuda(
-            "fp8 linear kahan",
-            nemochonk::fp8_linear_kahan(
+            "indexer query projection",
+            nemochonk::fp8_linear_serial(
                 stream,
                 self.quant_q.as_ptr(),
                 self.quant_s.as_ptr(),
-                Self::w(weights, w)?,
-                Self::w(weights, w_s)?,
-                out,
+                Self::w(weights, weights.wq_b)?,
+                Self::w(weights, weights.wq_b_s)?,
+                self.q_lin.as_ptr(),
                 rows,
-                n,
-                k,
+                512,
+                self.hidden,
             ),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn bf16_linear(
-        &self,
-        stream: &Stream,
-        lt: &Lt,
-        weights: &SparseWeights<'_>,
-        w: usize,
-        input: *const c_void,
-        out: *mut c_void,
-        rows: usize,
-        n: usize,
-        k: usize,
-        prefill: bool,
+    fn indexer_key_projection(
+        &self, stream: &Stream, weights: &SparseWeights<'_>, input: *const c_void, rows: usize,
     ) -> Result<(), String> {
-        let _ = lt;
-        let ww = Self::w(weights, w)?;
-        if prefill && rows > crate::ROW_INVARIANT_MAX_T {
-            Self::cuda(
-                "bf16 linear prefill",
-                nemochonk::bf16_linear_kahan(stream, input, ww, out, rows, n, k),
-            )
-        } else {
-            Self::cuda(
-                "bf16 linear decode",
-                kernels::skinny_gemm(stream, input, ww, out, rows, n, k),
-            )
-        }
+        Self::cuda("indexer key projection", nemochonk::bf16_linear_serial(
+            stream, input, Self::w(weights, weights.kw)?,
+            self.kw_lin.as_ptr(), rows, 132, self.hidden,
+        ))
     }
 
     /// Projections and cache writes for a prefill chunk (one slot) or a decode
@@ -375,17 +346,8 @@ impl SparseWorkspace {
             ),
         )?;
         self.quantize(stream, self.q_in_normed.as_ptr(), rows, h)?;
-        self.fp8_linear_kahan(
-            stream,
-            weights,
-            weights.wq_b,
-            weights.wq_b_s,
-            self.q_lin.as_ptr(),
-            rows,
-            512,
-            h,
-        )?;
-        self.bf16_linear(stream, lt, weights, weights.kw, input, self.kw_lin.as_ptr(), rows, 132, h, prefill)?;
+        self.indexer_q_projection(stream, weights, rows)?;
+        self.indexer_key_projection(stream, weights, input, rows)?;
         Self::cuda(
             "indexer prep",
             nemochonk::indexer_prep(
