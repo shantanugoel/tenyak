@@ -5,7 +5,8 @@ as shipped: MXFP4 experts, MXFP8 attention and FFN, BF16 for the rest, 52.8 GiB
 resident. Text completions with plain decoding; no MTP, images or prefix cache yet.
 
 Measured 2026-12-19 at `2d23f686`, FP8 KV, under `tools/gpu --exclusive`. Method and
-hardware: [README](README.md). These are not gate baselines yet.
+hardware: [README](README.md). These are not gate baselines yet. The
+8k rows were re-measured at `f3167b3d` and stayed within 1%.
 
 ## Speed
 

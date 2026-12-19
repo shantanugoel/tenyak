@@ -72,8 +72,8 @@ impl GdpError {
     fn report(&self, name: &str) -> bool {
         let mut pass = true;
         // BF16 has a relative half-ulp of at most 2^-8 = 3.9e-3.  mixer_out is an
-        // fp32 accumulation rounded once to bf16, on top of bf16-rounded inputs and
-        // state: ~1.5 half-ulps -> 6e-3.  gdp_state carries those bf16 inputs and
+        // fp32 accumulation rounded once to bf16, on top of bf16-rounded inputs:
+        // ~1.5 half-ulps -> 6e-3.  gdp_state carries those bf16 inputs and
         // decay through the fp32 recurrence: ~1.25 half-ulps -> 5e-3.  conv_state
         // stores the last three raw inputs as bf16, one rounding -> 4e-3.  g is
         // -exp(A_log)*softplus(decay+dt_bias) from bf16 parameters, one rounding ->
@@ -502,9 +502,9 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
     }
     // Prefill compares our bf16-rounded projection/norm/inverse against the fork's:
     // two bf16 roundings (2 * 2^-8 = 7.8e-3) plus fp32 accumulation and
-    // normalization slack (2.2e-3) -> 1e-2.  Decode additionally reads and writes
-    // the bf16 recurrent state over the steps, one more half-ulp (3.9e-3),
-    // rounding 1.e-2 + 2e-3 up to 1.2e-2.
+    // normalization slack (2.2e-3) -> 1e-2.  Decode continues from
+    // our own fp32 state, which carries the prefill's input rounding into every
+    // step: half a half-ulp more (2e-3) -> 1.2e-2.
     let ok = worst <= 1e-2 && worst_decode <= 1.2e-2;
     println!(
         "NemoChonk GDP text600 forwardcheck: {} (worst mixer_out rel L2 prefill {worst:.3e} <= 1.0e-2, decode {worst_decode:.3e} <= 1.2e-2)",

@@ -286,6 +286,8 @@ has no FFN. There is no position encoding. What differs from Qwen4:
 * **KV.** The default is the model's own FP8 format with a power-of-two scale per
   128 values: 528 B of K/V and 132 B of indexer key per token and sparse layer,
   5.2 KiB per token in all. `--kv-cache-dtype bf16` works too.
+* **Text prompts** start with `<s>`, as on Mistral's server, unless the request
+  sets `add_special_tokens: false`.
 
 Matrices that read the same input are stored as one (the six GDP projections; the
 router and the experts' down projection), so each needs one GEMM.
