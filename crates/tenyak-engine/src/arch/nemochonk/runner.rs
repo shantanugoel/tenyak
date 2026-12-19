@@ -23,6 +23,9 @@ use crate::runner::{DraftVocabPolicy, GraphKey, Group, ImageInput, Runtime, EXTR
 use crate::spec::ActiveDrafter;
 use crate::{Engine, KvDtype, ROW_INVARIANT_MAX_T};
 
+#[path = "replay.rs"]
+mod replay;
+
 const SCORE_BYTES: usize = 128 << 20;
 
 pub(crate) fn capacity(max_tokens: usize) -> usize {
@@ -92,12 +95,6 @@ struct Block {
     shortcut: Option<Read>,
     ffn: Option<(Read, Write)>,
     expert_table: Option<DeviceBuf>,
-}
-
-pub(crate) struct ReplayBlock {
-    pub streams_after_mixer: Vec<f32>,
-    pub streams_after_ffn: Option<Vec<f32>>,
-    pub selected: Option<Vec<i32>>,
 }
 
 pub(crate) struct Workspace {
@@ -567,223 +564,133 @@ impl NemoRunner {
         Ok(())
     }
 
-    /// Replay the mixer on the exact inputs captured by a different partition.
-    pub(crate) fn replay_mixer(
-        &self,
-        rt: &Runtime,
-        index: usize,
-        bank: usize,
-        slot: usize,
-        pos: usize,
-        input: &[u16],
-        prefill: bool,
-    ) -> Result<Vec<f32>, String> {
-        let rows = input.len() / self.cfg.hidden;
-        assert_eq!(input.len(), rows * self.cfg.hidden);
-        cuda("check mixer input", self.ws.input.copy_from_host(input))?;
-        if !prefill {
-            assert_eq!(rows, 1);
-            cuda("check slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
-            cuda(
-                "check position",
-                self.ws.positions.copy_from_host(&[pos as i32]),
-            )?;
-        }
-        self.mixer(
-            rt,
-            Batch {
-                start: 0,
-                rows,
-                origin: prefill.then_some((slot, pos)),
-                max_vis: pos + rows,
-            },
-            index,
-            bank,
-        )?;
-        Ok(rt.download_bf16(self.ws.update.as_ptr(), input.len()))
-    }
-
-    /// Replay one block's full wiring (both entry reads, mixer, mixer write,
-    /// FFN read, FFN/MoE, FFN write) on captured input streams.  Test-only:
-    /// `wrong_shortcut` feeds the router and experts the post-mixer read instead
-    /// of the block-entry shortcut read (the check's negative control).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn replay_block(
-        &self,
-        rt: &Runtime,
-        index: usize,
-        bank: usize,
-        slot: usize,
-        pos: usize,
-        input: &[u16],
-        prefill: bool,
-        wrong_shortcut: bool,
-    ) -> Result<ReplayBlock, String> {
-        let h = self.cfg.hidden;
-        let width = C::STREAMS * h;
-        let rows = input.len() / width;
-        assert_eq!(input.len(), rows * width);
-        let streams = self.ws.streams.as_ptr();
-        cuda("replay streams", self.ws.streams.copy_from_host(input))?;
-        if !prefill {
-            assert_eq!(rows, 1);
-            cuda("replay slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
-            cuda("replay position", self.ws.positions.copy_from_host(&[pos as i32]))?;
-        }
-        let block = &self.blocks[index];
-        let spec = &self.cfg.blocks[index];
-        self.residual(
-            rt,
-            rows,
-            None,
-            &block.mixer_read,
-            block.shortcut.as_ref(),
-            self.ws.input.as_ptr(),
-        )?;
-        let visible = pos + rows;
-        let max_vis = if visible <= self.cfg.index_topk {
+    fn max_vis(&self, visible: usize) -> usize {
+        if visible <= self.cfg.index_topk {
             self.cfg.index_topk.min(self.state.max_len)
         } else {
             visible.next_power_of_two().min(self.state.max_len)
-        };
-        let batch = Batch {
-            start: 0,
-            rows,
-            origin: prefill.then_some((slot, pos)),
-            max_vis,
-        };
-        self.mixer(rt, batch, index, bank)?;
-        let selected = if spec.mixer == NemoMixer::Sparse {
-            cuda("replay sync", rt.stream.sync())?;
-            let mut v = vec![0i32; rows * self.cfg.index_topk];
-            self.ws
-                .sparse
-                .as_ref()
-                .unwrap()
-                .selected
-                .copy_to_host(&mut v)
-                .map_err(|e| format!("NemoChonk replay selected: {e}"))?;
-            Some(v)
-        } else {
-            None
-        };
-        let mixer_write = Some(block.mixer_write.launch(rt, self.ws.update.as_ptr(), ptr::null())?);
+        }
+    }
+
+    fn fill_expert_table(&self, rt: &Runtime, i: usize) -> Result<(), String> {
+        if let Some(table) = &self.blocks[i].expert_table {
+            let sub = self.cfg.blocks[i].sublayer;
+            MoeWorkspace::fill_table_into(&MoeWeights::resolve(&rt.store, sub, &self.cfg)?, table)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn block(
+        &self,
+        rt: &Runtime,
+        batch: Batch,
+        i: usize,
+        bank: usize,
+        shortcut: *mut c_void,
+    ) -> Result<(), String> {
+        let s = &rt.stream;
+        let h = self.cfg.hidden;
+        let t = batch.rows;
+        let input = self.ws.input.as_ptr();
+        let update = self.ws.update.as_ptr();
+        let spec = &self.cfg.blocks[i];
+        let sub = spec.sublayer;
+        let block = &self.blocks[i];
+        self.mixer(rt, batch, i, bank)?;
+        self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
+        let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
         if let Some((ffn_read, ffn_write)) = &block.ffn {
-            self.residual(
+            self.residual(rt, t, mixer_write, ffn_read, None, input)?;
+            self.cap(
                 rt,
-                rows,
-                mixer_write,
-                ffn_read,
-                None,
-                self.ws.input.as_ptr(),
-            )?;
-            let streams_after_mixer = rt.download_bf16(streams, rows * width);
+                &format!("block.{i}.streams_after_mixer"),
+                self.ws.streams.as_ptr(),
+                t * C::STREAMS * h,
+            );
+            self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
             let (prefix, extra) = match spec.ffn.expect("FFN connection") {
                 NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
                 NemoFfn::Moe => {
                     let moe = self.ws.moe.as_ref().unwrap();
-                    let weights = MoeWeights::resolve(&rt.store, spec.sublayer, &self.cfg)?;
+                    let weights = MoeWeights::resolve(&rt.store, sub, &self.cfg)?;
                     let table = block.expert_table.as_ref().unwrap();
-                    MoeWorkspace::fill_table_into(&weights, table)?;
-                    let shortcut = if wrong_shortcut {
-                        self.ws.input.as_ptr()
+                    if batch.origin.is_some() {
+                        moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;
                     } else {
-                        self.ws.shortcut.as_ptr()
-                    };
-                    if prefill {
-                        moe.routed_prefill(&rt.stream, &rt.lt, &weights, table, shortcut, rows)?;
-                    } else {
-                        moe.routed_decode_table(
-                            &rt.stream,
-                            &weights,
-                            table,
-                            shortcut,
-                            rows,
-                        )?;
+                        moe.routed_decode_table(s, &weights, table, shortcut, t)?;
                     }
-                    (format!("layers.{}.shared_experts", spec.sublayer), moe.routed_out.as_ptr())
+                    if !self.capture_stream_tail {
+                        rt.cap_f32(
+                            &format!("block.{i}.router_logits"),
+                            moe.router_logits.as_ptr(),
+                            t * self.cfg.experts,
+                        );
+                        rt.cap_i32(
+                            &format!("block.{i}.topk_ids"),
+                            moe.topk_ids.as_ptr(),
+                            t * self.cfg.expert_topk,
+                        );
+                        rt.cap_f32(
+                            &format!("block.{i}.topk_weights"),
+                            moe.topk_weights.as_ptr(),
+                            t * self.cfg.expert_topk,
+                        );
+                        self.cap(
+                            rt,
+                            &format!("block.{i}.routed_input"),
+                            moe.latent_in.as_ptr(),
+                            t * self.cfg.expert_latent,
+                        );
+                        rt.cap_f32(
+                            &format!("block.{i}.routed_weighted"),
+                            moe.latent_sum.as_ptr(),
+                            t * self.cfg.expert_latent,
+                        );
+                        self.cap(
+                            rt,
+                            &format!("block.{i}.routed_output"),
+                            moe.routed_out.as_ptr(),
+                            t * h,
+                        );
+                    }
+                    (
+                        format!("layers.{sub}.shared_experts"),
+                        moe.routed_out.as_ptr(),
+                    )
                 }
             };
             let weights = FfnWeights::resolve(&rt.store, &prefix)?;
             let ffn = self.ws.ffn.as_ref().unwrap();
-            if prefill {
-                ffn.prefill(
-                    &rt.stream,
-                    &weights,
-                    self.ws.input.as_ptr(),
-                    self.ws.update.as_ptr(),
-                    rows,
-                )?;
+            if batch.origin.is_some() {
+                ffn.prefill(s, &weights, input, update, t)?;
             } else {
-                ffn.decode(
-                    &rt.stream,
-                    &weights,
-                    self.ws.input.as_ptr(),
-                    self.ws.update.as_ptr(),
-                    rows,
-                )?;
+                ffn.decode(s, &weights, input, update, t)?;
             }
-            self.next_reads(
+            rt.gmark(Stage::Moe);
+            let capture = if extra.is_null() {
+                "mlp_output"
+            } else {
+                "shared_output"
+            };
+            self.cap(rt, &format!("block.{i}.{capture}"), update, t * h);
+            self.next_reads(rt, batch, i + 1, Some(ffn_write.launch(rt, update, extra)?))?;
+            self.cap(
                 rt,
-                batch,
-                index + 1,
-                Some(ffn_write.launch(rt, self.ws.update.as_ptr(), extra)?),
-            )?;
-            let streams_after_ffn = rt.download_bf16(streams, rows * width);
-            Ok(ReplayBlock {
-                streams_after_mixer,
-                streams_after_ffn: Some(streams_after_ffn),
-                selected,
-            })
+                &format!("block.{i}.streams_after_ffn"),
+                self.ws.streams.as_ptr(),
+                t * C::STREAMS * h,
+            );
         } else {
-            self.next_reads(rt, batch, index + 1, mixer_write)?;
-            let streams_after_ffn = None;
-            let streams_after_mixer = rt.download_bf16(streams, rows * width);
-            Ok(ReplayBlock {
-                streams_after_mixer,
-                streams_after_ffn,
-                selected,
-            })
+            self.next_reads(rt, batch, i + 1, mixer_write)?;
+            self.cap(
+                rt,
+                &format!("block.{i}.streams_after_mixer"),
+                self.ws.streams.as_ptr(),
+                t * C::STREAMS * h,
+            );
         }
-    }
-
-    /// The final wide-residual readout and head on captured last streams.
-    pub(crate) fn replay_tail(
-        &self,
-        rt: &Runtime,
-        streams: &[u16],
-        rows: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>), String> {
-        let h = self.cfg.hidden;
-        assert_eq!(streams.len(), rows * C::STREAMS * h);
-        cuda("replay tail streams", self.ws.streams.copy_from_host(streams))?;
-        let hidden = self.ws.hidden.as_ptr();
-        self.residual(rt, rows, None, &self.readout, None, hidden)?;
-        let hidden_vals = rt.download_bf16(hidden, rows * h);
-        let idx: Vec<usize> = (0..rows).collect();
-        self.ws.head.stage_rows(&idx)?;
-        let weights = HeadWeights::resolve(&rt.store)?;
-        self.ws.head.project(
-            &rt.stream,
-            &rt.lt,
-            &weights,
-            hidden,
-            rows,
-            self.ws.logits.as_ptr().cast(),
-        )?;
-        cuda("replay tail sync", rt.stream.sync())?;
-        let mut logits = vec![0f32; rows * self.cfg.vocab];
-        let rc = unsafe {
-            tenyak_cuda::device_to_host(
-                logits.as_mut_ptr().cast(),
-                self.ws.logits.as_ptr(),
-                rows * self.cfg.vocab * 4,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("NemoChonk replay logits: CUDA error {rc}"));
-        }
-        Ok((hidden_vals, logits))
+        Ok(())
     }
 
     fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
@@ -792,7 +699,6 @@ impl NemoRunner {
         let t = batch.rows;
         let ids = self.ws.ids.as_ptr().wrapping_byte_add(batch.start * 4);
         let input = self.ws.input.as_ptr();
-        let update = self.ws.update.as_ptr();
         cuda(
             "embedding",
             ops::gather_rows(s, rt.store.device_ptr(self.embed)?, ids, input, t, h),
@@ -805,7 +711,6 @@ impl NemoRunner {
         self.next_reads(rt, batch, 0, None)?;
         let (mut gdp_index, mut sparse_index) = (0, 0);
         for (i, (spec, block)) in self.cfg.blocks.iter().zip(&self.blocks).enumerate() {
-            let sub = spec.sublayer;
             self.cap(rt, &format!("block.{i}.entry.mixer_normed"), input, t * h);
             if block.shortcut.is_some() {
                 self.cap(
@@ -827,100 +732,7 @@ impl NemoRunner {
                     bank
                 }
             };
-            self.mixer(rt, batch, i, bank)?;
-            self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
-            let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
-            if let Some((ffn_read, ffn_write)) = &block.ffn {
-                self.residual(rt, t, mixer_write, ffn_read, None, input)?;
-                self.cap(
-                    rt,
-                    &format!("block.{i}.streams_after_mixer"),
-                    self.ws.streams.as_ptr(),
-                    t * C::STREAMS * h,
-                );
-                self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
-                let (prefix, extra) = match spec.ffn.expect("FFN connection") {
-                    NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
-                    NemoFfn::Moe => {
-                        let moe = self.ws.moe.as_ref().unwrap();
-                        let weights = MoeWeights::resolve(&rt.store, sub, &self.cfg)?;
-                        let shortcut = self.ws.shortcut.as_ptr();
-                        let table = block.expert_table.as_ref().unwrap();
-                        if batch.origin.is_some() {
-                            moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;
-                        } else {
-                            moe.routed_decode_table(s, &weights, table, shortcut, t)?;
-                        }
-                        if !self.capture_stream_tail {
-                            rt.cap_f32(
-                                &format!("block.{i}.router_logits"),
-                                moe.router_logits.as_ptr(),
-                                t * self.cfg.experts,
-                            );
-                            rt.cap_i32(
-                                &format!("block.{i}.topk_ids"),
-                                moe.topk_ids.as_ptr(),
-                                t * self.cfg.expert_topk,
-                            );
-                            rt.cap_f32(
-                                &format!("block.{i}.topk_weights"),
-                                moe.topk_weights.as_ptr(),
-                                t * self.cfg.expert_topk,
-                            );
-                            self.cap(
-                                rt,
-                                &format!("block.{i}.routed_input"),
-                                moe.latent_in.as_ptr(),
-                                t * self.cfg.expert_latent,
-                            );
-                            rt.cap_f32(
-                                &format!("block.{i}.routed_weighted"),
-                                moe.latent_sum.as_ptr(),
-                                t * self.cfg.expert_latent,
-                            );
-                            self.cap(
-                                rt,
-                                &format!("block.{i}.routed_output"),
-                                moe.routed_out.as_ptr(),
-                                t * h,
-                            );
-                        }
-                        (
-                            format!("layers.{sub}.shared_experts"),
-                            moe.routed_out.as_ptr(),
-                        )
-                    }
-                };
-                let weights = FfnWeights::resolve(&rt.store, &prefix)?;
-                let ffn = self.ws.ffn.as_ref().unwrap();
-                if batch.origin.is_some() {
-                    ffn.prefill(s, &weights, input, update, t)?;
-                } else {
-                    ffn.decode(s, &weights, input, update, t)?;
-                }
-                rt.gmark(Stage::Moe);
-                let capture = if extra.is_null() {
-                    "mlp_output"
-                } else {
-                    "shared_output"
-                };
-                self.cap(rt, &format!("block.{i}.{capture}"), update, t * h);
-                self.next_reads(rt, batch, i + 1, Some(ffn_write.launch(rt, update, extra)?))?;
-                self.cap(
-                    rt,
-                    &format!("block.{i}.streams_after_ffn"),
-                    self.ws.streams.as_ptr(),
-                    t * C::STREAMS * h,
-                );
-            } else {
-                self.next_reads(rt, batch, i + 1, mixer_write)?;
-                self.cap(
-                    rt,
-                    &format!("block.{i}.streams_after_mixer"),
-                    self.ws.streams.as_ptr(),
-                    t * C::STREAMS * h,
-                );
-            }
+            self.block(rt, batch, i, bank, self.ws.shortcut.as_ptr())?;
         }
         self.cap(
             rt,
@@ -998,22 +810,10 @@ impl NemoRunner {
             )?;
         }
         rt.cap_slot = groups[0].slot;
-        let max_vis = |pos: usize| {
-            if pos <= self.cfg.index_topk {
-                self.cfg.index_topk.min(self.state.max_len)
-            } else {
-                pos.next_power_of_two().min(self.state.max_len)
-            }
-        };
         let decode = t <= ROW_INVARIANT_MAX_T && groups.len() == t;
         if !self.expert_tables_ready {
-            for (spec, block) in self.cfg.blocks.iter().zip(&self.blocks) {
-                if let Some(table) = &block.expert_table {
-                    MoeWorkspace::fill_table_into(
-                        &MoeWeights::resolve(&rt.store, spec.sublayer, &self.cfg)?,
-                        table,
-                    )?;
-                }
+            for i in 0..self.blocks.len() {
+                self.fill_expert_table(rt, i)?;
             }
             self.expert_tables_ready = true;
         }
@@ -1026,7 +826,7 @@ impl NemoRunner {
         )?;
         self.ws.head.stage_rows(rows)?;
         if decode {
-            let visible = max_vis((*positions.iter().max().unwrap() + 1) as usize);
+            let visible = self.max_vis((*positions.iter().max().unwrap() + 1) as usize);
             let batch = Batch {
                 start: 0,
                 rows: t,
@@ -1056,7 +856,7 @@ impl NemoRunner {
                         start,
                         rows: len,
                         origin: (len > 1).then_some((slot, pos)),
-                        max_vis: max_vis(pos + len),
+                        max_vis: self.max_vis(pos + len),
                     },
                 )?;
             }

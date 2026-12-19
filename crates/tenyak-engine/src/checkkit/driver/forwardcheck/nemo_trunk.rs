@@ -81,8 +81,8 @@ pub(super) fn tiny(cfg: &NemoConfig, model: &Path, dir: &Path) -> bool {
     for split in [&[17, 83, ids.len()][..], &[1][..]] {
         ok &= chunkcheck(&mut engine, cfg, &ids, split, &last);
     }
-    engine.set_capture(false);
     ok &= oracle_replay(cfg, &mut engine, &prefill, &decode, &ids);
+    engine.set_capture(false);
 
     let slots: Vec<_> = (0..5).map(|_| engine.new_sequence().unwrap()).collect();
     // Start with mixed parity to exercise both recurrent state banks in one launch.
