@@ -11,6 +11,7 @@ use tenyak_cuda::testutil::to_bf16;
 use tenyak_cuda::{bf16_to_f32, nvfp4, DeviceBuf};
 use tenyak_model::nemochonk::{NemoConfig as C, NemoMixer};
 
+use super::nemo_common::{read_device, same_bits};
 use crate::{checkkit, golden::Golden, Engine};
 
 #[derive(Clone, Debug)]
@@ -28,47 +29,6 @@ fn sync(engine: &Engine) -> Result<(), String> {
     engine.rt.stream.sync().map_err(|e| format!("sync: {e}"))
 }
 
-fn host_bytes(ptr: *const c_void, n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n];
-    let rc = unsafe { tenyak_cuda::device_to_host(v.as_mut_ptr().cast(), ptr, n) };
-    assert_eq!(rc, 0, "device_to_host");
-    v
-}
-
-fn host_f32(ptr: *const c_void, n: usize) -> Vec<f32> {
-    let bytes = host_bytes(ptr, n * 4);
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
-fn host_i32(ptr: *const c_void, n: usize) -> Vec<i32> {
-    let bytes = host_bytes(ptr, n * 4);
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_le_bytes(*c))
-        .collect()
-}
-
-fn down_bf16(_rt: &crate::runner::Runtime, ptr: *mut c_void, n: usize) -> Vec<f32> {
-    let mut bits = vec![0u16; n];
-    let rc = unsafe { tenyak_cuda::device_to_host(bits.as_mut_ptr().cast(), ptr, n * 2) };
-    assert_eq!(rc, 0, "device_to_host bf16");
-    bits.into_iter().map(bf16_to_f32).collect()
-}
-
-fn down_i32(ptr: *mut c_void, n: usize) -> Vec<i64> {
-    host_i32(ptr, n).into_iter().map(|x| x as i64).collect()
-}
-
-fn down_bytes(ptr: *mut c_void, n: usize) -> Vec<u8> {
-    host_bytes(ptr, n)
-}
 
 fn decode_fp8row(row: &[u8], scales: &[f32; 4]) -> [Vec<f32>; 2] {
     let mut k = Vec::with_capacity(256);
@@ -112,7 +72,7 @@ fn extract(
     cache_len: usize,
 ) -> Result<Captures, String> {
     let vocab = cols;
-    let logits = engine.nemo_mtp_debug_logits(rows, vocab)?;
+    let logits = engine.nemo_mtp_head_logits(rows, vocab)?;
     sync(engine)?;
     let (rt, n) = engine.split_nemo();
     let mtp = n
@@ -126,7 +86,7 @@ fn extract(
     let moe = ws.moe.as_ref().ok_or("no MoE workspace")?;
     let mut f = HashMap::new();
     let mut put_bf16 = |name: &str, ptr: *mut c_void, count: usize| {
-        f.insert(name.to_string(), Field::F(down_bf16(rt, ptr, count)));
+        f.insert(name.to_string(), Field::F(read_device::<u16>(ptr, count).into_iter().map(bf16_to_f32).collect::<Vec<f32>>()));
     };
     put_bf16("embedding", mtp.emb.as_ptr(), rows * h);
     put_bf16("norm_e_embed", mtp.norm_e_buf.as_ptr(), rows * h);
@@ -146,19 +106,19 @@ fn extract(
     put_bf16("attention.attn_out", sparse.attn.as_ptr(), rows * 4096);
     f.insert(
         "routed_weighted".into(),
-        Field::F(host_f32(moe.latent_sum.as_ptr(), rows * cfg.expert_latent)),
+        Field::F(read_device::<f32>(moe.latent_sum.as_ptr(), rows * cfg.expert_latent)),
     );
     f.insert(
         "router_logits".into(),
-        Field::F(host_f32(moe.router_logits.as_ptr(), rows * cfg.experts)),
+        Field::F(read_device::<f32>(moe.router_logits.as_ptr(), rows * cfg.experts)),
     );
     f.insert(
         "topk_ids".into(),
-        Field::I(down_i32(moe.topk_ids.as_ptr(), rows * cfg.expert_topk)),
+        Field::I(read_device::<i32>(moe.topk_ids.as_ptr(), rows * cfg.expert_topk).into_iter().map(i64::from).collect()),
     );
     f.insert(
         "topk_weights".into(),
-        Field::F(host_f32(moe.topk_weights.as_ptr(), rows * cfg.expert_topk)),
+        Field::F(read_device::<f32>(moe.topk_weights.as_ptr(), rows * cfg.expert_topk)),
     );
     // router keys = sigmoid(logits) + bias
     let bias_id = rt.store.require("mtp_layers.0.router_biases")?.id;
@@ -169,7 +129,7 @@ fn extract(
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect();
-    let rl = host_f32(moe.router_logits.as_ptr(), rows * cfg.experts);
+    let rl = read_device::<f32>(moe.router_logits.as_ptr(), rows * cfg.experts);
     let keys: Vec<f32> = rl
         .iter()
         .enumerate()
@@ -183,11 +143,11 @@ fn extract(
     f.insert("greedy_token".into(), Field::I(greedy));
 
     // Indexer fields.
-    let q_lin = down_bf16(rt, sparse.q_lin.as_ptr(), rows * 512);
-    let q_fp8 = down_bytes(sparse.q_fp8.as_ptr(), rows * 512);
-    let scaled_w = host_f32(sparse.scaled_w.as_ptr(), rows * 4);
-    let kw_lin = down_bf16(rt, sparse.kw_lin.as_ptr(), rows * 132);
-    let index_rows = down_bytes(sparse.index_rows.as_ptr(), rows * 132);
+    let q_lin = read_device::<u16>(sparse.q_lin.as_ptr(), rows * 512).into_iter().map(bf16_to_f32).collect::<Vec<f32>>();
+    let q_fp8 = read_device::<u8>(sparse.q_fp8.as_ptr(), rows * 512);
+    let scaled_w = read_device::<f32>(sparse.scaled_w.as_ptr(), rows * 4);
+    let kw_lin = read_device::<u16>(sparse.kw_lin.as_ptr(), rows * 132).into_iter().map(bf16_to_f32).collect::<Vec<f32>>();
+    let index_rows = read_device::<u8>(sparse.index_rows.as_ptr(), rows * 132);
     let mut q_scales = Vec::with_capacity(rows * 4);
     let mut q_dq = Vec::with_capacity(rows * 512);
     for r in 0..rows {
@@ -233,10 +193,9 @@ fn extract(
     f.insert("attention.indexer_k_scales".into(), Field::F(k_scales));
 
     // KV and indexer cache banks (slot 0 is the test slot).
-    let sparse_layers = cfg.attention_layers().count();
-    let state = n.state.sparse_state(sparse_layers, 0);
-    let raw_kv = host_bytes(state.kv, cache_len * state.kv_row);
-    let raw_idx = host_bytes(state.indexer, cache_len * state.index_row);
+    let state = mtp.state.sparse_state(0, 0);
+    let raw_kv = read_device::<u8>(state.kv, cache_len * state.kv_row);
+    let raw_idx = read_device::<u8>(state.indexer, cache_len * state.index_row);
     f.insert("cache.kv_rows".into(), Field::B(raw_kv.clone()));
     f.insert("cache.idx_rows".into(), Field::B(raw_idx.clone()));
     f.insert(
@@ -266,7 +225,7 @@ fn extract(
     f.insert("attention.kv".into(), Field::F(kv_dq));
 
     // Selected positions.
-    let selected = down_i32(sparse.selected.as_ptr(), rows * sparse.topk);
+    let selected: Vec<i64> = read_device::<i32>(sparse.selected.as_ptr(), rows * sparse.topk).into_iter().map(i64::from).collect();
     f.insert("attention.selected_positions".into(), Field::I(selected));
 
     // Indexer scores from the engine's own prepared q and cache rows.
@@ -308,24 +267,6 @@ macro_rules! say {
 }
 
 type Obs = HashMap<String, (f64, usize)>;
-
-#[derive(Default)]
-struct Stats {
-    sel_rows: usize,
-    sel_diff: usize,
-    sel_bad: usize,
-    sel_worst_deficit: f64,
-    sel_worst_tol: f64,
-    topk_diff: usize,
-    topk_rows: usize,
-    topk_bad: usize,
-    topk_worst_deficit: f32,
-    topk_worst_tol: f32,
-    greedy_match: usize,
-    greedy_total: usize,
-    scale_max_log2: f64,
-    cache_rows: usize,
-}
 
 fn bf16_round_row(v: &[f32]) -> Vec<f32> {
     to_bf16(v).into_iter().map(bf16_to_f32).collect()
@@ -389,99 +330,6 @@ fn check_float(
     ok
 }
 
-fn decode_kv_rows(raw: &[u8], row: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity((raw.len() / row).max(1) * 512);
-    for r in raw.chunks_exact(row) {
-        let scales = [
-            f32::from_le_bytes(r[512..516].try_into().unwrap()),
-            f32::from_le_bytes(r[516..520].try_into().unwrap()),
-            f32::from_le_bytes(r[520..524].try_into().unwrap()),
-            f32::from_le_bytes(r[524..528].try_into().unwrap()),
-        ];
-        let dq = decode_fp8row(r, &scales);
-        out.extend_from_slice(&dq[0]);
-        out.extend_from_slice(&dq[1]);
-    }
-    out
-}
-
-fn decode_idx_rows(raw: &[u8], row: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity((raw.len() / row).max(1) * 128);
-    for r in raw.chunks_exact(row) {
-        let (vals, _) = indexer_k_dq(r);
-        out.extend_from_slice(&vals);
-    }
-    out
-}
-
-fn check_cache_rows(
-    tag: &str,
-    suffix: &str,
-    got: &[u8],
-    want: &[u8],
-    row: usize,
-    bound: f64,
-    worst: &mut (f64, String),
-    obs: &mut Obs,
-    stats: &mut Stats,
-) -> bool {
-    if got.len() != want.len() || row == 0 || !got.len().is_multiple_of(row) {
-        say!(
-            "FAIL {tag} cache.{suffix}: lengths {} vs {} (row {row})",
-            got.len(),
-            want.len()
-        );
-        return false;
-    }
-    stats.cache_rows += got.len() / row;
-    let (g, w) = if suffix == "kv_rows" {
-        (decode_kv_rows(got, row), decode_kv_rows(want, row))
-    } else {
-        (decode_idx_rows(got, row), decode_idx_rows(want, row))
-    };
-    let got_len = g.len();
-    if got_len == 0 {
-        return true;
-    }
-    check_float(
-        &format!("{tag} cache.{suffix}"),
-        &g,
-        &w,
-        bound,
-        worst,
-        obs,
-    )
-}
-
-fn check_scales(name: &str, got: &[f32], want: &[f32], bound_log2: f64, obs: &mut Obs, stats: &mut Stats) -> bool {
-    if got.len() != want.len() {
-        say!("FAIL {name}: length {} vs {}", got.len(), want.len());
-        return false;
-    }
-    let mut worst = 0f64;
-    let mut bad = false;
-    for (&a, &b) in got.iter().zip(want) {
-        if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
-            bad = true;
-            continue;
-        }
-        let d = if a == 0.0 || b == 0.0 {
-            if a == 0.0 && b == 0.0 { 0.0 } else { f64::INFINITY }
-        } else {
-            (f64::from(a) / f64::from(b)).log2().abs()
-        };
-        worst = worst.max(d);
-    }
-    let field = name.rsplit(' ').next().unwrap_or(name);
-    note_obs(obs, field, worst);
-    stats.scale_max_log2 = stats.scale_max_log2.max(worst);
-    let ok = !bad && worst <= bound_log2;
-    if !ok {
-        say!("FAIL {name}: max scale bucket shift {worst:.2} > {bound_log2:.2}");
-    }
-    ok
-}
-
 fn check_scaled_weights(
     tag: &str,
     prefix: &str,
@@ -512,258 +360,6 @@ fn check_scaled_weights(
         worst,
         obs,
     )
-}
-
-fn selected_positions_ok(
-    tag: &str,
-    got_sel: &[i64],
-    want_sel: &[i64],
-    got_scores: &[f32],
-    want_scores: &[f32],
-    stats: &mut Stats,
-) -> bool {
-    if got_sel.len() != want_sel.len() || got_sel.is_empty() {
-        say!("FAIL {tag} attention.selected_positions: length differs");
-        return false;
-    }
-    let k = want_sel.len().min(64);
-    let rows = got_sel.len() / k;
-    if rows == 0 || !want_scores.len().is_multiple_of(rows) || got_scores.len() != want_scores.len() {
-        say!("FAIL {tag} attention.selected_positions: score shape differs");
-        return false;
-    }
-    let width = want_scores.len() / rows;
-    let mut bad = false;
-    let mut diff = 0usize;
-    for r in 0..rows {
-        let gs = &got_sel[r * k..(r + 1) * k];
-        let ws = &want_sel[r * k..(r + 1) * k];
-        let gsc = &got_scores[r * width..(r + 1) * width];
-        let wsc = &want_scores[r * width..(r + 1) * width];
-        let mut tol = 0f64;
-        let mut max_abs = 0f64;
-        for p in 0..width {
-            let (a, b) = (gsc[p], wsc[p]);
-            if !a.is_finite() || !b.is_finite() {
-                if a != b {
-                    bad = true;
-                }
-                continue;
-            }
-            let d = (f64::from(a) - f64::from(b)).abs();
-            tol = tol.max(d);
-            max_abs = max_abs.max(f64::from(b).abs());
-        }
-        tol = tol * 1.25 + 1e-4 * max_abs.max(1.0);
-        // selections must be valid, sorted, unique, and the same size
-        let gv: Vec<i64> = gs.iter().copied().filter(|&p| p >= 0).collect();
-        let wv: Vec<i64> = ws.iter().copied().filter(|&p| p >= 0).collect();
-        if gv.len() != wv.len()
-            || gv.windows(2).any(|w| w[1] <= w[0])
-            || wv.windows(2).any(|w| w[1] <= w[0])
-            || gv.iter().any(|&p| p as usize >= width)
-        {
-            say!(
-                "FAIL {tag} attention.selected_positions row {r}: invalid sets ({} vs {} valid)",
-                gv.len(),
-                wv.len()
-            );
-            bad = true;
-            continue;
-        }
-        if gv != wv {
-            let row_diff = gv.iter().filter(|p| !wv.contains(p)).count()
-                + wv.iter().filter(|p| !gv.contains(p)).count();
-            diff += row_diff;
-            stats.sel_rows += 1;
-            let Some(&weak) = wv
-                .iter()
-                .filter_map(|&p| wsc.get(p as usize).copied())
-                .filter(|v| v.is_finite())
-                .collect::<Vec<_>>()
-                .iter()
-                .min_by(|a, b| a.total_cmp(b))
-            else {
-                say!("FAIL {tag} attention.selected_positions row {r}: no finite golden selection");
-                bad = true;
-                continue;
-            };
-            let weak = f64::from(weak);
-            for &p in &gv {
-                if !wv.contains(&p) {
-                    let s = f64::from(wsc[p as usize]);
-                    let deficit = (weak - s).max(0.0);
-                    stats.sel_worst_deficit = stats.sel_worst_deficit.max(deficit);
-                    stats.sel_worst_tol = stats.sel_worst_tol.max(tol);
-                    if deficit > tol {
-                        if stats.sel_bad < 5 {
-                            say!(
-                                "FAIL {tag} selected row {r}: picked {p} golden score {s:.3e} < weak {weak:.3e} - tol {tol:.3e}"
-                            );
-                        }
-                        bad = true;
-                    }
-                }
-            }
-        }
-        // our selection must be optimal for our own reconstructed scores
-        let weak_g = gv
-            .iter()
-            .map(|&p| f64::from(gsc[p as usize]))
-            .fold(f64::INFINITY, f64::min);
-        let mut best_unpicked = f64::NEG_INFINITY;
-        for p in 0..width {
-            let s = gsc[p];
-            if !s.is_finite() {
-                continue;
-            }
-            if !gv.contains(&(p as i64)) {
-                best_unpicked = best_unpicked.max(f64::from(s));
-            }
-        }
-        let tie_tol = 1e-4 * max_abs.max(1.0);
-        if best_unpicked > weak_g + tie_tol {
-            if stats.sel_bad < 5 {
-                say!(
-                    "FAIL {tag} attention.selected_positions row {r}: not optimal for own scores (best unselected {best_unpicked:.3e} > weak {weak_g:.3e} + {tie_tol:.1e})"
-                );
-            }
-            bad = true;
-        }
-    }
-    stats.sel_diff += diff;
-    if bad {
-        stats.sel_bad += 1;
-        say!("FAIL {tag} attention.selected_positions: selection check failed");
-    }
-    !bad
-}
-
-fn topk_ok(
-    tag: &str,
-    got: &[i64],
-    want: &[i64],
-    got_keys: &[f32],
-    want_keys: &[f32],
-    stats: &mut Stats,
-) -> bool {
-    if got.len() != want.len() || got.is_empty() {
-        say!("FAIL {tag} topk_ids: shape differs ({} vs {})", got.len(), want.len());
-        return false;
-    }
-    let k = 10usize;
-    if !want.len().is_multiple_of(k) || !got.len().is_multiple_of(k) {
-        say!("FAIL {tag} topk_ids: length {} not a multiple of {k}", want.len());
-        return false;
-    }
-    let rows = want.len() / k;
-    if !want_keys.len().is_multiple_of(rows) || got_keys.len() != want_keys.len() {
-        say!("FAIL {tag} topk_ids: router key length differs");
-        return false;
-    }
-    let e = want_keys.len() / rows;
-    let mut bad = false;
-    for r in 0..rows {
-        let gi = &got[r * k..(r + 1) * k];
-        let wi = &want[r * k..(r + 1) * k];
-        let gk = &got_keys[r * e..(r + 1) * e];
-        let wk = &want_keys[r * e..(r + 1) * e];
-        let d = gi.iter().zip(wi).filter(|(a, b)| a != b).count();
-        if d > 0 {
-            stats.topk_diff += d;
-            stats.topk_rows += 1;
-        }
-        let tol = gk
-            .iter()
-            .zip(wk)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        let ulp = wk.iter().fold(0f32, |m, x| m.max(x.abs())) * 2f32.powi(-8) + 1e-5;
-        let gold_weak = wi
-            .iter()
-            .map(|&i| wk[i as usize])
-            .fold(f32::INFINITY, f32::min);
-        for &i in gi {
-            if !wi.contains(&i) {
-                let deficit = (gold_weak - wk[i as usize]).max(0.0);
-                stats.topk_worst_deficit = stats.topk_worst_deficit.max(deficit);
-                stats.topk_worst_tol = stats.topk_worst_tol.max(tol);
-                if deficit > tol + ulp {
-                    bad = true;
-                }
-            }
-        }
-        let own_weak = gi
-            .iter()
-            .map(|&i| gk[i as usize])
-            .fold(f32::INFINITY, f32::min);
-        let best_unpicked = (0..e)
-            .filter(|&j| !gi.contains(&(j as i64)))
-            .map(|j| gk[j])
-            .fold(f32::NEG_INFINITY, f32::max);
-        if best_unpicked > own_weak + ulp {
-            bad = true;
-        }
-    }
-    if bad {
-        stats.topk_bad += 1;
-        say!("FAIL {tag} topk_ids: selection not within router-key error");
-    }
-    !bad
-}
-
-fn greedy_ok(
-    tag: &str,
-    got: &[i64],
-    want: &[i64],
-    got_logits: &[f32],
-    want_logits: &[f32],
-    vocab: usize,
-    stats: &mut Stats,
-) -> bool {
-    if got.len() != want.len() || got_logits.len() != want_logits.len() {
-        say!("FAIL {tag} greedy_token: shape differs");
-        return false;
-    }
-    let rows = got.len();
-    if rows == 0 || want_logits.len() < rows * vocab {
-        say!("FAIL {tag} greedy_token: logits shape differs");
-        return false;
-    }
-    let mut bad = false;
-    for r in 0..rows {
-        stats.greedy_total += 1;
-        if got[r] == want[r] {
-            stats.greedy_match += 1;
-            continue;
-        }
-        let gl = &got_logits[r * vocab..(r + 1) * vocab];
-        let wl = &want_logits[r * vocab..(r + 1) * vocab];
-        let err = gl
-            .iter()
-            .zip(wl)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        let mut top = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for &x in wl {
-            if x > top.0 {
-                top = (x, top.0);
-            } else if x > top.1 {
-                top.1 = x;
-            }
-        }
-        if top.0 - top.1 > 2.0 * err + 1e-5 {
-            say!(
-                "FAIL {tag} greedy_token row {r}: {} != {} (margin {:.3e} > 2*err {:.3e})",
-                got[r],
-                want[r],
-                top.0 - top.1,
-                2.0 * err
-            );
-            bad = true;
-        }
-    }
-    !bad
 }
 
 fn row_caps(caps: &Captures, golden: &Golden, prefix: &str) -> Captures {
@@ -805,7 +401,6 @@ fn compare(
     default_bound: f64,
     worst: &mut (f64, String),
     obs: &mut Obs,
-    stats: &mut Stats,
 ) -> bool {
     let mut ok = true;
     for key in golden.names() {
@@ -822,114 +417,39 @@ fn compare(
             continue;
         };
         match rest {
-            "attention.kv_rows" | "attention.indexer_rows" => {
+            "attention.kv_rows"
+            | "attention.indexer_rows"
+            | "cache.kv_rows"
+            | "cache.idx_rows" => {
                 if let Field::B(v) = got {
-                    if v.len() != golden.raw(key).unwrap().len() {
-                        say!("FAIL {tag} {rest}: raw row length differs");
+                    let want = golden.raw(key).unwrap();
+                    if v.as_slice() != want {
+                        let n = v.iter().zip(want).filter(|(a, b)| a != b).count();
+                        say!("FAIL {tag} {rest}: {n} of {} bytes differ", want.len());
                         ok = false;
                     }
+                } else {
+                    say!("FAIL {tag} {rest}: not captured as bytes");
+                    ok = false;
                 }
             }
-            "cache.kv_rows" => {
-                if let Field::B(v) = got {
-                    let want = golden.raw(key).unwrap();
-                    ok &= check_cache_rows(
-                        tag,
-                        "kv_rows",
-                        v,
-                        want,
-                        528,
-                        bounds.get("cache.kv_rows").copied().unwrap_or(default_bound),
-                        worst,
-                        obs,
-                        stats,
-                    );
-                }
-            }
-            "cache.idx_rows" => {
-                if let Field::B(v) = got {
-                    let want = golden.raw(key).unwrap();
-                    ok &= check_cache_rows(
-                        tag,
-                        "idx_rows",
-                        v,
-                        want,
-                        132,
-                        bounds.get("cache.idx_rows").copied().unwrap_or(default_bound),
-                        worst,
-                        obs,
-                        stats,
-                    );
-                }
-            }
-            "attention.selected_positions" => {
-                if let Field::I(v) = got {
-                    let want = golden.ints(key).unwrap();
-                    let gkey = format!("{prefix}attention.indexer_scores");
-                    let (Some(Field::F(got_scores)), Ok(want_scores)) =
-                        (caps.fields.get("attention.indexer_scores"), golden.f32s(&gkey))
-                    else {
-                        say!("FAIL {tag} attention.selected_positions: no scores");
-                        ok = false;
-                        continue;
-                    };
-                    ok &= selected_positions_ok(
-                        tag,
-                        v,
-                        &want,
-                        got_scores,
-                        &want_scores,
-                        stats,
-                    );
-                }
-            }
-            "topk_ids" => {
-                if let Field::I(v) = got {
-                    let want = golden.ints(key).unwrap();
-                    let rkey = format!("{prefix}router_keys");
-                    let (Some(Field::F(got_keys)), Ok(want_keys)) =
-                        (caps.fields.get("router_keys"), golden.f32s(&rkey))
-                    else {
-                        say!("FAIL {tag} topk_ids: no router keys");
-                        ok = false;
-                        continue;
-                    };
-                    ok &= topk_ok(tag, v, &want, got_keys, &want_keys, stats);
-                }
-            }
-            "greedy_token" => {
-                if let Field::I(v) = got {
-                    let want = golden.ints(key).unwrap();
-                    let lkey = format!("{prefix}logits");
-                    let (Some(Field::F(got_logits)), Ok(want_logits)) =
-                        (caps.fields.get("logits"), golden.f32s(&lkey))
-                    else {
-                        say!("FAIL {tag} greedy_token: no logits");
-                        ok = false;
-                        continue;
-                    };
-                    ok &= greedy_ok(
-                        tag,
-                        v,
-                        &want,
-                        got_logits,
-                        &want_logits,
-                        want_logits.len() / want.len().max(1),
-                        stats,
-                    );
-                }
-            }
-            "attention.indexer_q_scales" | "attention.indexer_k_scales" => {
+            "attention.indexer_scores"
+            | "attention.indexer_q_scales"
+            | "attention.indexer_k_scales" => {
                 if let Field::F(v) = got {
                     let want = golden.f32s(key).unwrap();
-                    ok &= check_scales(
-                        &format!("{tag} {rest}"),
-                        v,
-                        &want,
-                        bounds.get(rest).copied().unwrap_or(1.0),
-                        obs,
-                        stats,
-                    );
+                    if !same_bits(v, &want) {
+                        let n = v
+                            .iter()
+                            .zip(&want)
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                        say!("FAIL {tag} {rest}: {n} of {} f32 bits differ", want.len());
+                        ok = false;
+                    }
+                } else {
+                    say!("FAIL {tag} {rest}: not captured as floats");
+                    ok = false;
                 }
             }
             "attention.indexer_scaled_weights" => {
@@ -990,39 +510,24 @@ fn compare_cache_prefix_golden(
     golden: &Golden,
     prefix: &str,
     engine: &Engine,
-    bounds: &HashMap<String, f64>,
-    default_bound: f64,
-    worst: &mut (f64, String),
-    obs: &mut Obs,
-    stats: &mut Stats,
 ) -> bool {
     let (_, n) = engine.split_nemo();
-    let mtp_slice = n.cfg.attention_layers().count();
     sync(engine).unwrap();
-    let state = n.state.sparse_state(mtp_slice, 0);
+    let mtp = n
+        .drafter
+        .get::<crate::arch::nemochonk::mtp::NemoMtp>()
+        .ok_or("no NemoChonk MTP drafter")
+        .unwrap();
+    let state = mtp.state.sparse_state(0, 0);
     let mut ok = true;
-    for (suffix, base, row) in [
-        ("kv_rows", state.kv, state.kv_row),
-        ("idx_rows", state.indexer, state.index_row),
-    ] {
+    for (suffix, base) in [("kv_rows", state.kv), ("idx_rows", state.indexer)] {
         let Ok(want) = golden.raw(&format!("{prefix}{suffix}")) else { continue };
-        let nbytes = want.len();
-        let got = host_bytes(base, nbytes);
-        let bound = bounds
-            .get(&format!("cache.{suffix}"))
-            .copied()
-            .unwrap_or(default_bound);
-        ok &= check_cache_rows(
-            tag,
-            suffix,
-            &got,
-            want,
-            row,
-            bound,
-            worst,
-            obs,
-            stats,
-        );
+        let got = read_device::<u8>(base, want.len());
+        if got != want {
+            let n = got.iter().zip(want).filter(|(a, b)| a != b).count();
+            println!("FAIL {tag} cache.{suffix}: {n} of {} bytes differ", want.len());
+            ok = false;
+        }
     }
     ok
 }
@@ -1065,7 +570,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
     let mut ok = true;
     let mut worst = (0f64, String::new());
     let mut obs = Obs::new();
-    let mut stats = Stats::default();
     let mut bounds: HashMap<String, f64> = HashMap::new();
     let eagle_out = NORM_BOUND + BF16_OUT_BOUND;
     let attention_normed = NORM_BOUND + eagle_out;
@@ -1102,21 +606,13 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         ("attention.indexer_q", SCORE_BOUND),
         ("attention.indexer_k", SCORE_BOUND),
         ("attention.kv", SCORE_BOUND),
-        ("attention.indexer_scores", SCORE_BOUND),
         ("attention.indexer_weights", SCORE_BOUND),
         ("attention.indexer_scaled_weights", SCORE_BOUND),
-        ("attention.indexer_q_scales", 1.0),
-        ("attention.indexer_k_scales", 1.0),
-        ("attention.indexer_rows", SCORE_BOUND),
-        ("attention.kv_rows", SCORE_BOUND),
-        ("cache.kv_rows", SCORE_BOUND),
-        ("cache.idx_rows", SCORE_BOUND),
         ("input_hidden", 0.0),
     ] {
         bounds.insert(k.to_string(), v);
     }
     let default_bound = BF16_OUT_BOUND;
-    let cache_bound = SCORE_BOUND;
 
     let mut engine =
         checkkit::build(checkkit::options(model_dir, rows, 2, 512, rows)).expect("engine");
@@ -1142,7 +638,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         default_bound,
         &mut worst,
         &mut obs,
-        &mut stats,
     );
 
     // 2. Decode rounds: 16 trunk decode positions, 3 draft steps each.
@@ -1175,7 +670,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
                 default_bound,
                 &mut worst,
                 &mut obs,
-                &mut stats,
             );
             let got_tok = match step_caps.fields.get("greedy_token").unwrap() {
                 Field::I(v) => v[0] as u32,
@@ -1195,8 +689,9 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
             .count();
         if got_drafts != want_drafts {
             println!(
-                "NOTE decode.{d}.draft_tokens differ from oracle: {got_drafts:?} != {want_drafts:?}"
+                "FAIL decode.{d}.draft_tokens differ from oracle: {got_drafts:?} != {want_drafts:?}"
             );
+            ok = false;
         }
     }
     println!("NemoChonk MTP oracle draft tokens: {draft_matches}/{draft_total} match");
@@ -1214,19 +709,8 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         default_bound,
         &mut worst,
         &mut obs,
-        &mut stats,
     );
-    ok &= compare_cache_prefix_golden(
-        "partial.round0.step.0",
-        &mtp_g,
-        "partial.round0.step.0.cache.",
-        &engine,
-        &bounds,
-        cache_bound,
-        &mut worst,
-        &mut obs,
-        &mut stats,
-    );
+    ok &= compare_cache_prefix_golden("partial.round0.step.0", &mtp_g, "partial.round0.step.0.cache.", &engine);
     let mut round0 = Vec::new();
     // Step 0's greedy token comes from the prefill logits above.
     let prefill_last_tok = match caps.fields.get("greedy_token").unwrap() {
@@ -1254,7 +738,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
             default_bound,
             &mut worst,
             &mut obs,
-            &mut stats,
         );
         let got_tok = match sc.fields.get("greedy_token").unwrap() {
             Field::I(v) => v[0] as u32,
@@ -1266,31 +749,12 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
     let got_round0: Vec<i64> = round0.iter().map(|&x| x as i64).collect();
     if got_round0 != want_round0 {
         println!(
-            "NOTE partial.round0.draft_tokens differ from oracle: {got_round0:?} != {want_round0:?}"
+            "FAIL partial.round0.draft_tokens differ from oracle: {got_round0:?} != {want_round0:?}"
         );
+        ok = false;
     }
-    ok &= compare_cache_prefix_golden(
-        "partial.before_rollback",
-        &mtp_g,
-        "partial.before_rollback.",
-        &engine,
-        &bounds,
-        cache_bound,
-        &mut worst,
-        &mut obs,
-        &mut stats,
-    );
-    ok &= compare_cache_prefix_golden(
-        "partial.after_rollback",
-        &mtp_g,
-        "partial.after_rollback.",
-        &engine,
-        &bounds,
-        cache_bound,
-        &mut worst,
-        &mut obs,
-        &mut stats,
-    );
+    ok &= compare_cache_prefix_golden("partial.before_rollback", &mtp_g, "partial.before_rollback.", &engine);
+    ok &= compare_cache_prefix_golden("partial.after_rollback", &mtp_g, "partial.after_rollback.", &engine);
     // Next round prefill over the 2 accepted target rows (positions 256, 257).
     let nr_prefix = "partial.next_round.prefill.";
     let nr_hidden = mtp_g
@@ -1324,7 +788,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         default_bound,
         &mut worst,
         &mut obs,
-        &mut stats,
     );
     let mut nr_drafts = match nr_caps.fields.get("greedy_token").unwrap() {
         Field::I(v) => vec![v[1]],
@@ -1350,7 +813,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
             default_bound,
             &mut worst,
             &mut obs,
-            &mut stats,
         );
         let tok = match sc.fields.get("greedy_token").unwrap() {
             Field::I(v) => v[0],
@@ -1363,31 +825,12 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         .unwrap();
     if nr_drafts != want_nr {
         println!(
-            "NOTE partial.next_round.draft_tokens differ from oracle: {nr_drafts:?} != {want_nr:?}"
+            "FAIL partial.next_round.draft_tokens differ from oracle: {nr_drafts:?} != {want_nr:?}"
         );
+        ok = false;
     }
-    ok &= compare_cache_prefix_golden(
-        "partial.next_round.prefill",
-        &mtp_g,
-        "partial.next_round.prefill.cache.",
-        &engine,
-        &bounds,
-        cache_bound,
-        &mut worst,
-        &mut obs,
-        &mut stats,
-    );
-    ok &= compare_cache_prefix_golden(
-        "partial.after_next_round",
-        &mtp_g,
-        "partial.after_next_round.",
-        &engine,
-        &bounds,
-        cache_bound,
-        &mut worst,
-        &mut obs,
-        &mut stats,
-    );
+    ok &= compare_cache_prefix_golden("partial.next_round.prefill", &mtp_g, "partial.next_round.prefill.cache.", &engine);
+    ok &= compare_cache_prefix_golden("partial.after_next_round", &mtp_g, "partial.after_next_round.", &engine);
 
     // 4. The trunk verify rows the partial case scripted.  The trunk's
     // untethered full forward on this random tiny model is amplified (one bf16
@@ -1534,7 +977,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         add_inputs(&mut fcaps, &tokens, &positions, &bad_hidden);
         let mut fault_worst = (0f64, String::new());
         let mut fault_obs = Obs::new();
-        let mut fault_stats = Stats::default();
         QUIET.store(true, Ordering::Relaxed);
         let fault_match = compare(
             "fault-input",
@@ -1545,7 +987,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
             default_bound,
             &mut fault_worst,
             &mut fault_obs,
-            &mut fault_stats,
         );
         QUIET.store(false, Ordering::Relaxed);
         // We expect the real comparison to reject: run a check that prints
@@ -1579,23 +1020,6 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
             );
         }
     }
-    println!(
-        "NemoChonk MTP selections: selected_positions differing {} of {} changed rows (worst cut deficit {:.3e} vs tol {:.3e}, bad rows {}), topk_ids differing {} over {} rows (worst deficit {:.3e} vs key error {:.3e}, bad layers {}), scale max bucket shift {:.2}, cache rows decoded {}, oracle greedy {}/{}",
-        stats.sel_diff,
-        stats.sel_rows,
-        stats.sel_worst_deficit,
-        stats.sel_worst_tol,
-        stats.sel_bad,
-        stats.topk_diff,
-        stats.topk_rows,
-        stats.topk_worst_deficit,
-        stats.topk_worst_tol,
-        stats.topk_bad,
-        stats.scale_max_log2,
-        stats.cache_rows,
-        stats.greedy_match,
-        stats.greedy_total,
-    );
     println!(
         "NemoChonk MTP tiny golden check: worst rel L2 {:.3e} ({}): {}",
         worst.0,

@@ -41,8 +41,9 @@ impl VerifyModel for NemoVerify {
                 }
                 let rows = acc + 1;
                 let input_bank = 1 - n.state.live_bank(seq.slot);
+                n.upload_replay_rows(rows, seq.slot, input_bank)?;
                 for layer in 0..gdp_layers {
-                    n.replay_gdp(rt, layer, offs[j], rows, seq.slot, input_bank)?;
+                    n.replay_gdp(rt, layer, offs[j], rows)?;
                 }
                 n.state.seq_len[seq.slot] = lens[j] + rows;
                 rt.last_rows[seq.slot] = rows;

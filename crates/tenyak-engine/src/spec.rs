@@ -25,7 +25,7 @@ use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
 use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::prefixstore::AuxBank;
-use crate::state::KvBank;
+use crate::state::PositionalBank;
 
 /// Static capabilities of the active drafter, queried by the scheduler and server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +76,8 @@ pub trait DrafterOps: std::any::Any {
     /// Copy host-side per-slot metadata from `src` to `dst`.
     fn copy_slot_meta(&mut self, _src: usize, _dst: usize) {}
     /// The per-slot KV bank `kvpool` manages alongside the trunk's.
-    fn kv_bank(&self) -> Option<&KvBank> {
+    #[allow(private_interfaces)]
+    fn kv_bank(&self) -> Option<&dyn PositionalBank> {
         None
     }
     /// Running-state device pieces of `slot` saved and restored by prefix snapshots.
@@ -201,7 +202,7 @@ impl ActiveDrafter {
         }
     }
 
-    pub fn kv_bank(&self) -> Option<&KvBank> {
+    pub(crate) fn kv_bank(&self) -> Option<&dyn PositionalBank> {
         self.0.as_ref().and_then(|d| d.kv_bank())
     }
 
@@ -301,6 +302,10 @@ pub struct SpecTiming {
 /// 1).  A second draft is one more head layer call (~3 ms for all of them):
 /// with two sequences it pays (63.8 -> 64.8 tok/s), with four it does not
 /// (81.5 -> 80.7), the verify being full already.
+/// A sequence's MTP head drafts deeper only while its chain so far is at least
+/// this likely to be accepted.
+pub(crate) const MTP_CHAIN_MIN: f64 = 0.3;
+
 pub(crate) fn spec_mtp_multi_k(n: usize) -> usize {
     static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let k = *K.get_or_init(|| {

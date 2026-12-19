@@ -1,11 +1,12 @@
 //! End-to-end teacher-forced and slot-isolation checks for the NemoChonk trunk.
 
-use std::{collections::HashMap, ffi::c_void, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use crate::{checkkit, golden::Golden, Engine, ModelRunner};
-use tenyak_cuda::{bf16_to_f32, testutil::to_bf16};
+use tenyak_cuda::testutil::to_bf16;
 use tenyak_model::nemochonk::{NemoConfig, NemoFfn, NemoMixer};
 
+use super::nemo_common::{raw_bf16, read_device, same_bits};
 use super::nemo_gdp::relative_l2;
 
 fn tokens(golden: &Golden, name: &str) -> Vec<u32> {
@@ -15,12 +16,6 @@ fn tokens(golden: &Golden, name: &str) -> Vec<u32> {
         .into_iter()
         .map(|v| u32::try_from(v).unwrap())
         .collect()
-}
-
-fn same_bits(a: &[f32], b: &[f32]) -> bool {
-    a.iter()
-        .map(|v| v.to_bits())
-        .eq(b.iter().map(|v| v.to_bits()))
 }
 
 pub(super) fn tiny(cfg: &NemoConfig, model: &Path, dir: &Path) -> bool {
@@ -463,15 +458,6 @@ fn oracle_replay(
     ok
 }
 
-fn read_device<T: Copy + Default>(ptr: *const c_void, count: usize) -> Vec<T> {
-    let mut out = vec![T::default(); count];
-    let rc = unsafe {
-        tenyak_cuda::device_to_host(out.as_mut_ptr().cast(), ptr, count * size_of::<T>())
-    };
-    assert_eq!(rc, 0);
-    out
-}
-
 fn nemo(engine: &Engine) -> &crate::arch::nemochonk::runner::NemoRunner {
     let ModelRunner::Nemo(runner) = &engine.runner else {
         unreachable!()
@@ -670,16 +656,6 @@ fn chunk_controls(
         ok &= found;
     }
     ok
-}
-
-fn raw_bf16(g: &Golden, name: &str) -> Vec<f32> {
-    g.raw(name)
-        .unwrap()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
-        .collect()
 }
 
 pub(super) fn real(cfg: &NemoConfig, model: &Path, dir: &Path) -> bool {

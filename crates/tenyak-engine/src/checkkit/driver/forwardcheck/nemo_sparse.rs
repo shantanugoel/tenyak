@@ -14,6 +14,7 @@ use crate::arch::nemochonk::sparse::{SparseWeights, SparseWorkspace};
 use crate::arch::nemochonk::state::{StatePlan, StatePool};
 use crate::golden::Golden;
 
+use super::nemo_common::{raw_bf16, read_device};
 use super::nemo_gdp::relative_l2;
 
 fn bf16_bits_to_f32(raw: &[u8]) -> Vec<f32> {
@@ -22,12 +23,6 @@ fn bf16_bits_to_f32(raw: &[u8]) -> Vec<f32> {
         .iter()
         .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
         .collect()
-}
-
-fn download_bf16_bits(buf: &DeviceBuf, n: usize) -> Vec<u16> {
-    let mut v = vec![0u16; n];
-    buf.copy_to_host(&mut v).unwrap();
-    v
 }
 
 const BF16_BOUND: f64 = 1.0 / 128.0;
@@ -43,19 +38,6 @@ const SCORE_BOUND: f64 = 1e-4;
 // boundary effect and stays below one E4M3 rounding step.
 const REAL_PREFILL_BOUND: f64 = 1e-2;
 const REAL_DECODE_BOUND: f64 = 2e-2;
-
-fn raw_bytes<T: Copy>(buf: &DeviceBuf, n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n * size_of::<T>()];
-    buf.copy_to_host(&mut v).unwrap();
-    v
-}
-
-fn device_bytes(ptr: *const c_void, n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n];
-    let rc = unsafe { tenyak_cuda::device_to_host(v.as_mut_ptr().cast(), ptr, n) };
-    assert_eq!(rc, 0, "device_to_host");
-    v
-}
 
 fn offset_ptr<T>(ptr: *mut c_void, bytes: usize) -> *mut T {
     unsafe { (ptr as *mut u8).add(bytes) as *mut T }
@@ -142,12 +124,12 @@ fn check_block(
     let want_idx = golden
         .raw(&format!("block.{block_index}.indexer_rows"))
         .unwrap();
-    let got_idx = raw_bytes::<u8>(&ws.index_rows, rows * 132);
+    let got_idx = read_device::<u8>(ws.index_rows.as_ptr(), rows * 132);
     let idx_bad = got_idx.iter().zip(want_idx).filter(|(a, b)| a != b).count();
     let want_kv = golden
         .raw(&format!("block.{block_index}.kv_rows"))
         .unwrap();
-    let got_kv = device_bytes(state.kv, rows * plan.kv_row);
+    let got_kv = read_device::<u8>(state.kv, rows * plan.sparse.kv_row);
     let kv_bad = got_kv.iter().zip(want_kv).filter(|(a, b)| a != b).count();
     println!(
         "block {block_index} prefill indexer rows mismatch {idx_bad} bytes, KV rows mismatch {kv_bad} bytes"
@@ -307,13 +289,13 @@ fn check_block(
         }
         offset += count;
     }
-    let split_got_idx = device_bytes(state2.indexer, rows * 132);
+    let split_got_idx = read_device::<u8>(state2.indexer, rows * 132);
     let split_idx_bad = split_got_idx
         .iter()
         .zip(want_idx)
         .filter(|(a, b)| a != b)
         .count();
-    let split_got_kv = device_bytes(state2.kv, rows * plan2.kv_row);
+    let split_got_kv = read_device::<u8>(state2.kv, rows * plan2.sparse.kv_row);
     let split_kv_bad = split_got_kv
         .iter()
         .zip(want_kv)
@@ -382,12 +364,12 @@ fn check_block(
             dec_mix = me;
         }
         let want_row = decode.raw(&format!("{pref}.indexer_rows")).unwrap();
-        let got_row = raw_bytes::<u8>(&ws.index_rows, 132);
+        let got_row = read_device::<u8>(ws.index_rows.as_ptr(), 132);
         decode_bad += got_row.iter().zip(want_row).filter(|(a, b)| a != b).count();
         let want_kv_row = decode.raw(&format!("{pref}.kv_rows")).unwrap();
-        let got_kv_row = device_bytes(
-            unsafe { (state.kv as *const u8).add(pos * plan.kv_row) }.cast(),
-            plan.kv_row,
+        let got_kv_row = read_device::<u8>(
+            unsafe { (state.kv as *const u8).add(pos * plan.sparse.kv_row) }.cast(),
+            plan.sparse.kv_row,
         );
         decode_bad += got_kv_row
             .iter()
@@ -555,13 +537,13 @@ fn bf16_check(
     let want_idx = golden
         .raw(&format!("block.{block_index}.indexer_rows"))
         .unwrap();
-    let got_idx = raw_bytes::<u8>(&ws.index_rows, rows * 132);
+    let got_idx = read_device::<u8>(ws.index_rows.as_ptr(), rows * 132);
     let idx_bad = got_idx.iter().zip(want_idx).filter(|(a, b)| a != b).count();
-    let want_k = raw_bytes::<u8>(&ws.k, rows * 256 * 2);
-    let got_k = device_bytes(state.k, rows * 512);
+    let want_k = read_device::<u8>(ws.k.as_ptr(), rows * 256 * 2);
+    let got_k = read_device::<u8>(state.k, rows * 512);
     let k_bad = want_k.iter().zip(&got_k).filter(|(a, b)| a != b).count();
-    let want_v = raw_bytes::<u8>(&ws.v, rows * 256 * 2);
-    let got_v = device_bytes(state.v, rows * 512);
+    let want_v = read_device::<u8>(ws.v.as_ptr(), rows * 256 * 2);
+    let got_v = read_device::<u8>(state.v, rows * 512);
     let v_bad = want_v.iter().zip(&got_v).filter(|(a, b)| a != b).count();
     let want_mix = golden
         .f32s(&format!("block.{block_index}.mixer_out"))
@@ -747,12 +729,12 @@ fn decode_invariance(
     };
     let batch_attn = tenyak_cuda::testutil::download(&ws.attn, 4 * 4096);
     let batch_mix = tenyak_cuda::testutil::download(&out_batch, 4 * hidden);
-    let batch_idx = raw_bytes::<u8>(&ws.index_rows, 4 * 132);
+    let batch_idx = read_device::<u8>(ws.index_rows.as_ptr(), 4 * 132);
     let mut batch_kv = Vec::new();
     for (slot, &len) in lengths.iter().enumerate() {
         let st = batch_pool.sparse_state(0, slot);
-        let p = unsafe { (st.kv as *const u8).add(len * plan.kv_row) };
-        batch_kv.extend(device_bytes(p.cast(), plan.kv_row));
+        let p = unsafe { (st.kv as *const u8).add(len * plan.sparse.kv_row) };
+        batch_kv.extend(read_device::<u8>(p.cast(), plan.sparse.kv_row));
     }
     let mut digest = DefaultHasher::new();
     for v in &batch_sel {
@@ -794,10 +776,10 @@ fn decode_invariance(
         };
         let solo_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
         let solo_mix = tenyak_cuda::testutil::download(&out_solo, hidden);
-        let solo_idx = raw_bytes::<u8>(&ws.index_rows, 132);
+        let solo_idx = read_device::<u8>(ws.index_rows.as_ptr(), 132);
         let st = solo_pool.sparse_state(0, slot);
-        let p = unsafe { (st.kv as *const u8).add(len * plan.kv_row) };
-        let solo_kv = device_bytes(p.cast(), plan.kv_row);
+        let p = unsafe { (st.kv as *const u8).add(len * plan.sparse.kv_row) };
+        let solo_kv = read_device::<u8>(p.cast(), plan.sparse.kv_row);
         let sel_eq = solo_sel[..] == batch_sel[slot * topk..(slot + 1) * topk];
         let attn_eq = solo_attn
             .iter()
@@ -808,7 +790,7 @@ fn decode_invariance(
             .zip(&batch_mix[slot * hidden..(slot + 1) * hidden])
             .all(|(a, b)| a.to_bits() == b.to_bits());
         let idx_eq = solo_idx[..] == batch_idx[slot * 132..(slot + 1) * 132];
-        let kv_eq = solo_kv[..] == batch_kv[slot * plan.kv_row..(slot + 1) * plan.kv_row];
+        let kv_eq = solo_kv[..] == batch_kv[slot * plan.sparse.kv_row..(slot + 1) * plan.sparse.kv_row];
         ok &= sel_eq && attn_eq && mix_eq && idx_eq && kv_eq;
         println!(
             "block {block_index} decode slot {slot} len {len} solo == batch: selected {sel_eq}, attn {attn_eq}, mixer {mix_eq}, indexer row {idx_eq}, KV row {kv_eq}"
@@ -822,10 +804,6 @@ fn decode_invariance(
     ok
 }
 
-
-fn raw_bf16(golden: &Golden, name: &str) -> Vec<f32> {
-    bf16_bits_to_f32(golden.raw(name).unwrap())
-}
 
 // With identical Q, K, V and selected positions, compare both CUDA paths to
 // a double-precision scalar softmax and to the fork's BF16 p*V-scale rule.
@@ -968,7 +946,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
             if block_index == 17 && (call == 1 || err >= dec) {
                 let decode_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
                 let q = tenyak_cuda::testutil::download(&ws.q, 4096);
-                let cache = device_bytes(state.kv, (pos + 1) * plan.kv_row);
+                let cache = read_device::<u8>(state.kv, (pos + 1) * plan.sparse.kv_row);
                 let mut selected = vec![0; cfg.index_topk];
                 ws.selected.copy_to_host(&mut selected).unwrap();
                 let (exact, fork_rule) = attention_references(&q, &cache, &selected);
@@ -1073,7 +1051,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                     )
                     .unwrap();
                 long_stream.sync().unwrap();
-                let got_bits = download_bf16_bits(&chunk_out, len * hidden);
+                let got_bits = read_device::<u16>(chunk_out.as_ptr(), len * hidden);
                 let got: Vec<f32> = got_bits.iter().map(|&b| bf16_to_f32(b)).collect();
                 let want_raw = &raw_out[start * hidden * 2..(start + len) * hidden * 2];
                 let want: Vec<f32> = bf16_bits_to_f32(want_raw);

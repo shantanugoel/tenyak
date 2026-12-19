@@ -62,7 +62,7 @@ use tenyak_model::TextConfig;
 
 use crate::scheduler::SPEC_MAX_K;
 use crate::prefixstore::{AuxBank, AuxId, AuxRows};
-use crate::spec::{spec_mtp_multi_k, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
+use crate::spec::{spec_mtp_multi_k, DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft, MTP_CHAIN_MIN};
 use crate::state::{copy_device_to_device as copy_d2d, KvBank, QsaState};
 use crate::weights::MtpWeights;
 use crate::workspace::Qwen4Workspace;
@@ -367,7 +367,8 @@ impl DrafterOps for MtpHead {
         self.rows[dst] = self.rows[src];
     }
 
-    fn kv_bank(&self) -> Option<&KvBank> {
+    #[allow(private_interfaces)]
+    fn kv_bank(&self) -> Option<&dyn crate::state::PositionalBank> {
         Some(&self.state)
     }
 
@@ -395,10 +396,6 @@ impl DrafterOps for MtpHead {
 
 /// Drafting with the MTP head.
 pub(crate) struct MtpDriver;
-
-/// A sequence's MTP head drafts deeper only while its chain so far is at least
-/// this likely to be accepted.
-const MTP_CHAIN_MIN: f64 = 0.3;
 
 impl DraftDriver for MtpDriver {
     fn draft_one(

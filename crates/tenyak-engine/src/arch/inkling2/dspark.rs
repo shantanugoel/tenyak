@@ -2382,8 +2382,9 @@ impl DrafterOps for DsparkDrafter {
         DsparkDrafter::reset_slot(self, slot, include_positional)
     }
 
-    fn kv_bank(&self) -> Option<&KvBank> {
-        self.full_kv()
+    #[allow(private_interfaces)]
+    fn kv_bank(&self) -> Option<&dyn crate::state::PositionalBank> {
+        self.full_kv().map(|b| b as &dyn crate::state::PositionalBank)
     }
 
     #[allow(private_interfaces)]

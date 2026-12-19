@@ -14,9 +14,10 @@ use super::head::HeadWeights;
 use super::moe::{MoeWeights, MoeWorkspace};
 use super::runner::{NemoRunner, Workspace};
 use super::sparse::SparseWeights;
-use super::state::SparseStateView;
+use super::state::{SparseBank, SparsePlan, SparseStateView};
 use crate::forward::Engine;
-use crate::spec::{DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft};
+use crate::spec::{DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft, MTP_CHAIN_MIN};
+use crate::prefixstore::{AuxBank, AuxId, AuxRows};
 use crate::state::copy_device_to_device;
 use crate::{ModelRunner, ROW_INVARIANT_MAX_T};
 use crate::scheduler::SPEC_MAX_K;
@@ -26,14 +27,9 @@ pub(crate) fn max_rows(max_tokens: usize) -> usize {
     max_tokens.clamp(1, 256)
 }
 
-/// The cumulative acceptance below which a multi-sequence draft stops going
-/// deeper (the same threshold the Qwen4 MTP head uses).
-const MTP_CHAIN_MIN: f64 = 0.3;
-
 /// Draft vocabulary prefix: 131,072 ids cover 95.9% of tokens on the measured
 /// English/code/Chinese/tool-JSON sample (and keep the share past it under the
-/// scheduler's 5% fallback threshold for three of the four); see
-/// `tmp/nemo-mtp/draft-prefix-share.log`.
+/// scheduler's 5% fallback threshold for three of the four).
 pub(crate) const DRAFT_PREFIX: usize = 131_072;
 
 /// Every per-drafter buffer, in allocation order. Pure: no GPU, no environment.
@@ -86,6 +82,8 @@ pub(crate) struct NemoMtp {
     pub(crate) expert_table: DeviceBuf,
     pub(crate) pending: DeviceBuf,
     pub(crate) pending_valid: Vec<bool>,
+    /// The MTP layer's own sparse KV/indexer bank.
+    pub(crate) state: SparseBank,
     /// Positions whose trunk hidden is synced (including the deferred last one).
     pub(crate) rows: Vec<usize>,
     /// MTP KV/indexer rows written (positions 0..filled are valid).
@@ -118,51 +116,36 @@ impl NemoMtp {
         store: &ModelStore,
         slots: usize,
         max_rows: usize,
+        sparse_plan: SparsePlan,
     ) -> Result<Self, String> {
+        let state = SparseBank::new(sparse_plan, "nemochonk MTP state")?;
         let table = specs(cfg, slots, max_rows);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
-        macro_rules! alloc {
-            ($name:literal) => {
-                cur.alloc_device($name, None).map_err(|e| e.to_string())?
-            };
-        }
-        let pending = alloc!("pending");
-        let expert_table = alloc!("expert_table");
-        let ids = alloc!("mtp_ids");
-        let positions = alloc!("mtp_positions");
-        let slots_buf = alloc!("mtp_slots");
-        macro_rules! hbuf {
-            ($name:literal) => {{
-                let bytes = cur.next_device($name, None).map_err(|e| e.to_string())?;
-                DeviceBuf::new(bytes).map_err(|e| format!("mtp {}: {e}", $name))?
-            }};
-        }
-        let hidden_in = hbuf!("hidden_in");
-        let emb = hbuf!("emb");
-        let norm_e_buf = hbuf!("norm_e");
-        let norm_h_buf = hbuf!("norm_h");
-        let x0 = hbuf!("x0");
-        let normed_attn = hbuf!("normed_attn");
-        let mixer_out = hbuf!("mixer_out");
-        let residual_attn = hbuf!("residual_attn");
-        let normed_ffn = hbuf!("normed_ffn");
-        let routed_in = hbuf!("routed_in");
-        let shared_out = hbuf!("shared_out");
-        let ffn_out = hbuf!("ffn_out");
-        let final_sum = hbuf!("final_sum");
-        let final_hidden = hbuf!("final_hidden");
-        let inp2h = {
-            let bytes = cur.next_device("inp2h", None).map_err(|e| e.to_string())?;
-            DeviceBuf::new(bytes).map_err(|e| format!("mtp inp2h: {e}"))?
+        let mut alloc = |name: &'static str| {
+            cur.alloc_device(name, None).map_err(|e| e.to_string())
         };
-        let quant_q = {
-            let bytes = cur.next_device("quant_q", None).map_err(|e| e.to_string())?;
-            DeviceBuf::new(bytes).map_err(|e| format!("mtp quant_q: {e}"))?
-        };
-        let quant_s = {
-            let bytes = cur.next_device("quant_s", None).map_err(|e| e.to_string())?;
-            DeviceBuf::new(bytes).map_err(|e| format!("mtp quant_s: {e}"))?
-        };
+        let pending = alloc("pending")?;
+        let expert_table = alloc("expert_table")?;
+        let ids = alloc("mtp_ids")?;
+        let positions = alloc("mtp_positions")?;
+        let slots_buf = alloc("mtp_slots")?;
+        let hidden_in = alloc("hidden_in")?;
+        let emb = alloc("emb")?;
+        let norm_e_buf = alloc("norm_e")?;
+        let norm_h_buf = alloc("norm_h")?;
+        let x0 = alloc("x0")?;
+        let normed_attn = alloc("normed_attn")?;
+        let mixer_out = alloc("mixer_out")?;
+        let residual_attn = alloc("residual_attn")?;
+        let normed_ffn = alloc("normed_ffn")?;
+        let routed_in = alloc("routed_in")?;
+        let shared_out = alloc("shared_out")?;
+        let ffn_out = alloc("ffn_out")?;
+        let final_sum = alloc("final_sum")?;
+        let final_hidden = alloc("final_hidden")?;
+        let inp2h = alloc("inp2h")?;
+        let quant_q = alloc("quant_q")?;
+        let quant_s = alloc("quant_s")?;
         cur.finish().map_err(|e| e.to_string())?;
         let id = |name: &str| store.require(name).map(|t| t.id);
         let weights = MoeWeights::resolve(store, "mtp_layers.0", cfg)?;
@@ -182,6 +165,7 @@ impl NemoMtp {
             expert_table,
             pending,
             pending_valid: vec![false; slots],
+            state,
             rows: vec![0; slots],
             filled: vec![0; slots],
             ids,
@@ -207,34 +191,24 @@ impl NemoMtp {
         })
     }
 
-    /// Snapshot metadata: the synced row count (logical, including the
-    /// deferred pending row). Filled rows are always one fewer.
-    pub(crate) fn capture_meta(&self, slot: usize) -> Vec<u8> {
-        (self.rows[slot] as u64).to_le_bytes().to_vec()
-    }
-
-    pub(crate) fn restore_meta(&mut self, slot: usize, meta: &[u8]) {
-        let rows = if meta.len() >= 8 {
-            u64::from_le_bytes(meta[..8].try_into().unwrap()) as usize
-        } else {
-            0
-        };
-        self.rows[slot] = rows;
-        self.filled[slot] = rows.saturating_sub(1);
-        self.pending_valid[slot] = rows > 0;
-    }
-
     pub(crate) fn pending_ptr(&self, slot: usize) -> *mut c_void {
         unsafe { (self.pending.as_ptr() as *mut u8).add(slot * self.h * 2) as *mut c_void }
     }
 
-    pub(crate) fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
+    pub(crate) fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        if include_positional {
+            self.state.reset_slot(slot)?;
+        }
         tenyak_cuda::memset(self.pending_ptr(slot), 0, self.h * 2)
             .map_err(|e| format!("mtp reset slot {slot}: {e}"))?;
         self.pending_valid[slot] = false;
         self.rows[slot] = 0;
         self.filled[slot] = 0;
         Ok(())
+    }
+
+    pub(crate) fn per_slot_bytes(&self) -> (usize, usize) {
+        (self.h * 2, self.state.per_token_bytes())
     }
 }
 
@@ -244,7 +218,7 @@ impl DrafterOps for NemoMtp {
             name: DrafterCaps::MTP,
             max_k: self.depth.min(logits_rows.saturating_sub(1)).min(SPEC_MAX_K),
             needs_post_sync: true,
-            has_kv_bank: false,
+            has_kv_bank: true,
         }
     }
 
@@ -255,11 +229,11 @@ impl DrafterOps for NemoMtp {
     }
 
     fn state_device_bytes(&self) -> usize {
-        self.pending.bytes()
+        self.state.device_bytes() + self.pending.bytes()
     }
 
-    fn reset_slot(&mut self, slot: usize, _include_positional: bool) -> Result<(), String> {
-        NemoMtp::reset_slot(self, slot)
+    fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        NemoMtp::reset_slot(self, slot, include_positional)
     }
 
     fn aux_rows(&self, slot: usize) -> usize {
@@ -272,10 +246,20 @@ impl DrafterOps for NemoMtp {
         self.pending_valid[slot] = rows > 0;
     }
 
+    #[allow(private_interfaces)]
+    fn prefix_banks(&self) -> Vec<AuxBank<'_>> {
+        vec![AuxBank { id: AuxId::MtpKv, bank: &self.state, keys: true, rows: AuxRows::Own }]
+    }
+
     fn copy_slot_meta(&mut self, src: usize, dst: usize) {
         self.rows[dst] = self.rows[src];
         self.filled[dst] = self.filled[src];
         self.pending_valid[dst] = self.pending_valid[src];
+    }
+
+    #[allow(private_interfaces)]
+    fn kv_bank(&self) -> Option<&dyn crate::state::PositionalBank> {
+        Some(&self.state)
     }
 
     fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
@@ -521,8 +505,7 @@ fn layer_core(
         ),
     )?;
 
-    let mtp_slice = cfg.attention_layers().count();
-    let state: SparseStateView = n.state.sparse_state(mtp_slice, 0);
+    let state: SparseStateView = mtp.state.sparse_state(0, 0);
     let sparse_weights = SparseWeights::resolve(&rt.store, "mtp_layers.0.attention")?;
     let sparse = ws
         .sparse
@@ -721,7 +704,7 @@ impl Engine {
         }
     }
 
-    fn nemo_mtp_head_logits(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+    pub(crate) fn nemo_mtp_head_logits(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
         let (rt, n) = self.split_nemo_mut();
         let mtp = n
             .drafter
@@ -770,14 +753,6 @@ impl Engine {
             hidden,
             LayerMode::Full { positions, slots, prefill },
         )
-    }
-
-    pub(crate) fn nemo_mtp_debug_logits(
-        &mut self,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Vec<f32>, String> {
-        self.nemo_mtp_head_logits(rows, cols)
     }
 
     fn nemo_draft_core(
@@ -921,7 +896,7 @@ impl Engine {
             return Ok(());
         }
         for &(slot, tokens, _next) in items {
-            let (b, nrows, off, h, chunk_cap, mtp_slice, pending_valid, pending_ptr) = {
+            let (b, nrows, off, h, chunk_cap, pending_valid, pending_ptr) = {
                 let (rt, n) = self.split_nemo();
                 let mtp = n.drafter.get::<NemoMtp>().ok_or("no MTP drafter")?;
                 (
@@ -930,7 +905,6 @@ impl Engine {
                     rt.last_off[slot],
                     n.cfg.hidden,
                     mtp.max_rows,
-                    n.cfg.attention_layers().count(),
                     mtp.pending_valid[slot],
                     mtp.pending_ptr(slot) as usize,
                 )
@@ -1004,7 +978,7 @@ impl Engine {
                 copy_device_to_device(&rt.stream, mtp.pending_ptr(slot), src, h * 2)?;
                 // The deferred row b - 1 is not written until the first draft
                 // step; clear it so snapshots and digests are deterministic.
-                let state = n.state.sparse_state(mtp_slice, slot);
+                let state = mtp.state.sparse_state(0, slot);
                 let pos = b - 1;
                 if !state.kv.is_null() {
                     let row = unsafe {

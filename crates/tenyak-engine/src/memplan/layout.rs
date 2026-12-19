@@ -21,6 +21,7 @@ use crate::state::{self, Qwen4StatePlan};
 use crate::vision::TowerConfig;
 use crate::workspace::Qwen4WorkspaceSizes;
 
+use crate::arch::nemochonk::state::SparsePlan as NemoSparsePlan;
 use crate::arch::nemochonk::StatePlan as NemoStatePlan;
 
 const STAGE_BYTES: u64 = 16 << 20;
@@ -49,7 +50,7 @@ fn align_up(v: u64, align: u64) -> Result<u64, String> {
 /// nothing backed maps to write rows below `end` (`#136` A4/A6, T10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvSlotModel {
-    NemoChonk(NemoStatePlan),
+    NemoChonk { state: NemoStatePlan, mtp: Option<NemoSparsePlan> },
     Qwen { state: Qwen4StatePlan, mtp: bool },
     Inkling {
         state: Inkling2StatePlan,
@@ -62,7 +63,9 @@ impl KvSlotModel {
     /// when dense).
     pub fn bytes_at(&self, end: usize) -> u64 {
         match self {
-            KvSlotModel::NemoChonk(state) => state.bytes_at(end) as u64,
+            KvSlotModel::NemoChonk { state, mtp } => {
+                state.bytes_at(end) as u64 + mtp.map_or(0, |m| m.bytes_at(end)) as u64
+            }
             KvSlotModel::Qwen { state, mtp } => {
                 let fresh = state.kv_fresh(end) as u64;
                 let share = if *mtp { fresh / state.n_full.max(1) as u64 } else { 0 };
@@ -79,7 +82,7 @@ impl KvSlotModel {
     /// The state plan's paged `max_len` (end clamped here by `kv_fresh`).
     pub fn max_len(&self) -> usize {
         match self {
-            KvSlotModel::NemoChonk(state) => state.max_len,
+            KvSlotModel::NemoChonk { state, .. } => state.max_len,
             KvSlotModel::Qwen { state, .. } => state.max_len,
             KvSlotModel::Inkling { state, .. } => state.max_len,
         }
@@ -1784,21 +1787,36 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         return Err(invalid("NemoChonk does not support vision yet".into()));
     }
     let mtp_built = inputs.mtp_built();
-    let sparse_layers = cfg.attention_layers().count()
-        + if mtp_built { cfg.mtp_layers } else { 0 };
-    let state = NemoStatePlan::with_sparse_layers(
+    let g = if paged { inputs.granularity as usize } else { 1 };
+    let state = NemoStatePlan::with_granularity(
         cfg,
         inputs.slots,
         inputs.max_len,
         paged,
         inputs.kv_dtype,
-        if paged { inputs.granularity as usize } else { 1 },
-        sparse_layers,
+        g,
     )
     .map_err(invalid)?;
-    let kv_slot = paged.then_some(KvSlotModel::NemoChonk(state));
+    let mtp_state = if mtp_built {
+        Some(
+            NemoSparsePlan::new(
+                inputs.slots,
+                inputs.max_len,
+                cfg.mtp_layers,
+                paged,
+                inputs.kv_dtype,
+                g,
+            )
+            .map_err(invalid)?,
+        )
+    } else {
+        None
+    };
+    let kv_slot = paged.then_some(KvSlotModel::NemoChonk { state, mtp: mtp_state });
+    let kv_per_slot = state.bytes_at(inputs.max_len)
+        + mtp_state.map_or(0, |m| m.bytes_at(inputs.max_len));
     let kv_counted = inputs.kv_pool.unwrap_or(0).min(
-        checked_mul(state.bytes_at(inputs.max_len) as u64, inputs.slots as u64, "NemoChonk KV")
+        checked_mul(kv_per_slot as u64, inputs.slots as u64, "NemoChonk KV")
             .map_err(invalid)?,
     );
     let mut ledger = Ledger::new();
@@ -1816,7 +1834,10 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
             .map_err(invalid)?);
     }
-    if mtp_built {
+    if let Some(mtp_state) = mtp_state {
+        let table = mtp_state.table("nemochonk MTP state");
+        base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
+            .map_err(invalid)?);
         let table = crate::arch::nemochonk::mtp::specs(
             cfg,
             inputs.slots,

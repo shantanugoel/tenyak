@@ -867,6 +867,36 @@ impl KvBank {
     }
 }
 
+/// A positional KV bank the shared prefix code addresses through a trait
+/// object: Qwen4's [`KvBank`] and NemoChonk's sparse bank.
+pub(crate) trait PositionalBank: crate::kvpool::KvPages {
+    /// The positional ranges `[0, r)` of `slot`: KV rows when `kv`, indexer
+    /// rows when `idx`.
+    fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)>;
+    /// The facts [`crate::prefixstore::AuxBank::layout`] hashes: the number
+    /// of positional ranges and bytes of KV rows per token over all layers.
+    fn layout_facts(&self, keys: bool) -> (usize, usize);
+    fn is_paged(&self) -> bool;
+}
+
+impl PositionalBank for KvBank {
+    fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)> {
+        KvBank::positional(self, slot, r, kv, idx)
+    }
+
+    fn layout_facts(&self, keys: bool) -> (usize, usize) {
+        let per_layer = 2 + (keys && self.idx_k.is_some()) as usize;
+        (
+            self.kv_k.layers * per_layer,
+            self.kv_k.layers * 2 * self.kv_row,
+        )
+    }
+
+    fn is_paged(&self) -> bool {
+        self.paged
+    }
+}
+
 /// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
 pub fn kv_row_bytes(num_key_value_heads: usize, head_dim: usize, kv_dtype: KvDtype) -> Result<usize, String> {
     kv_dtype.row_bytes(num_key_value_heads, head_dim).ok_or_else(|| {

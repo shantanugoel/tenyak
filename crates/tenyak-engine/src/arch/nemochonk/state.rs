@@ -5,27 +5,22 @@
 use std::cell::Cell;
 use std::os::raw::c_void;
 
-use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
+use tenyak_cuda::bufspec::{BufBacking, BufCursor, BufRow, BufTable};
 use tenyak_model::nemochonk::{NemoConfig, NemoMixer};
 
-use crate::state::{reset_poison, Layered, PrefixState, KV_PAD};
+use crate::state::{reset_poison, Layered, PositionalBank, PrefixState, KV_PAD};
 use crate::KvDtype;
 
 pub const KV_ROW_FP8: usize = 2 * NemoConfig::SPARSE_DIM + 4 * size_of::<f32>();
 pub const KV_ROW_BF16: usize = NemoConfig::SPARSE_DIM * 2;
 pub const INDEX_ROW_BYTES: usize = NemoConfig::INDEX_DIM + size_of::<f32>();
 
+/// One sparse KV/indexer bank: `layers` slices of `max_len` rows per slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatePlan {
+pub struct SparsePlan {
     pub slots: usize,
     pub max_len: usize,
-    /// The trunk's sparse attention layers (one KV/indexer slice each).
-    pub trunk_sparse_layers: usize,
-    /// All sparse layers whose KV and indexer rows the banks hold.  It equals
-    /// `trunk_sparse_layers` today; the MTP layer will be appended as one more
-    /// slice (`trunk_sparse_layers + mtp_layers`) without changing the layout.
-    pub sparse_layers: usize,
-    pub gdp_layers: usize,
+    pub layers: usize,
     pub dtype: KvDtype,
     pub granularity: usize,
     pub paged: bool,
@@ -37,44 +32,18 @@ pub struct StatePlan {
     pub index_per: usize,
 }
 
-impl StatePlan {
-    pub fn with_granularity(
-        cfg: &NemoConfig,
+impl SparsePlan {
+    pub fn new(
         slots: usize,
         max_len: usize,
+        layers: usize,
         paged: bool,
         dtype: KvDtype,
-        g: usize,
-    ) -> Result<Self, String> {
-        let trunk = cfg.attention_layers().count();
-        Self::with_sparse_layers(cfg, slots, max_len, paged, dtype, g, trunk)
-    }
-
-    /// The plan with `sparse_layers` KV/indexer slices: the trunk's
-    /// `attention_layers().count()`, plus room for the MTP layer later.
-    pub fn with_sparse_layers(
-        cfg: &NemoConfig,
-        slots: usize,
-        max_len: usize,
-        paged: bool,
-        dtype: KvDtype,
-        g: usize,
-        sparse_layers: usize,
+        granularity: usize,
     ) -> Result<Self, String> {
         if max_len == 0 {
-            return Err("NemoChonk state needs a positive context".into());
+            return Err("NemoChonk sparse bank needs a positive context".into());
         }
-        let trunk_sparse_layers = cfg.attention_layers().count();
-        if sparse_layers < trunk_sparse_layers {
-            return Err(format!(
-                "NemoChonk state needs at least {trunk_sparse_layers} sparse layers, got {sparse_layers}"
-            ));
-        }
-        let gdp_layers = cfg
-            .blocks
-            .iter()
-            .filter(|b| b.mixer == NemoMixer::Gdp)
-            .count();
         let kv_row = match dtype {
             KvDtype::Fp8 => KV_ROW_FP8,
             KvDtype::Bf16 => KV_ROW_BF16,
@@ -85,12 +54,12 @@ impl StatePlan {
                 ))
             }
         };
-        if paged && g == 0 {
+        if paged && granularity == 0 {
             return Err("kv: the CUDA virtual memory API is not available".into());
         }
         let round = |bytes: usize| {
             if paged {
-                bytes.next_multiple_of(g.max(1))
+                bytes.next_multiple_of(granularity.max(1))
             } else {
                 bytes
             }
@@ -98,11 +67,9 @@ impl StatePlan {
         Ok(Self {
             slots,
             max_len,
-            trunk_sparse_layers,
-            sparse_layers,
-            gdp_layers,
+            layers,
             dtype,
-            granularity: if paged { g } else { 1 },
+            granularity: if paged { granularity } else { 1 },
             paged,
             kv_row,
             index_row: INDEX_ROW_BYTES,
@@ -113,21 +80,6 @@ impl StatePlan {
                     .ok_or("indexer slice overflow")?,
             ),
         })
-    }
-
-    pub fn new(
-        cfg: &NemoConfig,
-        slots: usize,
-        max_len: usize,
-        paged: bool,
-        dtype: KvDtype,
-    ) -> Result<Self, String> {
-        let g = if paged {
-            tenyak_cuda::VmmRange::granularity()
-        } else {
-            1
-        };
-        Self::with_granularity(cfg, slots, max_len, paged, dtype, g)
     }
 
     /// The sparse banks as `(name, row bytes, slice bytes)`. FP8 keeps K and V
@@ -147,8 +99,9 @@ impl StatePlan {
         end.saturating_add(KV_PAD).min(self.max_len)
     }
 
-    /// Fresh bytes one slot maps for `end` rows (paged only; 0 when dense).
-    pub fn bytes_at(&self, end: usize) -> usize {
+    /// Fresh bytes one slot maps for `end` rows in one layer (paged only; 0
+    /// when dense).
+    fn layer_bytes_at(&self, end: usize) -> usize {
         if !self.paged {
             return 0;
         }
@@ -158,12 +111,117 @@ impl StatePlan {
             let want = rows.saturating_mul(row).min(per);
             want.next_multiple_of(g).min(per)
         };
-        self.sparse_layers
-            * self
-                .banks()
-                .iter()
-                .map(|&(_, row, per)| mapped(row, per))
-                .sum::<usize>()
+        self.banks()
+            .iter()
+            .map(|&(_, row, per)| mapped(row, per))
+            .sum()
+    }
+
+    /// Fresh bytes one slot maps for `end` rows across every layer.
+    pub fn bytes_at(&self, end: usize) -> usize {
+        self.layers * self.layer_bytes_at(end)
+    }
+
+    /// Bytes of one token's KV rows across every layer (no indexer rows).
+    pub fn kv_token_bytes(&self) -> usize {
+        let row = self.kv_row;
+        self.layers * match self.dtype {
+            KvDtype::Fp8 => row,
+            KvDtype::Bf16 => 2 * row,
+            KvDtype::Nvfp4 => 0,
+        }
+    }
+
+    /// Bytes per token across the sparse layers/banks.
+    pub fn per_token_bytes(&self) -> usize {
+        let banks = match self.dtype {
+            KvDtype::Fp8 => self.kv_row,
+            KvDtype::Bf16 => self.kv_row * 2,
+            KvDtype::Nvfp4 => 0,
+        };
+        self.layers * (banks + self.index_row)
+    }
+
+    fn push_rows(&self, table: &mut BufTable) {
+        let backing = if self.paged {
+            BufBacking::Reserve
+        } else {
+            BufBacking::Device
+        };
+        let g = self.granularity.max(1);
+        for (name, _, per) in self.banks() {
+            let total = self.layers * self.slots * per;
+            let bytes = if self.paged { total.max(g) } else { total };
+            table.push(BufRow::root(name, backing, bytes));
+        }
+    }
+
+    /// The table of this bank's allocation rows.
+    pub fn table(&self, owner: &'static str) -> BufTable {
+        let mut table = BufTable::new(owner);
+        self.push_rows(&mut table);
+        table
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatePlan {
+    pub slots: usize,
+    pub max_len: usize,
+    pub gdp_layers: usize,
+    /// The trunk's sparse attention bank.
+    pub sparse: SparsePlan,
+}
+
+impl StatePlan {
+    pub fn with_granularity(
+        cfg: &NemoConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        dtype: KvDtype,
+        g: usize,
+    ) -> Result<Self, String> {
+        let trunk = cfg.attention_layers().count();
+        let sparse = SparsePlan::new(slots, max_len, trunk, paged, dtype, g)?;
+        let gdp_layers = cfg
+            .blocks
+            .iter()
+            .filter(|b| b.mixer == NemoMixer::Gdp)
+            .count();
+        Ok(Self {
+            slots,
+            max_len,
+            gdp_layers,
+            sparse,
+        })
+    }
+
+    pub fn new(
+        cfg: &NemoConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        dtype: KvDtype,
+    ) -> Result<Self, String> {
+        let g = if paged {
+            tenyak_cuda::VmmRange::granularity()
+        } else {
+            1
+        };
+        Self::with_granularity(cfg, slots, max_len, paged, dtype, g)
+    }
+
+    pub fn banks(&self) -> Vec<(&'static str, usize, usize)> {
+        self.sparse.banks()
+    }
+
+    pub fn want_rows(&self, end: usize) -> usize {
+        self.sparse.want_rows(end)
+    }
+
+    pub fn bytes_at(&self, end: usize) -> usize {
+        self.sparse.bytes_at(end)
     }
 
     /// Bytes of one slot's live running state: the live GDP bank of every GDP
@@ -172,19 +230,9 @@ impl StatePlan {
         self.gdp_layers * (NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES)
     }
 
-    pub fn specs(&self, cfg: &NemoConfig, slots: usize, paged: bool) -> BufTable {
-        let backing = if paged {
-            BufBacking::Reserve
-        } else {
-            BufBacking::Device
-        };
+    pub fn specs(&self, cfg: &NemoConfig, _slots: usize, _paged: bool) -> BufTable {
         let mut table = BufTable::new("nemochonk state");
-        let g = self.granularity.max(1);
-        for (name, _, per) in self.banks() {
-            let total = self.sparse_layers * slots * per;
-            let bytes = if paged { total.max(g) } else { total };
-            table.push(BufRow::root(name, backing, bytes));
-        }
+        self.sparse.push_rows(&mut table);
         for (layer, block) in cfg.blocks.iter().enumerate() {
             if block.mixer == NemoMixer::Gdp {
                 for (name, bytes) in [
@@ -192,7 +240,7 @@ impl StatePlan {
                     ("gdp_output", NemoConfig::GDP_STATE_BYTES),
                     ("conv", 2 * NemoConfig::CONV_STATE_BYTES),
                 ] {
-                    table.push(BufRow::device_at(name, layer, bytes * slots));
+                    table.push(BufRow::device_at(name, layer, bytes * self.sparse.slots));
                 }
             }
         }
@@ -214,6 +262,271 @@ pub struct SparseStateView {
     pub dtype: KvDtype,
 }
 
+/// One sparse attention layer's KV and indexer banks (trunk or MTP).
+pub struct SparseBank {
+    plan: SparsePlan,
+    kv: Option<Layered>,
+    k: Option<Layered>,
+    v: Option<Layered>,
+    indexer: Layered,
+}
+
+impl SparseBank {
+    pub(crate) fn from_cursor(cur: &mut BufCursor<'_>, plan: SparsePlan) -> Result<Self, String> {
+        let backing = if plan.paged {
+            BufBacking::Reserve
+        } else {
+            BufBacking::Device
+        };
+        let mut next = |name: &'static str, per: usize| -> Result<Layered, String> {
+            let row = cur
+                .next_root(name, None, backing)
+                .map_err(|e| e.to_string())?;
+            Layered::from_row(row, plan.layers, plan.slots, per, name)
+        };
+        let mut kv = None;
+        let mut k = None;
+        let mut v = None;
+        let indexer;
+        match plan.dtype {
+            KvDtype::Fp8 => {
+                kv = Some(next("kv", plan.kv_per)?);
+                indexer = next("indexer", plan.index_per)?;
+            }
+            KvDtype::Bf16 => {
+                k = Some(next("k", plan.kv_per)?);
+                v = Some(next("v", plan.kv_per)?);
+                indexer = next("indexer", plan.index_per)?;
+            }
+            KvDtype::Nvfp4 => return Err("NemoChonk KV dtype nvfp4 is not supported".into()),
+        }
+        Ok(Self {
+            plan,
+            kv,
+            k,
+            v,
+            indexer,
+        })
+    }
+
+    pub fn new(plan: SparsePlan, owner: &'static str) -> Result<Self, String> {
+        let table = plan.table(owner);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let bank = Self::from_cursor(&mut cur, plan)?;
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(bank)
+    }
+
+    pub fn plan(&self) -> &SparsePlan {
+        &self.plan
+    }
+
+    fn banks_for_commit(&self) -> Vec<(&Layered, usize)> {
+        let mut out = Vec::new();
+        if let Some(kv) = &self.kv {
+            out.push((kv, self.plan.kv_row));
+        }
+        if let Some(k) = &self.k {
+            out.push((k, self.plan.kv_row));
+        }
+        if let Some(v) = &self.v {
+            out.push((v, self.plan.kv_row));
+        }
+        out.push((&self.indexer, self.plan.index_row));
+        out
+    }
+
+    fn bank_want(&self, end: usize, row: usize) -> usize {
+        self.plan.want_rows(end).saturating_mul(row)
+    }
+
+    pub fn need(&self, slot: usize, end: usize) -> usize {
+        self.banks_for_commit()
+            .iter()
+            .map(|&(bank, row)| bank.need(slot, self.bank_want(end, row)))
+            .sum()
+    }
+
+    pub fn commit(&self, slot: usize, end: usize) -> Result<usize, String> {
+        let mut added = 0usize;
+        for (bank, row) in self.banks_for_commit() {
+            added += bank.commit(slot, self.bank_want(end, row))?;
+        }
+        Ok(added)
+    }
+
+    pub fn trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        let mut freed = 0usize;
+        for (bank, row) in self.banks_for_commit() {
+            let want = keep.map_or(0, |e| self.bank_want(e, row));
+            freed += bank.trim(slot, want)?;
+        }
+        Ok(freed)
+    }
+
+    pub fn committed(&self, slot: usize) -> usize {
+        self.banks_for_commit()
+            .iter()
+            .map(|(bank, _)| bank.committed(slot))
+            .sum()
+    }
+
+    pub fn per_token_bytes(&self) -> usize {
+        self.plan.per_token_bytes()
+    }
+
+    pub fn kv_token_bytes(&self) -> usize {
+        self.plan.kv_token_bytes()
+    }
+
+    pub fn rows(&self, slot: usize) -> usize {
+        self.banks_for_commit()
+            .iter()
+            .map(|&(bank, row)| bank.committed_per_layer(slot) / row.max(1))
+            .min()
+            .unwrap_or(self.plan.max_len)
+            .min(self.plan.max_len)
+    }
+
+    pub fn sparse_state(&self, layer: usize, slot: usize) -> SparseStateView {
+        assert!(layer < self.plan.layers);
+        assert!(slot < self.plan.slots);
+        let kv = self.kv.as_ref().map_or(std::ptr::null_mut(), |b| b.at(layer, slot));
+        let k = self.k.as_ref().map_or(std::ptr::null_mut(), |b| b.at(layer, slot));
+        let v = self.v.as_ref().map_or(std::ptr::null_mut(), |b| b.at(layer, slot));
+        SparseStateView {
+            kv,
+            k,
+            v,
+            indexer: self.indexer.at(layer, slot),
+            kv_slot_bytes: self.plan.kv_per,
+            index_slot_bytes: self.plan.index_per,
+            kv_row: self.plan.kv_row,
+            index_row: self.plan.index_row,
+            dtype: self.plan.dtype,
+        }
+    }
+
+    pub fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)> {
+        let mut v = Vec::new();
+        for layer in 0..self.plan.layers {
+            if kv {
+                if let Some(bank) = &self.kv {
+                    v.push((bank.at(layer, slot), r * self.plan.kv_row));
+                }
+                if let Some(bank) = &self.k {
+                    v.push((bank.at(layer, slot), r * self.plan.kv_row));
+                }
+                if let Some(bank) = &self.v {
+                    v.push((bank.at(layer, slot), r * self.plan.kv_row));
+                }
+            }
+            if idx {
+                v.push((self.indexer.at(layer, slot), r * self.plan.index_row));
+            }
+        }
+        v
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.banks_for_commit()
+            .iter()
+            .map(|(b, _)| b.bytes())
+            .sum()
+    }
+
+    pub fn buffers(&self) -> Vec<(&'static str, Option<usize>, BufBacking, usize, *mut c_void)> {
+        let mut v = Vec::new();
+        for (name, bank) in [
+            ("kv", self.kv.as_ref()),
+            ("k", self.k.as_ref()),
+            ("v", self.v.as_ref()),
+            ("indexer", Some(&self.indexer)),
+        ] {
+            if let Some(b) = bank {
+                v.push((name, None, b.backing(), b.requested_bytes(), b.base()));
+            }
+        }
+        v
+    }
+
+    pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
+        let value = if reset_poison(true) { 0xFF } else { 0 };
+        for bank in [
+            self.kv.as_ref(),
+            self.k.as_ref(),
+            self.v.as_ref(),
+            Some(&self.indexer),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let n = bank.committed_per_layer(slot);
+            if n == 0 {
+                continue;
+            }
+            for layer in 0..bank.layers {
+                tenyak_cuda::memset(bank.at(layer, slot), value, n)
+                    .map_err(|e| format!("reset NemoChonk sparse slot {slot}: CUDA error {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remap_for_test(&self, layer: usize, slot: usize, row: usize) -> Result<(), String> {
+        let bank = self
+            .kv
+            .as_ref()
+            .or(self.k.as_ref())
+            .ok_or("missing NemoChonk KV bank")?;
+        bank.remap_for_test(layer, slot, row * self.plan.kv_row)
+    }
+}
+
+impl crate::kvpool::KvPages for SparseBank {
+    fn kv_committed(&self, slot: usize) -> usize {
+        SparseBank::committed(self, slot)
+    }
+    fn kv_need(&self, slot: usize, end: usize) -> usize {
+        SparseBank::need(self, slot, end)
+    }
+    fn kv_fresh(&self, end: usize) -> usize {
+        self.plan.bytes_at(end)
+    }
+    fn kv_rows(&self, slot: usize) -> usize {
+        SparseBank::rows(self, slot)
+    }
+    fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
+        SparseBank::commit(self, slot, end)
+    }
+    fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        SparseBank::trim(self, slot, keep)
+    }
+}
+
+impl PositionalBank for SparseBank {
+    fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)> {
+        SparseBank::positional(self, slot, r, kv, idx)
+    }
+
+    fn layout_facts(&self, keys: bool) -> (usize, usize) {
+        let kv_banks = match self.plan.dtype {
+            KvDtype::Fp8 => 1,
+            KvDtype::Bf16 => 2,
+            KvDtype::Nvfp4 => 0,
+        };
+        let per_layer = kv_banks + keys as usize;
+        (
+            self.plan.layers * per_layer,
+            self.plan.layers * kv_banks * self.plan.kv_row,
+        )
+    }
+
+    fn is_paged(&self) -> bool {
+        self.plan.paged
+    }
+}
+
 pub struct StatePool {
     pub plan: StatePlan,
     pub slots: usize,
@@ -222,11 +535,7 @@ pub struct StatePool {
     pub(crate) seq_len: Vec<usize>,
     /// Which GDP bank (0 or 1) and matching conv bank holds each slot's live state.
     pub(crate) live_bank: Vec<Cell<usize>>,
-    pub sparse_layers: usize,
-    kv: Option<Layered>,
-    k: Option<Layered>,
-    v: Option<Layered>,
-    indexer: Layered,
+    pub sparse: SparseBank,
     gdp_layers: Vec<usize>,
     gdp_input: Vec<Layered>,
     gdp_output: Vec<Layered>,
@@ -236,29 +545,9 @@ pub struct StatePool {
 impl StatePool {
     /// Build the pool a plan describes. `cfg` supplies the GDP layer positions.
     pub fn build(cfg: &NemoConfig, plan: &StatePlan) -> Result<Self, String> {
-        let table = plan.specs(cfg, plan.slots, plan.paged);
+        let table = plan.specs(cfg, plan.slots, plan.sparse.paged);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
-        let mut bank = |name: &'static str, per: usize| -> Result<Layered, String> {
-            let row = *cur.next_root(name, None, if plan.paged { BufBacking::Reserve } else { BufBacking::Device })
-                .map_err(|e| e.to_string())?;
-            Layered::from_row(&row, plan.sparse_layers, plan.slots, per, name)
-        };
-        let mut kv = None;
-        let mut k = None;
-        let mut v = None;
-        let indexer;
-        match plan.dtype {
-            KvDtype::Fp8 => {
-                kv = Some(bank("kv", plan.kv_per)?);
-                indexer = Some(bank("indexer", plan.index_per)?);
-            }
-            KvDtype::Bf16 => {
-                k = Some(bank("k", plan.kv_per)?);
-                v = Some(bank("v", plan.kv_per)?);
-                indexer = Some(bank("indexer", plan.index_per)?);
-            }
-            KvDtype::Nvfp4 => return Err("NemoChonk KV dtype nvfp4 is not supported".into()),
-        }
+        let sparse = SparseBank::from_cursor(&mut cur, plan.sparse)?;
         let mut gdp_layers = Vec::new();
         let mut gdp_input = Vec::new();
         let mut gdp_output = Vec::new();
@@ -292,14 +581,10 @@ impl StatePool {
             plan: *plan,
             slots: plan.slots,
             max_len: plan.max_len,
-            paged: plan.paged,
+            paged: plan.sparse.paged,
             seq_len: vec![0; plan.slots],
             live_bank: (0..plan.slots).map(|_| Cell::new(0)).collect(),
-            sparse_layers: plan.sparse_layers,
-            kv,
-            k,
-            v,
-            indexer: indexer.expect("indexer bank"),
+            sparse,
             gdp_layers,
             gdp_input,
             gdp_output,
@@ -307,92 +592,37 @@ impl StatePool {
         })
     }
 
-    fn banks_for_commit(&self) -> Vec<(&Layered, usize)> {
-        let mut out = Vec::new();
-        if let Some(kv) = &self.kv {
-            out.push((kv, self.plan.kv_row));
-        }
-        if let Some(k) = &self.k {
-            out.push((k, self.plan.kv_row));
-        }
-        if let Some(v) = &self.v {
-            out.push((v, self.plan.kv_row));
-        }
-        out.push((&self.indexer, self.plan.index_row));
-        out
-    }
-
-    fn bank_want(&self, end: usize, row: usize) -> usize {
-        self.plan.want_rows(end).saturating_mul(row)
-    }
-
     /// Bytes [`StatePool::commit`] for `end` rows would map for `slot`.
     pub fn need(&self, slot: usize, end: usize) -> usize {
-        self.banks_for_commit()
-            .iter()
-            .map(|&(bank, row)| bank.need(slot, self.bank_want(end, row)))
-            .sum()
+        self.sparse.need(slot, end)
     }
 
     /// Page in `slot`'s banks for rows below `end`, in every sparse layer.
     pub fn commit(&self, slot: usize, end: usize) -> Result<usize, String> {
-        let mut added = 0usize;
-        for (bank, row) in self.banks_for_commit() {
-            added += bank.commit(slot, self.bank_want(end, row))?;
-        }
-        Ok(added)
+        self.sparse.commit(slot, end)
     }
 
     /// Release pages past `keep` rows (`None`: all). The stream must be idle.
     pub fn trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
-        let mut freed = 0usize;
-        for (bank, row) in self.banks_for_commit() {
-            let want = keep.map_or(0, |e| self.bank_want(e, row));
-            freed += bank.trim(slot, want)?;
-        }
-        Ok(freed)
+        self.sparse.trim(slot, keep)
     }
 
     pub fn committed(&self, slot: usize) -> usize {
-        self.banks_for_commit()
-            .iter()
-            .map(|(bank, _)| bank.committed(slot))
-            .sum()
+        self.sparse.committed(slot)
     }
 
     /// Bytes per token across the sparse layers/banks.
     pub fn per_token_bytes(&self) -> usize {
-        let banks = if self.plan.dtype == KvDtype::Fp8 { self.plan.kv_row } else { self.plan.kv_row * 2 };
-        self.sparse_layers * (banks + self.plan.index_row)
+        self.sparse.per_token_bytes()
     }
 
     /// Rows of `slot` whose banks are mapped, capped by the smallest bank.
     pub fn rows(&self, slot: usize) -> usize {
-        self.banks_for_commit()
-            .iter()
-            .map(|&(bank, row)| bank.committed_per_layer(slot) / row.max(1))
-            .min()
-            .unwrap_or(self.plan.max_len)
-            .min(self.plan.max_len)
+        self.sparse.rows(slot)
     }
 
     pub fn sparse_state(&self, sparse_index: usize, slot: usize) -> SparseStateView {
-        assert!(sparse_index < self.sparse_layers);
-        assert!(slot < self.slots);
-        let kv = self.kv.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, slot));
-        let k = self.k.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, slot));
-        let v = self.v.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, slot));
-        SparseStateView {
-            kv,
-            k,
-            v,
-            indexer: self.indexer.at(sparse_index, slot),
-            kv_slot_bytes: self.plan.kv_per,
-            index_slot_bytes: self.plan.index_per,
-            kv_row: self.plan.kv_row,
-            index_row: self.plan.index_row,
-            dtype: self.plan.dtype,
-        }
+        self.sparse.sparse_state(sparse_index, slot)
     }
 
     pub fn gdp_input(&self, gdp_index: usize, slot: usize) -> *mut c_void {
@@ -435,13 +665,9 @@ impl StatePool {
     pub fn flip_live_bank(&self, slot: usize) {
         self.live_bank[slot].set(1 - self.live_bank[slot].get());
     }
-    pub fn live_conv(&self, gdp_index: usize, slot: usize) -> *mut c_void {
-        self.conv_bank(gdp_index, slot, self.live_bank(slot))
-    }
 
     pub(crate) fn remap_for_test(&self, layer: usize, slot: usize, row: usize) -> Result<(), String> {
-        let bank = self.kv.as_ref().or(self.k.as_ref()).ok_or("missing NemoChonk KV bank")?;
-        bank.remap_for_test(layer, slot, row * self.plan.kv_row)
+        self.sparse.remap_for_test(layer, slot, row)
     }
 
     pub(crate) fn per_slot_bytes(&self) -> (usize, usize) {
@@ -451,11 +677,6 @@ impl StatePool {
     }
 
     pub fn device_bytes(&self) -> usize {
-        let sparse = self
-            .banks_for_commit()
-            .iter()
-            .map(|(b, _)| b.bytes())
-            .sum::<usize>();
         let gdp: usize = self
             .gdp_input
             .iter()
@@ -463,21 +684,11 @@ impl StatePool {
             .chain(self.conv.iter())
             .map(Layered::bytes)
             .sum();
-        sparse + gdp
+        self.sparse.device_bytes() + gdp
     }
 
     pub fn buffers(&self) -> Vec<(&'static str, Option<usize>, BufBacking, usize, *mut c_void)> {
-        let mut v = Vec::new();
-        for (name, bank) in [
-            ("kv", self.kv.as_ref()),
-            ("k", self.k.as_ref()),
-            ("v", self.v.as_ref()),
-            ("indexer", Some(&self.indexer)),
-        ] {
-            if let Some(b) = bank {
-                v.push((name, None, b.backing(), b.requested_bytes(), b.base()));
-            }
-        }
+        let mut v = self.sparse.buffers();
         for (i, &layer) in self.gdp_layers.iter().enumerate() {
             for (name, b) in [
                 ("gdp_input", &self.gdp_input[i]),
@@ -501,28 +712,6 @@ impl crate::kvpool::KvPages for StatePool {
 }
 
 impl StatePool {
-    fn reset_sparse(&self, slot: usize, value: i32) -> Result<(), String> {
-        for bank in [
-            self.kv.as_ref(),
-            self.k.as_ref(),
-            self.v.as_ref(),
-            Some(&self.indexer),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let n = bank.committed_per_layer(slot);
-            if n == 0 {
-                continue;
-            }
-            for layer in 0..bank.layers {
-                tenyak_cuda::memset(bank.at(layer, slot), value, n)
-                    .map_err(|e| format!("reset NemoChonk sparse slot {slot}: CUDA error {e}"))?;
-            }
-        }
-        Ok(())
-    }
-
     fn reset_running(&self, slot: usize, value: i32) -> Result<(), String> {
         for bank in self
             .gdp_input
@@ -540,7 +729,7 @@ impl StatePool {
 
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
         self.reset_running(slot, if reset_poison(false) { 0xFF } else { 0 })?;
-        self.reset_sparse(slot, if reset_poison(true) { 0xFF } else { 0 })?;
+        self.sparse.reset_slot(slot)?;
         self.set_live_bank(slot, 0);
         Ok(())
     }
@@ -573,38 +762,6 @@ impl crate::slots::SlotState for StatePool {
     }
 }
 
-impl StatePool {
-    /// Trunk sparse layers carry `trunk_rows`; the appended MTP slices carry
-    /// `mtp_rows` (0 when the drafter has not written its rows).
-    pub fn kv_ranges_split(&self, slot: usize, trunk_rows: usize, mtp_rows: usize) -> Vec<(*mut c_void, usize)> {
-        let mut v = Vec::new();
-        for layer in 0..self.sparse_layers {
-            let rows = if layer < self.plan.trunk_sparse_layers { trunk_rows } else { mtp_rows };
-            let n = rows.saturating_mul(self.plan.kv_row);
-            if let Some(kv) = &self.kv {
-                v.push((kv.at(layer, slot), n));
-            } else {
-                if let Some(k) = &self.k {
-                    v.push((k.at(layer, slot), n));
-                }
-                if let Some(vv) = &self.v {
-                    v.push((vv.at(layer, slot), n));
-                }
-            }
-        }
-        v
-    }
-
-    pub fn idx_ranges_split(&self, slot: usize, trunk_rows: usize, mtp_rows: usize) -> Vec<(*mut c_void, usize)> {
-        (0..self.sparse_layers)
-            .map(|layer| {
-                let rows = if layer < self.plan.trunk_sparse_layers { trunk_rows } else { mtp_rows };
-                (self.indexer.at(layer, slot), rows.saturating_mul(self.plan.index_row))
-            })
-            .collect()
-    }
-}
-
 impl PrefixState for StatePool {
     fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let n = self.gdp_layers.len();
@@ -620,16 +777,15 @@ impl PrefixState for StatePool {
     }
 
     fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
-        self.kv_ranges_split(slot, r, r)
+        self.sparse.positional(slot, r, true, false)
     }
 
     fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
-        self.idx_ranges_split(slot, r, r)
+        self.sparse.positional(slot, r, false, true)
     }
 
     fn kv_token_bytes(&self) -> usize {
-        let row = self.plan.kv_row;
-        self.sparse_layers * if self.plan.dtype == KvDtype::Fp8 { row } else { 2 * row }
+        self.sparse.kv_token_bytes()
     }
 
     fn skip_recurrent_pieces(&self) -> usize {
@@ -675,23 +831,23 @@ mod tests {
         const G: usize = 2 << 20;
         let c = cfg(2, 3);
         let fp8 = StatePlan::with_granularity(&c, 4, 4096, true, KvDtype::Fp8, G).unwrap();
-        assert_eq!(fp8.kv_row, 528);
-        assert_eq!(fp8.index_row, 132);
-        assert_eq!(fp8.kv_per, (4096 * 528usize).next_multiple_of(G));
-        assert_eq!(fp8.index_per, (4096 * 132usize).next_multiple_of(G));
+        assert_eq!(fp8.sparse.kv_row, 528);
+        assert_eq!(fp8.sparse.index_row, 132);
+        assert_eq!(fp8.sparse.kv_per, (4096 * 528usize).next_multiple_of(G));
+        assert_eq!(fp8.sparse.index_per, (4096 * 132usize).next_multiple_of(G));
         // 4096*528 exceeds one page: two pages per slice; 2048 rows is one page.
-        assert_eq!(fp8.kv_per, 2 * G);
+        assert_eq!(fp8.sparse.kv_per, 2 * G);
         assert_eq!(fp8.bytes_at(2048), 2 * (G + G));
         assert_eq!(fp8.bytes_at(4096), 2 * (2 * G + G));
         // one KV and one indexer page per sparse layer even at zero rows: the
         // KV_PAD slack makes a fresh slot hold its first pages, as Qwen4/Inkling do
         assert_eq!(fp8.bytes_at(0), 2 * (G + G));
-        assert_eq!(fp8.trunk_sparse_layers, 2);
+        assert_eq!(fp8.sparse.layers, 2);
         assert_eq!(fp8.snapshot_bytes(), 3 * (NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES));
 
         let bf = StatePlan::with_granularity(&c, 2, 4096, true, KvDtype::Bf16, G).unwrap();
-        assert_eq!(bf.kv_row, 512);
-        assert_eq!(bf.kv_per, (4096 * 512usize).next_multiple_of(G));
+        assert_eq!(bf.sparse.kv_row, 512);
+        assert_eq!(bf.sparse.kv_per, (4096 * 512usize).next_multiple_of(G));
         assert_eq!(bf.banks().len(), 3);
 
         let dense = StatePlan::with_granularity(&c, 2, 4096, false, KvDtype::Fp8, 1).unwrap();
@@ -709,7 +865,7 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].backing, BufBacking::Reserve);
-        assert_eq!(rows[0].spec.bytes, 2 * 4 * fp8.kv_per);
+        assert_eq!(rows[0].spec.bytes, 2 * 4 * fp8.sparse.kv_per);
         assert_eq!(rows[3].backing, BufBacking::Device);
 
         let dense_table = dense.specs(&c, 2, false);

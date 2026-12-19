@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use knobs::Ns;
 
+mod nemo_common;
 mod nemo_ffn;
 mod nemo_gdp;
 mod nemo_mtp;

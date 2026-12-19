@@ -410,10 +410,6 @@ impl Engine {
         self.runner.restore_point_meta(slot, meta);
     }
 
-    pub fn point_aux_rows(&self, meta: &[u8]) -> usize {
-        self.runner.point_aux_rows(meta)
-    }
-
     pub fn last_rows(&self, slot: usize) -> usize {
         self.rt.last_rows[slot]
     }
@@ -1187,9 +1183,10 @@ impl Qwen4Runner {
         }
         if self.state.paged {
             let qsa_bank_head = self.drafter.kv_bank();
-            let banks: &[&crate::state::KvBank] = match qsa_bank_head {
-                Some(h) => &[&self.state.qsa, h],
-                None => &[&self.state.qsa],
+            let trunk_bank: &dyn crate::state::PositionalBank = &self.state.qsa;
+            let banks: &[&dyn crate::state::PositionalBank] = match qsa_bank_head {
+                Some(h) => &[trunk_bank, h],
+                None => &[trunk_bank],
             };
             for g in &groups {
                 rt.kv_ensure_banks(
@@ -1299,9 +1296,10 @@ impl Qwen4Runner {
         if self.state.paged && !done {
             let ends: Vec<(usize, usize)> = groups.iter().map(|g| (g.slot, self.state.seq_len[g.slot] + g.len)).collect();
             let qsa_bank_head = self.drafter.kv_bank();
-            let banks: &[&crate::state::KvBank] = match qsa_bank_head {
-                Some(h) => &[&self.state.qsa, h],
-                None => &[&self.state.qsa],
+            let trunk_bank: &dyn crate::state::PositionalBank = &self.state.qsa;
+            let banks: &[&dyn crate::state::PositionalBank] = match qsa_bank_head {
+                Some(h) => &[trunk_bank, h],
+                None => &[trunk_bank],
             };
             for (slot, end) in ends {
                 let len = end - self.state.seq_len[slot];

@@ -17,6 +17,7 @@ use crate::arch::nemochonk::head::{HeadWeights, HeadWorkspace};
 use crate::arch::nemochonk::moe::{MoeWeights, MoeWorkspace};
 use crate::golden::Golden;
 
+use super::nemo_common::same_bits;
 use super::nemo_gdp::relative_l2;
 
 // Tolerances derived from bf16 rounding, not from the observed errors.
@@ -230,12 +231,7 @@ fn f32_to_e4m3(v: f32) -> u8 {
 
 fn compare_bits(name: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{name}: length");
-    let bad = got
-        .iter()
-        .zip(want)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    assert_eq!(bad, 0, "{name}: {bad} values differ in bits");
+    assert!(same_bits(got, want), "{name}: values differ in bits");
 }
 
 fn hash_f32(h: &mut DefaultHasher, v: &[f32]) {

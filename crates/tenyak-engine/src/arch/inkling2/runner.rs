@@ -2467,9 +2467,10 @@ impl Inkling2Runner {
         }
         if self.state.paged {
             let full_kv = self.drafter.kv_bank();
-            let banks: Vec<&KvBank> = match full_kv {
-                Some(fk) => vec![&self.state.global_kv, fk],
-                None => vec![&self.state.global_kv],
+            let trunk: &dyn crate::state::PositionalBank = &self.state.global_kv;
+            let banks: Vec<&dyn crate::state::PositionalBank> = match full_kv {
+                Some(fk) => vec![trunk, fk],
+                None => vec![trunk],
             };
             for g in &groups {
                 rt.kv_ensure_banks(
@@ -2557,9 +2558,10 @@ impl Inkling2Runner {
         }
         if self.state.paged && !done {
             let full_kv = self.drafter.kv_bank();
-            let banks: Vec<&KvBank> = match full_kv {
-                Some(fk) => vec![&self.state.global_kv, fk],
-                None => vec![&self.state.global_kv],
+            let trunk: &dyn crate::state::PositionalBank = &self.state.global_kv;
+            let banks: Vec<&dyn crate::state::PositionalBank> = match full_kv {
+                Some(fk) => vec![trunk, fk],
+                None => vec![trunk],
             };
             let ends: Vec<(usize, usize)> = groups
                 .iter()

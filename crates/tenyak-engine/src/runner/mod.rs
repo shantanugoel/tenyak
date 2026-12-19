@@ -561,7 +561,14 @@ impl ModelRunner {
                 Some(h) => f(&[&q.state.qsa, h]),
                 None => f(&[&q.state.qsa]),
             },
-            Self::Nemo(n) => f(&[&n.state]),
+            Self::Nemo(n) => match n.drafter.kv_bank() {
+                Some(h) => {
+                    let trunk: &dyn KvPages = &n.state.sparse;
+                    let h: &dyn KvPages = h;
+                    f(&[trunk, h])
+                }
+                None => f(&[&n.state.sparse]),
+            },
             Self::Inkling2(i) => match i.drafter.kv_bank() {
                 Some(fk) => f(&[&i.state.global_kv, fk]),
                 None => f(&[&i.state.global_kv]),
@@ -604,7 +611,16 @@ impl ModelRunner {
     pub fn per_slot_bytes(&self) -> (usize, usize) {
         match self {
             Self::Qwen4(q) => q.state.per_slot_bytes(),
-            Self::Nemo(n) => n.state.per_slot_bytes(),
+            Self::Nemo(n) => {
+                let (fixed, per_tok) = n.state.per_slot_bytes();
+                match n.drafter.get::<crate::arch::nemochonk::mtp::NemoMtp>() {
+                    Some(m) => {
+                        let (df, dt) = m.per_slot_bytes();
+                        (fixed + df, per_tok + dt)
+                    }
+                    None => (fixed, per_tok),
+                }
+            }
             Self::Inkling2(i) => {
                 let (mut fixed, mut per_tok) = i.state.per_slot_bytes();
                 if let Some(ds) = i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>() {
@@ -697,28 +713,11 @@ impl ModelRunner {
     }
 
     pub fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
-        match self {
-            Self::Nemo(n) => n.capture_point_meta(slot),
-            _ => self.prefix_state().capture_point_meta(slot),
-        }
+        self.prefix_state().capture_point_meta(slot)
     }
 
     pub fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
-        match self {
-            Self::Nemo(n) => n.restore_point_meta(slot, meta),
-            _ => self.prefix_state_mut().restore_point_meta(slot, meta),
-        }
-    }
-
-    /// The logical drafter rows encoded in a point's metadata (NemoChonk's
-    /// MTP pending-row count; 0 for models with their own aux banks).
-    pub fn point_aux_rows(&self, meta: &[u8]) -> usize {
-        match self {
-            Self::Nemo(_) if meta.len() >= 8 => {
-                u64::from_le_bytes(meta[..8].try_into().unwrap()) as usize
-            }
-            _ => 0,
-        }
+        self.prefix_state_mut().restore_point_meta(slot, meta)
     }
 
     pub fn prefix_snapshot_bytes(&self) -> usize {
@@ -751,9 +750,6 @@ impl ModelRunner {
         r: usize,
         aux_rows: usize,
     ) -> Vec<(*mut c_void, usize, Part)> {
-        if let Self::Nemo(n) = self {
-            return n.prefix_store_ranges(slot, r, aux_rows);
-        }
         let state = self.prefix_state();
         let mut v: Vec<(*mut c_void, usize, Part)> = state
             .kv_ranges(slot, r)
@@ -805,9 +801,6 @@ impl ModelRunner {
         idx_copy: bool,
         aux_copy: bool,
     ) -> Vec<(*mut c_void, *mut c_void, usize, bool)> {
-        if let Self::Nemo(n) = self {
-            return n.prefix_copy_ranges(src, dst, r, aux_rows, kv_copy, idx_copy, aux_copy);
-        }
         let state = self.prefix_state();
         let mut ranges: Vec<(*mut c_void, *mut c_void, usize, bool)> = state
             .kv_ranges(src, r)
@@ -850,7 +843,16 @@ impl ModelRunner {
                 parts.extend(q.drafter.digest_parts(slot));
                 parts
             }
-            Self::Nemo(n) => n.prefix_digest_parts(slot, len),
+            Self::Nemo(n) => {
+                let mut parts: Vec<(&'static str, Vec<(*mut c_void, usize)>)> = vec![
+                    ("trunk kv", n.state.sparse.positional(slot, len, true, false)),
+                    ("trunk indexer", n.state.sparse.positional(slot, len, false, true)),
+                ];
+                parts.extend(aux_digest_parts(&n.drafter, slot, len));
+                parts.push(("running", n.state.pieces_at(slot)));
+                parts.extend(n.drafter.digest_parts(slot));
+                parts
+            }
             Self::Inkling2(i) => {
                 let mut parts = vec![("trunk kv", i.state.positional_ranges(slot, len))];
                 parts.extend(aux_digest_parts(&i.drafter, slot, len));

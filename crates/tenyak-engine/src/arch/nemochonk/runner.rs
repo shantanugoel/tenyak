@@ -17,7 +17,7 @@ use super::{
     head::{HeadWeights, HeadWorkspace},
     moe::{MoeWeights, MoeWorkspace},
     sparse::{SparseWeights, SparseWorkspace},
-    StatePlan, StatePool,
+    SparsePlan, StatePlan, StatePool,
 };
 use crate::profile::Stage;
 use crate::state::PrefixState;
@@ -358,8 +358,6 @@ impl NemoRunner {
         let mtp_built = include_mtp
             && cfg.mtp_layers > 0
             && store.tensor("mtp_linear.weight").is_some();
-        let sparse_layers = cfg.attention_layers().count()
-            + if mtp_built { cfg.mtp_layers } else { 0 };
         let granularity = if paged {
             let g = tenyak_cuda::VmmRange::granularity();
             if g == 0 {
@@ -371,16 +369,20 @@ impl NemoRunner {
         };
         let state = StatePool::build(
             cfg,
-            &StatePlan::with_sparse_layers(
-                cfg,
+            &StatePlan::with_granularity(cfg, slots, max_len, paged, kv_dtype, granularity)?,
+        )?;
+        let mtp_sparse = if mtp_built {
+            Some(SparsePlan::new(
                 slots,
                 max_len,
+                cfg.mtp_layers,
                 paged,
                 kv_dtype,
                 granularity,
-                sparse_layers,
-            )?,
-        )?;
+            )?)
+        } else {
+            None
+        };
         let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built)?;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
@@ -431,15 +433,15 @@ impl NemoRunner {
                     .transpose()?,
             });
         }
-        let drafter = if mtp_built {
-            ActiveDrafter::new(NemoMtp::new(
+        let drafter = match mtp_sparse {
+            Some(plan) => ActiveDrafter::new(NemoMtp::new(
                 cfg,
                 store,
                 slots,
                 mtp::max_rows(max_tokens),
-            )?)
-        } else {
-            ActiveDrafter::default()
+                plan,
+            )?),
+            None => ActiveDrafter::default(),
         };
         Ok(Self {
             cfg: (**cfg).clone(),
@@ -456,8 +458,7 @@ impl NemoRunner {
     }
 
     /// Verify-forward cost in milliseconds at 8k context, measured on the real
-    /// checkpoint for 1, 2, 4, 8 and 16 rows (linear between those points;
-    /// `tmp/nemo-mtp/engine/verify-times-8k.log`).
+    /// checkpoint for 1, 2, 4, 8 and 16 rows (linear between those points).
     pub(crate) fn step_cost(&self, rows: usize) -> f64 {
         const ROWS: [usize; 5] = [1, 2, 4, 8, 16];
         const MS: [f64; 5] = [41.831, 46.193, 51.037, 60.589, 74.643];
@@ -538,8 +539,8 @@ impl NemoRunner {
         };
         crate::fingerprint::kv_geometry(
             &mut h,
-            self.state.plan.dtype,
-            self.state.plan.kv_row,
+            self.state.plan.sparse.dtype,
+            self.state.plan.sparse.kv_row,
             range_count,
             self.prefix_kv_token_bytes(),
             pieces.as_deref(),
@@ -551,116 +552,16 @@ impl NemoRunner {
         } else {
             h.update_u64(0);
         }
-        crate::fingerprint::aux_banks(&mut h, &[]);
+        crate::fingerprint::aux_banks(&mut h, &self.drafter.aux_layout());
         h.finish()
     }
 
     pub(crate) fn prefix_kv_token_bytes(&self) -> usize {
-        self.state.kv_token_bytes()
-    }
-
-    pub(crate) fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
-        self.drafter
-            .get::<NemoMtp>()
-            .map_or_else(Vec::new, |m| m.capture_meta(slot))
-    }
-
-    pub(crate) fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
-        if let Some(m) = self.drafter.get_mut::<NemoMtp>() {
-            m.restore_meta(slot, meta);
+        let mut per = PrefixState::kv_token_bytes(&self.state);
+        if let Some(mtp) = self.drafter.get::<NemoMtp>() {
+            per += mtp.state.kv_token_bytes();
         }
-    }
-
-    /// MTP KV/indexer rows valid for `slot` (the deferred pending row is not
-    /// stored; the draft step writes it before reading).
-    pub(crate) fn mtp_rows(&self, slot: usize, len: usize) -> usize {
-        let has_mtp = self.state.sparse_layers > self.state.plan.trunk_sparse_layers;
-        if !has_mtp {
-            return len;
-        }
-        self.drafter
-            .get::<NemoMtp>()
-            .map_or(0, |m| m.filled[slot])
-            .min(len)
-    }
-
-    /// Ranges for a snapshot store or restore: the trunk's sparse layers use
-    /// `r` rows and the MTP slice only its valid rows.
-    pub(crate) fn prefix_store_ranges(
-        &self,
-        slot: usize,
-        r: usize,
-        aux_rows: usize,
-    ) -> Vec<(*mut c_void, usize, crate::prefixstore::Part)> {
-        let has_mtp = self.state.sparse_layers > self.state.plan.trunk_sparse_layers;
-        let mtp_rows = if has_mtp {
-            aux_rows.saturating_sub(1).min(r)
-        } else {
-            r
-        };
-        let mut v: Vec<_> = self
-            .state
-            .kv_ranges_split(slot, r, mtp_rows)
-            .into_iter()
-            .map(|(p, n)| (p, n, crate::prefixstore::Part::Kv))
-            .collect();
-        v.extend(
-            self.state
-                .idx_ranges_split(slot, r, mtp_rows)
-                .into_iter()
-                .map(|(p, n)| (p, n, crate::prefixstore::Part::Idx)),
-        );
-        v
-    }
-
-    /// Copy ranges: the MTP slice has `aux_rows - 1` valid rows for a synced
-    /// prefix (`0` when the drafter never wrote).
-    pub(crate) fn prefix_copy_ranges(
-        &self,
-        src: usize,
-        dst: usize,
-        r: usize,
-        aux_rows: usize,
-        kv_copy: bool,
-        idx_copy: bool,
-        _aux_copy: bool,
-    ) -> Vec<(*mut c_void, *mut c_void, usize, bool)> {
-        let has_mtp = self.state.sparse_layers > self.state.plan.trunk_sparse_layers;
-        let mtp_rows = if has_mtp {
-            aux_rows.saturating_sub(1).min(r)
-        } else {
-            r
-        };
-        let mut ranges: Vec<_> = self
-            .state
-            .kv_ranges_split(src, r, mtp_rows)
-            .into_iter()
-            .zip(self.state.kv_ranges_split(dst, r, mtp_rows))
-            .map(|(s, d)| (d.0, s.0, s.1, kv_copy))
-            .collect();
-        ranges.extend(
-            self.state
-                .idx_ranges_split(src, r, mtp_rows)
-                .into_iter()
-                .zip(self.state.idx_ranges_split(dst, r, mtp_rows))
-                .map(|(s, d)| (d.0, s.0, s.1, idx_copy)),
-        );
-        ranges
-    }
-
-    pub(crate) fn prefix_digest_parts(
-        &self,
-        slot: usize,
-        len: usize,
-    ) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
-        let mtp_rows = self.mtp_rows(slot, len);
-        let mut v = vec![
-            ("trunk kv", self.state.kv_ranges_split(slot, len, mtp_rows)),
-            ("trunk indexer", self.state.idx_ranges_split(slot, len, mtp_rows)),
-            ("running", self.state.pieces_at(slot)),
-        ];
-        v.extend(self.drafter.digest_parts(slot));
-        v
+        per
     }
 
     pub(crate) fn gdp_layer_count(&self) -> usize {
@@ -696,6 +597,32 @@ impl NemoRunner {
         crate::state::copy_device_to_device(&rt.stream, dst, ws.projection_ptr(), bytes)
     }
 
+    /// Upload the replay's slot, bank and group arrays once for a sequence;
+    /// every GDP layer's replay reads the same arrays.
+    pub(crate) fn upload_replay_rows(
+        &self,
+        rows: usize,
+        slot: usize,
+        input_bank: usize,
+    ) -> Result<(), String> {
+        let slots = vec![slot as i32; rows];
+        let banks = vec![input_bank as i32; rows];
+        let groups = [0i32, rows as i32];
+        self.ws
+            .slots
+            .copy_from_host(&slots)
+            .map_err(|e| e.to_string())?;
+        self.ws
+            .banks
+            .copy_from_host(&banks)
+            .map_err(|e| e.to_string())?;
+        self.ws
+            .groups
+            .copy_from_host(&groups)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Replay one GDP layer's conv and state kernels over accepted rows of its
     /// recorded projection.
     pub(crate) fn replay_gdp(
@@ -704,8 +631,6 @@ impl NemoRunner {
         gdp_index: usize,
         row_off: usize,
         rows: usize,
-        slot: usize,
-        input_bank: usize,
     ) -> Result<(), String> {
         let record = self
             .ws
@@ -726,21 +651,6 @@ impl NemoRunner {
                 record_rows()
             ));
         }
-        let slots = vec![slot as i32; rows];
-        let banks = vec![input_bank as i32; rows];
-        let groups = [0i32, rows as i32];
-        self.ws
-            .slots
-            .copy_from_host(&slots)
-            .map_err(|e| e.to_string())?;
-        self.ws
-            .banks
-            .copy_from_host(&banks)
-            .map_err(|e| e.to_string())?;
-        self.ws
-            .groups
-            .copy_from_host(&groups)
-            .map_err(|e| e.to_string())?;
         let per_layer = record_rows() * gdp::PROJECTION * 2;
         let proj = unsafe {
             (record.as_ptr() as *const u8)
@@ -1167,13 +1077,24 @@ impl NemoRunner {
             positions.extend((start..start + g.len).map(|p| p as i32));
         }
         for g in &groups {
-            rt.kv_ensure_banks(
-                &[&self.state],
-                self.state.slots,
-                self.state.paged,
-                g.slot,
-                self.state.seq_len[g.slot] + g.len,
-            )?;
+            let end = self.state.seq_len[g.slot] + g.len;
+            let trunk: &dyn crate::kvpool::KvPages = &self.state;
+            match self.drafter.kv_bank() {
+                Some(h) => rt.kv_ensure_banks(
+                    &[trunk, h as &dyn crate::kvpool::KvPages],
+                    self.state.slots,
+                    self.state.paged,
+                    g.slot,
+                    end,
+                )?,
+                None => rt.kv_ensure_banks(
+                    &[trunk],
+                    self.state.slots,
+                    self.state.paged,
+                    g.slot,
+                    end,
+                )?,
+            }
         }
         rt.cap_slot = groups[0].slot;
         let decode = t <= ROW_INVARIANT_MAX_T;

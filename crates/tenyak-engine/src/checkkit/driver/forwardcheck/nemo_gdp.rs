@@ -14,6 +14,8 @@ use crate::arch::nemochonk::gdp::{
 };
 use crate::golden::Golden;
 
+use super::nemo_common::same_bits;
+
 const HEADS: usize = C::GDP_HEADS;
 const UPDATES: usize = C::GDP_UPDATES;
 
@@ -370,24 +372,9 @@ pub(in crate::checkkit::driver) fn run(
             .unwrap();
         stream.sync().unwrap();
         let batch_result = download(&output, 4 * hidden);
-        let exact = solo
-            .iter()
-            .map(|v| v.to_bits())
-            .eq(batch_result[2 * hidden..3 * hidden]
-                .iter()
-                .map(|v| v.to_bits()))
-            && saved_result.iter().map(|v| v.to_bits()).eq(download_f32(
-                &state[1],
-                C::GDP_STATE_BYTES / 4,
-            )
-            .iter()
-            .map(|v| v.to_bits()))
-            && solo_conv
-                .iter()
-                .map(|v| v.to_bits())
-                .eq(download(&conv, C::CONV_STATE_BYTES / 2)
-                    .iter()
-                    .map(|v| v.to_bits()));
+        let exact = same_bits(&solo, &batch_result[2 * hidden..3 * hidden])
+            && same_bits(&saved_result, &download_f32(&state[1], C::GDP_STATE_BYTES / 4))
+            && same_bits(&solo_conv, &download(&conv, C::CONV_STATE_BYTES / 2));
         ok &= exact;
         println!(
             "block {layer} solo vs 4-slot decode mixer_out, state and history bit-exact: {exact}"

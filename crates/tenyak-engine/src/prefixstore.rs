@@ -49,7 +49,7 @@ use crate::prefixdisk::{DiskAuxBank,
     align_up_u64, DevSlice, DirectPointDesc, DiskEntry, DiskTier, ExtentsSpillJob, RestoreError,
     SpillPointDesc, DIRECT_ALIGN,
 };
-use crate::state::{copy_device_to_device, KvBank};
+use crate::state::copy_device_to_device;
 
 /// The arena's allocation unit.
 pub const BLOCK: usize = 2 << 20;
@@ -242,7 +242,7 @@ impl AuxRows {
 /// beside the trunk's ([`crate::spec::DrafterOps::prefix_banks`]).
 pub(crate) struct AuxBank<'a> {
     pub id: AuxId,
-    pub bank: &'a KvBank,
+    pub bank: &'a dyn crate::state::PositionalBank,
     /// Whether the bank's pooled indexer keys go with its rows.
     pub keys: bool,
     pub rows: AuxRows,
@@ -256,12 +256,12 @@ impl AuxBank<'_> {
 
     /// What the model digest hashes: id, rows rule, number of ranges and bytes per row.
     pub(crate) fn layout(&self) -> (u32, u32, u64, u64) {
-        let per_layer = 2 + (self.keys && self.bank.idx_k.is_some()) as usize;
+        let (ranges, row_bytes) = self.bank.layout_facts(self.keys);
         (
             self.id as u32,
             self.rows as u32,
-            (self.bank.kv_k.layers * per_layer) as u64,
-            (self.bank.kv_k.layers * 2 * self.bank.kv_row) as u64,
+            ranges as u64,
+            row_bytes as u64,
         )
     }
 }
@@ -1076,7 +1076,6 @@ impl Store {
         if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
-        engine.restore_point_meta(slot, &point_meta);
         let ranges = engine.store_ranges(slot, pos, aux);
         let e = &self.entries[i];
         if ranges.len() != e.sizes.len() || aux > e.aux_rows || pos > e.tokens.len() {
@@ -1115,6 +1114,7 @@ impl Store {
         e.points[k].stamp = stamp;
         e.in_slot |= pos == e.tokens.len();
         engine.set_seq_len(slot, pos);
+        engine.restore_point_meta(slot, &point_meta);
         engine.set_aux_rows(slot, own_rows);
         engine.prefix_cut(slot, pos);
         engine.runner.clear_mrope(slot);

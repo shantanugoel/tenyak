@@ -101,10 +101,7 @@ impl DiskTier {
             return Err(RestoreError::Corrupt(format!("prefix disk: entry {uid} frames other aux banks")));
         }
         let own = own_bank(&disk_e.aux_banks);
-        let own_rows = own.map_or_else(
-            || engine.point_aux_rows(&point_meta),
-            |(i, _)| pt.aux_rows[i],
-        );
+        let own_rows = own.map_or(0, |(i, _)| pt.aux_rows[i]);
         let aux = own_rows.min(pos);
         if pos > engine.max_len() {
             self.remove_corrupt(uid, &path, false);
@@ -116,10 +113,9 @@ impl DiskTier {
         if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
-        engine.restore_point_meta(slot, &point_meta);
         let ranges = engine.store_ranges(slot, pos, aux);
         if ranges.len() != disk_e.ranges.len()
-            || aux > own.map_or(pos, |(_, rows)| rows)
+            || aux > own.map_or(0, |(_, rows)| rows)
             || pos > disk_e.tokens.len()
             || disk_e.snap_bytes != engine.prefix_snapshot_bytes()
         {
@@ -372,9 +368,8 @@ impl DiskTier {
         self.stats.hit_tokens += pos as u64;
 
         engine.set_seq_len(slot, pos);
-        if !disk_e.aux_banks.is_empty() || own_rows > 0 {
-            engine.set_aux_rows(slot, own_rows);
-        }
+        engine.restore_point_meta(slot, &point_meta);
+        engine.set_aux_rows(slot, own_rows);
         engine.prefix_cut(slot, pos);
         engine.runner.clear_mrope(slot);
 

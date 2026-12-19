@@ -319,8 +319,8 @@ pub struct CodedState {
 pub(crate) struct LateCtx<'a> {
     pub plan: &'a mut crate::memplan::MemoryPlan,
     pub store: &'a Arc<ModelStore>,
-    pub trunk_bank: &'a crate::state::KvBank,
-    pub drafter_bank: Option<&'a crate::state::KvBank>,
+    pub trunk_bank: &'a dyn crate::state::PositionalBank,
+    pub drafter_bank: Option<&'a dyn crate::state::PositionalBank>,
     pub slots: usize,
 }
 
@@ -762,7 +762,7 @@ impl CodedState {
         // the still-unallocated lazy rows and the pending slab + scratch.
         let skip = memguard::skip_requested();
         let avail = if skip { None } else { memguard::mem_available() };
-        let mapped = if !ctx.trunk_bank.paged {
+        let mapped = if !ctx.trunk_bank.is_paged() {
             0
         } else if let Some(drafter) = ctx.drafter_bank {
             crate::kvpool::bank_committed_slots(&[ctx.trunk_bank, drafter], ctx.slots) as u64
