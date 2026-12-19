@@ -243,10 +243,17 @@ pub fn collect_inputs(
 
     let mut assumptions = req.assumptions.clone();
     if let Some(inv) = store.nemo_inventory() {
-        assumptions.push(format!(
-            "NemoChonk does not support packed vision ({} B) or MTP ({} B) weights yet",
-            inv.vision_bytes, inv.mtp_bytes
-        ));
+        let mut note = format!(
+            "NemoChonk does not support packed vision ({} B) weights yet",
+            inv.vision_bytes
+        );
+        if matches!(&drafter, DrafterInfo::Off) && inv.mtp_bytes > 0 {
+            note.push_str(&format!(
+                "; MTP weights ({} B) are loaded only when the MTP drafter is on",
+                inv.mtp_bytes
+            ));
+        }
+        assumptions.push(note);
     }
     if let Some(p) = &req.weights_partial {
         assumptions.push(p.clone());

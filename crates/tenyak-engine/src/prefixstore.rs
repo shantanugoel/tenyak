@@ -1076,6 +1076,7 @@ impl Store {
         if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
+        engine.restore_point_meta(slot, &point_meta);
         let ranges = engine.store_ranges(slot, pos, aux);
         let e = &self.entries[i];
         if ranges.len() != e.sizes.len() || aux > e.aux_rows || pos > e.tokens.len() {
@@ -1114,7 +1115,6 @@ impl Store {
         e.points[k].stamp = stamp;
         e.in_slot |= pos == e.tokens.len();
         engine.set_seq_len(slot, pos);
-        engine.restore_point_meta(slot, &point_meta);
         engine.set_aux_rows(slot, own_rows);
         engine.prefix_cut(slot, pos);
         engine.runner.clear_mrope(slot);

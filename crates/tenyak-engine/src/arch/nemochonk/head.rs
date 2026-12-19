@@ -81,8 +81,29 @@ impl HeadWorkspace {
         count: usize,
         out: *mut f32,
     ) -> Result<(), String> {
+        self.project_cols(stream, lt, weights, hidden, count, out, weights.vocab)
+    }
+
+    /// Like [`HeadWorkspace::project`], over the first `cols` token ids only
+    /// (the draft head's reduced-vocabulary projection).
+    pub(crate) fn project_cols(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &HeadWeights<'_>,
+        hidden: *const c_void,
+        count: usize,
+        out: *mut f32,
+        cols: usize,
+    ) -> Result<(), String> {
         if count == 0 {
             return Ok(());
+        }
+        if cols == 0 || cols > weights.vocab {
+            return Err(format!(
+                "NemoChonk head: {cols} columns outside 1..={}",
+                weights.vocab
+            ));
         }
         assert_eq!(weights.hidden, self.hidden);
         ops::gather_rows(
@@ -105,7 +126,7 @@ impl HeadWorkspace {
                 w,
                 out,
                 count,
-                weights.vocab,
+                cols,
                 self.hidden,
                 0.0,
             )
@@ -117,7 +138,7 @@ impl HeadWorkspace {
                 w,
                 out,
                 count,
-                weights.vocab,
+                cols,
                 self.hidden,
             )
             .map_err(|e| format!("NemoChonk head GEMM: CUDA error {e}"))

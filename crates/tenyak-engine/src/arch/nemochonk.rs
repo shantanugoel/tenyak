@@ -9,5 +9,6 @@ pub(crate) mod head;
 pub(crate) mod moe;
 pub(crate) mod sparse;
 
+pub(crate) mod mtp;
 pub(crate) mod runner;
 pub(crate) mod verify;

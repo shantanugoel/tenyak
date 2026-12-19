@@ -90,7 +90,7 @@ fn setup<'a>(
     let mut weights = Vec::new();
     for block in &cfg.blocks {
         if block.mixer == NemoMixer::Sparse {
-            weights.push(SparseWeights::resolve(store, block.sublayer).unwrap());
+            weights.push(SparseWeights::resolve(store, &format!("layers.{}.attention", block.sublayer)).unwrap());
         }
     }
     (stream, plan, pool, ws, weights)
@@ -910,7 +910,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
         if block.mixer != NemoMixer::Sparse {
             continue;
         }
-        let w = SparseWeights::resolve(store, block.sublayer).unwrap();
+        let w = SparseWeights::resolve(store, &format!("layers.{}.attention", block.sublayer)).unwrap();
         let state = pool.sparse_state(sparse_index, 0);
         let pref = format!("call0.block{block_index}");
         let raw_in = golden
@@ -1044,7 +1044,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                 .filter(|b| b.mixer == NemoMixer::Sparse)
                 .position(|b| b.sublayer == cfg.blocks[3].sublayer)
                 .unwrap();
-            let w = SparseWeights::resolve(store, cfg.blocks[3].sublayer).unwrap();
+            let w = SparseWeights::resolve(store, &format!("layers.{}.attention", cfg.blocks[3].sublayer)).unwrap();
             let state = long_pool.sparse_state(sparse_index, 0);
             let chunk_in = DeviceBuf::new(chunk * hidden * 2).unwrap();
             let chunk_out = DeviceBuf::new(chunk * hidden * 2).unwrap();

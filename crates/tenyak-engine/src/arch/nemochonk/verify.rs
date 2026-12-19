@@ -3,6 +3,7 @@
 //! copied: a partial acceptance replays the recorded projections through the
 //! same conv and state kernels over the accepted rows.
 
+use super::mtp::NemoMtp;
 use crate::forward::Engine;
 use crate::spec::{Packed, RollbackOut, SpecSeq, SpecStep, VerifyModel};
 
@@ -28,27 +29,44 @@ impl VerifyModel for NemoVerify {
         _: (),
     ) -> Result<RollbackOut, String> {
         let &Packed { offs, lens, .. } = p;
-        let (rt, n) = e.split_nemo_mut();
-        let gdp_layers = n.gdp_layer_count();
         let mut rollbacks = 0usize;
-        for (j, seq) in seqs.iter().enumerate() {
-            let acc = steps[j].accepted;
-            if stopped[j] || acc == seq.drafts.len() {
-                continue;
+        let mut head_rewinds = 0usize;
+        {
+            let (rt, n) = e.split_nemo_mut();
+            let gdp_layers = n.gdp_layer_count();
+            for (j, seq) in seqs.iter().enumerate() {
+                let acc = steps[j].accepted;
+                if stopped[j] || acc == seq.drafts.len() {
+                    continue;
+                }
+                let rows = acc + 1;
+                let input_bank = 1 - n.state.live_bank(seq.slot);
+                for layer in 0..gdp_layers {
+                    n.replay_gdp(rt, layer, offs[j], rows, seq.slot, input_bank)?;
+                }
+                n.state.seq_len[seq.slot] = lens[j] + rows;
+                rt.last_rows[seq.slot] = rows;
+                rt.last_off[seq.slot] = offs[j];
+                rollbacks += 1;
             }
-            let rows = acc + 1;
-            let input_bank = 1 - n.state.live_bank(seq.slot);
-            for layer in 0..gdp_layers {
-                n.replay_gdp(rt, layer, offs[j], rows, seq.slot, input_bank)?;
+            if let Some(mtp) = n.drafter.get_mut::<NemoMtp>() {
+                for (j, seq) in seqs.iter().enumerate() {
+                    if !seq.sync_head || stopped[j] {
+                        continue;
+                    }
+                    let acc = steps[j].accepted;
+                    let keep = lens[j] + acc.min(seq.head_valid);
+                    let old = mtp.rows[seq.slot];
+                    if old > keep {
+                        head_rewinds += (old <= lens[j] + acc) as usize;
+                        mtp.rows[seq.slot] = keep;
+                    }
+                }
             }
-            n.state.seq_len[seq.slot] = lens[j] + rows;
-            rt.last_rows[seq.slot] = rows;
-            rt.last_off[seq.slot] = offs[j];
-            rollbacks += 1;
         }
         Ok(RollbackOut {
             rollbacks,
-            head_rewinds: 0,
+            head_rewinds,
         })
     }
 

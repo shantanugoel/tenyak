@@ -326,7 +326,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                 }
                 NemoFfn::Moe => {
                     let layer = spec.sublayer;
-                    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+                    let moe = MoeWeights::resolve(store, &format!("layers.{layer}"), cfg).unwrap();
                     // Shared expert.
                     let shared = FfnWeights::resolve(
                         store,
@@ -738,7 +738,7 @@ fn ffn_negative_controls(
     let f = |name: &str| forward.f32s(&format!("{prefix}.{name}")).unwrap();
     let spec = &cfg.blocks[block];
     let layer = spec.sublayer;
-    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+    let moe = MoeWeights::resolve(store, &format!("layers.{layer}"), cfg).unwrap();
     let hidden = fx.hidden;
     let latent = cfg.expert_latent;
     let topk = cfg.expert_topk;
@@ -874,7 +874,7 @@ fn decode_row_invariance(
         .unwrap();
     let spec = &cfg.blocks[block];
     let layer = spec.sublayer;
-    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+    let moe = MoeWeights::resolve(store, &format!("layers.{layer}"), cfg).unwrap();
     let shortcut = forward
         .f32s(&format!("block.{block}.entry.shortcut_normed"))
         .unwrap();
@@ -984,7 +984,7 @@ fn raw_w1_row_invariance(
         .unwrap();
     let spec = &cfg.blocks[block];
     let layer = spec.sublayer;
-    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+    let moe = MoeWeights::resolve(store, &format!("layers.{layer}"), cfg).unwrap();
     let latent = cfg.expert_latent;
     let inter = cfg.expert_hidden;
     let rows_max = 16usize;
@@ -1286,7 +1286,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                 NemoFfn::Moe => {
                     moe_blocks += 1;
                     let layer = spec.sublayer;
-                    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+                    let moe = MoeWeights::resolve(store, &format!("layers.{layer}"), cfg).unwrap();
                     let shortcut_bits = read_bf16_bits(
                         &golden,
                         &format!("call{call}.block{block}.ffn.in.1"),

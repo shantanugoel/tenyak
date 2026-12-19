@@ -65,6 +65,26 @@ extern "C" {
         h: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_mtp_norm(
+        x: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        h: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_mtp_add_norm(
+        a: *const c_void,
+        b: *const c_void,
+        weight: *const c_void,
+        residual: *mut c_void,
+        out: *mut c_void,
+        rows: c_int,
+        h: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_mxfp8_quant(
         x: *const c_void,
         q: *mut c_void,
@@ -509,6 +529,56 @@ pub fn residual(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn mtp_norm(
+    stream: &Stream,
+    x: *const c_void,
+    weight: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    h: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_mtp_norm(
+            x,
+            weight,
+            out,
+            rows as c_int,
+            h as c_int,
+            eps,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn mtp_add_norm(
+    stream: &Stream,
+    a: *const c_void,
+    b: *const c_void,
+    weight: *const c_void,
+    residual: *mut c_void,
+    out: *mut c_void,
+    rows: usize,
+    h: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_mtp_add_norm(
+            a,
+            b,
+            weight,
+            residual,
+            out,
+            rows as c_int,
+            h as c_int,
+            eps,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
 pub fn mxfp8_quant(
     stream: &Stream,
     x: *const c_void,

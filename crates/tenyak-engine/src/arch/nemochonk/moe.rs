@@ -32,10 +32,12 @@ pub(crate) struct MoeWeights<'a> {
 }
 
 impl<'a> MoeWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, layer: usize, cfg: &C) -> Result<Self, String> {
+    /// Resolve a MoE layer's weights from a name prefix such as `layers.5` or
+    /// `mtp_layers.0`.
+    pub(crate) fn resolve(store: &'a ModelStore, prefix: &str, cfg: &C) -> Result<Self, String> {
         let id = |name: &str| {
             store
-                .require(&format!("layers.{layer}.{name}"))
+                .require(&format!("{prefix}.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {

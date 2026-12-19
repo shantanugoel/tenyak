@@ -603,6 +603,7 @@ pub(crate) struct StoreCaps {
 
 const QWEN4_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp, DrafterKind::Dflash2];
 const INKLING2_DRAFTERS: &[DrafterKind] = &[DrafterKind::Dspark];
+const NEMO_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp];
 const QWEN4_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8, KvDtype::Nvfp4];
 const INKLING2_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8];
 
@@ -700,7 +701,7 @@ impl ModelArch {
                 sequence_fork: true,
                 coded_weights: false,
                 qsa_indexer: true,
-                drafters: &[],
+                drafters: NEMO_DRAFTERS,
                 vision: false,
                 video: false,
                 mrope: false,

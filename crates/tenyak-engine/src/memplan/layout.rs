@@ -1783,13 +1783,17 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     if inputs.vision.is_some() {
         return Err(invalid("NemoChonk does not support vision yet".into()));
     }
-    let state = NemoStatePlan::with_granularity(
+    let mtp_built = inputs.mtp_built();
+    let sparse_layers = cfg.attention_layers().count()
+        + if mtp_built { cfg.mtp_layers } else { 0 };
+    let state = NemoStatePlan::with_sparse_layers(
         cfg,
         inputs.slots,
         inputs.max_len,
         paged,
         inputs.kv_dtype,
         if paged { inputs.granularity as usize } else { 1 },
+        sparse_layers,
     )
     .map_err(invalid)?;
     let kv_slot = paged.then_some(KvSlotModel::NemoChonk(state));
@@ -1806,8 +1810,18 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             kv_counted, 1, 0, Lifetime::Boot, RowKind::Required, false));
     }
     use crate::arch::nemochonk::runner::{capacity, workspace_tables};
-    let with_record = inputs.mtp_built();
-    for table in workspace_tables(cfg, capacity(inputs.max_tokens).max(1), inputs.max_len, inputs.logits_rows.max(1), with_record) {
+    let with_record = mtp_built;
+    let max_tokens = capacity(inputs.max_tokens).max(1);
+    for table in workspace_tables(cfg, max_tokens, inputs.max_len, inputs.logits_rows.max(1), with_record) {
+        base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
+            .map_err(invalid)?);
+    }
+    if mtp_built {
+        let table = crate::arch::nemochonk::mtp::specs(
+            cfg,
+            inputs.slots,
+            crate::arch::nemochonk::mtp::max_rows(max_tokens),
+        );
         base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
             .map_err(invalid)?);
     }
@@ -1820,7 +1834,12 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     // The same rows the runner's snapshot buffer and the prefix pool hold:
     // one live GDP bank plus conv history per GDP layer.
     let state_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
-    let raw_snap = if inputs.slots == 0 { 0 } else { state.snapshot_bytes() as u64 };
+    let raw_snap = if inputs.slots == 0 {
+        0
+    } else {
+        state.snapshot_bytes() as u64
+            + if mtp_built { cfg.hidden as u64 * 2 } else { 0 }
+    };
     if raw_snap > 0 {
         let snap_seg = align_up(raw_snap.max(4), 256).map_err(invalid)?;
         base.push(ledger.add(

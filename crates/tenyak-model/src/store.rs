@@ -138,7 +138,8 @@ fn holder_import_plan(bytes: usize, views: &[(usize, usize, usize)]) -> Result<V
 /// Options controlling which tensors [`ModelStore`] warms and counts as resident.
 #[derive(Debug, Clone, Copy)]
 pub struct StoreOptions {
-    /// Whether `mtp.*` tensors are warmed and counted toward [`ModelStore::all_resident`].
+    /// Whether the checkpoint's drafter tensors (`mtp.*`, or NemoChonk's
+    /// `mtp_*`) are warmed and counted toward [`ModelStore::all_resident`].
     pub include_mtp: bool,
 }
 
@@ -235,6 +236,11 @@ fn is_companion_name(name: &str) -> bool {
 
 fn prefixes_overlap(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// Whether a tensor belongs to the checkpoint's own drafter.
+fn is_mtp_name(name: &str) -> bool {
+    name.starts_with("mtp.") || name.starts_with("mtp_")
 }
 
 /// A byte range of one shard file.
@@ -473,7 +479,7 @@ pub fn visit_residency(
 ) -> ResidencyTotals {
     let mut t = ResidencyTotals::default();
     let should_warm = |i: &TensorInfo| -> bool {
-        !policy.is_host_stream(&i.name) && (include_mtp || !i.name.starts_with("mtp."))
+        !policy.is_host_stream(&i.name) && (include_mtp || !is_mtp_name(&i.name))
     };
     for i in infos {
         if !should_warm(i) || is_companion[i.id] {
@@ -1492,7 +1498,7 @@ impl ModelStore {
     /// toward [`ModelStore::all_resident`].
     pub fn should_warm(&self, info: &TensorInfo) -> bool {
         !self.policy.is_host_stream(&info.name)
-            && (self.include_mtp || !info.name.starts_with("mtp."))
+            && (self.include_mtp || !is_mtp_name(&info.name))
     }
 
     /// Whether every weight the engine will actually read is fully resident

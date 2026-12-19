@@ -40,6 +40,7 @@ pub struct NemoConfig {
     pub index_topk: usize,
     pub blocks: Vec<NemoBlock>,
     pub mtp_layers: usize,
+    pub mtp_depth: usize,
     pub vision_layers: usize,
     pub max_context: usize,
 }
@@ -246,6 +247,40 @@ impl NemoConfig {
                 "NemoChonk supports planning one MTP layer with megatron norm".into(),
             ));
         }
+        let mtp_depth = if mtp_layers == 0 {
+            0
+        } else {
+            let depth = number("/mtp/depth")?;
+            if depth > 3 {
+                return Err(fail(
+                    "NemoChonk supports an MTP depth of 1, 2 or 3".into(),
+                ));
+            }
+            for (key, want) in [
+                ("/mtp/nope", json!("nope")),
+                ("/mtp/is_moe", json!(true)),
+                ("/mtp/shortcut_moe", json!(true)),
+                ("/mtp/dsa/sharing", Value::Null),
+                ("/mtp/dsa/fp8_indexer", json!(true)),
+                ("/mtp/dsa/rope_head_dim", json!(0)),
+                ("/mtp/dsa/match_nope", json!(true)),
+                ("/mtp/dsa/ssmax_scaling", json!(false)),
+                ("/mtp/dsa/norm_eps", json!(1e-6)),
+                ("/mtp/dsa/n_heads", json!(Self::INDEX_HEADS)),
+                ("/mtp/dsa/head_dim", json!(Self::INDEX_DIM)),
+            ] {
+                let got = p.pointer(key).unwrap_or(&Value::Null);
+                if *got != want {
+                    return Err(fail(format!(
+                        "NemoChonk {key} must be {want} (got {got})"
+                    )));
+                }
+            }
+            if p.pointer("/mtp/dsa/topk") != Some(&json!(number("/dsa/topk")?)) {
+                return Err(fail("NemoChonk MTP top-k must match the trunk".into()));
+            }
+            depth
+        };
         let cfg = Self {
             hidden: number("/dim")?,
             dense: number("/hidden_dim")?,
@@ -257,6 +292,7 @@ impl NemoConfig {
             index_topk: number("/dsa/topk")?,
             blocks,
             mtp_layers,
+            mtp_depth,
             vision_layers: if p["vision_encoder"].is_null() {
                 0
             } else {

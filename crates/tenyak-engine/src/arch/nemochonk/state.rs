@@ -573,6 +573,38 @@ impl crate::slots::SlotState for StatePool {
     }
 }
 
+impl StatePool {
+    /// Trunk sparse layers carry `trunk_rows`; the appended MTP slices carry
+    /// `mtp_rows` (0 when the drafter has not written its rows).
+    pub fn kv_ranges_split(&self, slot: usize, trunk_rows: usize, mtp_rows: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v = Vec::new();
+        for layer in 0..self.sparse_layers {
+            let rows = if layer < self.plan.trunk_sparse_layers { trunk_rows } else { mtp_rows };
+            let n = rows.saturating_mul(self.plan.kv_row);
+            if let Some(kv) = &self.kv {
+                v.push((kv.at(layer, slot), n));
+            } else {
+                if let Some(k) = &self.k {
+                    v.push((k.at(layer, slot), n));
+                }
+                if let Some(vv) = &self.v {
+                    v.push((vv.at(layer, slot), n));
+                }
+            }
+        }
+        v
+    }
+
+    pub fn idx_ranges_split(&self, slot: usize, trunk_rows: usize, mtp_rows: usize) -> Vec<(*mut c_void, usize)> {
+        (0..self.sparse_layers)
+            .map(|layer| {
+                let rows = if layer < self.plan.trunk_sparse_layers { trunk_rows } else { mtp_rows };
+                (self.indexer.at(layer, slot), rows.saturating_mul(self.plan.index_row))
+            })
+            .collect()
+    }
+}
+
 impl PrefixState for StatePool {
     fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let n = self.gdp_layers.len();
@@ -588,28 +620,11 @@ impl PrefixState for StatePool {
     }
 
     fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
-        let mut v = Vec::new();
-        for layer in 0..self.sparse_layers {
-            let n = r.saturating_mul(self.plan.kv_row);
-            if let Some(kv) = &self.kv {
-                v.push((kv.at(layer, slot), n));
-            } else {
-                if let Some(k) = &self.k {
-                    v.push((k.at(layer, slot), n));
-                }
-                if let Some(vv) = &self.v {
-                    v.push((vv.at(layer, slot), n));
-                }
-            }
-        }
-        v
+        self.kv_ranges_split(slot, r, r)
     }
 
     fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
-        let n = r.saturating_mul(self.plan.index_row);
-        (0..self.sparse_layers)
-            .map(|layer| (self.indexer.at(layer, slot), n))
-            .collect()
+        self.idx_ranges_split(slot, r, r)
     }
 
     fn kv_token_bytes(&self) -> usize {
@@ -649,6 +664,7 @@ mod tests {
             index_topk: 2048,
             blocks,
             mtp_layers: 0,
+            mtp_depth: 0,
             vision_layers: 0,
             max_context: 1 << 20,
         }

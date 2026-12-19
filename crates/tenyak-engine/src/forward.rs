@@ -410,6 +410,10 @@ impl Engine {
         self.runner.restore_point_meta(slot, meta);
     }
 
+    pub fn point_aux_rows(&self, meta: &[u8]) -> usize {
+        self.runner.point_aux_rows(meta)
+    }
+
     pub fn last_rows(&self, slot: usize) -> usize {
         self.rt.last_rows[slot]
     }

@@ -999,7 +999,88 @@ __global__ __launch_bounds__(256) void k_nemo_moe_combine_norm(
         normed[(size_t)t * latent + n] = __float2bfloat16_rn(y);
     }
 }
+// The MTP layer's RMSNorms use the served reference's rounding: normalize
+// the input (or the unrounded float32 sum for the fused variants), round the
+// normalized value to bf16, multiply by the bf16 weight, round again.
+constexpr int MtpNormThreads = 256;
+
+__global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_norm(
+    const bf16 *__restrict__ x, const bf16 *__restrict__ weight,
+    bf16 *__restrict__ out, int h, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const bf16 *xr = x + (size_t)row * h;
+    bf16 *orow = out + (size_t)row * h;
+    float sumsq = 0.f;
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const float v = ty_to_f(xr[i]);
+        sumsq = fmaf(v, v, sumsq);
+    }
+    sumsq = ty_warp_sum(sumsq);
+    __shared__ float red[MtpNormThreads / 32];
+    if (lane == 0) red[warp] = sumsq;
+    __syncthreads();
+    float total = 0.f;
+    for (int w = 0; w < MtpNormThreads / 32; ++w) total += red[w];
+    const float inv = rsqrtf(total / (float)h + eps);
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const bf16 xn = ty_to_b(ty_to_f(xr[i]) * inv);
+        orow[i] = ty_to_b(ty_to_f(xn) * ty_to_f(weight[i]));
+    }
+}
+
+__global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_add_norm(
+    const bf16 *__restrict__ a, const bf16 *__restrict__ b,
+    const bf16 *__restrict__ weight, bf16 *__restrict__ residual,
+    bf16 *__restrict__ out, int h, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const bf16 *ar = a + (size_t)row * h;
+    const bf16 *br = b + (size_t)row * h;
+    bf16 *outrow = out + (size_t)row * h;
+    bf16 *resrow = residual + (size_t)row * h;
+    float sumsq = 0.f;
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const float s = ty_to_f(ar[i]) + ty_to_f(br[i]);
+        sumsq = fmaf(s, s, sumsq);
+    }
+    sumsq = ty_warp_sum(sumsq);
+    __shared__ float red[MtpNormThreads / 32];
+    if (lane == 0) red[warp] = sumsq;
+    __syncthreads();
+    float total = 0.f;
+    for (int w = 0; w < MtpNormThreads / 32; ++w) total += red[w];
+    const float inv = rsqrtf(total / (float)h + eps);
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const float s = ty_to_f(ar[i]) + ty_to_f(br[i]);
+        resrow[i] = ty_to_b(s);
+        const bf16 xn = ty_to_b(s * inv);
+        outrow[i] = ty_to_b(ty_to_f(xn) * ty_to_f(weight[i]));
+    }
+}
 } // namespace
+
+extern "C" int ty_nemo_mtp_norm(const void *x, const void *weight, void *out, int rows,
+                                int h, float eps, void *stream) {
+    if (rows <= 0) return 0;
+    if (h <= 0) return -1;
+    k_nemo_mtp_norm<<<rows, MtpNormThreads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)weight, (bf16 *)out, h, eps);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_mtp_add_norm(const void *a, const void *b, const void *weight,
+                                    void *residual, void *out, int rows, int h, float eps,
+                                    void *stream) {
+    if (rows <= 0) return 0;
+    if (h <= 0) return -1;
+    k_nemo_mtp_add_norm<<<rows, MtpNormThreads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)a, (const bf16 *)b, (const bf16 *)weight, (bf16 *)residual,
+        (bf16 *)out, h, eps);
+    return (int)cudaGetLastError();
+}
 
 extern "C" int ty_nemo_mxfp8_quant(const void *x, void *q, void *s, int rows, int k,
                                    void *stream) {

@@ -697,11 +697,28 @@ impl ModelRunner {
     }
 
     pub fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
-        self.prefix_state().capture_point_meta(slot)
+        match self {
+            Self::Nemo(n) => n.capture_point_meta(slot),
+            _ => self.prefix_state().capture_point_meta(slot),
+        }
     }
 
     pub fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
-        self.prefix_state_mut().restore_point_meta(slot, meta)
+        match self {
+            Self::Nemo(n) => n.restore_point_meta(slot, meta),
+            _ => self.prefix_state_mut().restore_point_meta(slot, meta),
+        }
+    }
+
+    /// The logical drafter rows encoded in a point's metadata (NemoChonk's
+    /// MTP pending-row count; 0 for models with their own aux banks).
+    pub fn point_aux_rows(&self, meta: &[u8]) -> usize {
+        match self {
+            Self::Nemo(_) if meta.len() >= 8 => {
+                u64::from_le_bytes(meta[..8].try_into().unwrap()) as usize
+            }
+            _ => 0,
+        }
     }
 
     pub fn prefix_snapshot_bytes(&self) -> usize {
@@ -734,6 +751,9 @@ impl ModelRunner {
         r: usize,
         aux_rows: usize,
     ) -> Vec<(*mut c_void, usize, Part)> {
+        if let Self::Nemo(n) = self {
+            return n.prefix_store_ranges(slot, r, aux_rows);
+        }
         let state = self.prefix_state();
         let mut v: Vec<(*mut c_void, usize, Part)> = state
             .kv_ranges(slot, r)
@@ -785,6 +805,9 @@ impl ModelRunner {
         idx_copy: bool,
         aux_copy: bool,
     ) -> Vec<(*mut c_void, *mut c_void, usize, bool)> {
+        if let Self::Nemo(n) = self {
+            return n.prefix_copy_ranges(src, dst, r, aux_rows, kv_copy, idx_copy, aux_copy);
+        }
         let state = self.prefix_state();
         let mut ranges: Vec<(*mut c_void, *mut c_void, usize, bool)> = state
             .kv_ranges(src, r)

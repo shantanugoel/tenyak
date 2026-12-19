@@ -12,6 +12,7 @@ use tenyak_model::{ModelConfig, ModelStore};
 
 use super::{
     ffn::{FfnWeights, FfnWorkspace},
+    mtp::{self, NemoMtp},
     gdp::{self, GdpBanks, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
     head::{HeadWeights, HeadWorkspace},
     moe::{MoeWeights, MoeWorkspace},
@@ -110,13 +111,13 @@ pub(crate) struct Workspace {
     input: DeviceBuf,
     shortcut: DeviceBuf,
     update: DeviceBuf,
-    hidden: DeviceBuf,
-    logits: DeviceBuf,
+    pub(crate) hidden: DeviceBuf,
+    pub(crate) logits: DeviceBuf,
     gdp: Option<(GdpWorkspace, GdpPrefillWorkspace)>,
-    sparse: Option<SparseWorkspace>,
-    ffn: Option<FfnWorkspace>,
-    moe: Option<MoeWorkspace>,
-    head: HeadWorkspace,
+    pub(crate) sparse: Option<SparseWorkspace>,
+    pub(crate) ffn: Option<FfnWorkspace>,
+    pub(crate) moe: Option<MoeWorkspace>,
+    pub(crate) head: HeadWorkspace,
     record: Option<DeviceBuf>,
     bytes: usize,
 }
@@ -306,9 +307,9 @@ impl Workspace {
 }
 
 pub struct NemoRunner {
-    cfg: C,
+    pub(crate) cfg: C,
     blocks: Vec<Block>,
-    embed: usize,
+    pub(crate) embed: usize,
     readout: Read,
     expert_tables_ready: bool,
     pub(crate) capture_stream_tail: bool,
@@ -354,9 +355,33 @@ impl NemoRunner {
             return Err("NemoChonk needs nonzero row budgets".into());
         }
         let max_tokens = capacity(max_tokens);
-        let state = StatePool::build(cfg, &StatePlan::new(cfg, slots, max_len, paged, kv_dtype)?)?;
-        let with_record = include_mtp && cfg.mtp_layers > 0;
-        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, with_record)?;
+        let mtp_built = include_mtp
+            && cfg.mtp_layers > 0
+            && store.tensor("mtp_linear.weight").is_some();
+        let sparse_layers = cfg.attention_layers().count()
+            + if mtp_built { cfg.mtp_layers } else { 0 };
+        let granularity = if paged {
+            let g = tenyak_cuda::VmmRange::granularity();
+            if g == 0 {
+                return Err("kv_k: the CUDA virtual memory API is not available".into());
+            }
+            g
+        } else {
+            1
+        };
+        let state = StatePool::build(
+            cfg,
+            &StatePlan::with_sparse_layers(
+                cfg,
+                slots,
+                max_len,
+                paged,
+                kv_dtype,
+                granularity,
+                sparse_layers,
+            )?,
+        )?;
+        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built)?;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
             let l = block.sublayer;
@@ -406,6 +431,16 @@ impl NemoRunner {
                     .transpose()?,
             });
         }
+        let drafter = if mtp_built {
+            ActiveDrafter::new(NemoMtp::new(
+                cfg,
+                store,
+                slots,
+                mtp::max_rows(max_tokens),
+            )?)
+        } else {
+            ActiveDrafter::default()
+        };
         Ok(Self {
             cfg: (**cfg).clone(),
             blocks,
@@ -413,21 +448,36 @@ impl NemoRunner {
             embed: id(store, "tok_embeddings.weight")?,
             state,
             ws,
-            drafter: ActiveDrafter::default(),
+            drafter,
             expert_tables_ready: false,
             capture_stream_tail: false,
             last_rows: 0,
         })
     }
 
+    /// Verify-forward cost in milliseconds at 8k context, measured on the real
+    /// checkpoint for 1, 2, 4, 8 and 16 rows (linear between those points;
+    /// `tmp/nemo-mtp/engine/verify-times-8k.log`).
     pub(crate) fn step_cost(&self, rows: usize) -> f64 {
-        1.0 + rows as f64 * 0.1
+        const ROWS: [usize; 5] = [1, 2, 4, 8, 16];
+        const MS: [f64; 5] = [41.831, 46.193, 51.037, 60.589, 74.643];
+        if rows <= ROWS[0] {
+            return MS[0];
+        }
+        for i in 1..ROWS.len() {
+            if rows <= ROWS[i] {
+                let frac = (rows - ROWS[i - 1]) as f64 / (ROWS[i] - ROWS[i - 1]) as f64;
+                return MS[i - 1] + frac * (MS[i] - MS[i - 1]);
+            }
+        }
+        let slope = (MS[4] - MS[3]) / (ROWS[4] - ROWS[3]) as f64;
+        MS[4] + (rows - ROWS[4]) as f64 * slope
     }
 
     pub(crate) fn draft_vocab_policy(&self) -> DraftVocabPolicy {
         DraftVocabPolicy {
-            draft_prefix: 0,
-            special_first: 0,
+            draft_prefix: mtp::DRAFT_PREFIX,
+            special_first: self.cfg.vocab as u32,
             unpadded_vocab: self.cfg.vocab,
         }
     }
@@ -476,7 +526,8 @@ impl NemoRunner {
             let sizes: Vec<usize> = self
                 .state
                 .pieces_at(0)
-                .iter()
+                .into_iter()
+                .chain(self.drafter.prefix_pieces(0))
                 .map(|p| p.1)
                 .collect();
             let aux = crate::runner::aux_ranges(&self.drafter, 0, 0, 0).len();
@@ -493,7 +544,13 @@ impl NemoRunner {
             self.prefix_kv_token_bytes(),
             pieces.as_deref(),
         );
-        h.update_u64(0); // no drafter yet
+        if self.drafter.is::<NemoMtp>() {
+            h.update_u64(1);
+            h.update_u64(c.mtp_layers as u64);
+            h.update_u64(c.mtp_depth as u64);
+        } else {
+            h.update_u64(0);
+        }
         crate::fingerprint::aux_banks(&mut h, &[]);
         h.finish()
     }
@@ -502,16 +559,108 @@ impl NemoRunner {
         self.state.kv_token_bytes()
     }
 
+    pub(crate) fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
+        self.drafter
+            .get::<NemoMtp>()
+            .map_or_else(Vec::new, |m| m.capture_meta(slot))
+    }
+
+    pub(crate) fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
+        if let Some(m) = self.drafter.get_mut::<NemoMtp>() {
+            m.restore_meta(slot, meta);
+        }
+    }
+
+    /// MTP KV/indexer rows valid for `slot` (the deferred pending row is not
+    /// stored; the draft step writes it before reading).
+    pub(crate) fn mtp_rows(&self, slot: usize, len: usize) -> usize {
+        let has_mtp = self.state.sparse_layers > self.state.plan.trunk_sparse_layers;
+        if !has_mtp {
+            return len;
+        }
+        self.drafter
+            .get::<NemoMtp>()
+            .map_or(0, |m| m.filled[slot])
+            .min(len)
+    }
+
+    /// Ranges for a snapshot store or restore: the trunk's sparse layers use
+    /// `r` rows and the MTP slice only its valid rows.
+    pub(crate) fn prefix_store_ranges(
+        &self,
+        slot: usize,
+        r: usize,
+        aux_rows: usize,
+    ) -> Vec<(*mut c_void, usize, crate::prefixstore::Part)> {
+        let has_mtp = self.state.sparse_layers > self.state.plan.trunk_sparse_layers;
+        let mtp_rows = if has_mtp {
+            aux_rows.saturating_sub(1).min(r)
+        } else {
+            r
+        };
+        let mut v: Vec<_> = self
+            .state
+            .kv_ranges_split(slot, r, mtp_rows)
+            .into_iter()
+            .map(|(p, n)| (p, n, crate::prefixstore::Part::Kv))
+            .collect();
+        v.extend(
+            self.state
+                .idx_ranges_split(slot, r, mtp_rows)
+                .into_iter()
+                .map(|(p, n)| (p, n, crate::prefixstore::Part::Idx)),
+        );
+        v
+    }
+
+    /// Copy ranges: the MTP slice has `aux_rows - 1` valid rows for a synced
+    /// prefix (`0` when the drafter never wrote).
+    pub(crate) fn prefix_copy_ranges(
+        &self,
+        src: usize,
+        dst: usize,
+        r: usize,
+        aux_rows: usize,
+        kv_copy: bool,
+        idx_copy: bool,
+        _aux_copy: bool,
+    ) -> Vec<(*mut c_void, *mut c_void, usize, bool)> {
+        let has_mtp = self.state.sparse_layers > self.state.plan.trunk_sparse_layers;
+        let mtp_rows = if has_mtp {
+            aux_rows.saturating_sub(1).min(r)
+        } else {
+            r
+        };
+        let mut ranges: Vec<_> = self
+            .state
+            .kv_ranges_split(src, r, mtp_rows)
+            .into_iter()
+            .zip(self.state.kv_ranges_split(dst, r, mtp_rows))
+            .map(|(s, d)| (d.0, s.0, s.1, kv_copy))
+            .collect();
+        ranges.extend(
+            self.state
+                .idx_ranges_split(src, r, mtp_rows)
+                .into_iter()
+                .zip(self.state.idx_ranges_split(dst, r, mtp_rows))
+                .map(|(s, d)| (d.0, s.0, s.1, idx_copy)),
+        );
+        ranges
+    }
+
     pub(crate) fn prefix_digest_parts(
         &self,
         slot: usize,
         len: usize,
     ) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
-        vec![
-            ("trunk kv", self.state.kv_ranges(slot, len)),
-            ("trunk indexer", self.state.idx_ranges(slot, len)),
+        let mtp_rows = self.mtp_rows(slot, len);
+        let mut v = vec![
+            ("trunk kv", self.state.kv_ranges_split(slot, len, mtp_rows)),
+            ("trunk indexer", self.state.idx_ranges_split(slot, len, mtp_rows)),
             ("running", self.state.pieces_at(slot)),
-        ]
+        ];
+        v.extend(self.drafter.digest_parts(slot));
+        v
     }
 
     pub(crate) fn gdp_layer_count(&self) -> usize {
@@ -758,7 +907,7 @@ impl NemoRunner {
             }
             NemoMixer::Sparse => {
                 let ws = self.ws.sparse.as_ref().unwrap();
-                let weights = SparseWeights::resolve(&rt.store, sub)?;
+                let weights = SparseWeights::resolve(&rt.store, &format!("layers.{sub}.attention"))?;
                 let state = self.state.sparse_state(bank, 0);
                 if let Some((slot, pos)) = batch.origin {
                     ws.prefill(s, &weights, state, slot, input, update, pos, t)?;
@@ -792,7 +941,7 @@ impl NemoRunner {
     fn fill_expert_table(&self, rt: &Runtime, i: usize) -> Result<(), String> {
         if let Some(table) = &self.blocks[i].expert_table {
             let sub = self.cfg.blocks[i].sublayer;
-            MoeWorkspace::fill_table(&MoeWeights::resolve(&rt.store, sub, &self.cfg)?, table)?;
+            MoeWorkspace::fill_table(&MoeWeights::resolve(&rt.store, &format!("layers.{sub}"), &self.cfg)?, table)?;
         }
         Ok(())
     }
@@ -830,7 +979,7 @@ impl NemoRunner {
                 NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
                 NemoFfn::Moe => {
                     let moe = self.ws.moe.as_ref().unwrap();
-                    let weights = MoeWeights::resolve(&rt.store, sub, &self.cfg)?;
+                    let weights = MoeWeights::resolve(&rt.store, &format!("layers.{sub}"), &self.cfg)?;
                     let table = block.expert_table.as_ref().unwrap();
                     if batch.origin.is_some() {
                         moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;

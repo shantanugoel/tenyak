@@ -31,10 +31,12 @@ pub(crate) struct SparseWeights<'a> {
 }
 
 impl<'a> SparseWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, layer: usize) -> Result<Self, String> {
+    /// Resolve a sparse attention layer's weights from a name prefix such as
+    /// `layers.5.attention` or `mtp_layers.0.attention`.
+    pub(crate) fn resolve(store: &'a ModelStore, prefix: &str) -> Result<Self, String> {
         let id = |name: &str| {
             store
-                .require(&format!("layers.{layer}.attention.{name}"))
+                .require(&format!("{prefix}.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {

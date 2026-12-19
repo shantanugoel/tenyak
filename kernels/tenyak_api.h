@@ -47,6 +47,10 @@ extern "C" {
 typedef struct TyLt TyLt;
 
 /* ---- tenyak_nemochonk.cu ---- */
+int ty_nemo_mtp_norm(const void *x, const void *weight, void *out, int rows, int h, float eps,
+                     void *stream);
+int ty_nemo_mtp_add_norm(const void *a, const void *b, const void *weight, void *residual,
+                         void *out, int rows, int h, float eps, void *stream);
 int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const void *a_log,
                        const void *dt_bias, const void *norm_weight, const int *slots,
                        const int *banks, const int *group_starts, int ngroups, void *conv_bank0,
