@@ -23,48 +23,48 @@ __device__ __forceinline__ void mma_m16n8k32_mxfp8(float *d, const uint32_t *a,
           "n"(BID));
 }
 
-__device__ __forceinline__ void expand_e2m1_16(const uint4 &packed, uint8_t out[32]) {
-    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        const uint32_t word = words[i >> 2];
-        const uint8_t byte = (uint8_t)((word >> (8u * (uint32_t)(i & 3))) & 0xffu);
-        out[2 * i] = nemo::e2m1_to_e4m3(byte & 0xfu);
-        out[2 * i + 1] = nemo::e2m1_to_e4m3(byte >> 4);
-    }
+// Expand one packed byte (two E2M1 nibbles) to two E4M3 bytes.
+__device__ __forceinline__ uint16_t expand_e2m1_byte(uint8_t b) {
+    return (uint16_t)nemo::e2m1_to_e4m3(b & 0xfu) |
+           ((uint16_t)nemo::e2m1_to_e4m3(b >> 4) << 8);
+}
+
+constexpr int EBM = 128, EBN = 64, EBK = 128, EPAD = 16, ELDS = 8;
+constexpr int ENWM = 4, ENWN = 2, ENT = 256;
+constexpr int EROW = EBK + EPAD;
+constexpr int EWM = EBM / ENWM, EWN = EBN / ENWN;
+constexpr int EMI = EWM / 16, ENI = EWN / 8;
+
+__host__ __device__ __forceinline__ size_t expert_prefill_smem() {
+    return (size_t)2 * EBM * EROW + (size_t)2 * EBN * EROW + (size_t)2 * EBM * ELDS +
+           (size_t)2 * EBN * ELDS + 256 * sizeof(uint16_t) + EBM * sizeof(int);
 }
 
 template <bool IsW1>
-__global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
+__global__ __launch_bounds__(ENT) void k_nemo_expert_mxfp4_gemm(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
     const nemo::ExpertPtrs *__restrict__ table, const int *__restrict__ tile_expert,
     const int *__restrict__ tile_start, const int *__restrict__ tile_count,
     const int *__restrict__ pair_token, void *__restrict__ out1, void *__restrict__ out2,
     int N, int K) {
-    constexpr int BKB = 128;
-    constexpr int BKS = 4;
-    constexpr int PADB = 16;
-    constexpr int LDS = 8;
-    constexpr int BM = 64, BN = 64, NWM = 2, NWN = 2;
-    constexpr int WM = 32, WN = 32, MI = 2, NI = 4;
-    constexpr int NTHREADS = 128;
-
-    __shared__ __align__(16) uint8_t sA[2][BM][BKB + PADB];
-    __shared__ __align__(16) uint8_t sB[2][BN][BKB + PADB];
-    __shared__ __align__(4) uint8_t sAs[2][BM][LDS];
-    __shared__ __align__(4) uint8_t sBs[2][BN][LDS];
-    __shared__ int sRowIdx[BM];
+    extern __shared__ __align__(16) unsigned char esmem[];
+    uint8_t *sA = esmem;
+    uint8_t *sB = sA + (size_t)2 * EBM * EROW;
+    uint8_t *sAs = sB + (size_t)2 * EBN * EROW;
+    uint8_t *sBs = sAs + (size_t)2 * EBM * ELDS;
+    uint16_t *sLut = reinterpret_cast<uint16_t *>(sBs + (size_t)2 * EBN * ELDS);
+    int *sRowIdx = reinterpret_cast<int *>(sLut + 256);
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    const int wm = warp / NWN;
-    const int wn = warp % NWN;
+    const int wm = warp / ENWN;
+    const int wn = warp % ENWN;
 
     const int tile = blockIdx.y;
-    const int n0 = blockIdx.x * BN;
+    const int n0 = blockIdx.x * EBN;
     const int cnt = tile_count[tile];
     if (cnt <= 0) return;
     const int e = tile_expert[tile];
@@ -73,39 +73,44 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
     const uint8_t *wq = IsW1 ? ep.w1_q : ep.w2_q;
     const uint8_t *ws = IsW1 ? ep.w1_s : ep.w2_s;
 
-    for (int m = tid; m < BM; m += NTHREADS) {
+    for (int i = tid; i < 256; i += ENT) sLut[i] = expand_e2m1_byte((uint8_t)i);
+    for (int m = tid; m < EBM; m += ENT) {
         if (m < cnt) sRowIdx[m] = (IsW1 && pair_token) ? pair_token[p0 + m] : (p0 + m);
         else sRowIdx[m] = -1;
     }
     __syncthreads();
 
+    const int active_rows = min(EBM, ((cnt + 15) / 16) * 16);
+    const int warp_row0 = wm * EWM;
     const int K32 = K >> 5;
     auto load_stage = [&](int kt, int buf) {
-        const int kb0 = kt * BKB;
-        const int ks0 = kt * BKS;
-        // A rows from the MXFP8 input; rows past cnt read row 0 then are ignored.
+        const int kb0 = kt * EBK;
+        const int ks0 = kt * (EBK / 32);
+        // A rows from the MXFP8 input; rows past active_rows are not read.
 #pragma unroll
-        for (int i = 0; i < (BM * (BKB / 16) + NTHREADS - 1) / NTHREADS; ++i) {
-            const int idx = i * NTHREADS + tid;
-            if (idx < BM * (BKB / 16)) {
+        for (int i = 0; i < (EBM * (EBK / 16) + ENT - 1) / ENT; ++i) {
+            const int idx = i * ENT + tid;
+            if (idx < EBM * (EBK / 16)) {
                 const int r = idx >> 3;
                 const int ch = idx & 7;
-                const int ridx = sRowIdx[r];
+                const bool ok = r < active_rows;
+                const int ridx = ok ? sRowIdx[r] : -1;
                 const uint8_t *src =
                     xq + (size_t)(ridx >= 0 ? ridx : 0) * K + kb0 + ch * 16;
-                ty_cp_async_16(&sA[buf][r][ch * 16], src, true);
+                ty_cp_async_16(&sA[(size_t)buf * EBM * EROW + r * EROW + ch * 16], src, ok);
             }
         }
-        if (tid < BM) {
-            const int ridx = sRowIdx[tid];
-            ty_cp_async_4(&sAs[buf][tid][0],
-                          xs + (size_t)(ridx >= 0 ? ridx : 0) * K32 + ks0, true);
+        if (tid < EBM) {
+            const bool ok = tid < active_rows;
+            const int ridx = ok ? sRowIdx[tid] : -1;
+            ty_cp_async_4(&sAs[(size_t)buf * EBM * ELDS + tid * ELDS],
+                          xs + (size_t)(ridx >= 0 ? ridx : 0) * K32 + ks0, ok);
         }
-        // B rows from packed MXFP4, expanded to their exact E4M3 codes here.
+        // B rows from packed MXFP4, expanded through the shared byte table.
 #pragma unroll
-        for (int i = 0; i < (BN * (BKB / 32) + NTHREADS - 1) / NTHREADS; ++i) {
-            const int idx = i * NTHREADS + tid;
-            if (idx < BN * (BKB / 32)) {
+        for (int i = 0; i < (EBN * (EBK / 32) + ENT - 1) / ENT; ++i) {
+            const int idx = i * ENT + tid;
+            if (idx < EBN * (EBK / 32)) {
                 const int r = idx >> 2;
                 const int ch = idx & 3;
                 const int g = n0 + r;
@@ -114,30 +119,37 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
                     packed = *reinterpret_cast<const uint4 *>(
                         wq + (size_t)g * (K >> 1) + (kb0 >> 1) + ch * 16);
                 }
-                uint8_t ex[32];
-                expand_e2m1_16(packed, ex);
-                *reinterpret_cast<uint4 *>(&sB[buf][r][ch * 32]) =
-                    *reinterpret_cast<const uint4 *>(ex);
-                *reinterpret_cast<uint4 *>(&sB[buf][r][ch * 32 + 16]) =
-                    *reinterpret_cast<const uint4 *>(ex + 16);
+                const uint32_t w[4] = {packed.x, packed.y, packed.z, packed.w};
+                uint32_t o[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t wd = w[j];
+                    o[2 * j] = (uint32_t)sLut[wd & 0xffu] |
+                               ((uint32_t)sLut[(wd >> 8) & 0xffu] << 16);
+                    o[2 * j + 1] = (uint32_t)sLut[(wd >> 16) & 0xffu] |
+                                   ((uint32_t)sLut[(wd >> 24) & 0xffu] << 16);
+                }
+                uint8_t *dst = &sB[(size_t)buf * EBN * EROW + r * EROW + ch * 32];
+                *reinterpret_cast<uint4 *>(dst) = make_uint4(o[0], o[1], o[2], o[3]);
+                *reinterpret_cast<uint4 *>(dst + 16) = make_uint4(o[4], o[5], o[6], o[7]);
             }
         }
-        if (tid < BN) {
+        if (tid < EBN) {
             const int g = n0 + tid;
-            ty_cp_async_4(&sBs[buf][tid][0],
+            ty_cp_async_4(&sBs[(size_t)buf * EBN * ELDS + tid * ELDS],
                           ws + (size_t)(g < N ? g : 0) * K32 + ks0, true);
         }
     };
 
-    float acc[MI][NI][4];
+    float acc[EMI][ENI][4];
 #pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
+    for (int mi = 0; mi < EMI; ++mi)
 #pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
+        for (int ni = 0; ni < ENI; ++ni)
 #pragma unroll
             for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.f;
 
-    const int niter = K / BKB;
+    const int niter = K / EBK;
     load_stage(0, 0);
     ty_cp_async_commit();
     ty_cp_async_wait<0>();
@@ -149,48 +161,57 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
             ty_cp_async_commit();
         }
         const int buf = kt & 1;
-        uint32_t sfa[MI], sfb[NI];
+        if (warp_row0 < cnt) {
+            const uint8_t *Ab = sA + (size_t)buf * EBM * EROW;
+            const uint8_t *Bb = sB + (size_t)buf * EBN * EROW;
+            const uint8_t *As = sAs + (size_t)buf * EBM * ELDS;
+            const uint8_t *Bs = sBs + (size_t)buf * EBN * ELDS;
+            uint32_t sfa[EMI], sfb[ENI];
 #pragma unroll
-        for (int mi = 0; mi < MI; ++mi) {
-            const int r0 = wm * WM + mi * 16 + gid;
-            const int r1 = r0 + 8;
-            sfa[mi] = 0u;
-            if (tig == 0) sfa[mi] = *reinterpret_cast<const uint32_t *>(&sAs[buf][r0][0]);
-            else if (tig == 1) sfa[mi] = *reinterpret_cast<const uint32_t *>(&sAs[buf][r1][0]);
-        }
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-            const int c0 = wn * WN + ni * 8 + gid;
-            sfb[ni] = (tig == 0) ? *reinterpret_cast<const uint32_t *>(&sBs[buf][c0][0]) : 0u;
-        }
-        auto run_ks = [&](int kb, auto bid_tag) {
-            constexpr int BID = decltype(bid_tag)::value;
-            uint32_t af[MI][4], bf[NI][2];
-#pragma unroll
-            for (int mi = 0; mi < MI; ++mi) {
-                const int r0 = wm * WM + mi * 16 + gid;
+            for (int mi = 0; mi < EMI; ++mi) {
+                const int r0 = wm * EWM + mi * 16 + gid;
                 const int r1 = r0 + 8;
-                af[mi][0] = *reinterpret_cast<const uint32_t *>(&sA[buf][r0][kb + tig * 4]);
-                af[mi][1] = *reinterpret_cast<const uint32_t *>(&sA[buf][r1][kb + tig * 4]);
-                af[mi][2] = *reinterpret_cast<const uint32_t *>(&sA[buf][r0][kb + 16 + tig * 4]);
-                af[mi][3] = *reinterpret_cast<const uint32_t *>(&sA[buf][r1][kb + 16 + tig * 4]);
+                sfa[mi] = 0u;
+                if (tig == 0) sfa[mi] = *reinterpret_cast<const uint32_t *>(&As[r0 * ELDS]);
+                else if (tig == 1) sfa[mi] = *reinterpret_cast<const uint32_t *>(&As[r1 * ELDS]);
             }
 #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) {
-                const int c0 = wn * WN + ni * 8 + gid;
-                bf[ni][0] = *reinterpret_cast<const uint32_t *>(&sB[buf][c0][kb + tig * 4]);
-                bf[ni][1] = *reinterpret_cast<const uint32_t *>(&sB[buf][c0][kb + 16 + tig * 4]);
+            for (int ni = 0; ni < ENI; ++ni) {
+                const int c0 = wn * EWN + ni * 8 + gid;
+                sfb[ni] = (tig == 0) ? *reinterpret_cast<const uint32_t *>(&Bs[c0 * ELDS]) : 0u;
             }
+            auto run_ks = [&](int kb, auto bid_tag) {
+                constexpr int BID = decltype(bid_tag)::value;
+                uint32_t af[EMI][4], bf[ENI][2];
 #pragma unroll
-            for (int mi = 0; mi < MI; ++mi)
+                for (int mi = 0; mi < EMI; ++mi) {
+                    const int r0 = wm * EWM + mi * 16 + gid;
+                    const int r1 = r0 + 8;
+                    af[mi][0] = *reinterpret_cast<const uint32_t *>(&Ab[r0 * EROW + kb + tig * 4]);
+                    af[mi][1] = *reinterpret_cast<const uint32_t *>(&Ab[r1 * EROW + kb + tig * 4]);
+                    af[mi][2] = *reinterpret_cast<const uint32_t *>(&Ab[r0 * EROW + kb + 16 + tig * 4]);
+                    af[mi][3] = *reinterpret_cast<const uint32_t *>(&Ab[r1 * EROW + kb + 16 + tig * 4]);
+                }
 #pragma unroll
-                for (int ni = 0; ni < NI; ++ni)
-                    mma_m16n8k32_mxfp8<BID>(acc[mi][ni], af[mi], bf[ni], sfa[mi], sfb[ni]);
-        };
-        run_ks(0, std::integral_constant<int, 0>{});
-        run_ks(32, std::integral_constant<int, 1>{});
-        run_ks(64, std::integral_constant<int, 2>{});
-        run_ks(96, std::integral_constant<int, 3>{});
+                for (int ni = 0; ni < ENI; ++ni) {
+                    const int c0 = wn * EWN + ni * 8 + gid;
+                    bf[ni][0] = *reinterpret_cast<const uint32_t *>(&Bb[c0 * EROW + kb + tig * 4]);
+                    bf[ni][1] = *reinterpret_cast<const uint32_t *>(&Bb[c0 * EROW + kb + 16 + tig * 4]);
+                }
+#pragma unroll
+                for (int mi = 0; mi < EMI; ++mi) {
+                    if (wm * EWM + mi * 16 < cnt) {
+#pragma unroll
+                        for (int ni = 0; ni < ENI; ++ni)
+                            mma_m16n8k32_mxfp8<BID>(acc[mi][ni], af[mi], bf[ni], sfa[mi], sfb[ni]);
+                    }
+                }
+            };
+            run_ks(0, std::integral_constant<int, 0>{});
+            run_ks(32, std::integral_constant<int, 1>{});
+            run_ks(64, std::integral_constant<int, 2>{});
+            run_ks(96, std::integral_constant<int, 3>{});
+        }
         if (kt + 1 < niter) {
             ty_cp_async_wait<0>();
             __syncthreads();
@@ -198,25 +219,26 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
     }
 
     if constexpr (IsW1) {
-        // Reuse sA (18 KiB, idle now) as the [BM][BN] fp32 accumulator tile.
+        // Reuse sA (idle now) as the [EBM][EBN] fp32 accumulator tile.
         __syncthreads();
-        float *sC = reinterpret_cast<float *>(&sA[0][0][0]);
-        static_assert(sizeof(sA) >= (size_t)BM * BN * sizeof(float), "sA must hold sC");
+        float *sC = reinterpret_cast<float *>(sA);
+        static_assert((size_t)2 * EBM * EROW >= (size_t)EBM * EBN * sizeof(float),
+                      "sA must hold sC");
 #pragma unroll
-        for (int mi = 0; mi < MI; ++mi) {
-            const int m_lo = wm * WM + mi * 16 + gid;
+        for (int mi = 0; mi < EMI; ++mi) {
+            const int m_lo = wm * EWM + mi * 16 + gid;
             const int m_hi = m_lo + 8;
 #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) {
-                const int n_base = wn * WN + ni * 8 + 2 * tig;
-                if (n_base < BN) {
+            for (int ni = 0; ni < ENI; ++ni) {
+                const int n_base = wn * EWN + ni * 8 + 2 * tig;
+                if (n_base < EBN) {
                     if (m_lo < cnt) {
-                        sC[m_lo * BN + n_base] = acc[mi][ni][0];
-                        if (n_base + 1 < BN) sC[m_lo * BN + n_base + 1] = acc[mi][ni][1];
+                        sC[m_lo * EBN + n_base] = acc[mi][ni][0];
+                        if (n_base + 1 < EBN) sC[m_lo * EBN + n_base + 1] = acc[mi][ni][1];
                     }
                     if (m_hi < cnt) {
-                        sC[m_hi * BN + n_base] = acc[mi][ni][2];
-                        if (n_base + 1 < BN) sC[m_hi * BN + n_base + 1] = acc[mi][ni][3];
+                        sC[m_hi * EBN + n_base] = acc[mi][ni][2];
+                        if (n_base + 1 < EBN) sC[m_hi * EBN + n_base + 1] = acc[mi][ni][3];
                     }
                 }
             }
@@ -224,7 +246,7 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
         __syncthreads();
         uint8_t *out_q = (uint8_t *)out1;
         uint8_t *out_s = (uint8_t *)out2;
-        for (int task = tid; task < cnt * 2; task += NTHREADS) {
+        for (int task = tid; task < cnt * 2; task += ENT) {
             const int m = task >> 1;
             const int sub = task & 1;
             const int col = n0 + sub * 32;
@@ -232,7 +254,7 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
             float vals[32];
 #pragma unroll
             for (int i = 0; i < 32; ++i)
-                vals[i] = nemo::clamped_relu2(sC[m * BN + sub * 32 + i]);
+                vals[i] = nemo::clamped_relu2(sC[m * EBN + sub * 32 + i]);
             uint8_t q32[32];
             uint8_t e8;
             nemo::quantize_block32(vals, q32, e8);
@@ -245,12 +267,12 @@ __global__ __launch_bounds__(128) void k_nemo_expert_mxfp4_gemm(
     } else {
         float *out = (float *)out1;
 #pragma unroll
-        for (int mi = 0; mi < MI; ++mi) {
-            const int m_lo = wm * WM + mi * 16 + gid;
+        for (int mi = 0; mi < EMI; ++mi) {
+            const int m_lo = wm * EWM + mi * 16 + gid;
             const int m_hi = m_lo + 8;
 #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) {
-                const int n_base = n0 + wn * WN + ni * 8 + 2 * tig;
+            for (int ni = 0; ni < ENI; ++ni) {
+                const int n_base = n0 + wn * EWN + ni * 8 + 2 * tig;
                 if (n_base >= N) continue;
                 if (m_lo < cnt) {
                     out[(size_t)(p0 + m_lo) * N + n_base] = acc[mi][ni][0];
@@ -443,8 +465,15 @@ extern "C" int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const voi
     if (max_tiles <= 0) return 0;
     if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 32) != 0) return -1;
     if ((((uintptr_t)xq | (uintptr_t)table) & 15) != 0) return -1;
-    const dim3 g((N + 63) / 64, max_tiles);
-    k_nemo_expert_mxfp4_gemm<true><<<g, 128, 0, (cudaStream_t)stream>>>(
+    const size_t smem = expert_prefill_smem();
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_expert_mxfp4_gemm<true>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        attr = true;
+    }
+    const dim3 g((N + EBN - 1) / EBN, max_tiles);
+    k_nemo_expert_mxfp4_gemm<true><<<g, ENT, smem, (cudaStream_t)stream>>>(
         (const uint8_t *)xq, (const uint8_t *)xs, (const nemo::ExpertPtrs *)table, tile_expert,
         tile_start, tile_count, pair_token, out_q, out_s, N, K);
     return (int)cudaGetLastError();
@@ -457,8 +486,15 @@ extern "C" int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, con
     if (max_tiles <= 0) return 0;
     if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 32) != 0) return -1;
     if (((((uintptr_t)mid_q) | ((uintptr_t)table)) & 15) != 0) return -1;
-    const dim3 g((N + 63) / 64, max_tiles);
-    k_nemo_expert_mxfp4_gemm<false><<<g, 128, 0, (cudaStream_t)stream>>>(
+    const size_t smem = expert_prefill_smem();
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_expert_mxfp4_gemm<false>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        attr = true;
+    }
+    const dim3 g((N + EBN - 1) / EBN, max_tiles);
+    k_nemo_expert_mxfp4_gemm<false><<<g, ENT, smem, (cudaStream_t)stream>>>(
         (const uint8_t *)mid_q, (const uint8_t *)mid_s, (const nemo::ExpertPtrs *)table,
         tile_expert, tile_start, tile_count, nullptr, out, nullptr, N, K);
     return (int)cudaGetLastError();

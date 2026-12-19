@@ -69,13 +69,11 @@ __device__ __forceinline__ float scale_product(uint8_t a, uint8_t b) {
 
 __device__ __forceinline__ float e2m1_value(uint32_t code) {
     const uint32_t m = code & 7u;
-    float mag;
-    if (m < 2u) {
-        mag = m ? 0.5f : 0.f;
-    } else {
-        mag = ((m & 1u) ? 1.5f : 1.0f) * (float)(1u << ((m >> 1) - 1u));
-    }
-    return (code & 8u) ? -mag : mag;
+    // E2M1 code m gives 2^((m>>1)-1) * (1 + (m&1)/2) for m != 0.
+    uint32_t bits = m ? (126u + (m >> 1)) << 23 : 0u;
+    if (m > 1u && (m & 1u)) bits |= 0x400000u;
+    bits |= (code & 8u) << 28;
+    return __uint_as_float(bits);
 }
 
 __device__ __forceinline__ float2 fp8x2_to_f32(uint16_t raw) {

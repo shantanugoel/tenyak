@@ -11,7 +11,7 @@ use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
 const DECODE_BM: usize = 16;
-const PREFILL_BM: usize = 64;
+const PREFILL_BM: usize = 128;
 const ROUTED_SCALE: f32 = 3.16;
 
 pub(crate) struct MoeWeights<'a> {

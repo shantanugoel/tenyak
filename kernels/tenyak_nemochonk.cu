@@ -161,26 +161,35 @@ __device__ __forceinline__ bf16 conv_input(const bf16 *projection, const bf16 *h
 }
 
 __global__ void gdp_expand_qkv(const bf16 *projection, const bf16 *conv_weight,
-                               const bf16 *history, bf16 *q, bf16 *k, bf16 *v) {
+                               const bf16 *history, bf16 *q, bf16 *k, bf16 *v, int rows) {
+    constexpr int RowsPerBlock = 64;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = blockIdx.y;
-    if (c >= Conv) return;
-    const bf16 x = conv_silu(conv_weight + 4 * c,
-                           conv_input(projection, history, row - 3, c),
-                           conv_input(projection, history, row - 2, c),
-                           conv_input(projection, history, row - 1, c),
-                           conv_input(projection, history, row, c));
-    const size_t offset = (size_t)row * Updates;
-    if (c < Q) {
-        q[offset * Q + c] = ty_to_b(0.f);
-        q[(offset + 1) * Q + c] = ty_to_b(0.f);
-        q[(offset + 2) * Q + c] = x;
-    } else if (c < Q + K) {
-        const int j = c - Q;
-        k[(offset + (j / Dk) % Updates) * Q + (j / (Updates * Dk)) * Dk + j % Dk] = x;
-    } else {
-        const int j = c - Q - K;
-        v[(offset + (j / Dv) % Updates) * Gate + (j / (Updates * Dv)) * Dv + j % Dv] = x;
+    const int r0 = blockIdx.y * RowsPerBlock;
+    if (c >= Conv || r0 >= rows) return;
+    const int r1 = min(rows, r0 + RowsPerBlock);
+    // One thread follows its channel across 64 rows so the 4-tap convolution
+    // keeps its three lags in registers and reads projection once per row.
+    bf16 lag3 = conv_input(projection, history, r0 - 3, c);
+    bf16 lag2 = conv_input(projection, history, r0 - 2, c);
+    bf16 lag1 = conv_input(projection, history, r0 - 1, c);
+    for (int row = r0; row < r1; ++row) {
+        const bf16 raw = projection[(size_t)row * Projection + c];
+        const bf16 x = conv_silu(conv_weight + 4 * c, lag3, lag2, lag1, raw);
+        lag3 = lag2;
+        lag2 = lag1;
+        lag1 = raw;
+        const size_t offset = (size_t)row * Updates;
+        if (c < Q) {
+            q[offset * Q + c] = ty_to_b(0.f);
+            q[(offset + 1) * Q + c] = ty_to_b(0.f);
+            q[(offset + 2) * Q + c] = x;
+        } else if (c < Q + K) {
+            const int j = c - Q;
+            k[(offset + (j / Dk) % Updates) * Q + (j / (Updates * Dk)) * Dk + j % Dk] = x;
+        } else {
+            const int j = c - Q - K;
+            v[(offset + (j / Dv) % Updates) * Gate + (j / (Updates * Dv)) * Dv + j % Dv] = x;
+        }
     }
 }
 
@@ -358,9 +367,11 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
     float *dt_bias_f32 = a_log_f32 + Heads;
     int *slot = (int *)(dt_bias_f32 + Heads);
 
-    constexpr int Threads = 128, Tiles = (Conv + Threads - 1) / Threads;
-    gdp_expand_qkv<<<dim3(Tiles, rows), Threads, 0, s>>>(
-        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_state, q, k, v);
+    constexpr int Threads = 256, RowsPerBlock = 64;
+    constexpr int Tiles = (Conv + Threads - 1) / Threads;
+    gdp_expand_qkv<<<dim3(Tiles, (rows + RowsPerBlock - 1) / RowsPerBlock), Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_state, q, k, v,
+        rows);
     TY_CHECK(cudaGetLastError());
     gdp_expand_scalars<<<(rows + 3) / 4, dim3(32, 4), 0, s>>>(
         (const bf16 *)projection, (const bf16 *)a_log, (const bf16 *)dt_bias, a_log_f32, dt_bias_f32,
@@ -790,48 +801,72 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
     const uint8_t *wq = ep.w1_q;
     const uint8_t *ws = ep.w1_s;
 
+    if (cnt == 1) {
+        const int p = s_pair[0];
+        const int xr = s_row[0];
+        // 16 warps cover 64 rows: each warp owns 4 rows and reuses one x load
+        // across them, keeping 4 weight loads in flight.
+        const int rbase = warp;
+        uint8_t rvalid = 0;
+        const uint8_t *wrp[4];
+        const uint8_t *srp[4];
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int r = rbase + s * nwarps;
+            const int row = n0 + r;
+            if (r < 64 && row < n) {
+                rvalid |= (uint8_t)(1u << s);
+                wrp[s] = wq + (size_t)row * (k >> 1);
+                srp[s] = ws + (size_t)row * k32;
+            } else {
+                wrp[s] = wq;
+                srp[s] = ws;
+            }
+        }
+        for (int c = lane; c < chunks; c += 32) {
+            const uint4 x0 = *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32);
+            const uint4 x1 =
+                *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32 + 16);
+            const float xsv = xs[(size_t)xr * k32 + c];
+            uint4 wv[4];
+            uint8_t wsv[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (rvalid & (1u << s)) {
+                    wv[s] = __ldcs(reinterpret_cast<const uint4 *>(wrp[s] + c * 16));
+                    wsv[s] = srp[s][c];
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (rvalid & (1u << s)) {
+                    const float d = nemo::dot32_mxfp4_fp8(x0, x1, wv[s]);
+                    const float sp = nemo::scale_product(xsv, wsv[s]);
+                    acc[s] = fmaf(d, sp, acc[s]);
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (rvalid & (1u << s)) {
+                const float sum = ty_warp_sum(acc[s]);
+                if (lane == 0) sY[rbase + s * nwarps][0] = sum;
+            }
+        }
+    } else {
     for (int r = warp; r < 64; r += nwarps) {
         const int row = n0 + r;
         if (row >= n) continue;
         const uint8_t *wr = wq + (size_t)row * (k >> 1);
         const uint8_t *sr = ws + (size_t)row * k32;
-        if (cnt == 1) {
-            const int p = s_pair[0];
-            const int xr = s_row[0];
-            float acc = 0.f;
-            if (chunks >= 32) {
-                for (int c = lane; c < chunks; c += 32) {
-                    const uint4 wv = *reinterpret_cast<const uint4 *>(wr + c * 16);
-                    const uint4 x0 =
-                        *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32);
-                    const uint4 x1 =
-                        *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32 + 16);
-                    const float d = nemo::dot32_mxfp4_fp8(x0, x1, wv);
-                    const float sp =
-                        nemo::scale_product(xs[(size_t)xr * k32 + c], sr[c]);
-                    acc = fmaf(d, sp, acc);
-                }
-            } else {
-                for (int c = lane; c < chunks8; c += 32) {
-                    const uint32_t wv = *reinterpret_cast<const uint32_t *>(wr + c * 4);
-                    float wf[8];
-                    unpack_mxfp4_8(wv, wf);
-                    const uint2 xv =
-                        *reinterpret_cast<const uint2 *>(xq + (size_t)xr * k + c * 8);
-                    const int blk = c >> 2;
-                    const float sp = nemo::scale_product(xs[(size_t)xr * k32 + blk], sr[blk]);
-                    acc = fmaf(dot8_values(xv, wf), sp, acc);
-                }
-            }
-            const float sum = ty_warp_sum(acc);
-            if (lane == 0) sY[r][0] = sum;
-        } else {
+        {
             float acc[nemo::MaxDecodeRows];
 #pragma unroll
             for (int p = 0; p < nemo::MaxDecodeRows; ++p) acc[p] = 0.f;
             if (chunks >= 32) {
                 for (int c = lane; c < chunks; c += 32) {
-                    const uint4 wv = *reinterpret_cast<const uint4 *>(wr + c * 16);
+                    const uint4 wv = __ldcs(reinterpret_cast<const uint4 *>(wr + c * 16));
                     float wf[32];
                     unpack_mxfp4_32(wv, wf);
                     const float wsv = sr[c];
@@ -869,6 +904,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
                 if (lane == p) sY[r][p] = sum;
             }
         }
+    }
     }
     __syncthreads();
 
@@ -918,33 +954,68 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w2(
     const uint8_t *wq = ep.w2_q;
     const uint8_t *ws = ep.w2_s;
 
+    if (cnt == 1) {
+        const int p = s_pair[0];
+        const int rbase = warp;
+        uint8_t rvalid = 0;
+        const uint8_t *wrp[4];
+        const uint8_t *srp[4];
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int r = rbase + s * nwarps;
+            const int row = n0 + r;
+            if (r < 64 && row < n) {
+                rvalid |= (uint8_t)(1u << s);
+                wrp[s] = wq + (size_t)row * (k >> 1);
+                srp[s] = ws + (size_t)row * k32;
+            } else {
+                wrp[s] = wq;
+                srp[s] = ws;
+            }
+        }
+        for (int c = lane; c < chunks; c += 32) {
+            const uint4 x0 = *reinterpret_cast<const uint4 *>(mid_q + (size_t)p * k + c * 32);
+            const uint4 x1 =
+                *reinterpret_cast<const uint4 *>(mid_q + (size_t)p * k + c * 32 + 16);
+            const float xsv = mid_s[(size_t)p * k32 + c];
+            uint4 wv[4];
+            uint8_t wsv[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (rvalid & (1u << s)) {
+                    wv[s] = __ldcs(reinterpret_cast<const uint4 *>(wrp[s] + c * 16));
+                    wsv[s] = srp[s][c];
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (rvalid & (1u << s)) {
+                    const float d = nemo::dot32_mxfp4_fp8(x0, x1, wv[s]);
+                    const float sp = nemo::scale_product(xsv, wsv[s]);
+                    acc[s] = fmaf(d, sp, acc[s]);
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (rvalid & (1u << s)) {
+                const float sum = ty_warp_sum(acc[s]);
+                if (lane == 0) out[(size_t)p * n + n0 + rbase + s * nwarps] = sum;
+            }
+        }
+    } else {
     for (int r = warp; r < 64; r += nwarps) {
         const int row = n0 + r;
         if (row >= n) continue;
         const uint8_t *wr = wq + (size_t)row * (k >> 1);
         const uint8_t *sr = ws + (size_t)row * k32;
-        if (cnt == 1) {
-            const int p = s_pair[0];
-            float acc = 0.f;
-            for (int c = lane; c < chunks; c += 32) {
-                const uint4 wv = *reinterpret_cast<const uint4 *>(wr + c * 16);
-                const uint4 x0 =
-                    *reinterpret_cast<const uint4 *>(mid_q + (size_t)p * k + c * 32);
-                const uint4 x1 =
-                    *reinterpret_cast<const uint4 *>(mid_q + (size_t)p * k + c * 32 + 16);
-                const float d = nemo::dot32_mxfp4_fp8(x0, x1, wv);
-                const float sp =
-                    nemo::scale_product(mid_s[(size_t)p * k32 + c], sr[c]);
-                acc = fmaf(d, sp, acc);
-            }
-            const float sum = ty_warp_sum(acc);
-            if (lane == 0) out[(size_t)p * n + row] = sum;
-        } else {
+        {
             float acc[nemo::MaxDecodeRows];
 #pragma unroll
             for (int p = 0; p < nemo::MaxDecodeRows; ++p) acc[p] = 0.f;
             for (int c = lane; c < chunks; c += 32) {
-                const uint4 wv = *reinterpret_cast<const uint4 *>(wr + c * 16);
+                const uint4 wv = __ldcs(reinterpret_cast<const uint4 *>(wr + c * 16));
                 float wf[32];
                 unpack_mxfp4_32(wv, wf);
                 const float wsv = sr[c];
@@ -965,6 +1036,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w2(
                 if (lane == p) out[(size_t)s_pair[p] * n + row] = sum;
             }
         }
+    }
     }
 }
 

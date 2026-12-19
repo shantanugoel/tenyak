@@ -243,21 +243,42 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out,
     int M, int N, int K) {
     constexpr int BK = 64;
-    __shared__ bf16 sx[MR][BK];
-    __shared__ bf16 sw[NC][BK];
+    // Stride 68 bf16 (136 B) keeps sw[tid][c] at two banks per row and 8-byte
+    // aligned for vector stores; no 32-way bank conflict.
+    constexpr int SW = BK + 4;
+    __shared__ __align__(16) bf16 sx[MR][BK];
+    __shared__ __align__(16) bf16 sw[NC][SW];
     const int tid = threadIdx.x;
     const int m0 = blockIdx.x * MR, n0 = blockIdx.y * NC;
     const int nr = min(MR, M - m0), nc = min(NC, N - n0);
     float sum[MR] = {};
     for (int k0 = 0; k0 < K; k0 += BK) {
         const int nk = min(BK, K - k0);
-        for (int e = tid; e < MR * BK; e += Threads) {
-            const int r = e / BK, c = e % BK;
-            sx[r][c] = r < nr && c < nk ? x[(size_t)(m0 + r) * K + k0 + c] : ty_to_b(0.f);
-        }
-        for (int e = tid; e < nc * BK; e += Threads) {
-            const int n = e / BK, c = e % BK;
-            sw[n][c] = c < nk ? w[(size_t)(n0 + n) * K + k0 + c] : ty_to_b(0.f);
+        if (nk == BK) {
+            for (int idx = tid; idx < MR * (BK / 8); idx += Threads) {
+                const int r = idx >> 3, ch = idx & 7;
+                const uint4 v = r < nr
+                    ? *reinterpret_cast<const uint4 *>(x + (size_t)(m0 + r) * K + k0 + ch * 8)
+                    : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4 *>(&sx[r][ch * 8]) = v;
+            }
+            for (int idx = tid; idx < nc * (BK / 8); idx += Threads) {
+                const int n = idx >> 3, ch = idx & 7;
+                const uint4 v = *reinterpret_cast<const uint4 *>(
+                    w + (size_t)(n0 + n) * K + k0 + ch * 8);
+                uint2 *dst = reinterpret_cast<uint2 *>(&sw[n][ch * 8]);
+                dst[0] = make_uint2(v.x, v.y);
+                dst[1] = make_uint2(v.z, v.w);
+            }
+        } else {
+            for (int e = tid; e < MR * BK; e += Threads) {
+                const int r = e / BK, c = e % BK;
+                sx[r][c] = r < nr && c < nk ? x[(size_t)(m0 + r) * K + k0 + c] : ty_to_b(0.f);
+            }
+            for (int e = tid; e < nc * BK; e += Threads) {
+                const int n = e / BK, c = e % BK;
+                sw[n][c] = c < nk ? w[(size_t)(n0 + n) * K + k0 + c] : ty_to_b(0.f);
+            }
         }
         __syncthreads();
         if (tid < nc) {
@@ -265,9 +286,8 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
             for (int c = 0; c < BK; ++c) {
                 const float wv = ty_to_f(sw[tid][c]);
 #pragma unroll
-                for (int r = 0; r < MR; ++r) {
-                    if (r < nr) sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
-                }
+                for (int r = 0; r < MR; ++r)
+                    sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
             }
         }
         __syncthreads();
@@ -1178,13 +1198,14 @@ extern "C" int ty_nemo_bf16_linear_serial(const void *x, const void *w, void *ou
     if (M <= 0) return 0;
     if (N <= 0 || N > 136 || K <= 0) return -1;
     const auto s = (cudaStream_t)stream;
-    // Decode parallelizes over rows without splitting K; prefill tiles 64 rows
-    // per block so the 132-row weight matrix is loaded once per 64 rows.
+    // Decode splits output channels across SMs; prefill tiles 16 rows per
+    // block (sum[16] stays in registers) and reads the 132-row weight matrix
+    // from L2 each time.
     if (M <= TY_ROW_INVARIANT_MAX_T) {
-        k_nemo_bf16_linear_serial<1, 136, 256><<<dim3(M, 1), 256, 0, s>>>(
+        k_nemo_bf16_linear_serial<1, 32, 64><<<dim3(M, (N + 31) / 32), 64, 0, s>>>(
             (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
     } else {
-        k_nemo_bf16_linear_serial<64, 136, 256><<<dim3((M + 63) / 64, 1), 256, 0, s>>>(
+        k_nemo_bf16_linear_serial<16, 136, 160><<<dim3((M + 15) / 16, 1), 160, 0, s>>>(
             (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
     }
     return (int)cudaGetLastError();
