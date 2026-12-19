@@ -813,7 +813,8 @@ def matrix_rows(catalog):
     add("fast.tiny_forward", "fast · tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
                                         _c("fast", "forwardcheck tiny per-expert")],
-                               "inkling": [_c("fast", "forwardcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "forwardcheck tiny Inkling")],
+                               "nemochonk": [_c("fast", "forwardcheck tiny NemoChonk")]}), key="tiny")
     add("fast.tiny_decode", "fast · tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded"),
                                         _c("fast", "decodecheck uncapped"),
