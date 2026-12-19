@@ -1043,20 +1043,17 @@ impl ModelStore {
         self.nemo_inventory.as_ref()
     }
 
-    /// Refuse the NemoChonk tensors whose bad values the kernels cannot
-    /// represent: a non-finite router bias (fp32) and a 255 (NaN) E8M0 expert
-    /// scale code.  The scan is over the raw mapped bytes; it reads no more
-    /// than those small tensors.
+    /// Refuse a NemoChonk router bias the router kernel cannot represent: a
+    /// non-finite fp32 value.  The scan reads the whole router-bias tables
+    /// (56 KiB on the published checkpoint).  The expert E8M0 scale-code
+    /// check (255 is NaN) is deliberately not done here: those tables are
+    /// 2.62 GiB, so scanning them at load would slow boot measurably.
     fn validate_nemochonk_tensors(&self) -> Result<(), String> {
         if self.nemo_inventory.is_none() {
             return Ok(());
         }
         for info in &self.infos {
-            let router = info.name.ends_with(".router_biases");
-            let scale = info.name.contains(".experts.")
-                && (info.name.ends_with(".w1.weight_scale")
-                    || info.name.ends_with(".w2.weight_scale"));
-            if !router && !scale {
+            if !info.name.ends_with(".router_biases") {
                 continue;
             }
             for p in &info.pieces {
@@ -1064,20 +1061,13 @@ impl ModelStore {
                     .mmap
                     .get(p.offset..p.offset + p.nbytes)
                     .ok_or_else(|| format!("{}: source range exceeds shard", info.name))?;
-                if router {
-                    if bytes.len() % 4 != 0 {
-                        return Err(format!("{}: router bias bytes are not fp32", info.name));
+                if bytes.len() % 4 != 0 {
+                    return Err(format!("{}: router bias bytes are not fp32", info.name));
+                }
+                for c in bytes.as_chunks::<4>().0 {
+                    if !f32::from_le_bytes(*c).is_finite() {
+                        return Err(format!("{}: non-finite router bias", info.name));
                     }
-                    for c in bytes.as_chunks::<4>().0 {
-                        if !f32::from_le_bytes(*c).is_finite() {
-                            return Err(format!("{}: non-finite router bias", info.name));
-                        }
-                    }
-                } else if bytes.contains(&255) {
-                    return Err(format!(
-                        "{}: expert scale code 255 is not finite",
-                        info.name
-                    ));
                 }
             }
         }
