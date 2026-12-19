@@ -532,6 +532,10 @@ enum LayerMode<'a> {
         slot: usize,
         pos0: usize,
     },
+    FillRows {
+        slots: &'a [usize],
+        positions: &'a [usize],
+    },
     Full {
         positions: &'a [usize],
         slots: &'a [usize],
@@ -568,7 +572,7 @@ fn layer_core(
     let eps = 1e-5f32;
     let ws: &Workspace = &n.ws;
     let prefill = match mode {
-        LayerMode::Fill { .. } => true,
+        LayerMode::Fill { .. } | LayerMode::FillRows { .. } => rows > ROW_INVARIANT_MAX_T,
         LayerMode::Full { prefill, .. } => prefill || rows > ROW_INVARIANT_MAX_T,
         LayerMode::FullDevice { .. } => false,
     };
@@ -728,7 +732,33 @@ fn layer_core(
                     pos0 as i32,
                     std::ptr::null(),
                     std::ptr::null(),
-                    true,
+                    prefill,
+                ),
+            )?;
+            return Ok(());
+        }
+        LayerMode::FillRows { slots, positions } => {
+            if slots.len() != rows || positions.len() != rows {
+                return Err("NemoChonk MTP: slot/position arrays do not match the rows".into());
+            }
+            let pos: Vec<i32> = positions.iter().map(|&x| x as i32).collect();
+            let sl: Vec<i32> = slots.iter().map(|&x| x as i32).collect();
+            mtp.positions.copy_from_host(&pos).map_err(|e| e.to_string())?;
+            mtp.slots.copy_from_host(&sl).map_err(|e| e.to_string())?;
+            checkpoint(
+                "prepare",
+                sparse.prepare(
+                    s,
+                    &rt.store,
+                    sparse_weights,
+                    state,
+                    mtp.normed_attn.as_ptr(),
+                    rows,
+                    0,
+                    0,
+                    mtp.slots.as_ptr().cast(),
+                    mtp.positions.as_ptr().cast(),
+                    false,
                 ),
             )?;
             return Ok(());
@@ -919,6 +949,29 @@ impl NemoRunner {
 }
 
 
+fn clear_deferred_row(
+    stream: &Stream,
+    state: SparseStateView,
+    pos: usize,
+) -> Result<(), String> {
+    if !state.kv.is_null() {
+        let row = unsafe { (state.kv as *const u8).add(pos * state.kv_row) };
+        tenyak_cuda::memset_async(row as *mut c_void, 0, state.kv_row, stream)
+            .map_err(|e| format!("mtp clear kv row: {e}"))?;
+    } else {
+        for kl in [state.k, state.v] {
+            if !kl.is_null() {
+                let row = unsafe { (kl as *const u8).add(pos * state.kv_row) };
+                tenyak_cuda::memset_async(row as *mut c_void, 0, state.kv_row, stream)
+                    .map_err(|e| format!("mtp clear kv row: {e}"))?;
+            }
+        }
+    }
+    let idx = unsafe { (state.indexer as *const u8).add(pos * state.index_row) };
+    tenyak_cuda::memset_async(idx as *mut c_void, 0, state.index_row, stream)
+        .map_err(|e| format!("mtp clear indexer row: {e}"))?;
+    Ok(())
+}
 
 impl Engine {
     fn nemo_mtp(&self) -> Result<&NemoMtp, String> {
@@ -1274,15 +1327,31 @@ impl Engine {
         if !self.runner.drafter().is::<NemoMtp>() {
             return Ok(());
         }
+        struct Plan<'a> {
+            slot: usize,
+            tokens: &'a [u32],
+            b: usize,
+            nrows: usize,
+            off: usize,
+            a: usize,
+            main_rows: usize,
+            pending_ptr: usize,
+            chunk_cap: usize,
+        }
+        let limit = {
+            let (_, n) = self.split_nemo();
+            ROW_INVARIANT_MAX_T.min(n.mtp()?.max_rows).min(n.ws.max_tokens)
+        };
+        let mut plans: Vec<Plan<'_>> = Vec::new();
+        let mut total = 0usize;
         for &(slot, tokens, _next) in items {
-            let (b, nrows, off, h, chunk_cap, pending_valid, pending_ptr) = {
+            let (b, nrows, off, chunk_cap, pending_valid, pending_ptr) = {
                 let (rt, n) = self.split_nemo();
                 let mtp = n.mtp()?;
                 (
                     n.state.seq_len[slot],
                     rt.last_rows[slot],
                     rt.last_off[slot],
-                    n.cfg.hidden,
                     mtp.max_rows,
                     mtp.pending_valid[slot],
                     mtp.pending_ptr(slot) as usize,
@@ -1306,34 +1375,130 @@ impl Engine {
                     a - 1
                 ));
             }
-            // The deferred pending row (position a - 1) pairs its stored trunk
-            // hidden with the token at position a.
-            if a > 0 {
-                let ptr = pending_ptr as *mut c_void;
-                let (rt, n) = self.split_nemo_mut();
+            let main_rows = b.saturating_sub(1).saturating_sub(a);
+            total += (a > 0) as usize + main_rows;
+            plans.push(Plan {
+                slot,
+                tokens,
+                b,
+                nrows,
+                off,
+                a,
+                main_rows,
+                pending_ptr,
+                chunk_cap,
+            });
+        }
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let h = self.split_nemo().1.cfg.hidden;
+        if total > 0 && total <= limit {
+            let (ws_hidden, hidden_in) = {
+                let (_, n) = self.split_nemo();
+                (
+                    n.ws.hidden.as_ptr(),
+                    n.mtp()?.hidden_in.as_ptr() as *mut u8,
+                )
+            };
+            let mut toks = Vec::with_capacity(total);
+            let mut slots = Vec::with_capacity(total);
+            let mut positions = Vec::with_capacity(total);
+            let mut row = 0usize;
+            {
+                let (rt, _) = self.split_nemo();
+                for p in &plans {
+                    if p.a > 0 {
+                        let dst = unsafe { hidden_in.add(row * h * 2) } as *mut c_void;
+                        copy_device_to_device(
+                            &rt.stream,
+                            dst,
+                            p.pending_ptr as *const c_void,
+                            h * 2,
+                        )?;
+                        toks.push(p.tokens[0]);
+                        slots.push(p.slot);
+                        positions.push(p.a - 1);
+                        row += 1;
+                    }
+                    for r in 0..p.main_rows {
+                        let src = unsafe {
+                            (ws_hidden as *const u8).add((p.off + r) * h * 2)
+                                as *const c_void
+                        };
+                        let dst = unsafe { hidden_in.add(row * h * 2) } as *mut c_void;
+                        copy_device_to_device(&rt.stream, dst, src, h * 2)?;
+                        toks.push(p.tokens[1 + r]);
+                        slots.push(p.slot);
+                        positions.push(p.a + r);
+                        row += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(row, total);
+            {
+                let (rt, n, mtp) = self.split_nemo_mtp()?;
+                layer_core(
+                    rt,
+                    n,
+                    mtp,
+                    total,
+                    LayerTokens::Host(&toks),
+                    mtp.hidden_in.as_ptr(),
+                    LayerMode::FillRows {
+                        slots: &slots,
+                        positions: &positions,
+                    },
+                )?;
+            }
+            for p in &plans {
+                let (rt, n) = self.split_nemo();
+                let mtp = n.mtp()?;
+                let src = unsafe {
+                    (ws_hidden as *const u8).add((p.off + p.nrows - 1) * h * 2)
+                        as *const c_void
+                };
+                copy_device_to_device(&rt.stream, mtp.pending_ptr(p.slot), src, h * 2)?;
+                // The deferred row b - 1 is not written until the first draft
+                // step; clear it so snapshots and digests are deterministic.
+                let state = mtp.state.sparse_state(0, p.slot);
+                clear_deferred_row(&rt.stream, state, p.b - 1)?;
+            }
+            let (_, n) = self.split_nemo_mut();
+            let mtp = n.mtp_mut()?;
+            for p in &plans {
+                mtp.rows[p.slot] = p.b;
+                mtp.filled[p.slot] = p.b.saturating_sub(1);
+                mtp.pending_valid[p.slot] = true;
+            }
+            return Ok(());
+        }
+        for p in plans {
+            if p.a > 0 {
+                let ptr = p.pending_ptr as *mut c_void;
+                let (rt, n) = self.split_nemo();
                 let mtp = n.mtp()?;
                 layer_core(
                     rt,
                     n,
                     mtp,
                     1,
-                    LayerTokens::Host(&tokens[..1]),
+                    LayerTokens::Host(&p.tokens[..1]),
                     ptr,
-                    LayerMode::Fill { slot, pos0: a - 1 },
+                    LayerMode::Fill {
+                        slot: p.slot,
+                        pos0: p.a - 1,
+                    },
                 )?;
             }
-            // Rows a..b-2 use the trunk hidden states of this forward and the
-            // shifted tokens (position q pairs hidden q with token q + 1).
-            let main_rows = b.saturating_sub(1).saturating_sub(a);
             let mut r0 = 0usize;
-            while r0 < main_rows {
-                let rows = (main_rows - r0).min(chunk_cap);
-                let tok_slice = &tokens[1 + r0..1 + r0 + rows];
-                let pos0 = a + r0;
-                let (rt, n) = self.split_nemo_mut();
+            while r0 < p.main_rows {
+                let rows = (p.main_rows - r0).min(p.chunk_cap);
+                let tok_slice = &p.tokens[1 + r0..1 + r0 + rows];
+                let (rt, n) = self.split_nemo();
                 let mtp = n.mtp()?;
                 let hidden = unsafe {
-                    (n.ws.hidden.as_ptr() as *const u8).add((off + r0) * h * 2)
+                    (n.ws.hidden.as_ptr() as *const u8).add((p.off + r0) * h * 2)
                         as *const c_void
                 };
                 layer_core(
@@ -1343,51 +1508,31 @@ impl Engine {
                     rows,
                     LayerTokens::Host(tok_slice),
                     hidden,
-                    LayerMode::Fill { slot, pos0 },
+                    LayerMode::Fill {
+                        slot: p.slot,
+                        pos0: p.a + r0,
+                    },
                 )?;
                 r0 += rows;
             }
             {
-                let (rt, n) = self.split_nemo_mut();
+                let (rt, n) = self.split_nemo();
                 let mtp = n.mtp()?;
                 let src = unsafe {
-                    (n.ws.hidden.as_ptr() as *const u8).add((off + nrows - 1) * h * 2)
+                    (n.ws.hidden.as_ptr() as *const u8).add((p.off + p.nrows - 1) * h * 2)
                         as *const c_void
                 };
-                copy_device_to_device(&rt.stream, mtp.pending_ptr(slot), src, h * 2)?;
-                // The deferred row b - 1 is not written until the first draft
-                // step; clear it so snapshots and digests are deterministic.
-                let state = mtp.state.sparse_state(0, slot);
-                let pos = b - 1;
-                if !state.kv.is_null() {
-                    let row = unsafe {
-                        (state.kv as *const u8).add(pos * state.kv_row) as *const c_void
-                    };
-                    tenyak_cuda::memset(row as *mut c_void, 0, state.kv_row)
-                        .map_err(|e| format!("mtp clear kv row: {e}"))?;
-                } else {
-                    for kl in [state.k, state.v] {
-                        if !kl.is_null() {
-                            let row = unsafe {
-                                (kl as *const u8).add(pos * state.kv_row) as *const c_void
-                            };
-                            tenyak_cuda::memset(row as *mut c_void, 0, state.kv_row)
-                                .map_err(|e| format!("mtp clear kv row: {e}"))?;
-                        }
-                    }
-                }
-                let idx = unsafe {
-                    (state.indexer as *const u8).add(pos * state.index_row) as *const c_void
-                };
-                tenyak_cuda::memset(idx as *mut c_void, 0, state.index_row)
-                    .map_err(|e| format!("mtp clear indexer row: {e}"))?;
+                copy_device_to_device(&rt.stream, mtp.pending_ptr(p.slot), src, h * 2)?;
+                let state = mtp.state.sparse_state(0, p.slot);
+                clear_deferred_row(&rt.stream, state, p.b - 1)?;
             }
             let (_, n) = self.split_nemo_mut();
             let mtp = n.mtp_mut()?;
-            mtp.rows[slot] = b;
-            mtp.filled[slot] = b.saturating_sub(1);
-            mtp.pending_valid[slot] = true;
+            mtp.rows[p.slot] = p.b;
+            mtp.filled[p.slot] = p.b.saturating_sub(1);
+            mtp.pending_valid[p.slot] = true;
         }
         Ok(())
     }
+
 }
