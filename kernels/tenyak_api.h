@@ -65,10 +65,9 @@ int ty_nemo_residual(void *streams, const void *write_logit, const void *retenti
                       const void *weight2, void *out2, float *mix2, int rows, int h, void *stream);
 
 int ty_nemo_mxfp8_quant(const void *x, void *q, void *s, int rows, int k, void *stream);
-int ty_nemo_act_quant(const void *h, void *q, void *s, int rows, int cols, int in_f32,
-                      int round_bf16, void *stream);
+int ty_nemo_act_quant(const void *h, void *q, void *s, int rows, int cols, void *stream);
 int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const void *wq, const void *ws,
-                              void *out, int rows, int n, int k, int out_f32, void *stream);
+                              void *out, int rows, int n, int k, void *stream);
 int ty_nemo_stacked_decode(const void *x, const void *w, float *router, void *latent, int rows,
                            int experts, int latent_n, int hidden, void *stream);
 int ty_nemo_stacked_split(const float *tmp, float *router, void *latent, int rows, int experts,
@@ -94,7 +93,7 @@ int ty_nemo_bf16_linear_serial(const void *x, const void *w, void *out, int M, i
 int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void *out, int rows,
                        int width, float eps, void *stream);
 int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const void *k_norm_w,
-                         const void *k_norm_b, void *q_fp8, void *q_scale, void *scaled_w,
+                         const void *k_norm_b, void *q_fp8, void *scaled_w,
                          void *index_rows, int rows, void *stream);
 int ty_nemo_sparse_cache_write(const void *k, const void *v, const void *index_rows, void *kv,
                                void *k_bank, void *v_bank, void *indexer, const int *slots,
@@ -128,7 +127,7 @@ int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *
                           int score_stride, int ntile_max, void *stream);
 int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                               const void *v_bank, long long kv_slot_bytes, int slot,
-                              const int *selected, int rows, int idx_width, int topk, int fp8_kv,
+                              const int *selected, int rows, int idx_width, int fp8_kv,
                               void *out, void *stream);
 int ty_nemo_attention_decode(const void *q, const void *kv, const void *k_bank,
                              const void *v_bank, long long kv_slot_bytes, const int *slots,

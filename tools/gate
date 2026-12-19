@@ -971,7 +971,6 @@ KEEP_HOLDER = {("correct", "exact"), ("correct", "fp8"), ("exact", "fp8")}
 REAL_STAGES = {"correct", "exact", "fp8", "inkling", "perf"}
 TINY_MODELS = _P["TINY_MODELS"]
 TINY_INKLING = _P["TINY_INKLING"]
-TINY_NEMO = _P["TINY_NEMO"]
 
 # with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
 # the rest follow in report order

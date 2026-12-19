@@ -541,8 +541,8 @@ impl NemoRunner {
             }
             NemoMixer::Sparse => {
                 let ws = self.ws.sparse.as_ref().unwrap();
-                let weights = SparseWeights::resolve(&rt.store, sub, &self.cfg)?;
-                let state = self.state.sparse_layer(bank);
+                let weights = SparseWeights::resolve(&rt.store, sub)?;
+                let state = self.state.sparse_state(bank, 0);
                 if let Some((slot, pos)) = batch.origin {
                     ws.prefill(s, &weights, state, slot, input, update, pos, t)?;
                 } else {

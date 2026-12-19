@@ -677,8 +677,7 @@ def render_md(out, catalog, baseline_metrics, prev_baseline, nongate):
     else:
         lines.append("- all release criteria hold")
     lines.append("")
-    perf_models = [mid for mid in catalog["model_order"] if "perf" in catalog["models"][mid]["stages"]]
-    for pid in perf_models:
+    for pid in out["presets"]:
         sec = out["presets"][pid]
         lines += [f"## Preset {pid} — {sec['label']}", "", "### Quality",
                   "| check | cell | detail |", "|---|---|---|"]
@@ -755,7 +754,7 @@ def render_table(out, catalog, baseline_metrics, prev_baseline):
     prev = out["prev"]
     lines = [f"## Measured GB10 performance ({prev or NO_PREV} → v{version})", "",
              f"| metric | {prev or NO_PREV} | v{version} | delta |", "|---|---:|---:|---:|"]
-    for pid in [mid for mid in catalog["model_order"] if "perf" in catalog["models"][mid]["stages"]]:
+    for pid in out["presets"]:
         preset = catalog["presets"][pid]
         model = catalog["models"][pid]
         cur = out["presets"][pid]

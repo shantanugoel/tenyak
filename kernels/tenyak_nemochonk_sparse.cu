@@ -296,7 +296,7 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
 __global__ __launch_bounds__(160) void k_nemo_indexer_prep(
     const bf16 *__restrict__ q_lin, const bf16 *__restrict__ kw_lin,
     const bf16 *__restrict__ k_norm_w, const bf16 *__restrict__ k_norm_b,
-    uint8_t *__restrict__ q_fp8, float *__restrict__ q_scale, float *__restrict__ scaled_w,
+    uint8_t *__restrict__ q_fp8, float *__restrict__ scaled_w,
     uint8_t *__restrict__ index_rows) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
@@ -321,7 +321,6 @@ __global__ __launch_bounds__(160) void k_nemo_indexer_prep(
         uint8_t *dst = q_fp8 + (size_t)r * (IdxHeads * IdxD) + warp * IdxD + lane * 4;
         *reinterpret_cast<uint32_t *>(dst) = out;
         if (lane == 0) {
-            if (q_scale) q_scale[(size_t)r * IdxHeads + warp] = scale;
             const float wraw = ty_to_f(kw[IdxD + warp]);
             scaled_w[(size_t)r * IdxHeads + warp] = wraw * scale * WeightScale;
         }
@@ -1180,12 +1179,12 @@ extern "C" int ty_nemo_layer_norm(const void *x, const void *weight, const void 
 }
 
 extern "C" int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const void *k_norm_w,
-                                    const void *k_norm_b, void *q_fp8, void *q_scale,
+                                    const void *k_norm_b, void *q_fp8,
                                     void *scaled_w, void *index_rows, int rows, void *stream) {
     if (rows <= 0) return 0;
     k_nemo_indexer_prep<<<rows, 160, 0, (cudaStream_t)stream>>>(
         (const bf16 *)q_lin, (const bf16 *)kw_lin, (const bf16 *)k_norm_w,
-        (const bf16 *)k_norm_b, (uint8_t *)q_fp8, (float *)q_scale, (float *)scaled_w,
+        (const bf16 *)k_norm_b, (uint8_t *)q_fp8, (float *)scaled_w,
         (uint8_t *)index_rows);
     return (int)cudaGetLastError();
 }

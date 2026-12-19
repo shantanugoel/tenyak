@@ -5,13 +5,11 @@ use std::ffi::c_void;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{nemochonk, DeviceBuf, Stream};
-use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
 use super::state::SparseStateView;
 
-pub(crate) const DECODE_TILE: usize = 8;
-pub(crate) const PREFILL_TILE: usize = 8;
+pub(crate) const SCORE_TILE: usize = 8;
 
 pub(crate) struct SparseWeights<'a> {
     pub(crate) store: &'a ModelStore,
@@ -33,7 +31,7 @@ pub(crate) struct SparseWeights<'a> {
 }
 
 impl<'a> SparseWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, layer: usize, _cfg: &C) -> Result<Self, String> {
+    pub(crate) fn resolve(store: &'a ModelStore, layer: usize) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("layers.{layer}.attention.{name}"))
@@ -66,8 +64,7 @@ pub(crate) struct SparseWorkspace {
     pub(crate) max_len: usize,
     pub(crate) topk: usize,
     pub(crate) batch_rows: usize,
-    pub(crate) ntile_dec: usize,
-    pub(crate) ntile_pre: usize,
+    pub(crate) ntile_max: usize,
     /// bf16 q/k/v projections and attention output, row-major.
     pub(crate) q: DeviceBuf,
     pub(crate) k: DeviceBuf,
@@ -79,7 +76,6 @@ pub(crate) struct SparseWorkspace {
     pub(crate) q_lin: DeviceBuf,
     pub(crate) kw_lin: DeviceBuf,
     pub(crate) q_fp8: DeviceBuf,
-    pub(crate) q_scale: DeviceBuf,
     pub(crate) scaled_w: DeviceBuf,
     pub(crate) index_rows: DeviceBuf,
     pub(crate) scores: DeviceBuf,
@@ -101,8 +97,8 @@ impl SparseWorkspace {
         score_bytes: usize,
     ) -> BufTable {
         assert!(capacity >= 1 && hidden >= 1 && max_len >= 1 && topk >= 1);
-        let ntile_dec = max_len.div_ceil(DECODE_TILE).max(1);
-        let per_row = max_len * 4 + ntile_dec * 4;
+        let ntile_max = max_len.div_ceil(SCORE_TILE).max(1);
+        let per_row = max_len * 4 + ntile_max * 4;
         let batch_rows = (score_bytes / per_row).clamp(1, capacity).max(capacity.min(16));
         let decode_rows = capacity.min(16);
         let decode_chunks = topk.div_ceil(64).max(1);
@@ -119,11 +115,10 @@ impl SparseWorkspace {
                 BufRow::device("q_lin", capacity * 512 * 2),
                 BufRow::device("kw_lin", capacity * 132 * 2),
                 BufRow::device("q_fp8", capacity * 512),
-                BufRow::device("q_scale", capacity * 4 * 4),
                 BufRow::device("scaled_w", capacity * 4 * 4),
                 BufRow::device("index_rows", capacity * 132),
                 BufRow::device("scores", batch_rows * max_len * 4),
-                BufRow::device("tmax", batch_rows * ntile_dec * 4),
+                BufRow::device("tmax", batch_rows * ntile_max * 4),
                 BufRow::device("selected", capacity * topk * 4),
                 BufRow::device("positions", capacity.max(decode_rows) * 4),
                 BufRow::device("decode_partial", decode_rows * decode_chunks * 16 * 256 * 4),
@@ -156,7 +151,6 @@ impl SparseWorkspace {
         let q_lin = alloc!("q_lin");
         let kw_lin = alloc!("kw_lin");
         let q_fp8 = alloc!("q_fp8");
-        let q_scale = alloc!("q_scale");
         let scaled_w = alloc!("scaled_w");
         let index_rows = alloc!("index_rows");
         let scores = alloc!("scores");
@@ -166,18 +160,15 @@ impl SparseWorkspace {
         let decode_partial = alloc!("decode_partial");
         let decode_ml = alloc!("decode_ml");
         cur.finish().map_err(|e| e.to_string())?;
-        let ntile_dec = max_len.div_ceil(DECODE_TILE).max(1);
-        let ntile_pre = max_len.div_ceil(PREFILL_TILE).max(1);
-        let per_row = max_len * 4 + ntile_dec * 4;
-        let batch_rows = (score_bytes / per_row).clamp(1, capacity).max(capacity.min(16));
+        let ntile_max = max_len.div_ceil(SCORE_TILE).max(1);
+        let batch_rows = scores.bytes() / (max_len * 4);
         Ok(Self {
             capacity,
             hidden,
             max_len,
             topk,
             batch_rows,
-            ntile_dec,
-            ntile_pre,
+            ntile_max,
             q,
             k,
             v,
@@ -188,7 +179,6 @@ impl SparseWorkspace {
             q_lin,
             kw_lin,
             q_fp8,
-            q_scale,
             scaled_w,
             index_rows,
             scores,
@@ -249,7 +239,6 @@ impl SparseWorkspace {
                     rows,
                     n,
                     k,
-                    false,
                 ),
             ),
             (true, false) => Self::cuda(
@@ -352,7 +341,6 @@ impl SparseWorkspace {
                 w(weights.k_norm)?,
                 w(weights.k_norm_b)?,
                 self.q_fp8.as_ptr(),
-                self.q_scale.as_ptr(),
                 self.scaled_w.as_ptr(),
                 self.index_rows.as_ptr(),
                 rows,
@@ -406,7 +394,7 @@ impl SparseWorkspace {
             self.positions.copy_from_host(&pos_host[..n]).map_err(|e| e.to_string())?;
             let max_vis = offset + b0 + n;
             let ntiles = max_vis.div_ceil(64).max(1);
-            let ntile_max = self.ntile_pre;
+            let ntile_max = self.ntile_max;
             let qblocks = n.div_ceil(64);
             let nchunks = (96usize.div_ceil(qblocks)).clamp(1, ntiles);
             let chunk_tiles = ntiles.div_ceil(nchunks);
@@ -448,7 +436,7 @@ impl SparseWorkspace {
                     ntile_max,
                     topk,
                     topk,
-                    PREFILL_TILE,
+                    SCORE_TILE,
                 ),
             )?;
             b0 += n;
@@ -483,7 +471,7 @@ impl SparseWorkspace {
                     self.scores.as_ptr().cast(),
                     self.tmax.as_ptr().cast(),
                     self.max_len,
-                    self.ntile_dec,
+                    self.ntile_max,
                     rows,
                     self.topk,
                     max_vis,
@@ -500,10 +488,10 @@ impl SparseWorkspace {
                 self.selected.as_ptr().cast(),
                 rows,
                 self.max_len,
-                self.ntile_dec,
+                self.ntile_max,
                 self.topk,
                 self.topk,
-                DECODE_TILE,
+                SCORE_TILE,
             ),
         )
     }
@@ -600,7 +588,6 @@ impl SparseWorkspace {
                 slot,
                 selected,
                 rows,
-                self.topk,
                 self.topk,
                 fp8,
                 self.attn.as_ptr(),

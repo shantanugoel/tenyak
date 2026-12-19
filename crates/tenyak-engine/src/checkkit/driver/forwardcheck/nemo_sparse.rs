@@ -90,7 +90,7 @@ fn setup<'a>(
     let mut weights = Vec::new();
     for block in &cfg.blocks {
         if block.mixer == NemoMixer::Sparse {
-            weights.push(SparseWeights::resolve(store, block.sublayer, cfg).unwrap());
+            weights.push(SparseWeights::resolve(store, block.sublayer).unwrap());
         }
     }
     (stream, plan, pool, ws, weights)
@@ -123,7 +123,7 @@ fn check_block(
         .f32s(&format!("block.{block_index}.entry.mixer_normed"))
         .unwrap();
     input.copy_from_host(&to_bf16(&x)).unwrap();
-    let state = pool.sparse_layer(sparse_index);
+    let state = pool.sparse_state(sparse_index, 0);
 
     // Prefill in one chunk.
     ws.prefill(
@@ -258,7 +258,7 @@ fn check_block(
     )
     .unwrap();
     let pool2 = StatePool::build(cfg, &plan2).unwrap();
-    let state2 = pool2.sparse_layer(sparse_index);
+    let state2 = pool2.sparse_state(sparse_index, 0);
     let output2 = DeviceBuf::new(rows * hidden * 2).unwrap();
     let mut offset = 0usize;
     let mut split_sel_bad = 0usize;
@@ -452,7 +452,7 @@ fn paged_check(
     ws.prefill(
         &stream,
         weights,
-        dense_pool.sparse_layer(0),
+        dense_pool.sparse_state(0, 0),
         0,
         input.as_ptr(),
         out_dense.as_ptr(),
@@ -471,7 +471,7 @@ fn paged_check(
     ws.prefill(
         &stream,
         weights,
-        paged_pool.sparse_layer(0),
+        paged_pool.sparse_state(0, 0),
         0,
         input.as_ptr(),
         out_paged.as_ptr(),
@@ -494,7 +494,7 @@ fn paged_check(
     ws.prefill(
         &stream,
         weights,
-        paged_pool.sparse_layer(0),
+        paged_pool.sparse_state(0, 0),
         0,
         input.as_ptr(),
         out_paged.as_ptr(),
@@ -533,7 +533,7 @@ fn bf16_check(
         StatePlan::with_granularity(cfg, 1, ws.max_len, false, tenyak_cuda::kernels::KvDtype::Bf16, 1)
             .unwrap();
     let pool = StatePool::build(cfg, &plan).unwrap();
-    let state = pool.sparse_layer(0);
+    let state = pool.sparse_state(0, 0);
     let input = DeviceBuf::new(rows * hidden * 2).unwrap();
     let output = DeviceBuf::new(rows * hidden * 2).unwrap();
     let x = golden
@@ -604,7 +604,7 @@ fn bf16_check(
     }
     kbuf.copy_from_host(&poison).unwrap();
     vbuf.copy_from_host(&poison).unwrap();
-    let mut poison_state = short_pool.sparse_layer(0);
+    let mut poison_state = short_pool.sparse_state(0, 0);
     poison_state.k = unsafe { (kbuf.as_ptr() as *mut u8).add(512).cast() };
     poison_state.v = unsafe { (vbuf.as_ptr() as *mut u8).add(512).cast() };
     input.copy_from_host(&to_bf16(&x[..short * hidden])).unwrap();
@@ -700,7 +700,7 @@ fn decode_invariance(
             ws.prefill(
                 &stream,
                 weights,
-                pool.sparse_layer(0),
+                pool.sparse_state(0, 0),
                 slot,
                 input.as_ptr(),
                 out.as_ptr(),
@@ -730,7 +730,7 @@ fn decode_invariance(
     ws.decode(
         &stream,
         weights,
-        batch_pool.sparse_layer(0),
+        batch_pool.sparse_state(0, 0),
         input.as_ptr(),
         out_batch.as_ptr(),
         4,
@@ -777,7 +777,7 @@ fn decode_invariance(
         ws.decode(
             &stream,
             weights,
-            solo_pool.sparse_layer(0),
+            solo_pool.sparse_state(0, 0),
             in_ptr.cast(),
             out_solo.as_ptr(),
             1,
@@ -910,8 +910,8 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
         if block.mixer != NemoMixer::Sparse {
             continue;
         }
-        let w = SparseWeights::resolve(store, block.sublayer, cfg).unwrap();
-        let state = pool.sparse_layer(sparse_index);
+        let w = SparseWeights::resolve(store, block.sublayer).unwrap();
+        let state = pool.sparse_state(sparse_index, 0);
         let pref = format!("call0.block{block_index}");
         let raw_in = golden
             .raw(&format!("{pref}.mixer.in.normed_hidden_states"))
@@ -1044,8 +1044,8 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                 .filter(|b| b.mixer == NemoMixer::Sparse)
                 .position(|b| b.sublayer == cfg.blocks[3].sublayer)
                 .unwrap();
-            let w = SparseWeights::resolve(store, cfg.blocks[3].sublayer, cfg).unwrap();
-            let state = long_pool.sparse_layer(sparse_index);
+            let w = SparseWeights::resolve(store, cfg.blocks[3].sublayer).unwrap();
+            let state = long_pool.sparse_state(sparse_index, 0);
             let chunk_in = DeviceBuf::new(chunk * hidden * 2).unwrap();
             let chunk_out = DeviceBuf::new(chunk * hidden * 2).unwrap();
             let mut err_past = 0f64;
@@ -1255,7 +1255,7 @@ fn check_synthetic_selection(cfg: &C) -> bool {
         ntile_max,
         TOPK,
         TOPK,
-        crate::arch::nemochonk::sparse::DECODE_TILE,
+        crate::arch::nemochonk::sparse::SCORE_TILE,
     )
     .unwrap();
     stream.sync().unwrap();

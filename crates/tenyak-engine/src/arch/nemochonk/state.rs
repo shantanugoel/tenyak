@@ -124,24 +124,6 @@ impl StatePlan {
                 .sum::<usize>()
     }
 
-    pub fn kv_fresh(&self, end: usize) -> usize {
-        self.bytes_at(end)
-    }
-
-    pub fn device_bytes(&self) -> usize {
-        let sparse = if self.paged {
-            0
-        } else {
-            self.sparse_layers
-                * self
-                    .banks()
-                    .iter()
-                    .map(|&(_, _, per)| per * self.slots)
-                    .sum::<usize>()
-        };
-        sparse
-    }
-
     pub fn specs(&self, cfg: &NemoConfig, slots: usize, paged: bool) -> BufTable {
         let backing = if paged {
             BufBacking::Reserve
@@ -170,9 +152,7 @@ impl StatePlan {
     }
 }
 
-/// Pointers of a sparse layer's banks: the whole `[slots, ...]` array from
-/// [`StatePool::sparse_layer`], or one `(layer, slot)` slice from
-/// [`StatePool::sparse_state`].
+/// Pointers into a sparse layer's banks, starting at the requested slot.
 #[derive(Clone, Copy, Debug)]
 pub struct SparseStateView {
     pub kv: *mut c_void,
@@ -332,24 +312,6 @@ impl StatePool {
             .min(self.plan.max_len)
     }
 
-    pub fn sparse_layer(&self, sparse_index: usize) -> SparseStateView {
-        assert!(sparse_index < self.sparse_layers);
-        let kv = self.kv.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, 0));
-        let k = self.k.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, 0));
-        let v = self.v.as_ref().map_or(std::ptr::null_mut(), |b| b.at(sparse_index, 0));
-        SparseStateView {
-            kv,
-            k,
-            v,
-            indexer: self.indexer.at(sparse_index, 0),
-            kv_slot_bytes: self.plan.kv_per,
-            index_slot_bytes: self.plan.index_per,
-            kv_row: self.plan.kv_row,
-            index_row: self.plan.index_row,
-            dtype: self.plan.dtype,
-        }
-    }
-
     pub fn sparse_state(&self, sparse_index: usize, slot: usize) -> SparseStateView {
         assert!(sparse_index < self.sparse_layers);
         assert!(slot < self.slots);
@@ -369,9 +331,6 @@ impl StatePool {
         }
     }
 
-    pub fn gdp_layer_index(&self, layer: usize) -> Option<usize> {
-        self.gdp_layers.iter().position(|&l| l == layer)
-    }
     pub fn gdp_input(&self, gdp_index: usize, slot: usize) -> *mut c_void {
         self.gdp_input[gdp_index].at(0, slot)
     }
@@ -408,18 +367,27 @@ impl StatePool {
         sparse + gdp
     }
 
-    pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
+    pub fn buffers(&self) -> Vec<(&'static str, Option<usize>, BufBacking, usize, *mut c_void)> {
         let mut v = Vec::new();
         for (name, bank) in [
             ("kv", self.kv.as_ref()),
             ("k", self.k.as_ref()),
             ("v", self.v.as_ref()),
+            ("indexer", Some(&self.indexer)),
         ] {
             if let Some(b) = bank {
-                v.push((name, b.backing(), b.requested_bytes(), b.base()));
+                v.push((name, None, b.backing(), b.requested_bytes(), b.base()));
             }
         }
-        v.push(("indexer", self.indexer.backing(), self.indexer.requested_bytes(), self.indexer.base()));
+        for (i, &layer) in self.gdp_layers.iter().enumerate() {
+            for (name, b) in [
+                ("gdp_input", &self.gdp_input[i]),
+                ("gdp_output", &self.gdp_output[i]),
+                ("conv", &self.conv[i]),
+            ] {
+                v.push((name, Some(layer), b.backing(), b.requested_bytes(), b.base()));
+            }
+        }
         v
     }
 }

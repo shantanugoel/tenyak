@@ -75,8 +75,6 @@ extern "C" {
         s: *mut c_void,
         rows: c_int,
         cols: c_int,
-        in_f32: c_int,
-        round_bf16: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_fp8_linear_decode(
@@ -88,7 +86,6 @@ extern "C" {
         rows: c_int,
         n: c_int,
         k: c_int,
-        out_f32: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_stacked_decode(
@@ -260,7 +257,6 @@ extern "C" {
         selected: *const i32,
         rows: c_int,
         idx_width: c_int,
-        topk: c_int,
         fp8_kv: c_int,
         out: *mut c_void,
         stream: *mut c_void,
@@ -281,7 +277,6 @@ extern "C" {
         k_norm_w: *const c_void,
         k_norm_b: *const c_void,
         q_fp8: *mut c_void,
-        q_scale: *mut c_void,
         scaled_w: *mut c_void,
         index_rows: *mut c_void,
         rows: c_int,
@@ -522,8 +517,6 @@ pub fn act_quant(
     s: *mut c_void,
     rows: usize,
     cols: usize,
-    in_f32: bool,
-    round_bf16: bool,
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_act_quant(
@@ -532,8 +525,6 @@ pub fn act_quant(
             s,
             rows as c_int,
             cols as c_int,
-            in_f32 as c_int,
-            round_bf16 as c_int,
             stream.as_ptr(),
         )
     };
@@ -551,7 +542,6 @@ pub fn fp8_linear_decode(
     rows: usize,
     n: usize,
     k: usize,
-    out_f32: bool,
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_fp8_linear_decode(
@@ -563,7 +553,6 @@ pub fn fp8_linear_decode(
             rows as c_int,
             n as c_int,
             k as c_int,
-            out_f32 as c_int,
             stream.as_ptr(),
         )
     };
@@ -881,7 +870,6 @@ pub fn indexer_prep(
     k_norm_w: *const c_void,
     k_norm_b: *const c_void,
     q_fp8: *mut c_void,
-    q_scale: *mut c_void,
     scaled_w: *mut c_void,
     index_rows: *mut c_void,
     rows: usize,
@@ -893,7 +881,6 @@ pub fn indexer_prep(
             k_norm_w,
             k_norm_b,
             q_fp8,
-            q_scale,
             scaled_w,
             index_rows,
             rows as c_int,
@@ -1119,7 +1106,6 @@ pub fn attention_prefill(
     selected: *const i32,
     rows: usize,
     idx_width: usize,
-    topk: usize,
     fp8_kv: bool,
     out: *mut c_void,
 ) -> CudaResult<()> {
@@ -1134,7 +1120,6 @@ pub fn attention_prefill(
             selected,
             rows as c_int,
             idx_width as c_int,
-            topk as c_int,
             fp8_kv as c_int,
             out,
             stream.as_ptr(),

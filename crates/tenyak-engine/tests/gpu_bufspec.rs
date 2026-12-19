@@ -231,3 +231,33 @@ fn inkling_workspace_allocates_its_table() {
         assert_eq!(ws.device_bytes(), tenyak_engine::arch::inkling2::runner::Inkling2Workspace::plan_bytes(&cfg, t, rows, pre), "{ctx}");
     }
 }
+
+#[test]
+fn nemo_state_pool_allocates_its_table() {
+    use tenyak_engine::arch::nemochonk::{StatePlan, StatePool};
+
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../refdata/nemochonk/tiny");
+    let tenyak_model::ArchConfig::NemoChonk(cfg) =
+        tenyak_model::ModelConfig::from_dir(&dir).expect("tiny NemoChonk config").arch
+    else {
+        panic!("expected a NemoChonk config");
+    };
+    for dtype in [KvDtype::Bf16, KvDtype::Fp8] {
+        for paged in [false, true] {
+            let plan = StatePlan::new(&cfg, 2, 4096, paged, dtype).expect("NemoChonk plan");
+            let pool = StatePool::build(&cfg, &plan).expect("NemoChonk pool");
+            let table = plan.specs(&cfg, plan.slots, paged);
+            table.validate().expect("NemoChonk table");
+            let live = pool.buffers();
+            assert_eq!(live.len(), table.rows().len());
+            for (row, (name, index, backing, bytes, base)) in table.rows().iter().zip(&live) {
+                assert_eq!((row.spec.name, row.index), (*name, *index));
+                assert_eq!(row.backing, *backing, "{name}");
+                assert_eq!(row.spec.bytes, *bytes, "{name}");
+                assert!(*bytes == 0 || !base.is_null(), "{name}");
+            }
+            assert_eq!(pool.device_bytes(), table.total(BufBacking::Device).unwrap());
+        }
+    }
+}

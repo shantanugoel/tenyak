@@ -410,7 +410,8 @@ extern "C" int ty_nemo_residual(void *streams, const void *write_logit, const vo
 namespace {
 using nemo::ExpertPtrs;
 
-__global__ void k_nemo_mxfp8_quant(const bf16 *__restrict__ x, uint8_t *__restrict__ q,
+template <bool Activate>
+__global__ void k_nemo_quant(const bf16 *__restrict__ x, uint8_t *__restrict__ q,
                                    uint8_t *__restrict__ s, int rows, int k) {
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -432,50 +433,10 @@ __global__ void k_nemo_mxfp8_quant(const bf16 *__restrict__ x, uint8_t *__restri
                 vals[c * 8 + 2 * i + 1] = f.y;
             }
         }
-        uint8_t q32[32];
-        uint8_t e;
-        nemo::quantize_block32(vals, q32, e);
-        *reinterpret_cast<uint4 *>(qr + b * 32) = *reinterpret_cast<const uint4 *>(q32);
-        *reinterpret_cast<uint4 *>(qr + b * 32 + 16) =
-            *reinterpret_cast<const uint4 *>(q32 + 16);
-        sr[b] = e;
-    }
-}
-
-template <bool InF32>
-__global__ void k_nemo_act_quant(const void *__restrict__ h, uint8_t *__restrict__ q,
-                                 uint8_t *__restrict__ s, int rows, int cols,
-                                 int round_bf16) {
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    const int nblk = cols >> 5;
-    uint8_t *qr = q + (size_t)r * cols;
-    uint8_t *sr = s + (size_t)r * nblk;
-    for (int b = threadIdx.x; b < nblk; b += blockDim.x) {
-        float vals[32];
-        if constexpr (InF32) {
-            const float *src = (const float *)h + (size_t)r * cols + b * 32;
+        if constexpr (Activate) {
 #pragma unroll
-            for (int i = 0; i < 32; ++i) vals[i] = src[i];
-        } else {
-            const bf16 *src = (const bf16 *)h + (size_t)r * cols + b * 32;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const uint4 v = *reinterpret_cast<const uint4 *>(src + c * 8);
-                const __nv_bfloat162 *p = reinterpret_cast<const __nv_bfloat162 *>(&v);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 f = __bfloat1622float2(p[i]);
-                    vals[c * 8 + 2 * i] = f.x;
-                    vals[c * 8 + 2 * i + 1] = f.y;
-                }
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            float a = nemo::clamped_relu2(vals[i]);
-            if (round_bf16) a = ty_to_f(ty_to_b(a));
-            vals[i] = a;
+            for (int i = 0; i < 32; ++i)
+                vals[i] = ty_to_f(ty_to_b(nemo::clamped_relu2(vals[i])));
         }
         uint8_t q32[32];
         uint8_t e;
@@ -490,8 +451,8 @@ __global__ void k_nemo_act_quant(const void *__restrict__ h, uint8_t *__restrict
 template <int M>
 __global__ __launch_bounds__(256) void k_nemo_linear_decode(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
-    const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws, void *__restrict__ out,
-    int n, int k, int out_f32) {
+    const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws, bf16 *__restrict__ out,
+    int n, int k) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * 8 + warp;
@@ -519,10 +480,7 @@ __global__ __launch_bounds__(256) void k_nemo_linear_decode(
 #pragma unroll
     for (int m = 0; m < M; ++m) {
         const float sum = ty_warp_sum(acc[m]);
-        if (lane == 0) {
-            if (out_f32) ((float *)out)[(size_t)m * n + row] = sum;
-            else ((bf16 *)out)[(size_t)m * n + row] = ty_to_b(sum);
-        }
+        if (lane == 0) out[(size_t)m * n + row] = ty_to_b(sum);
     }
 }
 
@@ -1016,28 +974,23 @@ extern "C" int ty_nemo_mxfp8_quant(const void *x, void *q, void *s, int rows, in
                                    void *stream) {
     if (rows <= 0) return 0;
     if (k <= 0 || (k % 32) != 0) return -1;
-    k_nemo_mxfp8_quant<<<rows, 128, 0, (cudaStream_t)stream>>>(
+    k_nemo_quant<false><<<rows, 128, 0, (cudaStream_t)stream>>>(
         (const bf16 *)x, (uint8_t *)q, (uint8_t *)s, rows, k);
     return (int)cudaGetLastError();
 }
 
 extern "C" int ty_nemo_act_quant(const void *h, void *q, void *s, int rows, int cols,
-                                 int in_f32, int round_bf16, void *stream) {
+                                 void *stream) {
     if (rows <= 0) return 0;
     if (cols <= 0 || (cols % 32) != 0) return -1;
-    const auto st = (cudaStream_t)stream;
-    if (in_f32)
-        k_nemo_act_quant<true><<<rows, 128, 0, st>>>(
-            h, (uint8_t *)q, (uint8_t *)s, rows, cols, round_bf16);
-    else
-        k_nemo_act_quant<false><<<rows, 128, 0, st>>>(
-            h, (uint8_t *)q, (uint8_t *)s, rows, cols, round_bf16);
+    k_nemo_quant<true><<<rows, 128, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)h, (uint8_t *)q, (uint8_t *)s, rows, cols);
     return (int)cudaGetLastError();
 }
 
 extern "C" int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const void *wq,
                                          const void *ws, void *out, int rows, int n, int k,
-                                         int out_f32, void *stream) {
+                                         void *stream) {
     if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T) return -1;
     if (n <= 0 || k <= 0 || (k % 32) != 0) return -1;
     const auto st = (cudaStream_t)stream;
@@ -1047,7 +1000,7 @@ extern "C" int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const v
     case M:                                                                           \
         k_nemo_linear_decode<M><<<grid, 256, 0, st>>>(                                \
             (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,             \
-            (const uint8_t *)ws, out, n, k, out_f32);                                  \
+            (const uint8_t *)ws, (bf16 *)out, n, k);                                  \
         break;
         TY_NEMO_LINEAR_CASE(1) TY_NEMO_LINEAR_CASE(2) TY_NEMO_LINEAR_CASE(3)
         TY_NEMO_LINEAR_CASE(4) TY_NEMO_LINEAR_CASE(5) TY_NEMO_LINEAR_CASE(6)
@@ -1057,7 +1010,7 @@ extern "C" int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const v
     default:
         k_nemo_linear_decode<16><<<grid, 256, 0, st>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
-            (const uint8_t *)ws, out, n, k, out_f32);
+            (const uint8_t *)ws, (bf16 *)out, n, k);
         break;
 #undef TY_NEMO_LINEAR_CASE
     }

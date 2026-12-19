@@ -129,7 +129,6 @@ impl FfnWorkspace {
                 rows,
                 inter,
                 hidden,
-                false,
             ),
         )?;
         Self::cuda(
@@ -141,8 +140,6 @@ impl FfnWorkspace {
                 self.s_act.as_ptr(),
                 rows,
                 inter,
-                false,
-                true,
             ),
         )?;
         Self::cuda(
@@ -157,7 +154,6 @@ impl FfnWorkspace {
                 rows,
                 hidden,
                 inter,
-                false,
             ),
         )
     }
@@ -207,8 +203,6 @@ impl FfnWorkspace {
                 self.s_act.as_ptr(),
                 rows,
                 inter,
-                false,
-                true,
             ),
         )?;
         // w2: [rows, inter] x w2 [hidden, inter]^T -> [rows, hidden] bf16.

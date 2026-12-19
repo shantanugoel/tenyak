@@ -251,7 +251,6 @@ struct AttnSmem {
     float *m;     // [16]
     float *l;     // [16]
     float *rescale; // [16]
-    unsigned *nvalid;
 };
 
 __device__ __forceinline__ AttnSmem attn_smem(unsigned char *raw) {
@@ -265,16 +264,12 @@ __device__ __forceinline__ AttnSmem attn_smem(unsigned char *raw) {
     s.m = (float *)(s.pos + TileKeys);
     s.l = s.m + 16;
     s.rescale = s.l + 16;
-    s.nvalid = (unsigned *)(s.rescale + 16);
     return s;
 }
 
-constexpr int RowIdx = 0; // KV row bytes resolved at runtime
-
 __device__ __forceinline__ void load_kv_tile_fp8(const AttnSmem &s, const uint8_t *cache,
-                                                 long long slot_bytes, int slot, int tile_start,
+                                                 long long slot_bytes, int slot,
                                                  int nt) {
-    (void)tile_start;
     const int tid = threadIdx.x;
     const int row = tid >> 1;
     const int half = tid & 1; // 0: K, 1: V
@@ -372,8 +367,7 @@ __device__ __forceinline__ void attn_qk(const AttnSmem &s) {
     __syncthreads();
 }
 
-__device__ __forceinline__ void attn_softmax_prefill(AttnSmem &s, int head_base) {
-    (void)head_base;
+__device__ __forceinline__ void attn_softmax_prefill(AttnSmem &s) {
     const int tid = threadIdx.x;
     if (tid < 16) {
         const int h = tid;
@@ -435,8 +429,7 @@ __device__ __forceinline__ void attn_pv(AttnSmem &s, float (&o)[8][4]) {
 }
 
 __device__ __forceinline__ void attn_store_prefill(const AttnSmem &s, float (&o)[8][4],
-                                                   bf16 *out, int row, int valid_heads) {
-    (void)valid_heads;
+                                                   bf16 *out, int row) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     const int gid = lane >> 2, tig = lane & 3;
@@ -450,7 +443,6 @@ __device__ __forceinline__ void attn_store_prefill(const AttnSmem &s, float (&o)
         *reinterpret_cast<__nv_bfloat162 *>(out + ((size_t)row * 16 + h_hi) * AttnD + dim) =
             __floats2bfloat162_rn(o[t][2] * inv_hi, o[t][3] * inv_hi);
     }
-    (void)tid;
 }
 } // namespace
 
@@ -521,15 +513,15 @@ __global__ __launch_bounds__(AttnNT) void k_nemo_attn_prefill(
         __syncthreads();
         const int nt = min(TileKeys, nvalid - t0);
         if (fp8_kv)
-            load_kv_tile_fp8(s, (const uint8_t *)kv_cache, slot_bytes, slot, t0, nt);
+            load_kv_tile_fp8(s, (const uint8_t *)kv_cache, slot_bytes, slot, nt);
         else
             load_kv_tile_bf16(s, (const bf16 *)k_cache, (const bf16 *)v_cache, slot_bytes, slot, nt);
         __syncthreads();
         attn_qk(s);
-        attn_softmax_prefill(s, 0);
+        attn_softmax_prefill(s);
         attn_pv(s, o);
     }
-    attn_store_prefill(s, o, out, row, 16);
+    attn_store_prefill(s, o, out, row);
 }
 
 __global__ __launch_bounds__(AttnNT) void k_nemo_attn_decode_part(
@@ -570,13 +562,13 @@ __global__ __launch_bounds__(AttnNT) void k_nemo_attn_decode_part(
         return;
     }
     if (fp8_kv)
-        load_kv_tile_fp8(s, (const uint8_t *)kv_cache, slot_bytes, slot, 0, TileKeys);
+        load_kv_tile_fp8(s, (const uint8_t *)kv_cache, slot_bytes, slot, TileKeys);
     else
         load_kv_tile_bf16(s, (const bf16 *)k_cache, (const bf16 *)v_cache, slot_bytes, slot,
                           TileKeys);
     __syncthreads();
     attn_qk(s);
-    attn_softmax_prefill(s, 0);
+    attn_softmax_prefill(s);
     float o[8][4];
 #pragma unroll
     for (int t = 0; t < 8; ++t)
@@ -636,10 +628,9 @@ __global__ __launch_bounds__(512) void k_nemo_attn_decode_combine(
 
 extern "C" int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                                          const void *v_bank, long long kv_slot_bytes, int slot,
-                                         const int *selected, int rows, int idx_width, int topk,
+                                         const int *selected, int rows, int idx_width,
                                          int fp8_kv, void *out, void *stream) {
     if (rows <= 0) return 0;
-    (void)topk;
     const size_t smem = attn_smem_bytes();
     static bool attr = false;
     cudaStream_t st = (cudaStream_t)stream;
