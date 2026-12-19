@@ -2,13 +2,10 @@
 //! squared-ReLU activation between the two projections.
 
 use std::ffi::c_void;
-use std::ptr;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
-use tenyak_cuda::{inkling2_mma, nemochonk, DeviceBuf, Stream};
+use tenyak_cuda::{nemochonk, DeviceBuf, Stream};
 use tenyak_model::ModelStore;
-
-const PREFILL_BM: usize = 64;
 
 pub(crate) struct FfnWeights<'a> {
     pub(crate) store: &'a ModelStore,
@@ -52,15 +49,11 @@ pub(crate) struct FfnWorkspace {
     pub(crate) h1: DeviceBuf,
     pub(crate) q_act: DeviceBuf,
     pub(crate) s_act: DeviceBuf,
-    pub(crate) tile_expert: DeviceBuf,
-    pub(crate) tile_start: DeviceBuf,
-    pub(crate) tile_count: DeviceBuf,
 }
 
 impl FfnWorkspace {
     pub(crate) fn specs(capacity: usize, hidden: usize, inter_cap: usize) -> BufTable {
-        assert!(capacity >= 1 && hidden.is_multiple_of(32) && inter_cap.is_multiple_of(32));
-        let tiles = capacity.div_ceil(PREFILL_BM).max(1);
+        assert!(capacity >= 1 && hidden.is_multiple_of(128) && inter_cap.is_multiple_of(128));
         BufTable::from_rows(
             "nemochonk FFN",
             [
@@ -69,9 +62,6 @@ impl FfnWorkspace {
                 BufRow::device("h1", capacity * inter_cap * 2),
                 BufRow::device("q_act", capacity * inter_cap),
                 BufRow::device("s_act", capacity * (inter_cap / 32)),
-                BufRow::device("tile_expert", tiles * 4),
-                BufRow::device("tile_start", tiles * 4),
-                BufRow::device("tile_count", tiles * 4),
             ],
         )
     }
@@ -84,9 +74,6 @@ impl FfnWorkspace {
         let h1 = cur.alloc_device("h1", None).map_err(|e| e.to_string())?;
         let q_act = cur.alloc_device("q_act", None).map_err(|e| e.to_string())?;
         let s_act = cur.alloc_device("s_act", None).map_err(|e| e.to_string())?;
-        let tile_expert = cur.alloc_device("tile_expert", None).map_err(|e| e.to_string())?;
-        let tile_start = cur.alloc_device("tile_start", None).map_err(|e| e.to_string())?;
-        let tile_count = cur.alloc_device("tile_count", None).map_err(|e| e.to_string())?;
         cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             capacity,
@@ -97,9 +84,6 @@ impl FfnWorkspace {
             h1,
             q_act,
             s_act,
-            tile_expert,
-            tile_start,
-            tile_count,
         })
     }
 
@@ -112,7 +96,7 @@ impl FfnWorkspace {
         assert!(rows >= 1 && rows <= max_rows);
         assert_eq!(weights.hidden, self.hidden);
         assert!(weights.inter <= self.inter_cap);
-        assert!(weights.hidden.is_multiple_of(32) && weights.inter.is_multiple_of(32));
+        assert!(weights.hidden.is_multiple_of(128) && weights.inter.is_multiple_of(128));
     }
 
     fn w(weights: &FfnWeights<'_>, id: usize) -> Result<*mut c_void, String> {
@@ -188,19 +172,6 @@ impl FfnWorkspace {
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity);
         let (hidden, inter) = (weights.hidden, weights.inter);
-        let fast = hidden % 64 == 0 && inter % 64 == 0 && hidden % 128 == 0 && inter % 128 == 0;
-        let tiles = rows.div_ceil(PREFILL_BM);
-        if !fast {
-            assert!(tiles <= self.tile_expert.bytes() / 4);
-            let te: Vec<i32> = vec![0; tiles];
-            let ts: Vec<i32> = (0..tiles).map(|t| (t * PREFILL_BM) as i32).collect();
-            let tc: Vec<i32> = (0..tiles)
-                .map(|t| (rows - t * PREFILL_BM).min(PREFILL_BM) as i32)
-                .collect();
-            self.tile_expert.copy_from_host(&te).map_err(|e| e.to_string())?;
-            self.tile_start.copy_from_host(&ts).map_err(|e| e.to_string())?;
-            self.tile_count.copy_from_host(&tc).map_err(|e| e.to_string())?;
-        }
         Self::cuda(
             "prefill quantize",
             nemochonk::mxfp8_quant(stream, input, self.q_in.as_ptr(), self.s_in.as_ptr(), rows, hidden),
@@ -213,31 +184,8 @@ impl FfnWorkspace {
                     n: usize,
                     k: usize,
                     op: &'static str| {
-            if fast {
-                nemochonk::fp8_prefill_gemm(stream, xq, xs, wq, ws, out, rows, n, k)
-                    .map_err(|e| format!("NemoChonk FFN prefill {op}: CUDA error {e}"))
-            } else {
-                // Grouped BM=64 fallback for widths the dense tile cannot take.
-                unsafe {
-                    inkling2_mma::moe_gemm_mxfp8(
-                        stream,
-                        xq,
-                        xs,
-                        wq,
-                        ws,
-                        self.tile_expert.as_ptr().cast(),
-                        self.tile_start.as_ptr().cast(),
-                        self.tile_count.as_ptr().cast(),
-                        ptr::null(),
-                        out,
-                        n,
-                        k,
-                        tiles,
-                        PREFILL_BM,
-                    )
-                    .map_err(|e| format!("NemoChonk FFN prefill {op}: CUDA error {e}"))
-                }
-            }
+            nemochonk::fp8_prefill_gemm(stream, xq, xs, wq, ws, out, rows, n, k)
+                .map_err(|e| format!("NemoChonk FFN prefill {op}: CUDA error {e}"))
         };
         // w1: [rows, hidden] x w1 [inter, hidden]^T -> [rows, inter] bf16.
         gemm(

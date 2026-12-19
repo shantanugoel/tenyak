@@ -267,13 +267,23 @@ impl NemoConfig {
         if cfg.index_topk > 2048 {
             return Err(fail("NemoChonk supports indexer top-k up to 2048".into()));
         }
-        if cfg.expert_topk > cfg.experts
-            || [cfg.hidden, cfg.dense, cfg.expert_hidden, cfg.expert_latent]
-                .iter()
-                .any(|n| n % 32 != 0)
+        if cfg.experts > 1024 {
+            return Err(fail(
+                "NemoChonk supports at most 1024 experts (the decode grouping kernel)"
+                    .into(),
+            ));
+        }
+        if cfg.expert_topk > cfg.experts {
+            return Err(fail(
+                "NemoChonk top-k must be within the expert count".into(),
+            ));
+        }
+        if [cfg.hidden, cfg.dense, cfg.expert_hidden, cfg.expert_latent]
+            .iter()
+            .any(|n| n % 128 != 0)
         {
             return Err(fail(
-                "NemoChonk requires 32-aligned matrix dimensions and top-k within the expert count"
+                "NemoChonk requires 128-aligned matrix dimensions for the tensor-core kernels"
                     .into(),
             ));
         }

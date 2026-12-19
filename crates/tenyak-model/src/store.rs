@@ -1028,6 +1028,7 @@ impl ModelStore {
             ngram_table::mark_ngram_random(&store.infos, &store.shards);
         }
         let mut store = store;
+        store.validate_nemochonk_tensors()?;
         if import_holder && holder_enabled() {
             match store.import_holder() {
                 Ok(true) => {}
@@ -1040,6 +1041,47 @@ impl ModelStore {
 
     pub fn nemo_inventory(&self) -> Option<&NemoInventory> {
         self.nemo_inventory.as_ref()
+    }
+
+    /// Refuse the NemoChonk tensors whose bad values the kernels cannot
+    /// represent: a non-finite router bias (fp32) and a 255 (NaN) E8M0 expert
+    /// scale code.  The scan is over the raw mapped bytes; it reads no more
+    /// than those small tensors.
+    fn validate_nemochonk_tensors(&self) -> Result<(), String> {
+        if self.nemo_inventory.is_none() {
+            return Ok(());
+        }
+        for info in &self.infos {
+            let router = info.name.ends_with(".router_biases");
+            let scale = info.name.contains(".experts.")
+                && (info.name.ends_with(".w1.weight_scale")
+                    || info.name.ends_with(".w2.weight_scale"));
+            if !router && !scale {
+                continue;
+            }
+            for p in &info.pieces {
+                let bytes = self.shards[p.shard]
+                    .mmap
+                    .get(p.offset..p.offset + p.nbytes)
+                    .ok_or_else(|| format!("{}: source range exceeds shard", info.name))?;
+                if router {
+                    if bytes.len() % 4 != 0 {
+                        return Err(format!("{}: router bias bytes are not fp32", info.name));
+                    }
+                    for c in bytes.as_chunks::<4>().0 {
+                        if !f32::from_le_bytes(*c).is_finite() {
+                            return Err(format!("{}: non-finite router bias", info.name));
+                        }
+                    }
+                } else if bytes.contains(&255) {
+                    return Err(format!(
+                        "{}: expert scale code 255 is not finite",
+                        info.name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn policy(&self) -> &StorePolicy {
