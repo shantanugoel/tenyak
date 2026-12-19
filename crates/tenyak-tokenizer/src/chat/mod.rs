@@ -79,6 +79,7 @@ pub struct RoleStartMarkers {
 #[derive(Clone, Copy, Debug)]
 pub struct ChatFormatCaps {
     pub name: &'static str,
+    pub has_chat_template: bool,
     /// The control tokens the encoder and the parser cannot work without.
     /// Image and audio tokens are not among them: a text-only tokenizer lacks
     /// them.
@@ -104,6 +105,7 @@ pub struct ChatFormatCaps {
 
 static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
     name: "qwen4",
+    has_chat_template: true,
     markers: &[
         crate::vocab::IM_START,
         crate::vocab::IM_END,
@@ -129,6 +131,7 @@ static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
 
 static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
     name: "inkling2",
+    has_chat_template: true,
     markers: &[
         crate::vocab::MESSAGE_SYSTEM,
         crate::vocab::MESSAGE_USER,
@@ -160,6 +163,7 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
 
 static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
     name: "mistral",
+    has_chat_template: false,
     markers: &["<s>", "</s>", "[INST]", "[/INST]"],
     end_of_turn_token: "</s>",
     stop_token_names: &["</s>"],
@@ -187,6 +191,10 @@ impl std::str::FromStr for ChatFormat {
 }
 
 impl ChatFormat {
+    pub fn has_chat_template(self) -> bool {
+        self.caps().has_chat_template
+    }
+
     pub const ALL: [ChatFormat; 3] = [ChatFormat::Qwen4, ChatFormat::Inkling2, ChatFormat::Mistral];
 
     /// The one capability table: every per-format difference is a row here.

@@ -313,6 +313,38 @@ pub enum ImageProcessor {
 }
 
 impl ImageProcessor {
+    /// Load the checkpoint's processor and describe its configured image limits.
+    pub fn from_model_dir(
+        model: &tenyak_model::ModelConfig,
+        dir: &Path,
+        max_patches: usize,
+    ) -> Result<(Self, String), String> {
+        if !model.caps().vision {
+            return Err(format!("{} checkpoint has no vision support", model.caps().name));
+        }
+        match model.common.arch {
+            tenyak_model::ModelArch::Qwen4Moe => {
+                let cfg = ImageProcConfig::from_model_dir(dir, max_patches)?;
+                let desc = format!(
+                    "PNG/JPEG, {}..{} pixels, patch {}",
+                    cfg.min_pixels, cfg.max_pixels, cfg.patch_size
+                );
+                Ok((Self::Qwen4(cfg), desc))
+            }
+            tenyak_model::ModelArch::Inkling2Loop => {
+                let cfg = Inkling2ImageProcConfig::from_model_dir(dir, max_patches)?;
+                let desc = format!(
+                    "PNG/JPEG, patch {}x{} ({} merged)",
+                    cfg.native_patch_size,
+                    cfg.adapter_merge_size,
+                    cfg.patch_size()
+                );
+                Ok((Self::Inkling2(cfg), desc))
+            }
+            _ => Err(format!("{} checkpoints do not support this operation", model.caps().name)),
+        }
+    }
+
     /// Decode and process raw PNG/JPEG bytes into `(pixel_values, grid)`.
     pub fn process_image(&self, bytes: &[u8]) -> Result<(Vec<f32>, Grid), String> {
         match self {

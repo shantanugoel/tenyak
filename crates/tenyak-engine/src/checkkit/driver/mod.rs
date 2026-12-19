@@ -1,12 +1,8 @@
-//! Check and image processor drivers selected once, before running a check or
-//! starting the HTTP server's media path.
+//! Architecture-specific drivers selected before running a check.
 
 use std::path::{Path, PathBuf};
 
 use tenyak_model::{ModelArch, ModelConfig};
-
-use crate::arch::inkling2::imageproc_inkling2::{ImageProcessor, Inkling2ImageProcConfig};
-use crate::imageproc::ImageProcConfig;
 
 pub mod forwardcheck;
 pub mod mmcheck;
@@ -16,7 +12,6 @@ type Forward = fn(&ModelConfig, &Path, &Path, Option<PathBuf>, PathBuf);
 type Multimodal = fn(&Path, &Path, &ModelConfig, &[String]);
 type Vision = fn(&ModelConfig, &visioncheck::Args);
 type VerifyWindow = fn(&ModelConfig) -> Option<usize>;
-type LoadImageProcessor = fn(&Path, usize) -> Result<(ImageProcessor, String), String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphExpectation {
@@ -40,7 +35,6 @@ pub struct Driver {
     vision: Option<Vision>,
     pub graph: Option<&'static GraphCheck>,
     pub verify_window: Option<VerifyWindow>,
-    pub image_processor: Option<LoadImageProcessor>,
 }
 
 fn driver(arch: ModelArch) -> &'static Driver {
@@ -53,7 +47,6 @@ fn driver(arch: ModelArch) -> &'static Driver {
             vision: None,
             graph: None,
             verify_window: None,
-            image_processor: None,
         },
         ModelArch::Qwen4Moe => &Driver {
             forward: Some(forwardcheck::run_qwen4),
@@ -67,7 +60,6 @@ fn driver(arch: ModelArch) -> &'static Driver {
                 verdict: "new key at 16->17 rows and 4->2 groups, as expected",
             }),
             verify_window: Some(|_| None),
-            image_processor: Some(qwen4_image_processor),
         },
         ModelArch::Inkling2Loop => &Driver {
             forward: Some(forwardcheck::run_inkling2),
@@ -82,7 +74,6 @@ fn driver(arch: ModelArch) -> &'static Driver {
             }),
             // The trunk keeps the SWA ring. Its window determines when the ring wraps.
             verify_window: Some(|cfg| cfg.as_inkling2().map(|tc| tc.sliding_window_size)),
-            image_processor: Some(inkling2_image_processor),
         },
     }
 }
@@ -107,21 +98,4 @@ pub fn require_vision<T>(cfg: &ModelConfig, check: &str, select: impl FnOnce(&Dr
         refuse(check, &format!("{} checkpoint has no vision support", cfg.caps().name));
     }
     require(cfg, check, select)
-}
-
-fn qwen4_image_processor(dir: &Path, max_patches: usize) -> Result<(ImageProcessor, String), String> {
-    let cfg = ImageProcConfig::from_model_dir(dir, max_patches)?;
-    let desc = format!("PNG/JPEG, {}..{} pixels, patch {}", cfg.min_pixels, cfg.max_pixels, cfg.patch_size);
-    Ok((ImageProcessor::Qwen4(cfg), desc))
-}
-
-fn inkling2_image_processor(dir: &Path, max_patches: usize) -> Result<(ImageProcessor, String), String> {
-    let cfg = Inkling2ImageProcConfig::from_model_dir(dir, max_patches)?;
-    let desc = format!(
-        "PNG/JPEG, patch {}x{} ({} merged)",
-        cfg.native_patch_size,
-        cfg.adapter_merge_size,
-        cfg.patch_size()
-    );
-    Ok((ImageProcessor::Inkling2(cfg), desc))
 }

@@ -23,7 +23,6 @@
 
 use std::path::Path;
 
-use tenyak_model::ModelArch;
 use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
 /// The vocabulary the saved `.ids` were tokenized with (Qwen4's, 248,044
@@ -61,7 +60,7 @@ impl PromptLoader {
         Ok(Self {
             tok,
             vocab: cfg.common.unpadded_vocab_size,
-            saved_ids: matches!(cfg.common.arch, ModelArch::NemoChonk),
+            saved_ids: !cfg.caps().chat_format.has_chat_template(),
         })
     }
 

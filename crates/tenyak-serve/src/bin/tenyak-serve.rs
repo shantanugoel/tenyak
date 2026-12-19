@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use tenyak_engine::checkkit::driver;
+use tenyak_engine::arch::inkling2::imageproc_inkling2::ImageProcessor as ArchImageProcessor;
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::SPEC_MAX_K;
 use tenyak_engine::{EngineOptions, PlannedStartup};
@@ -508,10 +508,11 @@ fn main() {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
     });
-    let text_completions_only = model_cfg.common.arch == tenyak_model::ModelArch::NemoChonk;
-    if text_completions_only {
+    let caps = model_cfg.caps();
+    let text_completions_only = !caps.chat_format.has_chat_template();
+    if !caps.sequence_fork {
         if a.prefix_cache_gb.is_some() || a.prefix_store_dir.is_some() {
-            eprintln!("NemoChonk does not support prefix caching yet");
+            eprintln!("{} does not support prefix caching yet", caps.name);
             std::process::exit(1);
         }
         a.prefix_cache = false;
@@ -680,11 +681,12 @@ fn main() {
     }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
-        let load = driver::require_vision(&model_cfg, "image processor", |d| d.image_processor);
-        let (proc, desc) = load(&a.model, a.vision_max_patches).unwrap_or_else(|e| {
-            eprintln!("image processor: {e}");
-            std::process::exit(1);
-        });
+        let (proc, desc) =
+            ArchImageProcessor::from_model_dir(&model_cfg, &a.model, a.vision_max_patches)
+                .unwrap_or_else(|e| {
+                    eprintln!("image processor: {e}");
+                    std::process::exit(1);
+                });
         (Arc::new(proc), desc)
     } else {
         (Arc::new(NoImageProcessor), "none".to_string())
