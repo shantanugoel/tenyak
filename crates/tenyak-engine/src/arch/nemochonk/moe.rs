@@ -466,6 +466,32 @@ impl MoeWorkspace {
         normed_out: *mut c_void,
         rows: usize,
     ) -> Result<(), String> {
+        self.experts_prefill_table(
+            stream,
+            weights,
+            self.table.as_ptr(),
+            latent_input,
+            ids,
+            wts,
+            latent_sum_out,
+            normed_out,
+            rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn experts_prefill_table(
+        &self,
+        stream: &Stream,
+        weights: &MoeWeights<'_>,
+        table: *const c_void,
+        latent_input: *const c_void,
+        ids: *const i32,
+        wts: *const f32,
+        latent_sum_out: *mut f32,
+        normed_out: *mut c_void,
+        rows: usize,
+    ) -> Result<(), String> {
         self.check(weights, rows, self.capacity);
         Self::cuda(
             "expert prefill quantize",
@@ -505,7 +531,7 @@ impl MoeWorkspace {
                 stream,
                 self.xq.as_ptr(),
                 self.xs.as_ptr(),
-                self.table.as_ptr(),
+                table,
                 self.tile_expert.as_ptr() as *const i32,
                 self.tile_start.as_ptr() as *const i32,
                 self.tile_count.as_ptr() as *const i32,
@@ -523,7 +549,7 @@ impl MoeWorkspace {
                 stream,
                 self.mid_q.as_ptr(),
                 self.mid_s.as_ptr(),
-                self.table.as_ptr(),
+                table,
                 self.tile_expert.as_ptr() as *const i32,
                 self.tile_start.as_ptr() as *const i32,
                 self.tile_count.as_ptr() as *const i32,
@@ -660,10 +686,10 @@ impl MoeWorkspace {
         stream: &Stream,
         lt: &Lt,
         weights: &MoeWeights<'_>,
+        table: &DeviceBuf,
         shortcut: *const c_void,
         rows: usize,
     ) -> Result<(), String> {
-        self.fill_table(weights)?;
         self.router_latent_prefill(
             stream,
             lt,
@@ -681,9 +707,10 @@ impl MoeWorkspace {
             self.topk_weights.as_ptr() as *mut f32,
             rows,
         )?;
-        self.experts_prefill(
+        self.experts_prefill_table(
             stream,
             weights,
+            table.as_ptr(),
             self.latent_in.as_ptr(),
             self.topk_ids.as_ptr() as *const i32,
             self.topk_weights.as_ptr() as *const f32,

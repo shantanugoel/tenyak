@@ -692,7 +692,7 @@ impl NemoRunner {
                         self.ws.shortcut.as_ptr()
                     };
                     if prefill {
-                        moe.routed_prefill(&rt.stream, &rt.lt, &weights, shortcut, rows)?;
+                        moe.routed_prefill(&rt.stream, &rt.lt, &weights, table, shortcut, rows)?;
                     } else {
                         moe.routed_decode_table(
                             &rt.stream,
@@ -846,16 +846,11 @@ impl NemoRunner {
                         let moe = self.ws.moe.as_ref().unwrap();
                         let weights = MoeWeights::resolve(&rt.store, sub, &self.cfg)?;
                         let shortcut = self.ws.shortcut.as_ptr();
+                        let table = block.expert_table.as_ref().unwrap();
                         if batch.origin.is_some() {
-                            moe.routed_prefill(s, &rt.lt, &weights, shortcut, t)?;
+                            moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;
                         } else {
-                            moe.routed_decode_table(
-                                s,
-                                &weights,
-                                block.expert_table.as_ref().unwrap(),
-                                shortcut,
-                                t,
-                            )?;
+                            moe.routed_decode_table(s, &weights, table, shortcut, t)?;
                         }
                         if !self.capture_stream_tail {
                             rt.cap_f32(
@@ -1012,7 +1007,7 @@ impl NemoRunner {
             }
         };
         let decode = t <= ROW_INVARIANT_MAX_T && groups.len() == t;
-        if (decode || groups.iter().any(|g| g.len == 1)) && !self.expert_tables_ready {
+        if !self.expert_tables_ready {
             for (spec, block) in self.cfg.blocks.iter().zip(&self.blocks) {
                 if let Some(table) = &block.expert_table {
                     MoeWorkspace::fill_table_into(
