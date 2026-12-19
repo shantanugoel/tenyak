@@ -149,10 +149,8 @@ impl crate::runner::Runtime {
                 budget as f64 / 1048576.0
             ));
         }
-        let nemo = self.common_cfg.arch == tenyak_model::ModelArch::NemoChonk;
-        let live = if nemo && !self.kv_live_pinned { crate::memguard::mem_available() } else { self.kv_live };
-        if let Some(avail) = live {
-            let hard = if nemo { crate::memguard::OPTIONAL_FLOOR } else { crate::memguard::KV_HARD_FLOOR };
+        if let Some(avail) = self.kv_live {
+            let hard = crate::memguard::KV_HARD_FLOOR;
             if avail < (need as u64).saturating_add(hard) {
                 return Err(format!(
                     "KV growth refused: MemAvailable {avail} < need {need} + {} MiB",

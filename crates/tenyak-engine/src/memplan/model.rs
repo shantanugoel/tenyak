@@ -446,16 +446,6 @@ impl MemoryPlan {
         snapshot: &MemorySnapshot,
         policy: &MarginPolicy,
     ) -> Result<Self, PlanError> {
-        let nemo_policy;
-        let policy = if inputs.arch == PlanArch::NemoChonk {
-            nemo_policy = MarginPolicy {
-                startup_unmodeled: policy.startup_unmodeled.saturating_add(policy.optional_floor),
-                ..*policy
-            };
-            &nemo_policy
-        } else {
-            policy
-        };
         let mut layout = layout::build_layout(inputs)?;
         crate::memplan::plan::validate_phases(&layout.ledger, &layout.phases)
             .map_err(PlanError::Invalid)?;
