@@ -1,4 +1,4 @@
-//! Batch 1 text trunk. One GPU workspace serves all blocks and slots.
+//! NemoChonk text trunk. One GPU workspace serves all blocks and slots.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -428,7 +428,7 @@ impl NemoRunner {
             self.state.per_token_bytes(),
             None,
         );
-        h.update_u64(0); // no drafter in Batch 1
+        h.update_u64(0); // no drafter yet
         crate::fingerprint::aux_banks(&mut h, &[]);
         h.finish()
     }
@@ -959,7 +959,7 @@ impl NemoRunner {
     ) -> Result<Vec<f32>, String> {
         let t = tokens.len();
         if !images.is_empty() {
-            return Err("NemoChonk supports text inputs in Batch 1".into());
+            return Err("NemoChonk does not support vision inputs yet".into());
         }
         if t == 0 || t > self.ws.max_tokens {
             return Err(format!(

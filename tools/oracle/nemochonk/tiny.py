@@ -17,7 +17,7 @@ The goldens come in two modes:
 * ``served``: BF16 streams and activations, MXFP8 activation rounding, FP8 KV
   rows (the MTP sparse layer keeps its BF16 KV cache as params.json says), and
   BF16 rounding in the same places as the fork's fused kernels.  Routed experts
-  take MXFP8 inputs (both w1 and w2), as requested for Batch 1.
+  take MXFP8 inputs (both w1 and w2), as requested for this model's served mode.
 
 All floating golden tensors are stored as float32 (BF16 values are lossless in
 float32); raw KV/indexer rows are uint8 bytes.

@@ -1783,7 +1783,7 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     if inputs.vision.is_some()
         || inputs.prefix.as_ref().is_some_and(|p| p.disk_dir || p.store_ram_requested != 0)
     {
-        return Err(invalid("NemoChonk vision and prefix stores are unavailable in Batch 1".into()));
+        return Err(invalid("NemoChonk does not support vision or prefix stores yet".into()));
     }
     let state = NemoStatePlan::with_granularity(
         cfg,

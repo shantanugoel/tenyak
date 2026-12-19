@@ -492,7 +492,7 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
             ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
-            ModelRunner::Nemo(_) => Err("NemoChonk vision is unavailable in Batch 1".into()),
+            ModelRunner::Nemo(_) => Err("NemoChonk does not support vision yet".into()),
         }
     }
 

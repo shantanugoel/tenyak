@@ -511,7 +511,7 @@ fn main() {
     let text_completions_only = model_cfg.common.arch == tenyak_model::ModelArch::NemoChonk;
     if text_completions_only {
         if a.prefix_cache_gb.is_some() || a.prefix_store_dir.is_some() {
-            eprintln!("NemoChonk prefix caching is unavailable in Batch 1");
+            eprintln!("NemoChonk does not support prefix caching yet");
             std::process::exit(1);
         }
         a.prefix_cache = false;

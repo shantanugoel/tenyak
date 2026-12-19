@@ -785,7 +785,7 @@ impl Handler for Api {
         if self.text_completions_only && req.method == "POST"
             && matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses")
         {
-            return conn.send(&shape(error(400, "invalid_request_error", "This model supports /v1/completions in Batch 1")));
+            return conn.send(&shape(error(400, "invalid_request_error", "This model does not support chat completions, messages or responses yet; use /v1/completions")));
         }
         let generate = req.method == "POST"
             && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses");
