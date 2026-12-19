@@ -71,6 +71,14 @@ impl GdpError {
 
     fn report(&self, name: &str) -> bool {
         let mut pass = true;
+        // BF16 has a relative half-ulp of at most 2^-8 = 3.9e-3.  mixer_out is an
+        // fp32 accumulation rounded once to bf16, on top of bf16-rounded inputs and
+        // state: ~1.5 half-ulps -> 6e-3.  gdp_state carries those bf16 inputs and
+        // decay through the fp32 recurrence: ~1.25 half-ulps -> 5e-3.  conv_state
+        // stores the last three raw inputs as bf16, one rounding -> 4e-3.  g is
+        // -exp(A_log)*softplus(decay+dt_bias) from bf16 parameters, one rounding ->
+        // 4e-3.  beta is sigmoid of a bf16 logit, Lipschitz 1/4, so
+        // (2^-8)/4 = 0.98e-3 -> 1e-3.
         for (quantity, got, bound) in [
             ("mixer_out", self.mixer, 6e-3),
             ("gdp_state", self.state, 5e-3),
@@ -279,6 +287,8 @@ pub(in crate::checkkit::driver) fn run(
         println!("block {layer} whole vs split prefill mixer_out rel L2 {split_error:.3e}");
         let sequential_error = relative_l2(&outputs[0], &tokenwise);
         println!("block {layer} whole vs tokenwise prompt mixer_out rel L2 {sequential_error:.3e}");
+        // Both prefill partitions round the same bf16 mixer output once; 6e-3 is
+        // the same ~1.5 half-ulp bound as mixer_out above.
         ok &= split_error <= 6e-3 && sequential_error <= 6e-3;
 
         // The target is slot 0, with live state from prefill. The neighbours
@@ -490,6 +500,11 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
         worst_decode = worst_decode.max(decode_error);
         println!("text600 GDP block {layer:2}: prefill mixer_out rel L2 {error:.3e}, decode max rel L2 {decode_error:.3e}");
     }
+    // Prefill compares our bf16-rounded projection/norm/inverse against the fork's:
+    // two bf16 roundings (2 * 2^-8 = 7.8e-3) plus fp32 accumulation and
+    // normalization slack (2.2e-3) -> 1e-2.  Decode additionally reads and writes
+    // the bf16 recurrent state over the steps, one more half-ulp (3.9e-3),
+    // rounding 1.e-2 + 2e-3 up to 1.2e-2.
     let ok = worst <= 1e-2 && worst_decode <= 1.2e-2;
     println!(
         "NemoChonk GDP text600 forwardcheck: {} (worst mixer_out rel L2 prefill {worst:.3e} <= 1.0e-2, decode {worst_decode:.3e} <= 1.2e-2)",

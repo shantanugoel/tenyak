@@ -269,6 +269,8 @@ fn check_step(cfg: &NemoConfig, store: &ModelStore, golden: &Golden, prefix: &st
             next_shortcut.as_ref(),
         );
     }
+    // Each read/write output is rounded to BF16 once, whose relative half-ulp is
+    // at most 2^-8 = 3.9e-3; 4e-3 bounds one rounding.
     let bound = 4e-3;
     let ok = check.worst_mix <= bound
         && check.worst_read <= bound

@@ -32,11 +32,15 @@ fn download_bf16_bits(buf: &DeviceBuf, n: usize) -> Vec<u16> {
 
 const BF16_BOUND: f64 = 1.0 / 128.0;
 const SCORE_BOUND: f64 = 1e-4;
-// Real text600 teacher-forced decode runs the fork's decode attention kernel
-// (split reduction) against our tile-64 chunk combine; the attention outputs
-// differ by ~8e-4 relative and the per-32 MXFP8 activation quantization of the
-// wo input amplifies that to ~0.7-1.6% in mixer.out across the two captures.
-// The prefill path keeps the tighter 1e-2 bound.
+// Real text600 teacher-forced prefill uses the same MXFP8 wo input rule as the
+// fork; the attention output is rounded to BF16 once (half-ulp 2^-8 = 3.9e-3)
+// before PV, and its propagation through wo is bounded by 1e-2 (2.5 half-ulps,
+// well below one E4M3 step 2^-4 = 6.25e-2).  Decode runs the fork's split
+// reduction against our tile-64 chunk combine: attention outputs differ by
+// ~8e-4 relative, and the per-32 MXFP8 activation quantization of the wo input
+// can flip codes near a scale boundary and amplifies that to ~0.7-1.6% in
+// mixer.out across captures; 2e-2 covers ~3-5 BF16 half-ulps plus that FP8 code
+// boundary effect and stays below one E4M3 rounding step.
 const REAL_PREFILL_BOUND: f64 = 1e-2;
 const REAL_DECODE_BOUND: f64 = 2e-2;
 
