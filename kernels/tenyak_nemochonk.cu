@@ -161,35 +161,26 @@ __device__ __forceinline__ bf16 conv_input(const bf16 *projection, const bf16 *h
 }
 
 __global__ void gdp_expand_qkv(const bf16 *projection, const bf16 *conv_weight,
-                               const bf16 *history, bf16 *q, bf16 *k, bf16 *v, int rows) {
-    constexpr int RowsPerBlock = 64;
+                               const bf16 *history, bf16 *q, bf16 *k, bf16 *v) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int r0 = blockIdx.y * RowsPerBlock;
-    if (c >= Conv || r0 >= rows) return;
-    const int r1 = min(rows, r0 + RowsPerBlock);
-    // One thread follows its channel across 64 rows so the 4-tap convolution
-    // keeps its three lags in registers and reads projection once per row.
-    bf16 lag3 = conv_input(projection, history, r0 - 3, c);
-    bf16 lag2 = conv_input(projection, history, r0 - 2, c);
-    bf16 lag1 = conv_input(projection, history, r0 - 1, c);
-    for (int row = r0; row < r1; ++row) {
-        const bf16 raw = projection[(size_t)row * Projection + c];
-        const bf16 x = conv_silu(conv_weight + 4 * c, lag3, lag2, lag1, raw);
-        lag3 = lag2;
-        lag2 = lag1;
-        lag1 = raw;
-        const size_t offset = (size_t)row * Updates;
-        if (c < Q) {
-            q[offset * Q + c] = ty_to_b(0.f);
-            q[(offset + 1) * Q + c] = ty_to_b(0.f);
-            q[(offset + 2) * Q + c] = x;
-        } else if (c < Q + K) {
-            const int j = c - Q;
-            k[(offset + (j / Dk) % Updates) * Q + (j / (Updates * Dk)) * Dk + j % Dk] = x;
-        } else {
-            const int j = c - Q - K;
-            v[(offset + (j / Dv) % Updates) * Gate + (j / (Updates * Dv)) * Dv + j % Dv] = x;
-        }
+    const int row = blockIdx.y;
+    if (c >= Conv) return;
+    const bf16 x = conv_silu(conv_weight + 4 * c,
+                           conv_input(projection, history, row - 3, c),
+                           conv_input(projection, history, row - 2, c),
+                           conv_input(projection, history, row - 1, c),
+                           conv_input(projection, history, row, c));
+    const size_t offset = (size_t)row * Updates;
+    if (c < Q) {
+        q[offset * Q + c] = ty_to_b(0.f);
+        q[(offset + 1) * Q + c] = ty_to_b(0.f);
+        q[(offset + 2) * Q + c] = x;
+    } else if (c < Q + K) {
+        const int j = c - Q;
+        k[(offset + (j / Dk) % Updates) * Q + (j / (Updates * Dk)) * Dk + j % Dk] = x;
+    } else {
+        const int j = c - Q - K;
+        v[(offset + (j / Dv) % Updates) * Gate + (j / (Updates * Dv)) * Dv + j % Dv] = x;
     }
 }
 
@@ -367,11 +358,9 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
     float *dt_bias_f32 = a_log_f32 + Heads;
     int *slot = (int *)(dt_bias_f32 + Heads);
 
-    constexpr int Threads = 256, RowsPerBlock = 64;
-    constexpr int Tiles = (Conv + Threads - 1) / Threads;
-    gdp_expand_qkv<<<dim3(Tiles, (rows + RowsPerBlock - 1) / RowsPerBlock), Threads, 0, s>>>(
-        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_state, q, k, v,
-        rows);
+    constexpr int Threads = 128, Tiles = (Conv + Threads - 1) / Threads;
+    gdp_expand_qkv<<<dim3(Tiles, rows), Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_state, q, k, v);
     TY_CHECK(cudaGetLastError());
     gdp_expand_scalars<<<(rows + 3) / 4, dim3(32, 4), 0, s>>>(
         (const bf16 *)projection, (const bf16 *)a_log, (const bf16 *)dt_bias, a_log_f32, dt_bias_f32,
