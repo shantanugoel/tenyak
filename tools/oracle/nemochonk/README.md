@@ -8,10 +8,36 @@ and forward goldens under `refdata/nemochonk/tiny`.
 
 ```bash
 tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py
+tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py --check
 tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/load_reference.py \
     refdata/nemochonk/tiny tmp/nemo-tiny-reference
 tools/gpu --exclusive target/release/storecheck refdata/nemochonk/tiny \
     --reference tmp/nemo-tiny-reference
+```
+
+The MTP-extended oracle writes to `refdata/nemochonk/tiny-mtp` (do not overwrite
+`refdata/nemochonk/tiny`). Its checkpoint shard and the trunk `forward`/`decode`
+goldens are byte-identical to `refdata/nemochonk/tiny`; `mtp.safetensors` holds
+the drafter values: prefill over the prompt, three draft steps per decode
+position, and a 1-of-3 partial-acceptance round with the cache state after
+rollback and the next round.
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py \
+    --out refdata/nemochonk/tiny-mtp
+sha256sum refdata/nemochonk/tiny/consolidated-00001-of-00001.safetensors \
+    refdata/nemochonk/tiny-mtp/consolidated-00001-of-00001.safetensors \
+    refdata/nemochonk/tiny/goldens/{fp32,served}/{forward,decode}.safetensors \
+    refdata/nemochonk/tiny-mtp/goldens/{fp32,served}/{forward,decode}.safetensors
+```
+
+The CPU-only real-weight MTP check validates every `mtp_*` tensor name, shape,
+dtype and scale encoding against the oracle layout and reports bytes per
+format and per draft step:
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/real_mtp_check.py \
+    --model models/nemochonk-nano-95b-a7b --tiny refdata/nemochonk/tiny-mtp
 ```
 
 For the published checkpoint, the reference script reads a sample straight
