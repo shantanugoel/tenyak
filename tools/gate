@@ -1025,7 +1025,7 @@ PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows"
 GRAPH_BOUNDARY = {
     "qwen4": r"new key at 16->17 rows and 4->2 groups, as expected",
     "inkling2": r"one key across both, as expected",
-    "nemochonk": r"new key per active slot count, as expected",
+    "nemochonk": r"new key per group count in the decode window, longer calls ungraphable, as expected",
 }
 # A row that silently skipped a section would otherwise still print its verdict, so each
 # pattern pins the lines that prove the section ran -- and, for schedcheck's prompt lookup,

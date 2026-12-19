@@ -99,9 +99,16 @@ impl GdpPrefillWorkspace {
 
 #[derive(Clone, Copy)]
 pub(crate) struct GdpBanks {
-    pub(crate) conv: *mut c_void,
-    pub(crate) input: *mut c_void,
-    pub(crate) output: *mut c_void,
+    pub(crate) conv_in: *mut c_void,
+    pub(crate) conv_out: *mut c_void,
+    pub(crate) input: *mut f32,
+    pub(crate) output: *mut f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GdpDecodeBanks {
+    pub(crate) conv: [*mut c_void; 2],
+    pub(crate) state: [*mut f32; 2],
 }
 
 pub(crate) struct GdpCapture<'a> {
@@ -161,9 +168,11 @@ impl GdpWorkspace {
         &self,
         stream: &Stream,
         weights: &GdpWeights<'_>,
-        state: GdpBanks,
+        state: GdpDecodeBanks,
         slots: *const i32,
-        positions: *const i32,
+        banks: *const i32,
+        group_starts: *const i32,
+        ngroups: usize,
         input: *const c_void,
         output: *mut c_void,
         rows: usize,
@@ -195,10 +204,13 @@ impl GdpWorkspace {
                 w(weights.dt_bias)?,
                 w(weights.norm)?,
                 slots,
-                positions,
-                state.conv,
-                state.input.cast(),
-                state.output.cast(),
+                banks,
+                group_starts,
+                ngroups,
+                state.conv[0],
+                state.conv[1],
+                state.state[0],
+                state.state[1],
                 self.qkv.as_ptr(),
                 self.recurrent.as_ptr(),
                 self.normed.as_ptr(),
@@ -262,9 +274,10 @@ impl GdpWorkspace {
                 w(weights.a_log)?,
                 w(weights.dt_bias)?,
                 w(weights.norm)?,
-                state.conv,
-                state.input.cast(),
-                state.output.cast(),
+                state.conv_in,
+                state.conv_out,
+                state.input,
+                state.output,
                 workspace.expanded.as_ptr(),
                 workspace.state_work.as_ptr().cast(),
                 workspace.chunk.as_ptr(),

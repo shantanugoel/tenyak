@@ -12,6 +12,19 @@ pub(crate) struct ReplayBlock {
 }
 
 impl NemoRunner {
+    fn stage_decode(&self, slot: usize, pos: usize) -> Result<(), String> {
+        cuda("replay slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
+        cuda("replay position", self.ws.positions.copy_from_host(&[pos as i32]))?;
+        cuda(
+            "replay bank",
+            self.ws
+                .banks
+                .copy_from_host(&[self.state.live_bank(slot) as i32]),
+        )?;
+        cuda("replay groups", self.ws.groups.copy_from_host(&[0i32, 1]))?;
+        Ok(())
+    }
+
     /// Replay the mixer on the exact inputs captured by a different partition.
     pub(crate) fn replay_mixer(
         &self,
@@ -28,11 +41,7 @@ impl NemoRunner {
         cuda("check mixer input", self.ws.input.copy_from_host(input))?;
         if !prefill {
             assert_eq!(rows, 1);
-            cuda("check slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
-            cuda(
-                "check position",
-                self.ws.positions.copy_from_host(&[pos as i32]),
-            )?;
+            self.stage_decode(slot, pos)?;
         }
         self.mixer(
             rt,
@@ -41,6 +50,7 @@ impl NemoRunner {
                 rows,
                 origin: prefill.then_some((slot, pos)),
                 max_vis: self.max_vis(pos + rows),
+                ngroups: 1,
             },
             index,
             bank,
@@ -71,8 +81,7 @@ impl NemoRunner {
         cuda("replay streams", self.ws.streams.copy_from_host(input))?;
         if !prefill {
             assert_eq!(rows, 1);
-            cuda("replay slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
-            cuda("replay position", self.ws.positions.copy_from_host(&[pos as i32]))?;
+            self.stage_decode(slot, pos)?;
         }
         let spec = &self.cfg.blocks[index];
         let batch = Batch {
@@ -80,6 +89,7 @@ impl NemoRunner {
             rows,
             origin: prefill.then_some((slot, pos)),
             max_vis: self.max_vis(pos + rows),
+            ngroups: 1,
         };
         if !self.expert_tables_ready {
             self.fill_expert_table(rt, index)?;

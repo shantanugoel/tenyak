@@ -712,16 +712,11 @@ impl ModelRunner {
         }
     }
 
-    /// The running-state pieces of a state at `pos`, followed by the drafter's.
-    pub(crate) fn prefix_pieces_at(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
-        let mut v = self.prefix_state().pieces_at(slot, pos);
+    /// The running-state pieces of a slot, followed by the drafter's.
+    pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v = self.prefix_state().pieces_at(slot);
         v.extend(self.drafter().prefix_pieces(slot));
         v
-    }
-
-    pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        let pos = self.seq_len(slot);
-        self.prefix_pieces_at(slot, pos)
     }
 
     pub fn prefix_kv_token_bytes(&self) -> usize {

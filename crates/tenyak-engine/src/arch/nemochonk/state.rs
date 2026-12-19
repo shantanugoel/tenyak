@@ -2,6 +2,7 @@
 //! follow Qwen4's `Layered` reservations (one slice per layer and slot, backed
 //! page by page), with kernels taking each slice's stride in bytes.
 
+use std::cell::Cell;
 use std::os::raw::c_void;
 
 use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
@@ -189,7 +190,7 @@ impl StatePlan {
                 for (name, bytes) in [
                     ("gdp_input", NemoConfig::GDP_STATE_BYTES),
                     ("gdp_output", NemoConfig::GDP_STATE_BYTES),
-                    ("conv", NemoConfig::CONV_STATE_BYTES),
+                    ("conv", 2 * NemoConfig::CONV_STATE_BYTES),
                 ] {
                     table.push(BufRow::device_at(name, layer, bytes * slots));
                 }
@@ -219,6 +220,8 @@ pub struct StatePool {
     pub max_len: usize,
     pub paged: bool,
     pub(crate) seq_len: Vec<usize>,
+    /// Which GDP bank (0 or 1) and matching conv bank holds each slot's live state.
+    pub(crate) live_bank: Vec<Cell<usize>>,
     pub sparse_layers: usize,
     kv: Option<Layered>,
     k: Option<Layered>,
@@ -272,7 +275,16 @@ impl StatePool {
             };
             gdp_input.push(take("gdp_input", NemoConfig::GDP_STATE_BYTES)?);
             gdp_output.push(take("gdp_output", NemoConfig::GDP_STATE_BYTES)?);
-            conv.push(take("conv", NemoConfig::CONV_STATE_BYTES)?);
+            let row = *cur
+                .next_root("conv", Some(layer), BufBacking::Device)
+                .map_err(|e| e.to_string())?;
+            conv.push(Layered::from_row(
+                &row,
+                2,
+                plan.slots,
+                NemoConfig::CONV_STATE_BYTES,
+                "conv",
+            )?);
             gdp_layers.push(layer);
         }
         cur.finish().map_err(|e| e.to_string())?;
@@ -282,6 +294,7 @@ impl StatePool {
             max_len: plan.max_len,
             paged: plan.paged,
             seq_len: vec![0; plan.slots],
+            live_bank: (0..plan.slots).map(|_| Cell::new(0)).collect(),
             sparse_layers: plan.sparse_layers,
             kv,
             k,
@@ -388,8 +401,42 @@ impl StatePool {
     pub fn gdp_output(&self, gdp_index: usize, slot: usize) -> *mut c_void {
         self.gdp_output[gdp_index].at(0, slot)
     }
+    pub fn gdp_bank(&self, gdp_index: usize, slot: usize, bank: usize) -> *mut c_void {
+        if bank == 0 {
+            self.gdp_input(gdp_index, slot)
+        } else {
+            self.gdp_output(gdp_index, slot)
+        }
+    }
+    /// Base of bank 0/1 across every slot (slot `0` of the `Layered` bank).
+    pub fn gdp_base(&self, gdp_index: usize, bank: usize) -> *mut f32 {
+        let p = if bank == 0 {
+            self.gdp_input[gdp_index].at(0, 0)
+        } else {
+            self.gdp_output[gdp_index].at(0, 0)
+        };
+        p.cast()
+    }
+    pub fn conv_bank(&self, gdp_index: usize, slot: usize, bank: usize) -> *mut c_void {
+        self.conv[gdp_index].at(bank, slot)
+    }
+    pub fn conv_base(&self, gdp_index: usize, bank: usize) -> *mut c_void {
+        self.conv[gdp_index].at(bank, 0)
+    }
     pub fn conv(&self, gdp_index: usize, slot: usize) -> *mut c_void {
-        self.conv[gdp_index].at(0, slot)
+        self.conv_bank(gdp_index, slot, self.live_bank(slot))
+    }
+    pub fn live_bank(&self, slot: usize) -> usize {
+        self.live_bank[slot].get()
+    }
+    pub fn set_live_bank(&self, slot: usize, bank: usize) {
+        self.live_bank[slot].set(bank & 1);
+    }
+    pub fn flip_live_bank(&self, slot: usize) {
+        self.live_bank[slot].set(1 - self.live_bank[slot].get());
+    }
+    pub fn live_conv(&self, gdp_index: usize, slot: usize) -> *mut c_void {
+        self.conv_bank(gdp_index, slot, self.live_bank(slot))
     }
 
     pub(crate) fn remap_for_test(&self, layer: usize, slot: usize, row: usize) -> Result<(), String> {
@@ -398,7 +445,8 @@ impl StatePool {
     }
 
     pub(crate) fn per_slot_bytes(&self) -> (usize, usize) {
-        let fixed = self.gdp_layers.len() * (2 * NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES);
+        let fixed = self.gdp_layers.len()
+            * (2 * NemoConfig::GDP_STATE_BYTES + 2 * NemoConfig::CONV_STATE_BYTES);
         (fixed, self.per_token_bytes())
     }
 
@@ -482,25 +530,34 @@ impl StatePool {
             .chain(self.gdp_output.iter())
             .chain(self.conv.iter())
         {
-            tenyak_cuda::memset(bank.at(0, slot), value, bank.per)
-                .map_err(|e| format!("reset NemoChonk state slot {slot}: CUDA error {e}"))?;
+            for layer in 0..bank.layers {
+                tenyak_cuda::memset(bank.at(layer, slot), value, bank.per)
+                    .map_err(|e| format!("reset NemoChonk state slot {slot}: CUDA error {e}"))?;
+            }
         }
         Ok(())
     }
 
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
         self.reset_running(slot, if reset_poison(false) { 0xFF } else { 0 })?;
-        self.reset_sparse(slot, if reset_poison(true) { 0xFF } else { 0 })
+        self.reset_sparse(slot, if reset_poison(true) { 0xFF } else { 0 })?;
+        self.set_live_bank(slot, 0);
+        Ok(())
     }
 
     pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
-        self.reset_running(slot, 0)
+        self.reset_running(slot, 0)?;
+        self.set_live_bank(slot, 0);
+        Ok(())
     }
 }
 
 impl crate::slots::SlotState for StatePool {
     fn claim(&mut self, slot: usize, keep: bool, _: &crate::slots::SlotCx) {
-        if !keep { self.seq_len[slot] = 0; }
+        if !keep {
+            self.seq_len[slot] = 0;
+            self.live_bank[slot].set(0);
+        }
     }
 
     fn reset(&mut self, slot: usize, scope: crate::slots::ResetScope) -> Result<(), String> {
@@ -512,19 +569,20 @@ impl crate::slots::SlotState for StatePool {
 
     fn free(&mut self, slot: usize) {
         self.seq_len[slot] = 0;
+        self.live_bank[slot].set(0);
     }
 }
 
 impl PrefixState for StatePool {
-    fn pieces_at(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let n = self.gdp_layers.len();
+        let bank = self.live_bank(slot);
         let mut v = Vec::with_capacity(2 * n);
-        let live = if pos.is_multiple_of(2) { &self.gdp_input } else { &self.gdp_output };
-        for layer in live {
-            v.push((layer.at(0, slot), NemoConfig::GDP_STATE_BYTES));
+        for layer in 0..n {
+            v.push((self.gdp_bank(layer, slot, bank), NemoConfig::GDP_STATE_BYTES));
         }
-        for layer in &self.conv {
-            v.push((layer.at(0, slot), NemoConfig::CONV_STATE_BYTES));
+        for layer in 0..n {
+            v.push((self.conv_bank(layer, slot, bank), NemoConfig::CONV_STATE_BYTES));
         }
         v
     }

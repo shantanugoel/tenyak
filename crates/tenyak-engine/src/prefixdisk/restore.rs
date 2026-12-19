@@ -177,7 +177,7 @@ impl DiskTier {
         }
 
         if !skip_state {
-            let pieces = engine.prefix_pieces_at(slot, pos);
+            let pieces = engine.prefix_pieces(slot);
             let total_snap = pt.state_padded as usize;
             let mut p_idx = 0usize;
             let mut p_off = 0usize;

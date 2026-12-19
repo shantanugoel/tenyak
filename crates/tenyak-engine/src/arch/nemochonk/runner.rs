@@ -12,7 +12,7 @@ use tenyak_model::{ModelConfig, ModelStore};
 
 use super::{
     ffn::{FfnWeights, FfnWorkspace},
-    gdp::{GdpBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
+    gdp::{GdpBanks, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
     head::{HeadWeights, HeadWorkspace},
     moe::{MoeWeights, MoeWorkspace},
     sparse::{SparseWeights, SparseWorkspace},
@@ -104,6 +104,8 @@ pub(crate) struct Workspace {
     ids: DeviceBuf,
     slots: DeviceBuf,
     positions: DeviceBuf,
+    banks: DeviceBuf,
+    groups: DeviceBuf,
     streams: DeviceBuf,
     input: DeviceBuf,
     shortcut: DeviceBuf,
@@ -126,6 +128,8 @@ fn trunk_rows(cfg: &C, max_tokens: usize, logits_rows: usize) -> BufTable {
             BufRow::device("ids", max_tokens * 4),
             BufRow::device("slots", max_tokens * 4),
             BufRow::device("positions", max_tokens * 4),
+            BufRow::device("banks", max_tokens * 4),
+            BufRow::device("groups", (max_tokens + 1) * 4),
             BufRow::device("streams", max_tokens * C::STREAMS * h),
             BufRow::device("input", max_tokens * h),
             BufRow::device("shortcut", max_tokens * h),
@@ -195,6 +199,8 @@ impl Workspace {
             ids: alloc("ids")?,
             slots: alloc("slots")?,
             positions: alloc("positions")?,
+            banks: alloc("banks")?,
+            groups: alloc("groups")?,
             streams: alloc("streams")?,
             input: alloc("input")?,
             shortcut: alloc("shortcut")?,
@@ -275,9 +281,11 @@ struct Batch {
     start: usize,
     rows: usize,
     /// Contiguous prefill uses an explicit cache origin. Decode reads the
-    /// staged slot and position arrays, which may change on graph replay.
+    /// staged slot, position, bank and group arrays, which may change on
+    /// graph replay.
     origin: Option<(usize, usize)>,
     max_vis: usize,
+    ngroups: usize,
 }
 
 fn cuda<T>(op: &str, r: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
@@ -423,7 +431,7 @@ impl NemoRunner {
         } else {
             let sizes: Vec<usize> = self
                 .state
-                .pieces_at(0, self.state.seq_len[0])
+                .pieces_at(0)
                 .iter()
                 .map(|p| p.1)
                 .collect();
@@ -458,7 +466,7 @@ impl NemoRunner {
         vec![
             ("trunk kv", self.state.kv_ranges(slot, len)),
             ("trunk indexer", self.state.idx_ranges(slot, len)),
-            ("running", self.state.pieces_at(slot, len)),
+            ("running", self.state.pieces_at(slot)),
         ]
     }
 
@@ -542,31 +550,52 @@ impl NemoRunner {
             .as_ptr()
             .wrapping_byte_add(batch.start * 4)
             .cast();
+        let banks = self
+            .ws
+            .banks
+            .as_ptr()
+            .wrapping_byte_add(batch.start * 4)
+            .cast();
+        let groups = self.ws.groups.as_ptr().cast();
         match spec.mixer {
             NemoMixer::Gdp => {
                 let (workspace, prefill) = self.ws.gdp.as_ref().unwrap();
                 let weights = GdpWeights::resolve(&rt.store, sub)?;
-                if let Some((slot, pos)) = batch.origin {
-                    let banks = [
-                        self.state.gdp_input(bank, slot),
-                        self.state.gdp_output(bank, slot),
-                    ];
+                if let Some((slot, _)) = batch.origin {
+                    let live = self.state.live_bank(slot);
                     let state = GdpBanks {
-                        conv: self.state.conv(bank, slot),
-                        input: banks[pos % 2],
-                        output: banks[(pos + t) % 2],
+                        conv_in: self.state.conv_bank(bank, slot, live),
+                        conv_out: self.state.conv_bank(bank, slot, 1 - live),
+                        input: self.state.gdp_bank(bank, slot, live).cast(),
+                        output: self.state.gdp_bank(bank, slot, 1 - live).cast(),
                     };
                     workspace.prefill(
                         s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
                     )?;
                 } else {
-                    let state = GdpBanks {
-                        conv: self.state.conv(bank, 0),
-                        input: self.state.gdp_input(bank, 0),
-                        output: self.state.gdp_output(bank, 0),
+                    let state = GdpDecodeBanks {
+                        conv: [
+                            self.state.conv_base(bank, 0),
+                            self.state.conv_base(bank, 1),
+                        ],
+                        state: [
+                            self.state.gdp_base(bank, 0),
+                            self.state.gdp_base(bank, 1),
+                        ],
                     };
                     workspace.decode(
-                        s, &weights, state, slots, positions, input, update, t, h, None,
+                        s,
+                        &weights,
+                        state,
+                        slots,
+                        banks,
+                        groups,
+                        batch.ngroups,
+                        input,
+                        update,
+                        t,
+                        h,
+                        None,
                     )?;
                 }
                 rt.gmark(Stage::DeltaNet);
@@ -842,7 +871,7 @@ impl NemoRunner {
             )?;
         }
         rt.cap_slot = groups[0].slot;
-        let decode = t <= ROW_INVARIANT_MAX_T && groups.len() == t;
+        let decode = t <= ROW_INVARIANT_MAX_T;
         if !self.expert_tables_ready {
             for i in 0..self.blocks.len() {
                 self.fill_expert_table(rt, i)?;
@@ -850,8 +879,19 @@ impl NemoRunner {
             self.expert_tables_ready = true;
         }
         cuda("token upload", self.ws.ids.copy_from_host(tokens))?;
-        let slot_ids: Vec<_> = slots.iter().map(|&x| x as i32).collect();
+        let slot_ids: Vec<i32> = slots.iter().map(|&x| x as i32).collect();
         cuda("slot upload", self.ws.slots.copy_from_host(&slot_ids))?;
+        let bank_ids: Vec<i32> = slots
+            .iter()
+            .map(|&s| self.state.live_bank(s) as i32)
+            .collect();
+        cuda("bank upload", self.ws.banks.copy_from_host(&bank_ids))?;
+        let mut group_starts = Vec::with_capacity(groups.len() + 1);
+        group_starts.push(0i32);
+        for g in &groups {
+            group_starts.push((g.start + g.len) as i32);
+        }
+        cuda("group upload", self.ws.groups.copy_from_host(&group_starts))?;
         cuda(
             "position upload",
             self.ws.positions.copy_from_host(&positions),
@@ -864,6 +904,7 @@ impl NemoRunner {
                 rows: t,
                 origin: None,
                 max_vis: visible,
+                ngroups: groups.len(),
             };
             let key = GraphKey {
                 t,
@@ -900,8 +941,9 @@ impl NemoRunner {
                         Batch {
                             start,
                             rows: len,
-                            origin: (len > 1).then_some((slot, pos)),
+                            origin: Some((slot, pos)),
                             max_vis: self.max_vis(pos + len),
+                            ngroups: 1,
                         },
                     )?;
                 }
@@ -913,6 +955,7 @@ impl NemoRunner {
         rt.store.release_expert_warmer();
         for g in &groups {
             self.state.seq_len[g.slot] += g.len;
+            self.state.flip_live_bank(g.slot);
             rt.last_rows[g.slot] = g.len;
             rt.last_off[g.slot] = g.start;
         }

@@ -1145,7 +1145,7 @@ impl Inkling2StatePool {
 }
 
 impl PrefixState for Inkling2StatePool {
-    fn pieces_at(&self, slot: usize, _pos: usize) -> Vec<(*mut c_void, usize)> {
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         self.prefix_pieces(slot)
     }
     fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {

@@ -470,7 +470,7 @@ impl Scheduler {
             self.engine.copy_prefix(src, dst, pos, snap.aux_rows.min(pos))?;
         }
         if self.fork_fault != ForkFault::SkipRestore {
-            self.engine.prefix_restore_opt_at(dst, pos, snap.buf.as_ref(), 0, 0)?;
+            self.engine.prefix_restore_opt(dst, snap.buf.as_ref(), 0, 0)?;
         }
         let e = &mut self.engine;
         e.set_seq_len(dst, pos);

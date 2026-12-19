@@ -587,9 +587,6 @@ pub struct ModelCaps {
     pub default_kv_dtype: KvDtype,
     pub kv_dtypes: &'static [KvDtype],
     pub uses_moed_threshold: bool,
-    /// Decode batches take at most one row per slot (a multi-row call of one
-    /// sequence is its prefill path): NemoChonk's stateful decode kernels.
-    pub decode_slots_only: bool,
     /// The model card's sampling defaults when the checkpoint has no
     /// `generation_config.json` (`None`: OpenAI's defaults).
     pub sampling_defaults: Option<SamplingDefaults>,
@@ -662,7 +659,6 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: QWEN4_KV,
                 uses_moed_threshold: false,
-                decode_slots_only: false,
                 sampling_defaults: None,
             },
             ModelArch::Inkling2Loop => ModelCaps {
@@ -687,7 +683,6 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: true,
-                decode_slots_only: false,
                 sampling_defaults: None,
             },
             ModelArch::NemoChonk => ModelCaps {
@@ -712,7 +707,6 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Fp8,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: false,
-                decode_slots_only: true,
                 sampling_defaults: Some(SamplingDefaults {
                     temperature: 1.0,
                     top_p: 1.0,
@@ -1739,7 +1733,7 @@ impl ModelConfig {
             ArchConfig::Qwen4Moe(tc) => tc.state_bytes_per_seq(),
             ArchConfig::Inkling2Loop(tc) => tc.state_bytes_per_seq(),
             ArchConfig::NemoChonk(tc) => (tc.blocks.len() - tc.attention_layers().count()) *
-                (2 * crate::nemochonk::NemoConfig::GDP_STATE_BYTES + crate::nemochonk::NemoConfig::CONV_STATE_BYTES),
+                (2 * crate::nemochonk::NemoConfig::GDP_STATE_BYTES + 2 * crate::nemochonk::NemoConfig::CONV_STATE_BYTES),
         }
     }
 
@@ -2257,7 +2251,6 @@ mod tests {
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(c.supports_kv(KvDtype::Nvfp4));
         assert!(!c.uses_moed_threshold);
-        assert!(!c.decode_slots_only);
     }
 
     fn assert_inkling2_caps(c: ModelCaps) {
@@ -2281,7 +2274,6 @@ mod tests {
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(!c.supports_kv(KvDtype::Nvfp4), "Inkling refuses NVFP4 KV");
         assert!(c.uses_moed_threshold);
-        assert!(!c.decode_slots_only);
     }
 
     #[test]
@@ -2290,7 +2282,6 @@ mod tests {
         assert_inkling2_caps(ModelArch::Inkling2Loop.caps());
         assert!(ModelArch::NemoChonk.caps().supports_sequence_fork());
         assert!(ModelArch::NemoChonk.caps().qsa_indexer);
-        assert!(ModelArch::NemoChonk.caps().decode_slots_only);
         assert_eq!(
             ModelArch::NemoChonk.caps().sampling_defaults,
             Some(SamplingDefaults { temperature: 1.0, top_p: 1.0, min_p: 0.005 })

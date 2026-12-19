@@ -1562,9 +1562,8 @@ impl Qwen4StatePool {
 /// snapshot, store entry or slot copy moves.  Implemented by each model's
 /// state pool so the shared prefix code is architecture-agnostic.
 pub(crate) trait PrefixState {
-    /// The running-state pieces of a state at `pos`, in snapshot order.
-    /// `pos` selects the live bank where a pool keeps two (NemoChonk's GDP).
-    fn pieces_at(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)>;
+    /// The running-state pieces of a slot's live state, in snapshot order.
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)>;
     /// The positional KV rows `[0, r)` of the trunk's sparse layers.
     fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)>;
     /// The positional pooled/raw indexer rows `[0, r)` of the trunk.
@@ -1581,7 +1580,7 @@ pub(crate) trait PrefixState {
 }
 
 impl PrefixState for Qwen4StatePool {
-    fn pieces_at(&self, slot: usize, _pos: usize) -> Vec<(*mut c_void, usize)> {
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         self.pieces(slot)
     }
     fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {

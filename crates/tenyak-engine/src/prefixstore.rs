@@ -1100,7 +1100,7 @@ impl Store {
         if !skip_state {
             let state = &e.points[k].state;
             let mut at = 0usize;
-            for (ptr, n) in engine.prefix_pieces_at(slot, pos) {
+            for (ptr, n) in engine.prefix_pieces(slot) {
                 if n > 0 {
                     self.copy(&engine.rt.stream, state, at, ptr, n, false)
                         .map_err(RestoreError::Fatal)?;

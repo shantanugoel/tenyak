@@ -34,17 +34,28 @@ __device__ __forceinline__ bf16 conv_silu(const bf16 *w, bf16 lag3, bf16 lag2, b
 }
 
 __global__ void gdp_decode_conv(const bf16 *projection, const bf16 *weight, const int *slots,
-                                bf16 *conv_state, bf16 *qkv) {
+                                const int *banks, const int *group_starts, void *conv_bank0,
+                                void *conv_bank1, bf16 *qkv) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = blockIdx.y;
+    const int g = blockIdx.y;
     if (c >= Conv) return;
-    bf16 *history = conv_state + (size_t)slots[row] * 3 * Conv + c;
-    const bf16 lag3 = history[0], lag2 = history[Conv], lag1 = history[2 * Conv];
-    const bf16 raw = projection[(size_t)row * Projection + c];
-    qkv[(size_t)row * Conv + c] = conv_silu(weight + 4 * c, lag3, lag2, lag1, raw);
-    history[0] = lag2;
-    history[Conv] = lag1;
-    history[2 * Conv] = raw;
+    const int start = group_starts[g], end = group_starts[g + 1];
+    if (start >= end) return;
+    const int slot = slots[start];
+    const int bank = banks[start];
+    bf16 *in = (bf16 *)(bank ? conv_bank1 : conv_bank0) + (size_t)slot * 3 * Conv + c;
+    bf16 *out = (bf16 *)(bank ? conv_bank0 : conv_bank1) + (size_t)slot * 3 * Conv + c;
+    bf16 lag3 = in[0], lag2 = in[Conv], lag1 = in[2 * Conv];
+    for (int row = start; row < end; ++row) {
+        const bf16 raw = projection[(size_t)row * Projection + c];
+        qkv[(size_t)row * Conv + c] = conv_silu(weight + 4 * c, lag3, lag2, lag1, raw);
+        lag3 = lag2;
+        lag2 = lag1;
+        lag1 = raw;
+    }
+    out[0] = lag3;
+    out[Conv] = lag2;
+    out[2 * Conv] = lag1;
 }
 
 // Four warps own 16 value channels. Each lane carries four adjacent key
@@ -57,85 +68,97 @@ static_assert(KeyPerLane == 4 && Dv % Tile == 0);
 
 __global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
     const bf16 *projection, const bf16 *qkv, const bf16 *a_log, const bf16 *dt_bias,
-    const int *slots, const int *positions, float *state_in, float *state_out, bf16 *recurrent,
-    float *g_capture, float *beta_capture) {
+    const int *slots, const int *banks, const int *group_starts, float *state_bank0,
+    float *state_bank1, bf16 *recurrent, float *g_capture, float *beta_capture) {
     const int hv = blockIdx.x;
-    const int row = blockIdx.y;
+    const int g = blockIdx.y;
     const int tile = blockIdx.z;
+    const int start = group_starts[g], end = group_starts[g + 1];
+    if (start >= end) return;
+    const int slot = slots[start];
+    const int bank = banks[start];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int d = lane * KeyPerLane;
     const int v0 = tile * Tile + warp * ValuesPerWarp;
-    qkv += (size_t)row * Conv;
-    projection += (size_t)row * Projection + Conv + Gate;
-    const size_t state_base = (((size_t)slots[row] * Heads + hv) * Dv + v0) * Dk + d;
-
-    // Odd positions read the second bank, even positions read the first.
-    if (positions && (positions[row] & 1)) {
-        float *first = state_in;
-        state_in = state_out;
-        state_out = first;
-    }
+    const size_t state_base = (((size_t)slot * Heads + hv) * Dv + v0) * Dk + d;
+    float *state_in = (bank ? state_bank1 : state_bank0) + state_base;
+    float *state_out = (bank ? state_bank0 : state_bank1) + state_base;
 
     __shared__ float directions[1 + Updates][Dk];
     __shared__ float beta[Updates], decay;
-    const bf16 *direction = warp == 0 ? qkv + hv * Dk : qkv + Q + (hv * Updates + warp - 1) * Dk;
-    float x[KeyPerLane], square = 0.f;
-    #pragma unroll
-    for (int i = 0; i < KeyPerLane; ++i) {
-        x[i] = ty_to_f(direction[d + i]);
-        square = fmaf(x[i], x[i], square);
-    }
-    float scale = rsqrtf(ty_warp_sum(square) + 1e-6f);
-    if (warp == 0) scale *= rsqrtf((float)Dk);
-    #pragma unroll
-    for (int i = 0; i < KeyPerLane; ++i) directions[warp][d + i] = x[i] * scale;
-    if (threadIdx.x == 0) {
-        const float g = log_decay(ty_to_f(projection[hv]), a_log[hv], dt_bias[hv]);
-        decay = expf(g);
-        if (g_capture && tile == 0) g_capture[row * Heads + hv] = g;
-    }
-    if (threadIdx.x < Updates) {
-        const int u = threadIdx.x;
-        beta[u] = sigmoid(ty_to_f(projection[Heads + hv * Updates + u]));
-        if (beta_capture && tile == 0) beta_capture[(row * Heads + hv) * Updates + u] = beta[u];
-    }
-    __syncthreads();
-
     float state[ValuesPerWarp][KeyPerLane];
     #pragma unroll
     for (int v = 0; v < ValuesPerWarp; ++v) {
-        const float4 s = *reinterpret_cast<const float4 *>(state_in + state_base + v * Dk);
-        state[v][0] = s.x * decay;
-        state[v][1] = s.y * decay;
-        state[v][2] = s.z * decay;
-        state[v][3] = s.w * decay;
+        const float4 s = *reinterpret_cast<const float4 *>(state_in + v * Dk);
+        state[v][0] = s.x;
+        state[v][1] = s.y;
+        state[v][2] = s.z;
+        state[v][3] = s.w;
     }
-    #pragma unroll
-    for (int u = 0; u < Updates; ++u) {
+    for (int row = start; row < end; ++row) {
+        const bf16 *qkv_row = qkv + (size_t)row * Conv;
+        const bf16 *proj_row = projection + (size_t)row * Projection + Conv + Gate;
+        const bf16 *direction =
+            warp == 0 ? qkv_row + hv * Dk : qkv_row + Q + (hv * Updates + warp - 1) * Dk;
+        float x[KeyPerLane], square = 0.f;
+        #pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) {
+            x[i] = ty_to_f(direction[d + i]);
+            square = fmaf(x[i], x[i], square);
+        }
+        float scale = rsqrtf(ty_warp_sum(square) + 1e-6f);
+        if (warp == 0) scale *= rsqrtf((float)Dk);
+        #pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) directions[warp][d + i] = x[i] * scale;
+        if (threadIdx.x == 0) {
+            const float gv = log_decay(ty_to_f(proj_row[hv]), a_log[hv], dt_bias[hv]);
+            decay = expf(gv);
+            if (g_capture && tile == 0) g_capture[(size_t)row * Heads + hv] = gv;
+        }
+        if (threadIdx.x < Updates) {
+            const int u = threadIdx.x;
+            beta[u] = sigmoid(ty_to_f(proj_row[Heads + hv * Updates + u]));
+            if (beta_capture && tile == 0)
+                beta_capture[((size_t)row * Heads + hv) * Updates + u] = beta[u];
+        }
+        __syncthreads();
+
         #pragma unroll
         for (int v = 0; v < ValuesPerWarp; ++v) {
-            float accum = 0.f;
             #pragma unroll
-            for (int i = 0; i < KeyPerLane; ++i) {
-                accum = fmaf(state[v][i], directions[1 + u][d + i], accum);
-            }
-            const float pred = ty_warp_sum(accum);
-            const float value = ty_to_f(qkv[Q + K + (hv * Updates + u) * Dv + v0 + v]);
-            const float delta = (value - pred) * beta[u];
+            for (int i = 0; i < KeyPerLane; ++i) state[v][i] *= decay;
+        }
+        #pragma unroll
+        for (int u = 0; u < Updates; ++u) {
             #pragma unroll
-            for (int i = 0; i < KeyPerLane; ++i) {
-                state[v][i] = fmaf(delta, directions[1 + u][d + i], state[v][i]);
+            for (int v = 0; v < ValuesPerWarp; ++v) {
+                float accum = 0.f;
+                #pragma unroll
+                for (int i = 0; i < KeyPerLane; ++i) {
+                    accum = fmaf(state[v][i], directions[1 + u][d + i], accum);
+                }
+                const float pred = ty_warp_sum(accum);
+                const float value = ty_to_f(qkv_row[Q + K + (hv * Updates + u) * Dv + v0 + v]);
+                const float delta = (value - pred) * beta[u];
+                #pragma unroll
+                for (int i = 0; i < KeyPerLane; ++i) {
+                    state[v][i] = fmaf(delta, directions[1 + u][d + i], state[v][i]);
+                }
             }
         }
+        #pragma unroll
+        for (int v = 0; v < ValuesPerWarp; ++v) {
+            float dot = 0.f;
+            #pragma unroll
+            for (int i = 0; i < KeyPerLane; ++i) dot = fmaf(state[v][i], directions[0][d + i], dot);
+            dot = ty_warp_sum(dot);
+            if (lane == 0) recurrent[((size_t)row * Heads + hv) * Dv + v0 + v] = ty_to_b(dot);
+        }
+        __syncthreads();
     }
     #pragma unroll
     for (int v = 0; v < ValuesPerWarp; ++v) {
-        float dot = 0.f;
-        #pragma unroll
-        for (int i = 0; i < KeyPerLane; ++i) dot = fmaf(state[v][i], directions[0][d + i], dot);
-        dot = ty_warp_sum(dot);
-        if (lane == 0) recurrent[(row * Heads + hv) * Dv + v0 + v] = ty_to_b(dot);
-        *reinterpret_cast<float4 *>(state_out + state_base + v * Dk) =
+        *reinterpret_cast<float4 *>(state_out + v * Dk) =
             make_float4(state[v][0], state[v][1], state[v][2], state[v][3]);
     }
 }
@@ -208,11 +231,13 @@ __global__ void gdp_expand_scalars(const bf16 *projection, const bf16 *a_log, co
     }
 }
 
-__global__ void gdp_update_history(const bf16 *projection, bf16 *history, int rows) {
+__global__ void gdp_update_history(const bf16 *projection, const bf16 *history_in,
+                                  bf16 *history_out, int rows) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= Conv) return;
     #pragma unroll
-    for (int i = 0; i < 3; ++i) history[i * Conv + c] = conv_input(projection, history, rows - 3 + i, c);
+    for (int i = 0; i < 3; ++i)
+        history_out[i * Conv + c] = conv_input(projection, history_in, rows - 3 + i, c);
 }
 
 // The chunk solver stores K first; decode keeps each value channel's keys
@@ -320,18 +345,22 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
 
 extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weight,
                                    const void *a_log, const void *dt_bias, const void *norm_weight,
-                                   const int *slots, const int *positions, void *conv_state, float *state_in,
-                                   float *state_out, void *qkv, void *recurrent, void *out,
-                                   float *g_capture, float *beta_capture, int rows, void *stream) {
-    if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T) return -1;
+                                   const int *slots, const int *banks, const int *group_starts,
+                                   int ngroups, void *conv_bank0, void *conv_bank1,
+                                   float *state_bank0, float *state_bank1, void *qkv,
+                                   void *recurrent, void *out, float *g_capture,
+                                   float *beta_capture, int rows, void *stream) {
+    if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T || ngroups <= 0) return -1;
     const auto s = (cudaStream_t)stream;
     constexpr int Threads = 128;
-    gdp_decode_conv<<<dim3((Conv + Threads - 1) / Threads, rows), Threads, 0, s>>>(
-        (const bf16 *)projection, (const bf16 *)conv_weight, slots, (bf16 *)conv_state, (bf16 *)qkv);
+    gdp_decode_conv<<<dim3((Conv + Threads - 1) / Threads, ngroups), Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_weight, slots, banks, group_starts,
+        conv_bank0, conv_bank1, (bf16 *)qkv);
     TY_CHECK(cudaGetLastError());
-    gdp_decode_state<<<dim3(Heads, rows, Dv / Tile), 32 * DecodeWarps, 0, s>>>(
+    gdp_decode_state<<<dim3(Heads, ngroups, Dv / Tile), 32 * DecodeWarps, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)qkv, (const bf16 *)a_log, (const bf16 *)dt_bias,
-        slots, positions, state_in, state_out, (bf16 *)recurrent, g_capture, beta_capture);
+        slots, banks, group_starts, state_bank0, state_bank1, (bf16 *)recurrent, g_capture,
+        beta_capture);
     TY_CHECK(cudaGetLastError());
     gdp_gate_norm<<<dim3(Heads, rows), 32, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)recurrent, (const bf16 *)norm_weight,
@@ -341,10 +370,11 @@ extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weigh
 
 extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight,
                                     const void *a_log, const void *dt_bias, const void *norm_weight,
-                                    void *conv_state, const float *state_in, float *state_out,
-                                    void *expanded, float *state_work, void *workspace,
-                                    size_t workspace_bytes, void *out, float *g_capture,
-                                    float *beta_capture, int rows, void *stream) {
+                                    void *conv_in, void *conv_out, const float *state_in,
+                                    float *state_out, void *expanded, float *state_work,
+                                    void *workspace, size_t workspace_bytes, void *out,
+                                    float *g_capture, float *beta_capture, int rows,
+                                    void *stream) {
     if (rows <= 0 || rows > 65535) return -1;
     const auto s = (cudaStream_t)stream;
     const size_t steps = (size_t)rows * Updates;
@@ -360,7 +390,7 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
 
     constexpr int Threads = 128, Tiles = (Conv + Threads - 1) / Threads;
     gdp_expand_qkv<<<dim3(Tiles, rows), Threads, 0, s>>>(
-        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_state, q, k, v);
+        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_in, q, k, v);
     TY_CHECK(cudaGetLastError());
     gdp_expand_scalars<<<(rows + 3) / 4, dim3(32, 4), 0, s>>>(
         (const bf16 *)projection, (const bf16 *)a_log, (const bf16 *)dt_bias, a_log_f32, dt_bias_f32,
@@ -380,7 +410,8 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
     gdp_transpose_state<Dv, Dk><<<dim3(Dv / 32, Dk / 32, Heads), dim3(32, 8), 0, s>>>(
         state_work, state_out);
     TY_CHECK(cudaGetLastError());
-    gdp_update_history<<<Tiles, Threads, 0, s>>>((const bf16 *)projection, (bf16 *)conv_state, rows);
+    gdp_update_history<<<Tiles, Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_in, (bf16 *)conv_out, rows);
     return (int)cudaGetLastError();
 }
 

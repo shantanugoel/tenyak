@@ -49,12 +49,13 @@ typedef struct TyLt TyLt;
 /* ---- tenyak_nemochonk.cu ---- */
 int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const void *a_log,
                        const void *dt_bias, const void *norm_weight, const int *slots,
-                       const int *positions, void *conv_state, float *state_in, float *state_out, void *qkv,
+                       const int *banks, const int *group_starts, int ngroups, void *conv_bank0,
+                       void *conv_bank1, float *state_bank0, float *state_bank1, void *qkv,
                        void *recurrent, void *out, float *g_capture, float *beta_capture,
                        int rows, void *stream);
 
 int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight, const void *a_log,
-                        const void *dt_bias, const void *norm_weight, void *conv_state,
+                        const void *dt_bias, const void *norm_weight, void *conv_in, void *conv_out,
                         const float *state_in, float *state_out, void *expanded, float *state_work,
                         void *workspace, size_t workspace_bytes, void *out, float *g_capture,
                         float *beta_capture, int rows, void *stream);

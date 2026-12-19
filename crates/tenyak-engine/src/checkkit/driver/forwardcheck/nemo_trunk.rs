@@ -290,8 +290,9 @@ fn oracle_replay(
             )
         };
         for i in 0..cfg.blocks.len() {
-            let input = oracle_block_input(g, &prefix, cfg, i, rows);
+                let input = oracle_block_input(g, &prefix, cfg, i, rows);
             let bank = mixer_bank(cfg, i);
+            nemo(engine).state.set_live_bank(slot, step % 2);
             let res = {
                 let runner = nemo(engine);
                 runner
@@ -527,24 +528,30 @@ fn chunkcheck(
         };
         let input = to_bf16(&captured[&format!("block.{i}.entry.mixer_normed")]);
         let expected = &captured[&format!("block.{i}.mixer_out")];
+        state.set_live_bank(scratch, 0);
         let whole = runner
             .replay_mixer(&engine.rt, i, bank, scratch, 0, &input, true)
             .unwrap();
         let error = relative_l2(&whole, expected);
         let state_ok = match block.mixer {
             NemoMixer::Gdp => {
-                let active = |slot| {
-                    if ids.len().is_multiple_of(2) {
-                        state.gdp_input(bank, slot)
+                let live_bank = state.live_bank(live);
+                let rec = |slot| {
+                    read_device::<f32>(if slot == live {
+                        state.gdp_bank(bank, slot, live_bank)
                     } else {
-                        state.gdp_output(bank, slot)
-                    }
+                        state.gdp_bank(bank, slot, 1)
+                    }, NemoConfig::GDP_STATE_BYTES / 4)
                 };
-                let rec = |slot| read_device::<f32>(active(slot), NemoConfig::GDP_STATE_BYTES / 4);
                 let hist = |slot| {
-                    engine
-                        .rt
-                        .download_bf16(state.conv(bank, slot), NemoConfig::CONV_STATE_BYTES / 2)
+                    engine.rt.download_bf16(
+                        if slot == live {
+                            state.conv_bank(bank, slot, live_bank)
+                        } else {
+                            state.conv_bank(bank, slot, 1)
+                        },
+                        NemoConfig::CONV_STATE_BYTES / 2,
+                    )
                 };
                 let rec_error = relative_l2(&rec(live), &rec(scratch));
                 let hist_error = relative_l2(&hist(live), &hist(scratch));
@@ -612,15 +619,20 @@ fn chunk_controls(
         let tail = &input[boundary * width..rows * width];
         let reset = || {
             if i == gdp {
-                zero(state.conv(0, slot), NemoConfig::CONV_STATE_BYTES);
-                zero(state.gdp_input(0, slot), NemoConfig::GDP_STATE_BYTES);
-                zero(state.gdp_output(0, slot), NemoConfig::GDP_STATE_BYTES);
+                for bank in 0..2 {
+                    zero(state.conv_bank(0, slot, bank), NemoConfig::CONV_STATE_BYTES);
+                    zero(state.gdp_bank(0, slot, bank), NemoConfig::GDP_STATE_BYTES);
+                }
+                state.set_live_bank(slot, 0);
             }
         };
         let run_prefix = || {
             runner
                 .replay_mixer(rt, i, 0, slot, 0, prefix, true)
-                .unwrap()
+                .unwrap();
+            if i == gdp {
+                state.set_live_bank(slot, 1);
+            }
         };
         reset();
         run_prefix();
@@ -630,10 +642,10 @@ fn chunk_controls(
         reset();
         run_prefix();
         match fault {
-            "lost conv history" => zero(state.conv(0, slot), NemoConfig::CONV_STATE_BYTES),
+            "lost conv history" => zero(state.conv_bank(0, slot, 1), NemoConfig::CONV_STATE_BYTES),
             "wrong GDP bank" => copy(
-                state.gdp_output(0, slot),
-                state.gdp_input(0, slot),
+                state.gdp_bank(0, slot, 1),
+                state.gdp_bank(0, slot, 0),
                 NemoConfig::GDP_STATE_BYTES,
             ),
             _ => {
