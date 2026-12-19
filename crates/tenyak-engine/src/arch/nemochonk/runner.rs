@@ -96,8 +96,14 @@ struct Block {
     mixer_write: Write,
     shortcut: Option<Read>,
     ffn: Option<(Read, Write)>,
+    gdp: Option<GdpWeights>,
+    sparse: Option<SparseWeights>,
+    moe: Option<MoeWeights>,
+    ffn_w: Option<FfnWeights>,
     expert_table: Option<DeviceBuf>,
 }
+
+/// Plan from the store's tensor metadata without resolving device weights.
 
 pub(crate) struct Workspace {
     pub max_tokens: usize,
@@ -311,6 +317,7 @@ pub struct NemoRunner {
     blocks: Vec<Block>,
     pub(crate) embed: usize,
     readout: Read,
+    head: HeadWeights,
     expert_tables_ready: bool,
     pub(crate) capture_stream_tail: bool,
     last_rows: usize,
@@ -407,6 +414,30 @@ impl NemoRunner {
                 ))
             })
             .transpose()?;
+            let (gdp, sparse) = match block.mixer {
+                NemoMixer::Gdp => (Some(GdpWeights::resolve(store, l)?), None),
+                NemoMixer::Sparse => (
+                    None,
+                    Some(SparseWeights::resolve(
+                        store,
+                        &format!("layers.{l}.attention"),
+                    )?),
+                ),
+            };
+            let moe_w = is_moe
+                .then(|| MoeWeights::resolve(store, &format!("layers.{l}"), cfg))
+                .transpose()?;
+            let ffn_w = match block.ffn {
+                Some(NemoFfn::Dense(f)) => Some(FfnWeights::resolve(
+                    store,
+                    &format!("layers.{f}.ffn.ffn"),
+                )?),
+                Some(NemoFfn::Moe) => Some(FfnWeights::resolve(
+                    store,
+                    &format!("layers.{l}.shared_experts"),
+                )?),
+                None => None,
+            };
             blocks.push(Block {
                 mixer_read: Read::resolve(
                     store,
@@ -424,6 +455,10 @@ impl NemoRunner {
                     })
                     .transpose()?,
                 ffn,
+                gdp,
+                sparse,
+                moe: moe_w,
+                ffn_w,
                 expert_table: is_moe
                     .then(|| {
                         cuda(
@@ -449,6 +484,7 @@ impl NemoRunner {
             cfg: (**cfg).clone(),
             blocks,
             readout: Read::resolve(store, "wide_residual_readout.read_logit", "norm.weight")?,
+            head: HeadWeights::resolve(store)?,
             embed: id(store, "tok_embeddings.weight")?,
             state,
             ws,
@@ -574,6 +610,7 @@ impl NemoRunner {
             .count()
     }
 
+
     pub(crate) fn has_record(&self) -> bool {
         self.ws.record.is_some()
     }
@@ -639,14 +676,6 @@ impl NemoRunner {
             .record
             .as_ref()
             .ok_or("NemoChonk verify record is not allocated")?;
-        let sublayer = self
-            .cfg
-            .blocks
-            .iter()
-            .filter(|b| b.mixer == NemoMixer::Gdp)
-            .nth(gdp_index)
-            .ok_or("NemoChonk GDP layer index out of range")?
-            .sublayer;
         if rows > record_rows() || row_off + rows > record_rows() {
             return Err(format!(
                 "NemoChonk replay rows {row_off}+{rows} outside record of {}",
@@ -659,7 +688,13 @@ impl NemoRunner {
                 .add(gdp_index * per_layer + row_off * gdp::PROJECTION * 2)
                 .cast::<c_void>()
         };
-        let weights = GdpWeights::resolve(&rt.store, sublayer)?;
+        let weights = self
+            .blocks
+            .iter()
+            .filter(|b| b.gdp.is_some())
+            .nth(gdp_index)
+            .and_then(|b| b.gdp.as_ref())
+            .ok_or("NemoChonk GDP layer index out of range")?;
         let (workspace, _) = self.ws.gdp.as_ref().ok_or("no GDP workspace")?;
         let state = GdpDecodeBanks {
             conv: [
@@ -673,7 +708,8 @@ impl NemoRunner {
         };
         workspace.replay(
             &rt.stream,
-            &weights,
+            &rt.store,
+            weights,
             state,
             self.ws.slots.as_ptr().cast(),
             self.ws.banks.as_ptr().cast(),
@@ -749,7 +785,7 @@ impl NemoRunner {
         let h = self.cfg.hidden;
         let t = batch.rows;
         let spec = &self.cfg.blocks[index];
-        let sub = spec.sublayer;
+        let block = &self.blocks[index];
         let input = self.ws.input.as_ptr();
         let update = self.ws.update.as_ptr();
         let slots = self
@@ -774,7 +810,7 @@ impl NemoRunner {
         match spec.mixer {
             NemoMixer::Gdp => {
                 let (workspace, prefill) = self.ws.gdp.as_ref().unwrap();
-                let weights = GdpWeights::resolve(&rt.store, sub)?;
+                let weights = block.gdp.as_ref().unwrap();
                 if let Some((slot, _)) = batch.origin {
                     let live = self.state.live_bank(slot);
                     let state = GdpBanks {
@@ -784,7 +820,17 @@ impl NemoRunner {
                         output: self.state.gdp_bank(bank, slot, 1 - live).cast(),
                     };
                     workspace.prefill(
-                        s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
+                        s,
+                        &rt.lt,
+                        &rt.store,
+                        weights,
+                        prefill,
+                        state,
+                        input,
+                        update,
+                        t,
+                        h,
+                        None,
                     )?;
                 } else {
                     let state = GdpDecodeBanks {
@@ -799,7 +845,8 @@ impl NemoRunner {
                     };
                     workspace.decode(
                         s,
-                        &weights,
+                        &rt.store,
+                        weights,
                         state,
                         slots,
                         banks,
@@ -819,14 +866,15 @@ impl NemoRunner {
             }
             NemoMixer::Sparse => {
                 let ws = self.ws.sparse.as_ref().unwrap();
-                let weights = SparseWeights::resolve(&rt.store, &format!("layers.{sub}.attention"))?;
+                let weights = block.sparse.as_ref().unwrap();
                 let state = self.state.sparse_state(bank, 0);
                 if let Some((slot, pos)) = batch.origin {
-                    ws.prefill(s, &weights, state, slot, input, update, pos, t)?;
+                    ws.prefill(s, &rt.store, weights, state, slot, input, update, pos, t)?;
                 } else {
                     ws.decode(
                         s,
-                        &weights,
+                        &rt.store,
+                        weights,
                         state,
                         input,
                         update,
@@ -851,9 +899,9 @@ impl NemoRunner {
     }
 
     fn fill_expert_table(&self, rt: &Runtime, i: usize) -> Result<(), String> {
-        if let Some(table) = &self.blocks[i].expert_table {
-            let sub = self.cfg.blocks[i].sublayer;
-            MoeWorkspace::fill_table(&MoeWeights::resolve(&rt.store, &format!("layers.{sub}"), &self.cfg)?, table)?;
+        let block = &self.blocks[i];
+        if let (Some(table), Some(weights)) = (&block.expert_table, &block.moe) {
+            MoeWorkspace::fill_table(&rt.store, weights, table)?;
         }
         Ok(())
     }
@@ -873,7 +921,6 @@ impl NemoRunner {
         let input = self.ws.input.as_ptr();
         let update = self.ws.update.as_ptr();
         let spec = &self.cfg.blocks[i];
-        let sub = spec.sublayer;
         let block = &self.blocks[i];
         self.mixer(rt, batch, i, bank)?;
         self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
@@ -887,16 +934,16 @@ impl NemoRunner {
                 t * C::STREAMS * h,
             );
             self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
-            let (prefix, extra) = match spec.ffn.expect("FFN connection") {
-                NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
+            let extra = match spec.ffn.expect("FFN connection") {
+                NemoFfn::Dense(_) => ptr::null_mut(),
                 NemoFfn::Moe => {
                     let moe = self.ws.moe.as_ref().unwrap();
-                    let weights = MoeWeights::resolve(&rt.store, &format!("layers.{sub}"), &self.cfg)?;
+                    let weights = block.moe.as_ref().unwrap();
                     let table = block.expert_table.as_ref().unwrap();
                     if batch.origin.is_some() {
-                        moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;
+                        moe.routed_prefill(s, &rt.lt, &rt.store, weights, table, shortcut, t)?;
                     } else {
-                        moe.routed_decode(s, &weights, table, shortcut, t)?;
+                        moe.routed_decode(s, &rt.store, weights, table, shortcut, t)?;
                     }
                     if !self.capture_stream_tail {
                         rt.cap_f32(
@@ -932,18 +979,15 @@ impl NemoRunner {
                             t * h,
                         );
                     }
-                    (
-                        format!("layers.{sub}.shared_experts"),
-                        moe.routed_out.as_ptr(),
-                    )
+                    moe.routed_out.as_ptr()
                 }
             };
-            let weights = FfnWeights::resolve(&rt.store, &prefix)?;
+            let weights = block.ffn_w.as_ref().unwrap();
             let ffn = self.ws.ffn.as_ref().unwrap();
             if batch.origin.is_some() {
-                ffn.prefill(s, &weights, input, update, t)?;
+                ffn.prefill(s, &rt.store, weights, input, update, t)?;
             } else {
-                ffn.decode(s, &weights, input, update, t)?;
+                ffn.decode(s, &rt.store, weights, input, update, t)?;
             }
             rt.gmark(Stage::Moe);
             let capture = if extra.is_null() {
@@ -1028,7 +1072,8 @@ impl NemoRunner {
         self.ws.head.project(
             &rt.stream,
             &rt.lt,
-            &HeadWeights::resolve(&rt.store)?,
+            &rt.store,
+            &self.head,
             self.ws.hidden.as_ptr(),
             rows,
             self.ws.logits.as_ptr().cast(),

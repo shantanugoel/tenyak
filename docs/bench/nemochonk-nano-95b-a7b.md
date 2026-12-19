@@ -58,7 +58,7 @@ that prefix is over 5% (25% with several streams) the scheduler falls back to
 all 262,144 ids, which the full copy supports. A 4-bit copy over the full
 vocabulary was left in the fallback because scoring it costs about 2.2 ms
 against about 0.9 ms for the prefix (the offline screen and the 2- versus
-4-bit table are in the Batch 2 report). Norms match the reference's two-round
+4-bit table are recorded in the draft notes). Norms match the reference's two-round
 bf16 semantics (including the unrounded FP32 sums for the fused
 post-attention and final norms). `--spec-k` sets a fixed depth for one stream
 (default 2); several streams use the scheduler's shared MTP cap (2 at ≤ 2

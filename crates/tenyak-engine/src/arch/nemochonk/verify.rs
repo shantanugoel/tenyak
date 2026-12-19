@@ -3,7 +3,6 @@
 //! copied: a partial acceptance replays the recorded projections through the
 //! same conv and state kernels over the accepted rows.
 
-use super::mtp::NemoMtp;
 use crate::forward::Engine;
 use crate::spec::{Packed, RollbackOut, SpecSeq, SpecStep, VerifyModel};
 
@@ -50,7 +49,7 @@ impl VerifyModel for NemoVerify {
                 rt.last_off[seq.slot] = offs[j];
                 rollbacks += 1;
             }
-            if let Some(mtp) = n.drafter.get_mut::<NemoMtp>() {
+            if let Ok(mtp) = n.mtp_mut() {
                 for (j, seq) in seqs.iter().enumerate() {
                     if !seq.sync_head || stopped[j] {
                         continue;

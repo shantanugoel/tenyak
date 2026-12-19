@@ -1275,7 +1275,7 @@ void k_nemo_head_quantize(const bf16 *__restrict__ w, uint8_t *__restrict__ q,
     }
 }
 
-template <int R, int CPW>
+template <int R>
 __global__ __launch_bounds__(256)
 void k_nemo_head_score(const bf16 *__restrict__ x, const uint8_t *__restrict__ q,
                        const float *__restrict__ s, float *__restrict__ logits, int cols,
@@ -1296,13 +1296,11 @@ void k_nemo_head_score(const bf16 *__restrict__ x, const uint8_t *__restrict__ q
     int lane = threadIdx.x & 31;
     int nb = h >> 6;
     int nchunks = (nb + 3) >> 2;
-    int col0 = (blockIdx.x * 8 + warp) * CPW;
-    if (col0 >= cols) return;
-    float acc[CPW][R];
+    int col = blockIdx.x * 8 + warp;
+    if (col >= cols) return;
+    float acc[R];
 #pragma unroll
-    for (int p = 0; p < CPW; ++p)
-#pragma unroll
-        for (int r = 0; r < R; ++r) acc[p][r] = 0.f;
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
     for (int ch = 0; ch < nchunks; ++ch) {
         int b0 = ch * 4;
         int active = min(4, nb - b0);
@@ -1318,74 +1316,62 @@ void k_nemo_head_score(const bf16 *__restrict__ x, const uint8_t *__restrict__ q
         }
         int block_idx = b0 + (lane >> 3);
         int qoff = ch * 128 + lane * 4;
+        const uint8_t *qr = q + (size_t)col * (h >> 1);
+        const float *sr = s + (size_t)col * nb;
+        uint32_t wp = 0;
+        float sc = 0.f;
+        if (active_lane) {
+            wp = __ldg(reinterpret_cast<const uint32_t *>(qr + qoff));
+            sc = __ldg(sr + block_idx);
+        }
+        float wv[8];
 #pragma unroll
-        for (int p = 0; p < CPW; ++p) {
-            int col = col0 + p;
-            if (col >= cols) continue;
-            const uint8_t *qr = q + (size_t)col * (h >> 1);
-            const float *sr = s + (size_t)col * nb;
-            uint32_t wp = 0;
-            float sc = 0.f;
-            if (active_lane) {
-                wp = __ldg(reinterpret_cast<const uint32_t *>(qr + qoff));
-                sc = __ldg(sr + block_idx);
-            }
-            float wv[8];
+        for (int j = 0; j < 4; ++j) {
+            int by = (wp >> (8 * j)) & 255;
+            wv[2 * j] = (float)((by & 15) - 7) * sc;
+            wv[2 * j + 1] = (float)((by >> 4) - 7) * sc;
+        }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int by = (wp >> (8 * j)) & 255;
-                wv[2 * j] = (float)((by & 15) - 7) * sc;
-                wv[2 * j + 1] = (float)((by >> 4) - 7) * sc;
-            }
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                float2 h0 = bf2(hv[r].x);
-                float2 h1 = bf2(hv[r].y);
-                float2 h2 = bf2(hv[r].z);
-                float2 h3 = bf2(hv[r].w);
-                float a = acc[p][r];
-                a = fmaf(wv[0], h0.x, a);
-                a = fmaf(wv[1], h0.y, a);
-                a = fmaf(wv[2], h1.x, a);
-                a = fmaf(wv[3], h1.y, a);
-                a = fmaf(wv[4], h2.x, a);
-                a = fmaf(wv[5], h2.y, a);
-                a = fmaf(wv[6], h3.x, a);
-                a = fmaf(wv[7], h3.y, a);
-                acc[p][r] = a;
-            }
+        for (int r = 0; r < R; ++r) {
+            float2 h0 = bf2(hv[r].x);
+            float2 h1 = bf2(hv[r].y);
+            float2 h2 = bf2(hv[r].z);
+            float2 h3 = bf2(hv[r].w);
+            float a = acc[r];
+            a = fmaf(wv[0], h0.x, a);
+            a = fmaf(wv[1], h0.y, a);
+            a = fmaf(wv[2], h1.x, a);
+            a = fmaf(wv[3], h1.y, a);
+            a = fmaf(wv[4], h2.x, a);
+            a = fmaf(wv[5], h2.y, a);
+            a = fmaf(wv[6], h3.x, a);
+            a = fmaf(wv[7], h3.y, a);
+            acc[r] = a;
         }
     }
 #pragma unroll
-    for (int p = 0; p < CPW; ++p) {
-        int col = col0 + p;
-        if (col >= cols) continue;
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            float v = acc[p][r];
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            if (lane == 0) logits[(size_t)r * cols + col] = v;
-        }
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) logits[(size_t)r * cols + col] = v;
     }
 }
 
 template <int R>
 static int launch_head_score(const bf16 *x, const uint8_t *q, const float *s, float *logits,
                              int cols, int h, cudaStream_t st) {
-    constexpr int CPW = 1;
     size_t smem = (size_t)R * (size_t)h * 2;
     if (smem > 48 * 1024) {
-        cudaError_t e = cudaFuncSetAttribute(k_nemo_head_score<R, CPW>,
+        cudaError_t e = cudaFuncSetAttribute(k_nemo_head_score<R>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int)smem);
         if (e != cudaSuccess) return (int)e;
     }
-    int blocks = (cols + 8 * CPW - 1) / (8 * CPW);
-    k_nemo_head_score<R, CPW><<<blocks, 256, smem, st>>>(x, q, s, logits, cols, h);
+    int blocks = (cols + 7) / 8;
+    k_nemo_head_score<R><<<blocks, 256, smem, st>>>(x, q, s, logits, cols, h);
     return (int)cudaGetLastError();
 }
-
 
 #define NEMO_SORT_DESC(A, B)                                                                 \
     if (nemo_head_better(lv[B], li[B], lv[A], li[A])) {                                       \

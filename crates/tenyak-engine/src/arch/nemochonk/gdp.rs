@@ -12,8 +12,8 @@ const CHUNK_STEPS: usize = 32;
 pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
 pub(crate) const PROJECTION: usize = C::CONV_CHANNELS + GATE + C::GDP_HEADS * (1 + C::GDP_UPDATES);
 
-pub(crate) struct GdpWeights<'a> {
-    store: &'a ModelStore,
+#[derive(Clone, Copy)]
+pub(crate) struct GdpWeights {
     input: usize,
     conv: usize,
     a_log: usize,
@@ -22,15 +22,14 @@ pub(crate) struct GdpWeights<'a> {
     output: usize,
 }
 
-impl<'a> GdpWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, sublayer: usize) -> Result<Self, String> {
+impl GdpWeights {
+    pub(crate) fn resolve(store: &ModelStore, sublayer: usize) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("layers.{sublayer}.attention.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {
-            store,
             input: id("input.weight")?,
             conv: id("conv1d.weight")?,
             a_log: id("decay.A_log")?,
@@ -172,7 +171,8 @@ impl GdpWorkspace {
     pub(crate) fn replay(
         &self,
         stream: &Stream,
-        weights: &GdpWeights<'_>,
+        store: &ModelStore,
+        weights: &GdpWeights,
         state: GdpDecodeBanks,
         slots: *const i32,
         banks: *const i32,
@@ -182,7 +182,7 @@ impl GdpWorkspace {
         rows: usize,
     ) -> Result<(), String> {
         assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
-        let w = |id| weights.store.device_ptr(id);
+        let w = |id| store.device_ptr(id);
         cuda(
             "replay",
             nemochonk::gdp_decode(
@@ -214,7 +214,8 @@ impl GdpWorkspace {
     pub(crate) fn decode(
         &self,
         stream: &Stream,
-        weights: &GdpWeights<'_>,
+        store: &ModelStore,
+        weights: &GdpWeights,
         state: GdpDecodeBanks,
         slots: *const i32,
         banks: *const i32,
@@ -227,7 +228,7 @@ impl GdpWorkspace {
         capture: Option<GdpCapture<'_>>,
     ) -> Result<(), String> {
         assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
-        let w = |id| weights.store.device_ptr(id);
+        let w = |id| store.device_ptr(id);
         cuda(
             "input projection",
             kernels::skinny_gemm(
@@ -285,7 +286,8 @@ impl GdpWorkspace {
         &self,
         stream: &Stream,
         lt: &Lt,
-        weights: &GdpWeights<'_>,
+        store: &ModelStore,
+        weights: &GdpWeights,
         workspace: &GdpPrefillWorkspace,
         state: GdpBanks,
         input: *const c_void,
@@ -295,7 +297,7 @@ impl GdpWorkspace {
         capture: Option<GdpCapture<'_>>,
     ) -> Result<(), String> {
         assert!((1..=self.capacity).contains(&rows));
-        let w = |id| weights.store.device_ptr(id);
+        let w = |id| store.device_ptr(id);
         cuda(
             "prefill input projection",
             lt.gemm_bf16_raw(

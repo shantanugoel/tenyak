@@ -43,6 +43,95 @@ fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
     }
 }
 
+/// Top-k at the real vocabulary sizes: full 64-chunk splits (2,048 and 4,096
+/// columns per chunk), ties inside and across chunks, >64 maxima in one chunk
+/// and duplicated maxima.  Runs only the top-k kernels; the logits are built
+/// here so the reference is computed without a GPU score pass.
+fn large_topk_case(stream: &Stream, cols: usize, rows: usize, one_pat: usize) -> bool {
+    const CHUNKS: usize = 64;
+    let per = cols / CHUNKS;
+    let mut logits = vec![0f32; rows * cols];
+    for r in 0..rows {
+        let pat = if rows == 1 { one_pat } else { r % 2 };
+        let row = &mut logits[r * cols..(r + 1) * cols];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (r as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
+        for v in row.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = (((s >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+        }
+        if pat == 0 {
+            for &p in &[5usize, per * 7 + 3, cols - 9] {
+                row[p] = 10.0;
+            }
+            let c2 = 2 * per;
+            for &d in &[1usize, 5, 9, 13, 17] {
+                row[c2 + d] = 7.0;
+            }
+            for (i, &ch) in [4usize, 9, 12, 30, 50, 62].iter().enumerate() {
+                row[ch * per + 10 + i * 3] = 6.0;
+            }
+        } else {
+            for &p in &[20 * per + 7, 40 * per + 11] {
+                row[p] = 10.0;
+            }
+            let c7 = 7 * per;
+            for i in 0..73usize {
+                row[c7 + i * 3] = 9.0;
+            }
+        }
+    }
+    let logits_buf = DeviceBuf::new(rows * cols * 4).unwrap();
+    logits_buf.copy_from_host(&logits).unwrap();
+    let part_v = DeviceBuf::new(rows * CHUNKS * K * 4).unwrap();
+    let part_i = DeviceBuf::new(rows * CHUNKS * K * 4).unwrap();
+    let part_m = DeviceBuf::new(rows * CHUNKS * 4).unwrap();
+    let part_s = DeviceBuf::new(rows * CHUNKS * 4).unwrap();
+    let cand_i = DeviceBuf::new(rows * K * 4).unwrap();
+    let cand_v = DeviceBuf::new(rows * K * 4).unwrap();
+    let sm_m = DeviceBuf::new(rows * 4).unwrap();
+    let sm_s = DeviceBuf::new(rows * 4).unwrap();
+    head_topk(
+        stream,
+        logits_buf.as_ptr().cast(),
+        part_v.as_ptr().cast(),
+        part_i.as_ptr().cast(),
+        part_m.as_ptr().cast(),
+        part_s.as_ptr().cast(),
+        cand_i.as_ptr().cast(),
+        cand_v.as_ptr().cast(),
+        sm_m.as_ptr().cast(),
+        sm_s.as_ptr().cast(),
+        rows,
+        cols,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let mut got_i = vec![0i32; rows * K];
+    cand_i.copy_to_host(&mut got_i).unwrap();
+    let mut got_v = vec![0f32; rows * K];
+    cand_v.copy_to_host(&mut got_v).unwrap();
+    let mut ok = true;
+    for r in 0..rows {
+        let row = &logits[r * cols..(r + 1) * cols];
+        let mut all: Vec<(f32, i32)> = row.iter().enumerate().map(|(i, &v)| (v, i as i32)).collect();
+        all.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for j in 0..K {
+            let (wv, wi) = all[j];
+            let gi = got_i[r * K + j];
+            let gv = got_v[r * K + j];
+            if gi != wi || gv.to_bits() != wv.to_bits() {
+                println!(
+                    "nemoheadcheck large topk cols {cols} rows {rows} pattern {} row {r} slot {j}: got {gi} {gv} want {wi} {wv}",
+                    if rows == 1 { one_pat } else { r % 2 }
+                );
+                ok = false;
+                break;
+            }
+        }
+    }
+    ok
+}
+
 fn main() {
     knobs::scan();
     let stream = Stream::new().unwrap();
@@ -444,6 +533,25 @@ fn main() {
             if tie_ok { "PASS" } else { "FAIL" }
         );
         ok &= tie_ok;
+    }
+
+    // Top-k at the real vocabulary sizes (131,072 and 262,144 columns, 1 and 16 rows).
+    {
+        let mut large_ok = true;
+        for cols in [131_072usize, 262_144] {
+            for rows in [1usize, 16] {
+                // One row: both patterns.  16 rows: the helper alternates both across rows.
+                let pats: &[usize] = if rows == 1 { &[0, 1] } else { &[0] };
+                for &pat in pats {
+                    large_ok &= large_topk_case(&stream, cols, rows, pat);
+                }
+            }
+        }
+        println!(
+            "nemoheadcheck large topk (131,072/262,144 columns, 1/16 rows, ties/duplicates): {}",
+            if large_ok { "PASS" } else { "FAIL" }
+        );
+        ok &= large_ok;
     }
 
     // Deliberate fault: flip one nibble in the copy, score must move.

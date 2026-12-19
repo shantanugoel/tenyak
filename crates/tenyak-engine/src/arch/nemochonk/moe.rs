@@ -14,8 +14,8 @@ const DECODE_BM: usize = 16;
 const PREFILL_BM: usize = 128;
 const ROUTED_SCALE: f32 = 3.16;
 
-pub(crate) struct MoeWeights<'a> {
-    pub(crate) store: &'a ModelStore,
+#[derive(Clone, Copy)]
+pub(crate) struct MoeWeights {
     pub(crate) input: usize,
     pub(crate) bias: usize,
     pub(crate) routed_norm: usize,
@@ -31,17 +31,16 @@ pub(crate) struct MoeWeights<'a> {
     pub latent: usize,
 }
 
-impl<'a> MoeWeights<'a> {
+impl MoeWeights {
     /// Resolve a MoE layer's weights from a name prefix such as `layers.5` or
     /// `mtp_layers.0`.
-    pub(crate) fn resolve(store: &'a ModelStore, prefix: &str, cfg: &C) -> Result<Self, String> {
+    pub(crate) fn resolve(store: &ModelStore, prefix: &str, cfg: &C) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("{prefix}.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {
-            store,
             input: id("moe_input.weight")?,
             bias: id("router_biases")?,
             routed_norm: id("routed_expert_norm.weight")?,
@@ -56,65 +55,6 @@ impl<'a> MoeWeights<'a> {
             inter: cfg.expert_hidden,
             latent: cfg.expert_latent,
         })
-    }
-}
-
-
-#[derive(Clone, Copy)]
-pub(crate) struct MoeWeightIds {
-    pub(crate) input: usize,
-    pub(crate) bias: usize,
-    pub(crate) routed_norm: usize,
-    pub(crate) up: usize,
-    pub(crate) w1_q: usize,
-    pub(crate) w1_s: usize,
-    pub(crate) w2_q: usize,
-    pub(crate) w2_s: usize,
-    pub(crate) hidden: usize,
-    pub(crate) experts: usize,
-    pub(crate) topk: usize,
-    pub(crate) inter: usize,
-    pub(crate) latent: usize,
-}
-
-impl MoeWeights<'_> {
-    pub(crate) fn ids(&self) -> MoeWeightIds {
-        MoeWeightIds {
-            input: self.input,
-            bias: self.bias,
-            routed_norm: self.routed_norm,
-            up: self.up,
-            w1_q: self.w1_q,
-            w1_s: self.w1_s,
-            w2_q: self.w2_q,
-            w2_s: self.w2_s,
-            hidden: self.hidden,
-            experts: self.experts,
-            topk: self.topk,
-            inter: self.inter,
-            latent: self.latent,
-        }
-    }
-}
-
-impl MoeWeightIds {
-    pub(crate) fn bind<'a>(&self, store: &'a ModelStore) -> MoeWeights<'a> {
-        MoeWeights {
-            store,
-            input: self.input,
-            bias: self.bias,
-            routed_norm: self.routed_norm,
-            up: self.up,
-            w1_q: self.w1_q,
-            w1_s: self.w1_s,
-            w2_q: self.w2_q,
-            w2_s: self.w2_s,
-            hidden: self.hidden,
-            experts: self.experts,
-            topk: self.topk,
-            inter: self.inter,
-            latent: self.latent,
-        }
     }
 }
 
@@ -264,11 +204,11 @@ impl MoeWorkspace {
         result.map_err(|e| format!("NemoChonk MoE {op}: CUDA error {e}"))
     }
 
-    fn w(weights: &MoeWeights<'_>, id: usize) -> Result<*mut c_void, String> {
-        weights.store.device_ptr(id)
+    fn w(store: &ModelStore, id: usize) -> Result<*mut c_void, String> {
+        store.device_ptr(id)
     }
 
-    fn check(&self, weights: &MoeWeights<'_>, rows: usize, max_rows: usize) {
+    fn check(&self, weights: &MoeWeights, rows: usize, max_rows: usize) {
         assert!(self.capacity >= max_rows);
         assert!(rows >= 1 && rows <= max_rows);
         assert_eq!(weights.hidden, self.hidden);
@@ -278,9 +218,9 @@ impl MoeWorkspace {
         assert_eq!(weights.latent, self.latent);
     }
 
-    pub(crate) fn fill_table(weights: &MoeWeights<'_>, table: &DeviceBuf) -> Result<(), String> {
+    pub(crate) fn fill_table(store: &ModelStore, weights: &MoeWeights, table: &DeviceBuf) -> Result<(), String> {
         let base = |id: usize| -> Result<u64, String> {
-            Ok(weights.store.device_ptr(id)? as usize as u64)
+            Ok(store.device_ptr(id)? as usize as u64)
         };
         let (w1q, w1s, w2q, w2s) = (
             base(weights.w1_q)?,
@@ -306,7 +246,8 @@ impl MoeWorkspace {
     pub(crate) fn router_latent_decode(
         &self,
         stream: &Stream,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         shortcut: *const c_void,
         router_out: *mut f32,
         latent_out: *mut c_void,
@@ -322,7 +263,7 @@ impl MoeWorkspace {
             nemochonk::stacked_decode(
                 stream,
                 shortcut,
-                Self::w(weights, weights.input)?,
+                Self::w(store, weights.input)?,
                 router_out,
                 latent_out,
                 rows,
@@ -338,7 +279,8 @@ impl MoeWorkspace {
         &self,
         stream: &Stream,
         lt: &Lt,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         shortcut: *const c_void,
         router_out: *mut f32,
         latent_out: *mut c_void,
@@ -348,7 +290,7 @@ impl MoeWorkspace {
         lt.gemm_bf16_f32(
             stream,
             shortcut,
-            Self::w(weights, weights.input)?,
+            Self::w(store, weights.input)?,
             self.stacked_tmp.as_ptr() as *mut f32,
             rows,
             self.experts + self.latent,
@@ -372,13 +314,14 @@ impl MoeWorkspace {
     pub(crate) fn route(
         &self,
         stream: &Stream,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         router_logits: *const f32,
         ids: *mut i32,
         wts: *mut f32,
         rows: usize,
     ) -> Result<(), String> {
-        let bias = Self::w(weights, weights.bias)? as *const f32;
+        let bias = Self::w(store, weights.bias)? as *const f32;
         Self::cuda(
             "route",
             inkling2::router_topk(
@@ -399,7 +342,8 @@ impl MoeWorkspace {
     pub(crate) fn experts_decode(
         &self,
         stream: &Stream,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         table: &DeviceBuf,
         latent_input: *const c_void,
         ids: *const i32,
@@ -474,7 +418,7 @@ impl MoeWorkspace {
                 p,
             ),
         )?;
-        let norm_w = Self::w(weights, weights.routed_norm)?;
+        let norm_w = Self::w(store, weights.routed_norm)?;
         Self::cuda(
             "combine/norm",
             nemochonk::moe_combine_norm(
@@ -496,7 +440,8 @@ impl MoeWorkspace {
     pub(crate) fn experts_prefill(
         &self,
         stream: &Stream,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         table: &DeviceBuf,
         latent_input: *const c_void,
         ids: *const i32,
@@ -572,7 +517,7 @@ impl MoeWorkspace {
                 max_tiles,
             ),
         )?;
-        let norm_w = Self::w(weights, weights.routed_norm)?;
+        let norm_w = Self::w(store, weights.routed_norm)?;
         Self::cuda(
             "combine/norm",
             nemochonk::moe_combine_norm(
@@ -593,7 +538,8 @@ impl MoeWorkspace {
     pub(crate) fn up_decode(
         &self,
         stream: &Stream,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         normed: *const c_void,
         out: *mut c_void,
         rows: usize,
@@ -608,7 +554,7 @@ impl MoeWorkspace {
             kernels::skinny_gemm(
                 stream,
                 normed,
-                Self::w(weights, weights.up)?,
+                Self::w(store, weights.up)?,
                 out,
                 rows,
                 self.hidden,
@@ -621,7 +567,8 @@ impl MoeWorkspace {
         &self,
         stream: &Stream,
         lt: &Lt,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         normed: *const c_void,
         out: *mut c_void,
         rows: usize,
@@ -630,7 +577,7 @@ impl MoeWorkspace {
         lt.gemm_bf16_raw(
             stream,
             normed,
-            Self::w(weights, weights.up)?,
+            Self::w(store, weights.up)?,
             out,
             rows,
             self.hidden,
@@ -642,13 +589,15 @@ impl MoeWorkspace {
     pub(crate) fn routed_decode(
         &self,
         stream: &Stream,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         table: &DeviceBuf,
         shortcut: *const c_void,
         rows: usize,
     ) -> Result<(), String> {
         self.router_latent_decode(
             stream,
+            store,
             weights,
             shortcut,
             self.router_logits.as_ptr() as *mut f32,
@@ -657,6 +606,7 @@ impl MoeWorkspace {
         )?;
         self.route(
             stream,
+            store,
             weights,
             self.router_logits.as_ptr() as *const f32,
             self.topk_ids.as_ptr() as *mut i32,
@@ -665,6 +615,7 @@ impl MoeWorkspace {
         )?;
         self.experts_decode(
             stream,
+            store,
             weights,
             table,
             self.latent_in.as_ptr(),
@@ -676,6 +627,7 @@ impl MoeWorkspace {
         )?;
         self.up_decode(
             stream,
+            store,
             weights,
             self.normed.as_ptr(),
             self.routed_out.as_ptr(),
@@ -687,7 +639,8 @@ impl MoeWorkspace {
         &self,
         stream: &Stream,
         lt: &Lt,
-        weights: &MoeWeights<'_>,
+        store: &ModelStore,
+        weights: &MoeWeights,
         table: &DeviceBuf,
         shortcut: *const c_void,
         rows: usize,
@@ -695,6 +648,7 @@ impl MoeWorkspace {
         self.router_latent_prefill(
             stream,
             lt,
+            store,
             weights,
             shortcut,
             self.router_logits.as_ptr() as *mut f32,
@@ -703,6 +657,7 @@ impl MoeWorkspace {
         )?;
         self.route(
             stream,
+            store,
             weights,
             self.router_logits.as_ptr() as *const f32,
             self.topk_ids.as_ptr() as *mut i32,
@@ -711,6 +666,7 @@ impl MoeWorkspace {
         )?;
         self.experts_prefill(
             stream,
+            store,
             weights,
             table,
             self.latent_in.as_ptr(),
@@ -723,6 +679,7 @@ impl MoeWorkspace {
         self.up_prefill(
             stream,
             lt,
+            store,
             weights,
             self.normed.as_ptr(),
             self.routed_out.as_ptr(),

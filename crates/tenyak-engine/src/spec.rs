@@ -302,10 +302,6 @@ pub struct SpecTiming {
 /// 1).  A second draft is one more head layer call (~3 ms for all of them):
 /// with two sequences it pays (63.8 -> 64.8 tok/s), with four it does not
 /// (81.5 -> 80.7), the verify being full already.
-/// A sequence's MTP head drafts deeper only while its chain so far is at least
-/// this likely to be accepted.
-pub(crate) const MTP_CHAIN_MIN: f64 = 0.3;
-
 pub(crate) fn spec_mtp_multi_k(n: usize) -> usize {
     static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let k = *K.get_or_init(|| {
@@ -315,6 +311,10 @@ pub(crate) fn spec_mtp_multi_k(n: usize) -> usize {
     });
     k.unwrap_or(if n <= 2 { 2 } else { 1 }).clamp(1, SPEC_MAX_K)
 }
+
+/// A sequence's MTP head drafts deeper only while its chain so far is at least
+/// this likely to be accepted.
+pub(crate) const MTP_CHAIN_MIN: f64 = 0.3;
 
 /// Running products of per-token confidences: the cumulative probability that
 /// draft `j` is committed (drafts `0..=j` all are).

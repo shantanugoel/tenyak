@@ -195,7 +195,7 @@ pub(in crate::checkkit::driver) fn run(
             for row in 0..count {
                 workspace
                     .decode(
-                        &stream,
+                        &stream, &store,
                         &weights,
                         GdpDecodeBanks {
                             conv: [conv.as_ptr(), conv.as_ptr()],
@@ -258,6 +258,7 @@ pub(in crate::checkkit::driver) fn run(
                     .prefill(
                         &stream,
                         &lt,
+                        &store,
                         &weights,
                         &prefill,
                         GdpBanks {
@@ -321,7 +322,7 @@ pub(in crate::checkkit::driver) fn run(
         one_bank.copy_from_host(&[0i32]).unwrap();
         workspace
             .decode(
-                &stream,
+                &stream, &store,
                 &weights,
                 GdpDecodeBanks {
                     conv: [conv.as_ptr(), conv.as_ptr()],
@@ -353,7 +354,7 @@ pub(in crate::checkkit::driver) fn run(
         four_banks.copy_from_host(&[0i32, 0, 0, 0]).unwrap();
         workspace
             .decode(
-                &stream,
+                &stream, &store,
                 &weights,
                 GdpDecodeBanks {
                     conv: [conv.as_ptr(), conv.as_ptr()],
@@ -386,7 +387,7 @@ pub(in crate::checkkit::driver) fn run(
         input.copy_from_host(&target).unwrap();
         workspace
             .decode(
-                &stream,
+                &stream, &store,
                 &weights,
                 GdpDecodeBanks {
                     conv: [conv.as_ptr(), conv.as_ptr()],
@@ -462,6 +463,7 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
             .prefill(
                 &stream,
                 &lt,
+                store,
                 &weights,
                 &prefill,
                 GdpBanks {
@@ -492,7 +494,7 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
             input.copy_from_host(&read(call, "in.1", 1)).unwrap();
             workspace
                 .decode(
-                    &stream,
+                    &stream, store,
                     &weights,
                     GdpDecodeBanks {
                         conv: [conv.as_ptr(), conv.as_ptr()],

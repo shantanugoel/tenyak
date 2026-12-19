@@ -1,7 +1,6 @@
 //! Replay captured inputs through the NemoChonk trunk operations.
 
 use super::{cuda, Batch, NemoRunner};
-use crate::arch::nemochonk::head::HeadWeights;
 use crate::runner::Runtime;
 use tenyak_model::nemochonk::{NemoConfig as C, NemoMixer};
 
@@ -152,11 +151,11 @@ impl NemoRunner {
         let hidden_vals = rt.download_bf16(hidden, rows * h);
         let idx: Vec<usize> = (0..rows).collect();
         self.ws.head.stage_rows(&idx)?;
-        let weights = HeadWeights::resolve(&rt.store)?;
         self.ws.head.project(
             &rt.stream,
             &rt.lt,
-            &weights,
+            &rt.store,
+            &self.head,
             hidden,
             rows,
             self.ws.logits.as_ptr().cast(),

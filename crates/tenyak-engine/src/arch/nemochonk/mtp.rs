@@ -9,17 +9,17 @@ use tenyak_cuda::{dflash, nemochonk, ops, DeviceBuf, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
-use super::ffn::{FfnWeightIds, FfnWeights};
+use super::ffn::FfnWeights;
 use super::head::HeadWeights;
-use super::moe::{MoeWeightIds, MoeWeights, MoeWorkspace};
+use super::moe::{MoeWeights, MoeWorkspace};
 use super::runner::{NemoRunner, Workspace};
-use super::sparse::{SparseWeightIds, SparseWeights};
+use super::sparse::SparseWeights;
 use super::state::{SparseBank, SparsePlan, SparseStateView};
 use crate::forward::Engine;
 use crate::spec::{DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft, MTP_CHAIN_MIN};
 use crate::prefixstore::{AuxBank, AuxId, AuxRows};
 use crate::state::copy_device_to_device;
-use crate::{ModelRunner, ROW_INVARIANT_MAX_T};
+use crate::ROW_INVARIANT_MAX_T;
 use crate::scheduler::SPEC_MAX_K;
 
 /// Most rows one MTP layer call handles; the fill path chunks to this.
@@ -133,9 +133,9 @@ pub(crate) struct NemoMtp {
     pub(crate) quant_s: DeviceBuf,
     pub(crate) head_weight: usize,
     pub(crate) head_vocab: usize,
-    pub(crate) sparse_w: SparseWeightIds,
-    pub(crate) moe_w: MoeWeightIds,
-    pub(crate) shared_w: FfnWeightIds,
+    pub(crate) sparse_w: SparseWeights,
+    pub(crate) moe_w: MoeWeights,
+    pub(crate) shared_w: FfnWeights,
     pub(crate) head_q: DeviceBuf,
     pub(crate) head_s: DeviceBuf,
     pub(crate) tk_part_v: DeviceBuf,
@@ -205,10 +205,10 @@ impl NemoMtp {
         let draft_ids = alloc("draft_ids")?;
         cur.finish().map_err(|e| e.to_string())?;
         let id = |name: &str| store.require(name).map(|t| t.id);
-        let sparse_w = SparseWeights::resolve(store, "mtp_layers.0.attention")?.ids();
-        let moe_w = MoeWeights::resolve(store, "mtp_layers.0", cfg)?.ids();
-        let shared_w = FfnWeights::resolve(store, "mtp_layers.0.shared_experts")?.ids();
-        MoeWorkspace::fill_table(&moe_w.bind(store), &expert_table)?;
+        let sparse_w = SparseWeights::resolve(store, "mtp_layers.0.attention")?;
+        let moe_w = MoeWeights::resolve(store, "mtp_layers.0", cfg)?;
+        let shared_w = FfnWeights::resolve(store, "mtp_layers.0.shared_experts")?;
+        MoeWorkspace::fill_table(store, &moe_w, &expert_table)?;
         let head = HeadWeights::resolve(store)?;
         if head.hidden != cfg.hidden || head.vocab != cfg.vocab {
             return Err("NemoChonk MTP: output head shape differs from the config".into());
@@ -703,13 +703,13 @@ fn layer_core(
     )?;
 
     let state: SparseStateView = mtp.state.sparse_state(0, 0);
-    let sparse_weights = mtp.sparse_w.bind(&rt.store);
+    let sparse_weights = &mtp.sparse_w;
     let sparse = ws
         .sparse
         .as_ref()
         .ok_or("NemoChonk MTP needs the sparse workspace")?;
-    let moe_weights = mtp.moe_w.bind(&rt.store);
-    let shared_weights = mtp.shared_w.bind(&rt.store);
+    let moe_weights = &mtp.moe_w;
+    let shared_weights = &mtp.shared_w;
     let moe = ws.moe.as_ref().ok_or("NemoChonk MTP needs the MoE workspace")?;
     let ffn = ws.ffn.as_ref().ok_or("NemoChonk MTP needs the FFN workspace")?;
 
@@ -719,7 +719,8 @@ fn layer_core(
                 "prepare",
                 sparse.prepare(
                     s,
-                    &sparse_weights,
+                    &rt.store,
+                    sparse_weights,
                     state,
                     mtp.normed_attn.as_ptr(),
                     rows,
@@ -746,7 +747,8 @@ fn layer_core(
                     "attention decode",
                     sparse.decode(
                         s,
-                        &sparse_weights,
+                        &rt.store,
+                        sparse_weights,
                         state,
                         mtp.normed_attn.as_ptr(),
                         mtp.mixer_out.as_ptr(),
@@ -767,7 +769,8 @@ fn layer_core(
                     "attention prefill",
                     sparse.prefill(
                         s,
-                        &sparse_weights,
+                        &rt.store,
+                        sparse_weights,
                         state,
                         slot,
                         mtp.normed_attn.as_ptr(),
@@ -787,7 +790,8 @@ fn layer_core(
                 "attention decode",
                 sparse.decode(
                     s,
-                    &sparse_weights,
+                    &rt.store,
+                    sparse_weights,
                     state,
                     mtp.normed_attn.as_ptr(),
                     mtp.mixer_out.as_ptr(),
@@ -830,7 +834,8 @@ fn layer_core(
             "routed decode",
             moe.routed_decode(
                 s,
-                &moe_weights,
+                &rt.store,
+                moe_weights,
                 &mtp.expert_table,
                 mtp.routed_in.as_ptr(),
                 rows,
@@ -840,7 +845,8 @@ fn layer_core(
             "shared decode",
             ffn.decode(
                 s,
-                &shared_weights,
+                &rt.store,
+                shared_weights,
                 mtp.normed_ffn.as_ptr(),
                 mtp.shared_out.as_ptr(),
                 rows,
@@ -852,7 +858,8 @@ fn layer_core(
             moe.routed_prefill(
                 s,
                 &rt.lt,
-                &moe_weights,
+                &rt.store,
+                moe_weights,
                 &mtp.expert_table,
                 mtp.routed_in.as_ptr(),
                 rows,
@@ -862,7 +869,8 @@ fn layer_core(
             "shared prefill",
             ffn.prefill(
                 s,
-                &shared_weights,
+                &rt.store,
+                shared_weights,
                 mtp.normed_ffn.as_ptr(),
                 mtp.shared_out.as_ptr(),
                 rows,
@@ -896,16 +904,38 @@ fn layer_core(
     Ok(())
 }
 
+impl NemoRunner {
+    pub(crate) fn mtp(&self) -> Result<&NemoMtp, String> {
+        self.drafter
+            .get::<NemoMtp>()
+            .ok_or_else(|| "this checkpoint has no MTP drafter".into())
+    }
+
+    pub(crate) fn mtp_mut(&mut self) -> Result<&mut NemoMtp, String> {
+        self.drafter
+            .get_mut::<NemoMtp>()
+            .ok_or_else(|| "this checkpoint has no MTP drafter".into())
+    }
+}
+
+
+
 impl Engine {
+    fn nemo_mtp(&self) -> Result<&NemoMtp, String> {
+        self.split_nemo().1.mtp()
+    }
+
+    fn split_nemo_mtp(&self) -> Result<(&crate::runner::Runtime, &NemoRunner, &NemoMtp), String> {
+        let (rt, n) = self.split_nemo();
+        let mtp = n.mtp()?;
+        Ok((rt, n, mtp))
+    }
+
     pub(crate) fn ensure_nemo_mtp(&self) -> Result<(), String> {
-        let ModelRunner::Nemo(n) = &self.runner else {
+        if !matches!(self.runner, crate::runner::ModelRunner::Nemo(_)) {
             return Err("not a NemoChonk engine".into());
-        };
-        if n.drafter.get::<NemoMtp>().is_some() {
-            Ok(())
-        } else {
-            Err("this checkpoint has no MTP drafter".into())
         }
+        self.nemo_mtp().map(|_| ())
     }
 
     fn nemo_head_round_from(
@@ -917,10 +947,7 @@ impl Engine {
         out_prob: *mut f32,
     ) -> Result<(), String> {
         let (rt, n) = self.split_nemo();
-        let mtp = n
-            .drafter
-            .get::<NemoMtp>()
-            .ok_or("this checkpoint has no MTP drafter")?;
+        let mtp = n.mtp()?;
         if row_off + rows > mtp.max_rows {
             return Err(format!(
                 "NemoChonk MTP: head rows {row_off}+{rows} exceed {}",
@@ -958,35 +985,27 @@ impl Engine {
         while r0 < rows {
             let n = (rows - r0).min(HEAD_ROWS);
             let (tok_ptr, prob_ptr) = {
-                let (_, nr) = self.split_nemo();
-                let mtp = nr
-                    .drafter
-                    .get::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
+                let (_, _, mtp) = self.split_nemo_mtp()?;
                 (
                     mtp.head_tok.as_ptr() as *mut i32,
                     mtp.head_prob.as_ptr() as *mut f32,
                 )
             };
             self.nemo_head_round_from(n, cols, r0, tok_ptr, prob_ptr)?;
-            let (rt, nr) = self.split_nemo();
+            let (rt, _, mtp) = self.split_nemo_mtp()?;
             rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-            let mtp = nr
-                .drafter
-                .get::<NemoMtp>()
-                .ok_or("this checkpoint has no MTP drafter")?;
             let mut t = vec![0i32; n];
             mtp.head_tok.copy_to_host(&mut t[..n]).map_err(|e| e.to_string())?;
             let mut p = vec![0f32; n];
             mtp.head_prob.copy_to_host(&mut p[..n]).map_err(|e| e.to_string())?;
             let mut i = vec![0i32; n * HEAD_CAND];
             mtp.cand_i.copy_to_host(&mut i[..]).map_err(|e| e.to_string())?;
-            let mut s = vec![0f32; n * HEAD_CAND];
-            mtp.cand_scores.copy_to_host(&mut s[..]).map_err(|e| e.to_string())?;
+            let mut sc = vec![0f32; n * HEAD_CAND];
+            mtp.cand_scores.copy_to_host(&mut sc[..]).map_err(|e| e.to_string())?;
             toks.extend(t);
             probs.extend(p);
             ids.extend(i);
-            scores.extend(s);
+            scores.extend(sc);
             r0 += n;
         }
         Ok((toks, probs, scores, ids))
@@ -1001,8 +1020,7 @@ impl Engine {
         prefill: bool,
     ) -> Result<(), String> {
         let rows = tokens.len();
-        let (rt, n) = self.split_nemo();
-        let mtp = n.drafter.get::<NemoMtp>().ok_or("this checkpoint has no MTP drafter")?;
+        let (rt, n, mtp) = self.split_nemo_mtp()?;
         layer_core(
             rt,
             n,
@@ -1034,16 +1052,13 @@ impl Engine {
         let mut drafts = vec![Vec::<u32>::new(); n_items];
         let mut chains = vec![Vec::<f64>::new(); n_items];
         let mut last_row = vec![0usize; n_items];
-        let depth_limit = {
-            let (_, n) = self.split_nemo();
-            let mtp = n.drafter.get::<NemoMtp>().ok_or("this checkpoint has no MTP drafter")?;
-            mtp.depth
-        };
+        let depth_limit = self.nemo_mtp()?.depth;
         let max_k = items.iter().map(|&(_, _, k)| k.min(depth_limit)).max().unwrap_or(0);
         if max_k == 0 {
             return Ok(drafts.into_iter().zip(chains).collect());
         }
-        if n_items == 1 && adaptive.is_none() {
+        let device_chain = n_items == 1 && adaptive.is_none();
+        let dev = if device_chain {
             let (slot, anchor, k) = items[0];
             let k = k.min(depth_limit);
             if k > HEAD_ROWS {
@@ -1051,112 +1066,33 @@ impl Engine {
                     "NemoChonk MTP: {k} draft rows exceed the {HEAD_ROWS}-row head scratch"
                 ));
             }
-            if k == 0 {
-                return Ok(vec![(Vec::new(), Vec::new())]);
+            let (rt, n, mtp) = self.split_nemo_mtp()?;
+            let len = n.state.seq_len[slot];
+            if len == 0 {
+                return Err(format!("slot {slot}: cannot draft before the trunk has run"));
             }
-            let len = {
-                let (_, n) = self.split_nemo();
-                let mtp = n
-                    .drafter
-                    .get::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
-                let len = n.state.seq_len[slot];
-                if len == 0 {
-                    return Err(format!("slot {slot}: cannot draft before the trunk has run"));
-                }
-                if !mtp.pending_valid[slot] || mtp.filled[slot] + 1 != len {
-                    return Err(format!(
-                        "slot {slot}: the MTP pending hidden state is not at row {} (filled {}, len {len})",
-                        len - 1,
-                        mtp.filled[slot]
-                    ));
-                }
-                let pos: Vec<i32> = (0..k).map(|d| (len - 1 + d) as i32).collect();
-                mtp.positions
-                    .copy_from_host(&pos)
-                    .map_err(|e| e.to_string())?;
-                mtp.slots
-                    .copy_from_host(&[slot as i32])
-                    .map_err(|e| e.to_string())?;
-                len
-            };
-            for depth in 0..k {
-                {
-                    let (rt, n) = self.split_nemo();
-                    let mtp = n
-                        .drafter
-                        .get::<NemoMtp>()
-                        .ok_or("this checkpoint has no MTP drafter")?;
-                    let hidden = if depth == 0 {
-                        mtp.pending_ptr(slot)
-                    } else {
-                        mtp.final_hidden.as_ptr().cast_const()
-                    };
-                    let tokens = if depth == 0 {
-                        LayerTokens::Host(&[anchor])
-                    } else {
-                        LayerTokens::Device(unsafe {
-                            (mtp.draft_ids.as_ptr() as *const i32).add(depth - 1)
-                        })
-                    };
-                    let pos_ptr = unsafe {
-                        (mtp.positions.as_ptr() as *const i32).add(depth)
-                    };
-                    let slot_ptr = mtp.slots.as_ptr() as *const i32;
-                    layer_core(
-                        rt,
-                        n,
-                        mtp,
-                        1,
-                        tokens,
-                        hidden,
-                        LayerMode::FullDevice {
-                            positions: pos_ptr,
-                            slots: slot_ptr,
-                            max_vis: len + depth,
-                        },
-                    )?;
-                }
-                let (out_tok, out_prob) = {
-                    let (_, n) = self.split_nemo();
-                    let mtp = n
-                        .drafter
-                        .get::<NemoMtp>()
-                        .ok_or("this checkpoint has no MTP drafter")?;
-                    (
-                        unsafe { (mtp.draft_ids.as_ptr() as *mut i32).add(depth) },
-                        mtp.head_prob.as_ptr() as *mut f32,
-                    )
-                };
-                self.nemo_head_round_from(1, cols, 0, out_tok, out_prob)?;
+            if !mtp.pending_valid[slot] || mtp.filled[slot] + 1 != len {
+                return Err(format!(
+                    "slot {slot}: the MTP pending hidden state is not at row {} (filled {}, len {len})",
+                    len - 1,
+                    mtp.filled[slot]
+                ));
             }
-            {
-                let (rt, n) = self.split_nemo();
-                rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-                let mtp = n
-                    .drafter
-                    .get::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
-                let mut toks = vec![0i32; k];
-                mtp.draft_ids
-                    .copy_to_host(&mut toks[..k])
-                    .map_err(|e| e.to_string())?;
-                let (_, n) = self.split_nemo_mut();
-                let mtp = n
-                    .drafter
-                    .get_mut::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
-                let last = len - 1 + (k - 1);
-                mtp.rows[slot] = mtp.rows[slot].max(last + 1);
-                mtp.filled[slot] = mtp.filled[slot].max(last + 1);
-                let drafts: Vec<u32> = toks.into_iter().map(|x| x as u32).collect();
-                let chains = vec![1.0f64; k];
-                return Ok(vec![(drafts, chains)]);
-            }
-        }
-        let mut active: Vec<usize> = (0..n_items).filter(|&j| items[j].2 > 0).collect();
+            let pos: Vec<i32> = (0..k).map(|d| (len - 1 + d) as i32).collect();
+            mtp.positions.copy_from_host(&pos).map_err(|e| e.to_string())?;
+            mtp.slots.copy_from_host(&[slot as i32]).map_err(|e| e.to_string())?;
+            let _ = rt;
+            Some((slot, anchor, len))
+        } else {
+            None
+        };
+        let mut active: Vec<usize> = if device_chain {
+            vec![0]
+        } else {
+            (0..n_items).filter(|&j| items[j].2 > 0).collect()
+        };
         for depth in 0..max_k {
-            if depth > 0 {
+            if depth > 0 && !device_chain {
                 if let Some((cap, total_n)) = adaptive {
                     let rows_now = total_n + drafts.iter().map(Vec::len).sum::<usize>();
                     if rows_now >= cap {
@@ -1169,20 +1105,46 @@ impl Engine {
                 } else {
                     active.retain(|&j| items[j].2 > depth);
                 }
-                if active.is_empty() {
-                    break;
-                }
+            }
+            if active.is_empty() {
+                break;
             }
             let rows = active.len();
-            let mut toks = Vec::with_capacity(rows);
-            let mut positions = Vec::with_capacity(rows);
-            let mut slots = Vec::with_capacity(rows);
-            {
-                let (rt, n) = self.split_nemo_mut();
-                let mtp = n
-                    .drafter
-                    .get::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
+            let mut toks_buf = Vec::with_capacity(rows);
+            let mut positions_buf = Vec::with_capacity(rows);
+            let mut slots_buf = Vec::with_capacity(rows);
+            let (tokens, hidden, mode, out_tok, out_prob) = if device_chain {
+                let (slot, anchor, len) = dev.unwrap();
+                let (_, _, mtp) = self.split_nemo_mtp()?;
+                let hidden = if depth == 0 {
+                    mtp.pending_ptr(slot)
+                } else {
+                    mtp.final_hidden.as_ptr().cast_const()
+                };
+                let tokens = if depth == 0 {
+                    toks_buf.push(anchor);
+                    LayerTokens::Host(&toks_buf)
+                } else {
+                    LayerTokens::Device(unsafe {
+                        (mtp.draft_ids.as_ptr() as *const i32).add(depth - 1)
+                    })
+                };
+                let pos_ptr = unsafe { (mtp.positions.as_ptr() as *const i32).add(depth) };
+                let slot_ptr = mtp.slots.as_ptr() as *const i32;
+                (
+                    tokens,
+                    hidden,
+                    LayerMode::FullDevice {
+                        positions: pos_ptr,
+                        slots: slot_ptr,
+                        max_vis: len + depth,
+                    },
+                    unsafe { (mtp.draft_ids.as_ptr() as *mut i32).add(depth) },
+                    mtp.head_prob.as_ptr() as *mut f32,
+                )
+            } else {
+                let (rt, n) = self.split_nemo();
+                let mtp = n.mtp()?;
                 let h = n.cfg.hidden;
                 let hidden_in = mtp.hidden_in.as_ptr() as *mut u8;
                 for (r, &item) in active.iter().enumerate() {
@@ -1200,13 +1162,20 @@ impl Engine {
                             mtp.filled[slot]
                         ));
                     }
-                    let tok = if depth == 0 { anchor } else { *drafts[item].last().expect("prior draft") };
+                    let tok = if depth == 0 {
+                        anchor
+                    } else {
+                        *drafts[item].last().expect("prior draft")
+                    };
                     let pos = len - 1 + depth;
                     let src: *const c_void = if depth == 0 {
                         mtp.pending_ptr(slot)
                     } else {
                         let row = last_row[item];
-                        unsafe { (mtp.final_hidden.as_ptr() as *const u8).add(row * h * 2) as *const c_void }
+                        unsafe {
+                            (mtp.final_hidden.as_ptr() as *const u8).add(row * h * 2)
+                                as *const c_void
+                        }
                     };
                     copy_device_to_device(
                         &rt.stream,
@@ -1214,39 +1183,33 @@ impl Engine {
                         src,
                         h * 2,
                     )?;
-                    toks.push(tok);
-                    positions.push(pos);
-                    slots.push(slot);
+                    toks_buf.push(tok);
+                    positions_buf.push(pos);
+                    slots_buf.push(slot);
                 }
-                layer_core(
-                    rt,
-                    n,
-                    mtp,
-                    rows,
-                    LayerTokens::Host(&toks),
-                    mtp.hidden_in.as_ptr(),
-                    LayerMode::Full { positions: &positions, slots: &slots, prefill: false },
-                )?;
-            }
-            let (tok_ptr, prob_ptr) = {
-                let (_, n) = self.split_nemo();
-                let mtp = n
-                    .drafter
-                    .get::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
                 (
+                    LayerTokens::Host(&toks_buf),
+                    mtp.hidden_in.as_ptr().cast_const(),
+                    LayerMode::Full {
+                        positions: &positions_buf,
+                        slots: &slots_buf,
+                        prefill: false,
+                    },
                     mtp.head_tok.as_ptr() as *mut i32,
                     mtp.head_prob.as_ptr() as *mut f32,
                 )
             };
-            self.nemo_head_round_from(rows, cols, 0, tok_ptr, prob_ptr)?;
+            {
+                let (rt, n, mtp) = self.split_nemo_mtp()?;
+                layer_core(rt, n, mtp, rows, tokens, hidden, mode)?;
+            }
+            self.nemo_head_round_from(rows, cols, 0, out_tok, out_prob)?;
+            if device_chain {
+                continue;
+            }
             let (toks_out, probs_out) = {
-                let (rt, n) = self.split_nemo();
+                let (rt, _, mtp) = self.split_nemo_mtp()?;
                 rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-                let mtp = n
-                    .drafter
-                    .get::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
                 let mut toks_out = vec![0i32; rows];
                 mtp.head_tok
                     .copy_to_host(&mut toks_out[..rows])
@@ -1264,10 +1227,7 @@ impl Engine {
             };
             {
                 let (_, n) = self.split_nemo_mut();
-                let mtp = n
-                    .drafter
-                    .get_mut::<NemoMtp>()
-                    .ok_or("this checkpoint has no MTP drafter")?;
+                let mtp = n.drafter.get_mut::<NemoMtp>().ok_or("this checkpoint has no MTP drafter")?;
                 for (r, &item) in active.iter().enumerate() {
                     let tok = toks_out[r] as u32;
                     let conf = if adaptive.is_some() { probs_out[r] } else { 1.0 };
@@ -1281,12 +1241,28 @@ impl Engine {
                     chains[item].push(chain);
                     last_row[item] = r;
                     let slot = items[item].0;
-                    let len = n.state.seq_len[slot];
-                    let pos = len - 1 + depth;
+                    let pos = positions_buf[r];
                     mtp.rows[slot] = mtp.rows[slot].max(pos + 1);
                     mtp.filled[slot] = mtp.filled[slot].max(pos + 1);
                 }
             }
+        }
+        if device_chain {
+            let (slot, _, len) = dev.unwrap();
+            let k = items[0].2.min(depth_limit);
+            let (rt, _, mtp) = self.split_nemo_mtp()?;
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            let mut toks = vec![0i32; k];
+            mtp.draft_ids
+                .copy_to_host(&mut toks[..k])
+                .map_err(|e| e.to_string())?;
+            let (_, n) = self.split_nemo_mut();
+            let mtp = n.mtp_mut()?;
+            let last = len - 1 + (k - 1);
+            mtp.rows[slot] = mtp.rows[slot].max(last + 1);
+            mtp.filled[slot] = mtp.filled[slot].max(last + 1);
+            let drafts: Vec<u32> = toks.into_iter().map(|x| x as u32).collect();
+            return Ok(vec![(drafts, vec![1.0f64; k])]);
         }
         Ok(drafts.into_iter().zip(chains).collect())
     }
@@ -1301,7 +1277,7 @@ impl Engine {
         for &(slot, tokens, _next) in items {
             let (b, nrows, off, h, chunk_cap, pending_valid, pending_ptr) = {
                 let (rt, n) = self.split_nemo();
-                let mtp = n.drafter.get::<NemoMtp>().ok_or("no MTP drafter")?;
+                let mtp = n.mtp()?;
                 (
                     n.state.seq_len[slot],
                     rt.last_rows[slot],
@@ -1335,7 +1311,7 @@ impl Engine {
             if a > 0 {
                 let ptr = pending_ptr as *mut c_void;
                 let (rt, n) = self.split_nemo_mut();
-                let mtp = n.drafter.get::<NemoMtp>().ok_or("no MTP drafter")?;
+                let mtp = n.mtp()?;
                 layer_core(
                     rt,
                     n,
@@ -1355,7 +1331,7 @@ impl Engine {
                 let tok_slice = &tokens[1 + r0..1 + r0 + rows];
                 let pos0 = a + r0;
                 let (rt, n) = self.split_nemo_mut();
-                let mtp = n.drafter.get::<NemoMtp>().ok_or("no MTP drafter")?;
+                let mtp = n.mtp()?;
                 let hidden = unsafe {
                     (n.ws.hidden.as_ptr() as *const u8).add((off + r0) * h * 2)
                         as *const c_void
@@ -1373,7 +1349,7 @@ impl Engine {
             }
             {
                 let (rt, n) = self.split_nemo_mut();
-                let mtp = n.drafter.get::<NemoMtp>().ok_or("no MTP drafter")?;
+                let mtp = n.mtp()?;
                 let src = unsafe {
                     (n.ws.hidden.as_ptr() as *const u8).add((off + nrows - 1) * h * 2)
                         as *const c_void
@@ -1407,7 +1383,7 @@ impl Engine {
                     .map_err(|e| format!("mtp clear indexer row: {e}"))?;
             }
             let (_, n) = self.split_nemo_mut();
-            let mtp = n.drafter.get_mut::<NemoMtp>().ok_or("no MTP drafter")?;
+            let mtp = n.mtp_mut()?;
             mtp.rows[slot] = b;
             mtp.filled[slot] = b.saturating_sub(1);
             mtp.pending_valid[slot] = true;

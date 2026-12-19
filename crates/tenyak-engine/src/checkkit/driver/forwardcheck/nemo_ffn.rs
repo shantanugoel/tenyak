@@ -294,7 +294,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     if decode_step {
                         fx.ffn
                             .decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &weights,
                                 fx.input.as_ptr(),
                                 fx.output.as_ptr(),
@@ -304,7 +304,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     } else {
                         fx.ffn
                             .prefill(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &weights,
                                 fx.input.as_ptr(),
                                 fx.output.as_ptr(),
@@ -340,7 +340,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     if decode_step {
                         fx.ffn
                             .decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &shared,
                                 fx.input.as_ptr(),
                                 fx.output.as_ptr(),
@@ -350,7 +350,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     } else {
                         fx.ffn
                             .prefill(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &shared,
                                 fx.input.as_ptr(),
                                 fx.output.as_ptr(),
@@ -370,7 +370,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     fx.upload(&fx.input, &shortcut);
                     if decode_step {
                         fx.moe.router_latent_decode(
-                            &fx.stream,
+                            &fx.stream, store,
                             &moe,
                             fx.input.as_ptr(),
                             fx.moe.router_logits.as_ptr() as *mut f32,
@@ -382,6 +382,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                         fx.moe.router_latent_prefill(
                             &fx.stream,
                             &fx.lt,
+                            store,
                             &moe,
                             fx.input.as_ptr(),
                             fx.moe.router_logits.as_ptr() as *mut f32,
@@ -414,7 +415,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
 
                     // Route our logits.
                     fx.moe.route(
-                        &fx.stream,
+                        &fx.stream, store,
                         &moe,
                         fx.moe.router_logits.as_ptr() as *const f32,
                         fx.moe.topk_ids.as_ptr() as *mut i32,
@@ -440,14 +441,14 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
 
                     // Experts, teacher-forced with the golden latent input and routes.
                     let golden_latent = f("routed_input");
-                    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
+                    MoeWorkspace::fill_table(store, &moe, &fx.expert_table).unwrap();
                     fx.upload(&fx.latent_input, &golden_latent);
                     fx.upload_i32(&fx.ids, &want_ids);
                     let want_w = f("topk_weights");
                     fx.wts.copy_from_host(&want_w).unwrap();
                     if decode_step {
                         fx.moe.experts_decode(
-                            &fx.stream,
+                            &fx.stream, store,
                             &moe,
                             &fx.expert_table,
                             fx.latent_input.as_ptr(),
@@ -460,7 +461,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                         .unwrap();
                     } else {
                         fx.moe.experts_prefill(
-                            &fx.stream,
+                            &fx.stream, store,
                             &moe,
                             &fx.expert_table,
                             fx.latent_input.as_ptr(),
@@ -488,7 +489,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     // Norm is already in moe.normed; run the up projection.
                     if decode_step {
                         fx.moe.up_decode(
-                            &fx.stream,
+                            &fx.stream, store,
                             &moe,
                             fx.moe.normed.as_ptr(),
                             fx.output.as_ptr(),
@@ -499,6 +500,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                         fx.moe.up_prefill(
                             &fx.stream,
                             &fx.lt,
+                            store,
                             &moe,
                             fx.moe.normed.as_ptr(),
                             fx.output.as_ptr(),
@@ -531,6 +533,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         .project(
             &fx.stream,
             &fx.lt,
+            store,
             &head,
             fx.input.as_ptr(),
             order.len(),
@@ -552,6 +555,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
             .project(
                 &fx.stream,
                 &fx.lt,
+                store,
                 &head,
                 fx.input.as_ptr(),
                 order.len(),
@@ -594,6 +598,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         fx.ffn
             .decode(
                 &fx.stream,
+                store,
                 &dense,
                 fx.input.as_ptr(),
                 fx.output.as_ptr(),
@@ -605,6 +610,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         fx.ffn
             .decode(
                 &fx.stream,
+                store,
                 &dense,
                 fx.input.as_ptr(),
                 fx.output.as_ptr(),
@@ -634,6 +640,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
     fx.ffn
         .decode(
             &fx.stream,
+            store,
             &dense,
             fx.input.as_ptr(),
             fx.output.as_ptr(),
@@ -670,6 +677,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
     fx.ffn
         .decode(
             &fx.stream,
+            store,
             &dense,
             fx.input.as_ptr(),
             fx.output.as_ptr(),
@@ -748,7 +756,7 @@ fn ffn_negative_controls(
     fx.upload(&fx.input, &shortcut[hidden..2 * hidden]);
     fx.moe
         .router_latent_decode(
-            &fx.stream,
+            &fx.stream, store,
             &moe,
             fx.input.as_ptr(),
             fx.moe.router_logits.as_ptr() as *mut f32,
@@ -791,10 +799,10 @@ fn ffn_negative_controls(
     fx.upload_i32(&fx.ids, &want_ids[..topk]);
     let want_w = f("topk_weights");
     fx.wts.copy_from_host(&want_w[..topk]).unwrap();
-    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
+    MoeWorkspace::fill_table(store, &moe, &fx.expert_table).unwrap();
     fx.moe
         .experts_decode(
-            &fx.stream,
+            &fx.stream, store,
             &moe,
             &fx.expert_table,
             fx.latent_input.as_ptr(),
@@ -828,6 +836,7 @@ fn ffn_negative_controls(
         .project(
             &fx.stream,
             &fx.lt,
+            store,
             &head,
             fx.input.as_ptr(),
             order.len(),
@@ -882,11 +891,11 @@ fn decode_row_invariance(
     let mut solo_vals: Vec<(Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> =
         Vec::new();
     let mut downs = Vec::new();
-    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
+    MoeWorkspace::fill_table(store, &moe, &fx.expert_table).unwrap();
     for r in 0..4 {
         // Copy the target shortcut row into the reusable input buffer.
         fx.upload(&fx.input, &shortcut[r * hidden..(r + 1) * hidden]);
-        fx.moe.routed_decode(&fx.stream, &moe, &fx.expert_table, fx.input.as_ptr(), 1).unwrap();
+        fx.moe.routed_decode(&fx.stream, store, &moe, &fx.expert_table, fx.input.as_ptr(), 1).unwrap();
         fx.stream.sync().unwrap();
         let router = fx.download_f32(&fx.moe.router_logits, experiments);
         let ids = fx.download_i32(&fx.moe.topk_ids, topk);
@@ -899,7 +908,7 @@ fn decode_row_invariance(
         downs.push(routed);
     }
     fx.upload(&fx.input, &shortcut[..4 * hidden]);
-    fx.moe.routed_decode(&fx.stream, &moe, &fx.expert_table, fx.input.as_ptr(), 4).unwrap();
+    fx.moe.routed_decode(&fx.stream, store, &moe, &fx.expert_table, fx.input.as_ptr(), 4).unwrap();
     fx.stream.sync().unwrap();
     let router = fx.download_f32(&fx.moe.router_logits, 4 * experiments);
     let ids = fx.download_i32(&fx.moe.topk_ids, 4 * topk);
@@ -931,6 +940,7 @@ fn decode_row_invariance(
         .project(
             &fx.stream,
             &fx.lt,
+            store,
             &head,
             fx.input.as_ptr(),
             one.len(),
@@ -946,6 +956,7 @@ fn decode_row_invariance(
         .project(
             &fx.stream,
             &fx.lt,
+            store,
             &head,
             fx.input.as_ptr(),
             four.len(),
@@ -997,7 +1008,7 @@ fn raw_w1_row_invariance(
         latent,
     )
     .unwrap();
-    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
+    MoeWorkspace::fill_table(store, &moe, &fx.expert_table).unwrap();
     let raw = DeviceBuf::new(rows_max * inter * 4).unwrap();
     let streams = [1usize, 2, 3, 16];
     let mut results: Vec<(usize, Vec<f32>)> = Vec::new();
@@ -1253,7 +1264,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     if is_decode {
                         fx.ffn
                             .decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &weights,
                                 ffn_in.as_ptr(),
                                 fx.output.as_ptr(),
@@ -1263,7 +1274,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     } else {
                         fx.ffn
                             .prefill(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &weights,
                                 ffn_in.as_ptr(),
                                 fx.output.as_ptr(),
@@ -1292,7 +1303,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     if is_decode {
                         fx.moe
                             .router_latent_decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &moe,
                                 shortcut.as_ptr(),
                                 fx.moe.router_logits.as_ptr() as *mut f32,
@@ -1305,6 +1316,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                             .router_latent_prefill(
                                 &fx.stream,
                                 &fx.lt,
+                                store,
                                 &moe,
                                 shortcut.as_ptr(),
                                 fx.moe.router_logits.as_ptr() as *mut f32,
@@ -1328,7 +1340,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
 
                     fx.moe
                         .route(
-                            &fx.stream,
+                            &fx.stream, store,
                             &moe,
                             fx.moe.router_logits.as_ptr() as *const f32,
                             fx.moe.topk_ids.as_ptr() as *mut i32,
@@ -1398,11 +1410,11 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                         &format!("call{call}.block{block}.experts.in.0"),
                     );
                     fx.latent_input.copy_from_host(&latent_bits).unwrap();
-                    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
+                    MoeWorkspace::fill_table(store, &moe, &fx.expert_table).unwrap();
                     if is_decode {
                         fx.moe
                             .experts_decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &moe,
                                 &fx.expert_table,
                                 fx.latent_input.as_ptr(),
@@ -1416,7 +1428,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     } else {
                         fx.moe
                             .experts_prefill(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &moe,
                                 &fx.expert_table,
                                 fx.latent_input.as_ptr(),
@@ -1444,7 +1456,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     if is_decode {
                         fx.moe
                             .up_decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &moe,
                                 fx.moe.normed.as_ptr(),
                                 fx.output.as_ptr(),
@@ -1456,6 +1468,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                             .up_prefill(
                                 &fx.stream,
                                 &fx.lt,
+                                store,
                                 &moe,
                                 fx.moe.normed.as_ptr(),
                                 fx.output.as_ptr(),
@@ -1491,7 +1504,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     if is_decode {
                         fx.ffn
                             .decode(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &shared,
                                 ffn_in.as_ptr(),
                                 fx.output.as_ptr(),
@@ -1501,7 +1514,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                     } else {
                         fx.ffn
                             .prefill(
-                                &fx.stream,
+                                &fx.stream, store,
                                 &shared,
                                 ffn_in.as_ptr(),
                                 fx.output.as_ptr(),
@@ -1530,6 +1543,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
             .project(
                 &fx.stream,
                 &fx.lt,
+                store,
                 &head,
                 fx.input.as_ptr(),
                 order.len(),

@@ -11,8 +11,8 @@ use super::state::SparseStateView;
 
 pub(crate) const SCORE_TILE: usize = 8;
 
-pub(crate) struct SparseWeights<'a> {
-    pub(crate) store: &'a ModelStore,
+#[derive(Clone, Copy)]
+pub(crate) struct SparseWeights {
     pub(crate) wq: usize,
     pub(crate) wq_s: usize,
     pub(crate) wk: usize,
@@ -30,17 +30,16 @@ pub(crate) struct SparseWeights<'a> {
     pub(crate) k_norm_b: usize,
 }
 
-impl<'a> SparseWeights<'a> {
+impl SparseWeights {
     /// Resolve a sparse attention layer's weights from a name prefix such as
     /// `layers.5.attention` or `mtp_layers.0.attention`.
-    pub(crate) fn resolve(store: &'a ModelStore, prefix: &str) -> Result<Self, String> {
+    pub(crate) fn resolve(store: &ModelStore, prefix: &str) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("{prefix}.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {
-            store,
             wq: id("wq.weight")?,
             wq_s: id("wq.weight_scale")?,
             wk: id("wk.weight")?,
@@ -60,72 +59,6 @@ impl<'a> SparseWeights<'a> {
     }
 }
 
-
-/// The resolved weight ids of one sparse layer, owned so a drafter can keep
-/// them beyond the store borrow it resolved them with.
-#[derive(Clone, Copy)]
-pub(crate) struct SparseWeightIds {
-    pub(crate) wq: usize,
-    pub(crate) wq_s: usize,
-    pub(crate) wk: usize,
-    pub(crate) wk_s: usize,
-    pub(crate) wv: usize,
-    pub(crate) wv_s: usize,
-    pub(crate) wo: usize,
-    pub(crate) wo_s: usize,
-    pub(crate) wq_b: usize,
-    pub(crate) wq_b_s: usize,
-    pub(crate) kw: usize,
-    pub(crate) q_norm: usize,
-    pub(crate) q_norm_b: usize,
-    pub(crate) k_norm: usize,
-    pub(crate) k_norm_b: usize,
-}
-
-impl SparseWeights<'_> {
-    pub(crate) fn ids(&self) -> SparseWeightIds {
-        SparseWeightIds {
-            wq: self.wq,
-            wq_s: self.wq_s,
-            wk: self.wk,
-            wk_s: self.wk_s,
-            wv: self.wv,
-            wv_s: self.wv_s,
-            wo: self.wo,
-            wo_s: self.wo_s,
-            wq_b: self.wq_b,
-            wq_b_s: self.wq_b_s,
-            kw: self.kw,
-            q_norm: self.q_norm,
-            q_norm_b: self.q_norm_b,
-            k_norm: self.k_norm,
-            k_norm_b: self.k_norm_b,
-        }
-    }
-}
-
-impl SparseWeightIds {
-    pub(crate) fn bind<'a>(&self, store: &'a ModelStore) -> SparseWeights<'a> {
-        SparseWeights {
-            store,
-            wq: self.wq,
-            wq_s: self.wq_s,
-            wk: self.wk,
-            wk_s: self.wk_s,
-            wv: self.wv,
-            wv_s: self.wv_s,
-            wo: self.wo,
-            wo_s: self.wo_s,
-            wq_b: self.wq_b,
-            wq_b_s: self.wq_b_s,
-            kw: self.kw,
-            q_norm: self.q_norm,
-            q_norm_b: self.q_norm_b,
-            k_norm: self.k_norm,
-            k_norm_b: self.k_norm_b,
-        }
-    }
-}
 
 pub(crate) struct SparseWorkspace {
     pub(crate) capacity: usize,
@@ -263,8 +196,8 @@ impl SparseWorkspace {
         r.map_err(|e| format!("NemoChonk sparse {op}: CUDA error {e}"))
     }
 
-    fn w(weights: &SparseWeights<'_>, id: usize) -> Result<*mut c_void, String> {
-        weights.store.device_ptr(id)
+    fn w(store: &ModelStore, id: usize) -> Result<*mut c_void, String> {
+        store.device_ptr(id)
     }
 
     fn quantize(&self, stream: &Stream, input: *const c_void, rows: usize, cols: usize) -> Result<(), String> {
@@ -284,7 +217,7 @@ impl SparseWorkspace {
     fn fp8_linear(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
         w: usize,
         w_s: usize,
         out: *mut c_void,
@@ -293,8 +226,8 @@ impl SparseWorkspace {
         k: usize,
         prefill: bool,
     ) -> Result<(), String> {
-        let wq = Self::w(weights, w)?;
-        let ws = Self::w(weights, w_s)?;
+        let wq = Self::w(store, w)?;
+        let ws = Self::w(store, w_s)?;
         match (prefill, rows <= crate::ROW_INVARIANT_MAX_T) {
             (false, _) | (true, true) => Self::cuda(
                 "fp8 linear decode",
@@ -328,7 +261,7 @@ impl SparseWorkspace {
     }
 
     fn indexer_q_projection(
-        &self, stream: &Stream, weights: &SparseWeights<'_>, rows: usize,
+        &self, stream: &Stream, store: &ModelStore, weights: &SparseWeights, rows: usize,
     ) -> Result<(), String> {
         Self::cuda(
             "indexer query projection",
@@ -336,8 +269,8 @@ impl SparseWorkspace {
                 stream,
                 self.quant_q.as_ptr(),
                 self.quant_s.as_ptr(),
-                Self::w(weights, weights.wq_b)?,
-                Self::w(weights, weights.wq_b_s)?,
+                Self::w(store, weights.wq_b)?,
+                Self::w(store, weights.wq_b_s)?,
                 self.q_lin.as_ptr(),
                 rows,
                 512,
@@ -347,10 +280,10 @@ impl SparseWorkspace {
     }
 
     fn indexer_key_projection(
-        &self, stream: &Stream, weights: &SparseWeights<'_>, input: *const c_void, rows: usize,
+        &self, stream: &Stream, store: &ModelStore, weights: &SparseWeights, input: *const c_void, rows: usize,
     ) -> Result<(), String> {
         Self::cuda("indexer key projection", nemochonk::bf16_linear_serial(
-            stream, input, Self::w(weights, weights.kw)?,
+            stream, input, Self::w(store, weights.kw)?,
             self.kw_lin.as_ptr(), rows, 132, self.hidden,
         ))
     }
@@ -362,7 +295,8 @@ impl SparseWorkspace {
     pub(crate) fn prepare(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         input: *const c_void,
         rows: usize,
@@ -379,12 +313,12 @@ impl SparseWorkspace {
         let q = self.q.as_ptr();
         let k = self.k.as_ptr();
         let v = self.v.as_ptr();
-        self.fp8_linear(stream, weights, weights.wq, weights.wq_s, q, rows, 4096, h, prefill)?;
-        self.fp8_linear(stream, weights, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
-        self.fp8_linear(stream, weights, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wq, weights.wq_s, q, rows, 4096, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
 
         // Indexer: LayerNorm then wq_b (FP8), and [wk; weights_proj] in bf16.
-        let w = |id| Self::w(weights, id);
+        let w = |id| Self::w(store, id);
         Self::cuda(
             "indexer q layer norm",
             nemochonk::layer_norm(
@@ -399,8 +333,8 @@ impl SparseWorkspace {
             ),
         )?;
         self.quantize(stream, self.q_in_normed.as_ptr(), rows, h)?;
-        self.indexer_q_projection(stream, weights, rows)?;
-        self.indexer_key_projection(stream, weights, input, rows)?;
+        self.indexer_q_projection(stream, store, weights, rows)?;
+        self.indexer_key_projection(stream, store, weights, input, rows)?;
         Self::cuda(
             "indexer prep",
             nemochonk::indexer_prep(
@@ -599,7 +533,8 @@ impl SparseWorkspace {
     pub(crate) fn prefill(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         slot: usize,
         input: *const c_void,
@@ -609,6 +544,7 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         self.prepare(
             stream,
+            store,
             weights,
             state,
             input,
@@ -622,6 +558,7 @@ impl SparseWorkspace {
         self.select_prefill(stream, state, slot, offset, rows)?;
         self.finish_prefill(
             stream,
+            store,
             weights,
             state,
             slot,
@@ -637,7 +574,8 @@ impl SparseWorkspace {
     pub(crate) fn finish_prefill(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         slot: usize,
         selected: *const i32,
@@ -665,7 +603,7 @@ impl SparseWorkspace {
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
             stream,
-            weights,
+            store,
             weights.wo,
             weights.wo_s,
             output,
@@ -680,7 +618,8 @@ impl SparseWorkspace {
     pub(crate) fn decode(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         input: *const c_void,
         output: *mut c_void,
@@ -691,6 +630,7 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         self.prepare(
             stream,
+            store,
             weights,
             state,
             input,
@@ -706,7 +646,7 @@ impl SparseWorkspace {
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
             stream,
-            weights,
+            store,
             weights.wo,
             weights.wo_s,
             output,
