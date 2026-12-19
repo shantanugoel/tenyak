@@ -19,6 +19,7 @@ use super::{
     StatePlan, StatePool,
 };
 use crate::profile::Stage;
+use crate::state::PrefixState;
 use crate::runner::{DraftVocabPolicy, GraphKey, Group, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
 use crate::spec::ActiveDrafter;
 use crate::{Engine, KvDtype, ROW_INVARIANT_MAX_T};
@@ -417,17 +418,48 @@ impl NemoRunner {
             h.update_u64(ffn.1);
         }
         crate::fingerprint::shard_manifest(&mut h, &rt.store.shards);
+        let (range_count, pieces) = if self.state.slots == 0 {
+            (0, None)
+        } else {
+            let sizes: Vec<usize> = self
+                .state
+                .pieces_at(0, self.state.seq_len[0])
+                .iter()
+                .map(|p| p.1)
+                .collect();
+            let aux = crate::runner::aux_ranges(&self.drafter, 0, 0, 0).len();
+            (
+                self.state.kv_ranges(0, 0).len() + self.state.idx_ranges(0, 0).len() + aux,
+                Some(sizes),
+            )
+        };
         crate::fingerprint::kv_geometry(
             &mut h,
             self.state.plan.dtype,
             self.state.plan.kv_row,
-            0,
-            self.state.per_token_bytes(),
-            None,
+            range_count,
+            self.prefix_kv_token_bytes(),
+            pieces.as_deref(),
         );
         h.update_u64(0); // no drafter yet
         crate::fingerprint::aux_banks(&mut h, &[]);
         h.finish()
+    }
+
+    pub(crate) fn prefix_kv_token_bytes(&self) -> usize {
+        self.state.kv_token_bytes()
+    }
+
+    pub(crate) fn prefix_digest_parts(
+        &self,
+        slot: usize,
+        len: usize,
+    ) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
+        vec![
+            ("trunk kv", self.state.kv_ranges(slot, len)),
+            ("trunk indexer", self.state.idx_ranges(slot, len)),
+            ("running", self.state.pieces_at(slot, len)),
+        ]
     }
 
     fn residual(
@@ -848,19 +880,34 @@ impl NemoRunner {
                 Ok(false)
             })?;
         } else {
-            for &Group { slot, start, len } in &groups {
-                let pos = positions[start] as usize;
-                self.trunk(
-                    rt,
-                    Batch {
-                        start,
-                        rows: len,
-                        origin: (len > 1).then_some((slot, pos)),
-                        max_vis: self.max_vis(pos + len),
-                    },
-                )?;
-            }
-            self.project(rt, rows.len())?;
+            // The prefill path takes slot and position as host arguments, so
+            // it is never graphable; still go through graph_pass so its pass
+            // is counted as ungraphable in the graph statistics.
+            let key = GraphKey {
+                t,
+                ngroups: groups.len(),
+                gdn_chunked: false,
+                nrows: rows.len(),
+                rec: false,
+                mrope: false,
+                context_bucket: 0,
+            };
+            rt.graph_pass("NemoChonk", key, false, false, |rt| {
+                for &Group { slot, start, len } in &groups {
+                    let pos = positions[start] as usize;
+                    self.trunk(
+                        rt,
+                        Batch {
+                            start,
+                            rows: len,
+                            origin: (len > 1).then_some((slot, pos)),
+                            max_vis: self.max_vis(pos + len),
+                        },
+                    )?;
+                }
+                self.project(rt, rows.len())?;
+                Ok(false)
+            })?;
         }
         cuda("forward sync", rt.stream.sync())?;
         rt.store.release_expert_warmer();

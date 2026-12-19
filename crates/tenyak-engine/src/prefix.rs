@@ -1449,14 +1449,14 @@ impl PrefixCache {
         let skip_rec = engine.prefix_skip_recurrent_pieces();
         match self.fault {
             Fault::SkipRestore => {}
-            Fault::SkipRecurrent => engine.prefix_restore_opt(slot, self.bufs[seg].as_ref(), 0, skip_rec)?,
+            Fault::SkipRecurrent => engine.prefix_restore_opt_at(slot, pos, self.bufs[seg].as_ref(), 0, skip_rec)?,
             Fault::WrongSnapshot => {
                 let other = self.snaps.iter().find(|s| s.pos != pos && s.holders[slot]).or_else(|| self.snaps.iter().find(|s| s.pos != pos));
                 if let Some(o) = other {
-                    engine.prefix_restore_opt(slot, self.bufs[o.seg].as_ref(), 0, 0)?;
+                    engine.prefix_restore_opt_at(slot, pos, self.bufs[o.seg].as_ref(), 0, 0)?;
                 }
             }
-            _ => engine.prefix_restore_opt(slot, self.bufs[seg].as_ref(), 0, 0)?,
+            _ => engine.prefix_restore_opt_at(slot, pos, self.bufs[seg].as_ref(), 0, 0)?,
         }
         let s = &self.snaps[i];
         engine.set_seq_len(slot, pos);
@@ -2249,9 +2249,17 @@ impl Engine {
         Ok(eff)
     }
 
-    /// The device pieces a prefix-cache snapshot holds for `slot`.
+    /// The device pieces a prefix-cache snapshot holds for `slot` at the
+    /// slot's live end.
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        self.runner.prefix_pieces(slot)
+        self.prefix_pieces_at(slot, self.seq_len(slot))
+    }
+
+    /// The device pieces a snapshot of a state at `pos` restores into `slot`.
+    /// A pool whose running state keeps two parity banks (NemoChonk's GDP)
+    /// selects the bank `pos` points at here.
+    pub(crate) fn prefix_pieces_at(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
+        self.runner.prefix_pieces_at(slot, pos)
     }
 
     /// Bytes of one prefix-cache snapshot.
@@ -2271,7 +2279,7 @@ impl Engine {
 
     pub(crate) fn prefix_save_opt(&self, slot: usize, buf: Option<&DeviceBuf>, off: usize) -> Result<(), String> {
         self.require_sequence_fork("prefix snapshots")?;
-        let pieces = self.prefix_pieces(slot);
+        let pieces = self.prefix_pieces_at(slot, self.seq_len(slot));
         let total: usize = pieces.iter().map(|p| p.1).sum();
         if total == 0 {
             return Ok(());
@@ -2288,12 +2296,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Copy a snapshot from `buf` at `off` back over `slot`, except its first
-    /// `skip` pieces (a negative control).
-    pub(crate) fn prefix_restore_opt(&self, slot: usize, buf: Option<&DeviceBuf>, off: usize, skip: usize) -> Result<(), String> {
+    /// Copy a snapshot of a state at `pos` from `buf` at `off` back over
+    /// `slot`, except its first `skip` pieces (a negative control).
+    pub(crate) fn prefix_restore_opt_at(&self, slot: usize, pos: usize, buf: Option<&DeviceBuf>, off: usize, skip: usize) -> Result<(), String> {
         self.require_sequence_fork("prefix snapshots")?;
         let armed = self.check_restore_fault();
-        let pieces = self.prefix_pieces(slot);
+        let pieces = self.prefix_pieces_at(slot, pos);
         let total_bytes: usize = pieces.iter().map(|p| p.1).sum();
         if total_bytes == 0 {
             return Ok(());
@@ -2449,12 +2457,16 @@ impl Engine {
         if src >= slots || dst >= slots || src == dst {
             return Err(format!("copy_running: slots {src} -> {dst} of {slots}"));
         }
-        for ((s, n), (d, _)) in self.prefix_pieces(src).into_iter().zip(self.prefix_pieces(dst)) {
+        let len = self.seq_len(src);
+        for ((s, n), (d, _)) in self
+            .prefix_pieces_at(src, len)
+            .into_iter()
+            .zip(self.prefix_pieces_at(dst, len))
+        {
             if n > 0 {
                 copy_device_to_device(&self.rt.stream, d, s, n)?;
             }
         }
-        let len = self.seq_len(src);
         let meta = self.capture_point_meta(src);
         self.set_seq_len(dst, len);
         self.restore_point_meta(dst, &meta);

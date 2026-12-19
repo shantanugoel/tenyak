@@ -1780,10 +1780,8 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     if paged && (!inputs.granularity.is_power_of_two() || inputs.granularity > 1 << 30) {
         return Err(invalid("NemoChonk pooled KV requires a valid VMM granularity".into()));
     }
-    if inputs.vision.is_some()
-        || inputs.prefix.as_ref().is_some_and(|p| p.disk_dir || p.store_ram_requested != 0)
-    {
-        return Err(invalid("NemoChonk does not support vision or prefix stores yet".into()));
+    if inputs.vision.is_some() {
+        return Err(invalid("NemoChonk does not support vision yet".into()));
     }
     let state = NemoStatePlan::with_granularity(
         cfg,
@@ -1818,13 +1816,52 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     ] {
         base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false).map_err(invalid)?);
     }
+    // The same rows the runner's snapshot buffer and the prefix pool hold:
+    // one live GDP bank plus conv history per GDP layer.
     let state_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
+    let raw_snap = if inputs.slots == 0 { 0 } else { state.snapshot_bytes() as u64 };
+    if raw_snap > 0 {
+        let snap_seg = align_up(raw_snap.max(4), 256).map_err(invalid)?;
+        base.push(ledger.add(
+            "rollback snapshot",
+            "snap_buf",
+            PlanBacking::Device,
+            snap_seg,
+            1,
+            0,
+            Lifetime::Boot,
+            RowKind::Required,
+            false,
+        ));
+    }
+    let raw_prefix_snap = if inputs.slots == 0 || inputs.prefix.is_none() { 0 } else { raw_snap };
+    let (pre_ids, ring_ids, pre_seg, pre_bytes, ring_bytes) =
+        add_pre_prefix(&mut ledger, inputs, raw_prefix_snap).map_err(invalid)?;
+    let ram_requested = crate::memplan::model::normalize_prefix_ram(
+        inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested),
+    )?;
+    if ram_requested > 0 {
+        ledger.add(
+            "prefix store arena",
+            "arena",
+            PlanBacking::Device,
+            ram_requested,
+            1,
+            0,
+            Lifetime::Steady,
+            RowKind::OptionalRam,
+            false,
+        );
+    }
     base.push(ledger.add("model weights", "weights", PlanBacking::Device,
         inputs.weights.warmable.saturating_sub(inputs.weights.resident), 1, 0,
         Lifetime::Boot, RowKind::Required, false));
-    let base_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
+    let mut base_ids = base.clone();
+    base_ids.extend(pre_ids.iter().copied());
+    base_ids.extend(ring_ids.iter().copied());
+    let base_bytes = ledger.totals(&base_ids).map_err(invalid)?.bytes;
     let (workers, foreground) = staging_rows(&mut ledger, inputs).map_err(invalid)?;
-    let steady = variant(&base, &[], &foreground);
+    let steady = variant(&base_ids, &[], &foreground);
     let loading = variant(&steady, &[], &workers);
     let phases = [
         (PhaseKind::Boot, "load weights", &loading),
@@ -1844,8 +1881,16 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         kv_counted,
         kv_slot,
         required_peak,
-        pack_base_bytes: base_bytes,
-        ram_base_bytes: base_bytes,
+        pack_base_bytes: required_peak,
+        ram_base_bytes: required_peak,
+        prefix_snapshot_seg: pre_seg,
+        prefix_snapshot_bytes: pre_bytes,
+        disk_ring_bytes: ring_bytes,
+        prefix_prepared_extra_bytes: 0,
+        prefix_prepared_snap_extra_bytes: 0,
+        ram_store_max: ram_requested,
+        prefix_info: inputs.prefix.clone(),
+        warmable_for_coding: if inputs.weights.imported { 0 } else { inputs.weights.warmable },
         ..Default::default()
     })
 }

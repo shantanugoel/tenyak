@@ -1558,6 +1558,56 @@ impl Qwen4StatePool {
     }
 }
 
+/// Positional rows, running-state pieces and host metadata a prefix-cache
+/// snapshot, store entry or slot copy moves.  Implemented by each model's
+/// state pool so the shared prefix code is architecture-agnostic.
+pub(crate) trait PrefixState {
+    /// The running-state pieces of a state at `pos`, in snapshot order.
+    /// `pos` selects the live bank where a pool keeps two (NemoChonk's GDP).
+    fn pieces_at(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)>;
+    /// The positional KV rows `[0, r)` of the trunk's sparse layers.
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)>;
+    /// The positional pooled/raw indexer rows `[0, r)` of the trunk.
+    fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)>;
+    /// Bytes one token's trunk KV rows take.
+    fn kv_token_bytes(&self) -> usize;
+    /// Leading snapshot pieces to skip for the `Fault::SkipRecurrent` control.
+    fn skip_recurrent_pieces(&self) -> usize;
+    /// Host-side state that belongs in a snapshot (the n-gram context).
+    fn capture_point_meta(&self, _slot: usize) -> Vec<u8> {
+        Vec::new()
+    }
+    fn restore_point_meta(&mut self, _slot: usize, _meta: &[u8]) {}
+}
+
+impl PrefixState for Qwen4StatePool {
+    fn pieces_at(&self, slot: usize, _pos: usize) -> Vec<(*mut c_void, usize)> {
+        self.pieces(slot)
+    }
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.positional(slot, r, false)
+    }
+    fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.pooled_keys(slot, r)
+    }
+    fn kv_token_bytes(&self) -> usize {
+        self.n_full * 2 * self.kv_row
+    }
+    fn skip_recurrent_pieces(&self) -> usize {
+        self.n_linear
+    }
+    fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
+        let u32s: Vec<u32> = self.ngram_ctx[slot].iter().map(|&x| x as u32).collect();
+        crate::runner::encode_u32_slice(&u32s)
+    }
+    fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
+        self.ngram_ctx[slot] = crate::runner::decode_u32_slice(meta)
+            .into_iter()
+            .map(|x| x as u64)
+            .collect();
+    }
+}
+
 impl SlotState for Qwen4StatePool {
     /// Without `keep` the length and the n-gram context start over.
     fn claim(&mut self, slot: usize, keep: bool, cx: &SlotCx) {

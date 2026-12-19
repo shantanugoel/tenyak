@@ -238,7 +238,7 @@ pub fn collect_inputs(
     let mut assumptions = req.assumptions.clone();
     if let Some(inv) = store.nemo_inventory() {
         assumptions.push(format!(
-            "NemoChonk does not support packed vision ({} B) or MTP ({} B) weights yet; prefix snapshots are deferred",
+            "NemoChonk does not support packed vision ({} B) or MTP ({} B) weights yet",
             inv.vision_bytes, inv.mtp_bytes
         ));
     }

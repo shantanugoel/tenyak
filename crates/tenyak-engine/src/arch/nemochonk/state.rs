@@ -7,7 +7,7 @@ use std::os::raw::c_void;
 use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
 use tenyak_model::nemochonk::{NemoConfig, NemoMixer};
 
-use crate::state::Layered;
+use crate::state::{reset_poison, Layered, PrefixState, KV_PAD};
 use crate::KvDtype;
 
 pub const KV_ROW_FP8: usize = 2 * NemoConfig::SPARSE_DIM + 4 * size_of::<f32>();
@@ -18,7 +18,13 @@ pub const INDEX_ROW_BYTES: usize = NemoConfig::INDEX_DIM + size_of::<f32>();
 pub struct StatePlan {
     pub slots: usize,
     pub max_len: usize,
+    /// The trunk's sparse attention layers (one KV/indexer slice each).
+    pub trunk_sparse_layers: usize,
+    /// All sparse layers whose KV and indexer rows the banks hold.  It equals
+    /// `trunk_sparse_layers` today; the MTP layer will be appended as one more
+    /// slice (`trunk_sparse_layers + mtp_layers`) without changing the layout.
     pub sparse_layers: usize,
+    pub gdp_layers: usize,
     pub dtype: KvDtype,
     pub granularity: usize,
     pub paged: bool,
@@ -39,9 +45,35 @@ impl StatePlan {
         dtype: KvDtype,
         g: usize,
     ) -> Result<Self, String> {
+        let trunk = cfg.attention_layers().count();
+        Self::with_sparse_layers(cfg, slots, max_len, paged, dtype, g, trunk)
+    }
+
+    /// The plan with `sparse_layers` KV/indexer slices: the trunk's
+    /// `attention_layers().count()`, plus room for the MTP layer later.
+    pub fn with_sparse_layers(
+        cfg: &NemoConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        dtype: KvDtype,
+        g: usize,
+        sparse_layers: usize,
+    ) -> Result<Self, String> {
         if max_len == 0 {
             return Err("NemoChonk state needs a positive context".into());
         }
+        let trunk_sparse_layers = cfg.attention_layers().count();
+        if sparse_layers < trunk_sparse_layers {
+            return Err(format!(
+                "NemoChonk state needs at least {trunk_sparse_layers} sparse layers, got {sparse_layers}"
+            ));
+        }
+        let gdp_layers = cfg
+            .blocks
+            .iter()
+            .filter(|b| b.mixer == NemoMixer::Gdp)
+            .count();
         let kv_row = match dtype {
             KvDtype::Fp8 => KV_ROW_FP8,
             KvDtype::Bf16 => KV_ROW_BF16,
@@ -65,7 +97,9 @@ impl StatePlan {
         Ok(Self {
             slots,
             max_len,
-            sparse_layers: cfg.attention_layers().count(),
+            trunk_sparse_layers,
+            sparse_layers,
+            gdp_layers,
             dtype,
             granularity: if paged { g } else { 1 },
             paged,
@@ -106,14 +140,21 @@ impl StatePlan {
         }
     }
 
+    /// Rows a slot commits/needs for `end` positions: the `KV_PAD` slack covers
+    /// the speculative rows and MTP head rows inside one growth check.
+    pub fn want_rows(&self, end: usize) -> usize {
+        end.saturating_add(KV_PAD).min(self.max_len)
+    }
+
     /// Fresh bytes one slot maps for `end` rows (paged only; 0 when dense).
     pub fn bytes_at(&self, end: usize) -> usize {
         if !self.paged {
             return 0;
         }
         let g = self.granularity.max(1);
+        let rows = self.want_rows(end);
         let mapped = |row: usize, per: usize| {
-            let want = end.saturating_mul(row).min(per);
+            let want = rows.saturating_mul(row).min(per);
             want.next_multiple_of(g).min(per)
         };
         self.sparse_layers
@@ -122,6 +163,12 @@ impl StatePlan {
                 .iter()
                 .map(|&(_, row, per)| mapped(row, per))
                 .sum::<usize>()
+    }
+
+    /// Bytes of one slot's live running state: the live GDP bank of every GDP
+    /// layer plus its conv history.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.gdp_layers * (NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES)
     }
 
     pub fn specs(&self, cfg: &NemoConfig, slots: usize, paged: bool) -> BufTable {
@@ -262,11 +309,15 @@ impl StatePool {
         out
     }
 
+    fn bank_want(&self, end: usize, row: usize) -> usize {
+        self.plan.want_rows(end).saturating_mul(row)
+    }
+
     /// Bytes [`StatePool::commit`] for `end` rows would map for `slot`.
     pub fn need(&self, slot: usize, end: usize) -> usize {
         self.banks_for_commit()
             .iter()
-            .map(|&(bank, row)| bank.need(slot, end.saturating_mul(row)))
+            .map(|&(bank, row)| bank.need(slot, self.bank_want(end, row)))
             .sum()
     }
 
@@ -274,7 +325,7 @@ impl StatePool {
     pub fn commit(&self, slot: usize, end: usize) -> Result<usize, String> {
         let mut added = 0usize;
         for (bank, row) in self.banks_for_commit() {
-            added += bank.commit(slot, end.saturating_mul(row))?;
+            added += bank.commit(slot, self.bank_want(end, row))?;
         }
         Ok(added)
     }
@@ -283,7 +334,7 @@ impl StatePool {
     pub fn trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
         let mut freed = 0usize;
         for (bank, row) in self.banks_for_commit() {
-            let want = keep.map_or(0, |e| e.saturating_mul(row));
+            let want = keep.map_or(0, |e| self.bank_want(e, row));
             freed += bank.trim(slot, want)?;
         }
         Ok(freed)
@@ -401,22 +452,115 @@ impl crate::kvpool::KvPages for StatePool {
     fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> { self.trim(slot, keep) }
 }
 
+impl StatePool {
+    fn reset_sparse(&self, slot: usize, value: i32) -> Result<(), String> {
+        for bank in [
+            self.kv.as_ref(),
+            self.k.as_ref(),
+            self.v.as_ref(),
+            Some(&self.indexer),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let n = bank.committed_per_layer(slot);
+            if n == 0 {
+                continue;
+            }
+            for layer in 0..bank.layers {
+                tenyak_cuda::memset(bank.at(layer, slot), value, n)
+                    .map_err(|e| format!("reset NemoChonk sparse slot {slot}: CUDA error {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_running(&self, slot: usize, value: i32) -> Result<(), String> {
+        for bank in self
+            .gdp_input
+            .iter()
+            .chain(self.gdp_output.iter())
+            .chain(self.conv.iter())
+        {
+            tenyak_cuda::memset(bank.at(0, slot), value, bank.per)
+                .map_err(|e| format!("reset NemoChonk state slot {slot}: CUDA error {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
+        self.reset_running(slot, if reset_poison(false) { 0xFF } else { 0 })?;
+        self.reset_sparse(slot, if reset_poison(true) { 0xFF } else { 0 })
+    }
+
+    pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
+        self.reset_running(slot, 0)
+    }
+}
+
 impl crate::slots::SlotState for StatePool {
     fn claim(&mut self, slot: usize, keep: bool, _: &crate::slots::SlotCx) {
         if !keep { self.seq_len[slot] = 0; }
     }
 
-    fn reset(&mut self, slot: usize, _: crate::slots::ResetScope) -> Result<(), String> {
-        for bank in self.gdp_input.iter().chain(&self.conv) {
-            // Only the even bank is read at position zero. GPU writes replace the odd bank.
-            tenyak_cuda::memset(bank.at(0, slot), 0, bank.per)
-                .map_err(|e| format!("reset NemoChonk slot {slot}: CUDA error {e}"))?;
+    fn reset(&mut self, slot: usize, scope: crate::slots::ResetScope) -> Result<(), String> {
+        match scope {
+            crate::slots::ResetScope::All => self.reset_slot(slot),
+            crate::slots::ResetScope::State => self.reset_slot_state(slot),
         }
-        Ok(())
     }
 
     fn free(&mut self, slot: usize) {
         self.seq_len[slot] = 0;
+    }
+}
+
+impl PrefixState for StatePool {
+    fn pieces_at(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
+        let n = self.gdp_layers.len();
+        let mut v = Vec::with_capacity(2 * n);
+        let live = if pos.is_multiple_of(2) { &self.gdp_input } else { &self.gdp_output };
+        for layer in live {
+            v.push((layer.at(0, slot), NemoConfig::GDP_STATE_BYTES));
+        }
+        for layer in &self.conv {
+            v.push((layer.at(0, slot), NemoConfig::CONV_STATE_BYTES));
+        }
+        v
+    }
+
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v = Vec::new();
+        for layer in 0..self.sparse_layers {
+            let n = r.saturating_mul(self.plan.kv_row);
+            if let Some(kv) = &self.kv {
+                v.push((kv.at(layer, slot), n));
+            } else {
+                if let Some(k) = &self.k {
+                    v.push((k.at(layer, slot), n));
+                }
+                if let Some(vv) = &self.v {
+                    v.push((vv.at(layer, slot), n));
+                }
+            }
+        }
+        v
+    }
+
+    fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        let n = r.saturating_mul(self.plan.index_row);
+        (0..self.sparse_layers)
+            .map(|layer| (self.indexer.at(layer, slot), n))
+            .collect()
+    }
+
+    fn kv_token_bytes(&self) -> usize {
+        let row = self.plan.kv_row;
+        self.sparse_layers * if self.plan.dtype == KvDtype::Fp8 { row } else { 2 * row }
+    }
+
+    fn skip_recurrent_pieces(&self) -> usize {
+        self.gdp_layers.len()
     }
 }
 
@@ -465,7 +609,11 @@ mod tests {
         assert_eq!(fp8.kv_per, 2 * G);
         assert_eq!(fp8.bytes_at(2048), 2 * (G + G));
         assert_eq!(fp8.bytes_at(4096), 2 * (2 * G + G));
-        assert_eq!(fp8.bytes_at(0), 0);
+        // one KV and one indexer page per sparse layer even at zero rows: the
+        // KV_PAD slack makes a fresh slot hold its first pages, as Qwen4/Inkling do
+        assert_eq!(fp8.bytes_at(0), 2 * (G + G));
+        assert_eq!(fp8.trunk_sparse_layers, 2);
+        assert_eq!(fp8.snapshot_bytes(), 3 * (NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES));
 
         let bf = StatePlan::with_granularity(&c, 2, 4096, true, KvDtype::Bf16, G).unwrap();
         assert_eq!(bf.kv_row, 512);
