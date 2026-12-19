@@ -111,14 +111,6 @@ extern "C" {
         latent_n: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_nemo_gather_rows(
-        src: *const c_void,
-        indices: *const c_int,
-        dst: *mut c_void,
-        rows: c_int,
-        h: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
     fn ty_nemo_decode_group(
         topk_ids: *const c_int,
         dst2src: *mut c_int,
@@ -623,27 +615,6 @@ pub fn stacked_split(
             rows as c_int,
             experts as c_int,
             latent_n as c_int,
-            stream.as_ptr(),
-        )
-    };
-    check(rc)
-}
-
-pub fn gather_rows(
-    stream: &Stream,
-    src: *const c_void,
-    indices: *const i32,
-    dst: *mut c_void,
-    rows: usize,
-    h: usize,
-) -> CudaResult<()> {
-    let rc = unsafe {
-        ty_nemo_gather_rows(
-            src,
-            indices,
-            dst,
-            rows as c_int,
-            h as c_int,
             stream.as_ptr(),
         )
     };

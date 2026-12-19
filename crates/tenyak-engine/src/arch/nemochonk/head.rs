@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::inkling2;
-use tenyak_cuda::{nemochonk, DeviceBuf, Lt, Stream};
+use tenyak_cuda::{ops, DeviceBuf, Lt, Stream};
 use tenyak_model::ModelStore;
 
 pub(crate) struct HeadWeights<'a> {
@@ -85,10 +85,10 @@ impl HeadWorkspace {
             return Ok(());
         }
         assert_eq!(weights.hidden, self.hidden);
-        nemochonk::gather_rows(
+        ops::gather_rows(
             stream,
             hidden,
-            self.indices.as_ptr() as *const i32,
+            self.indices.as_ptr(),
             self.gathered.as_ptr(),
             count,
             self.hidden,

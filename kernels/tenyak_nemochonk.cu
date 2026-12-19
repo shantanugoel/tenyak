@@ -592,19 +592,6 @@ __global__ void k_nemo_stacked_split(const float *__restrict__ tmp, float *__res
     else latent[(size_t)r * latent_n + (c - experts)] = ty_to_b(v);
 }
 
-__global__ void k_nemo_gather_rows(const bf16 *__restrict__ src, const int *__restrict__ indices,
-                                   bf16 *__restrict__ dst, int rows, int h) {
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    const int chunk = h >> 3;
-    const bf16 *sr = src + (size_t)indices[r] * h;
-    bf16 *dr = dst + (size_t)r * h;
-    for (int c = threadIdx.x; c < chunk; c += blockDim.x) {
-        *reinterpret_cast<uint4 *>(dr + c * 8) =
-            *reinterpret_cast<const uint4 *>(sr + c * 8);
-    }
-}
-
 // Decode grouping for rows <= 16: expert -> (start, count) and pair -> sorted
 // slot, in one block without tile metadata.
 __global__ __launch_bounds__(256) void k_nemo_decode_group(
@@ -1115,15 +1102,6 @@ extern "C" int ty_nemo_stacked_split(const float *tmp, float *router, void *late
     const unsigned blocks = (unsigned)((total + threads - 1) / threads);
     k_nemo_stacked_split<<<blocks, threads, 0, (cudaStream_t)stream>>>(
         tmp, router, (bf16 *)latent, rows, experts, latent_n);
-    return (int)cudaGetLastError();
-}
-
-extern "C" int ty_nemo_gather_rows(const void *src, const int *indices, void *dst, int rows,
-                                   int h, void *stream) {
-    if (rows <= 0) return 0;
-    if (h <= 0 || (h % 8) != 0) return -1;
-    k_nemo_gather_rows<<<rows, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)src, indices, (bf16 *)dst, rows, h);
     return (int)cudaGetLastError();
 }
 
