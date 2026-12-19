@@ -469,6 +469,19 @@ fn shallow_resume(ctx: &mut Ctx, sh: &Shared, store_bytes: usize, new_msg: &[u32
 /// third turn that diverges in the middle of the second reply.  Returns
 /// every step, and each step's slot state at its end.
 #[allow(clippy::too_many_arguments)]
+/// A tiny model's store budget covers `n` conversations, each holding its
+/// live end and up to the default checkpoints, in whole arena blocks, plus a
+/// block of rows each.  A snapshot that does not divide the arena block (a
+/// larger model, or one with a bigger running state) therefore gets the
+/// budget its own geometry needs instead of a fixed 96 MiB.
+fn tiny_store_budget(ctx: &Ctx, n: usize) -> usize {
+    let snap = ctx.eng.as_ref().expect("engine").prefix_snapshot_bytes();
+    let block = tenyak_engine::prefixstore::BLOCK;
+    let snap_blocks = snap.div_ceil(block).max(1) * block;
+    let pts = 1 + tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
+    (96usize << 20).max(n * (pts * snap_blocks + block))
+}
+
 fn store_scenario(
     ctx: &mut Ctx,
     convs: &[Vec<u32>],
@@ -1408,7 +1421,7 @@ fn main() {
         let n = 8;
         let convs: Vec<Vec<u32>> = (0..n).map(|i| if tiny { text(40 + i, 50 + 3 * i) } else { text(40 + i, 700 + 40 * i) }).collect();
         let msgs: Vec<Vec<u32>> = (0..n).map(|i| if tiny { text(60 + i, 12) } else { text(60 + i, 120) }).collect();
-        let store_bytes = if tiny { 96 << 20 } else { 3 << 30 };
+        let store_bytes = if tiny { tiny_store_budget(&ctx, 8) } else { 3 << 30 };
         let (steps, digests, stats, _) = store_scenario(&mut ctx, &convs, &msgs, n, 2, k_head, Fault::None, store_bytes, m);
         // every second and third turn resumes from the store: the second at
         // its live end, the third at the second turn's prompt end
@@ -1493,7 +1506,11 @@ fn main() {
         // stored) are out of a slot at a time, a stored turn supersedes the
         // one it continued, and an entry restored at its live end goes first
         {
-            let tight = (stats.used_bytes as usize * 6 / 8).next_multiple_of(2 << 20);
+            // A budget that holds about six entries: six average entries of
+            // this checkpoint's own entry size (its snapshot dominates on
+            // NemoChonk, where a 2 MiB block is smaller than one snapshot).
+            let avg_entry = stats.used_bytes as usize / stats.entries.max(1) as usize;
+            let tight = (avg_entry * 6).next_multiple_of(2 << 20);
             let (steps, _, st, _) = store_scenario(&mut ctx, &convs, &msgs, n, 2, 0, Fault::None, tight, m);
             let later = &steps[n..];
             let hit = later.iter().filter(|s| s.adm.store && s.adm.cached > 0).count();
@@ -1563,7 +1580,13 @@ fn main() {
         {
             let disk_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-disk-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&disk_dir);
-            let small_l1 = if tiny { 16 << 20 } else { 512 << 20 };
+            let snap = ctx.eng.as_ref().unwrap().prefix_snapshot_bytes();
+            let snap_round = snap.div_ceil(tenyak_engine::prefixstore::BLOCK).max(1)
+                * tenyak_engine::prefixstore::BLOCK;
+            // The L1 arena holds about eight snapshots (512 MiB for the primary
+            // model's 61.6 MiB snapshot); a larger snapshot gets a proportional
+            // L1 so eight conversations still overflow it and reach the disk.
+            let small_l1 = if tiny { 16 << 20 } else { snap_round.saturating_mul(8).min(512 << 20) };
             let disk_budget: u64 = if tiny { 128 << 20 } else { 8u64 << 30 };
             let dcfg = PrefixConfig {
                 store_bytes: small_l1,
@@ -1783,7 +1806,7 @@ fn main() {
                 a.cached, a.copied, a.lost, stats.discards, stats.lost_tokens, x2.cached, y2.cached, y2.lost, y2.source
             ));
         }
-        let store_bytes = if tiny { 96 << 20 } else { 3 << 30 };
+        let store_bytes = if tiny { tiny_store_budget(&ctx, 8) } else { 3 << 30 };
         let (a, stats, x2, y2) = shallow_resume(&mut ctx, &sh, store_bytes, &new_msg, &busy_users);
         let ok = a.cached == sh.sys.len() && !a.copied && a.lost == 0 && stats.discards == 0 && stats.lost_tokens == 0
             && x2.store && x2.cached > sh.sys.len() && y2.lost == 0;

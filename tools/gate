@@ -1025,6 +1025,7 @@ PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows"
 GRAPH_BOUNDARY = {
     "qwen4": r"new key at 16->17 rows and 4->2 groups, as expected",
     "inkling2": r"one key across both, as expected",
+    "nemochonk": r"new key per active slot count, as expected",
 }
 # A row that silently skipped a section would otherwise still print its verdict, so each
 # pattern pins the lines that prove the section ran -- and, for schedcheck's prompt lookup,
@@ -1200,6 +1201,85 @@ SERVE_SMOKE_PATTERN = need_lines_no(
     end=r"^serve_e2e smoke: PASS$",
     forbid=(r"^FAIL",))
 
+# ---- NemoChonk's tiny rows -------------------------------------------------
+# Its architectural checks are the shared ones, run at both KV formats.  The
+# patterns pin the lines that prove each section ran; where the checkpoint has
+# no vision tower or MTP head, they pin the corresponding skip line instead.
+NEMO_SCHED_PATTERN = need_lines_no(
+    r"^scheduler: 7 requests in [1-9]\d* steps, max \d+ rows/step, [1-9]\d* tokens emitted$",
+    *[rf"^request {i}: [1-9]\d* tokens, identical to solo run$" for i in range(7)],
+    r"^speculative: the checkpoint has no MTP head, skipped$",
+    r"^prompt lookup: not applicable: the model does not support it$",
+    end=r"^schedcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_SCHED_INV_PATTERN = need_lines_no(
+    r"^invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations$",
+    r"^invariants: negative controls: ([1-9]\d*)/\1 invariants tripped and restored cleanly \(",
+    r"^invariants: lookup at the KV page boundary: not applicable: ",
+    r"^invariants: guard block passed$",
+    r"^invariants: all sections passed$",
+    end=r"^schedcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_PREFIX_PATTERN = need_lines_no(
+    r"^cancelled mid-prefill after [1-9]\d* of \d+ tokens \(resumed at \d+\): slot holds [1-9]\d* tokens, equal to the fed prompt prefix$",
+    r"^first prompt: prompt \d+ tokens, miss$",
+    r"^same prompt again: prompt \d+ tokens, resumed at \d+ \(prompt tail\), 12 logits rows bit-identical to the cold run split there$",
+    r"^next turn: prompt \d+ tokens, resumed at \d+ \(live end\), 12 logits rows bit-identical to the cold run split there$",
+    r"^diverges mid-reply: prompt \d+ tokens, resumed at \d+ \(prompt end\), 12 logits rows bit-identical to the cold run split there$",
+    *[rf"^NEGATIVE CONTROL {c}: {L}\(ok\)$" for c in (
+        r"SkipRestore", r"SkipRecurrent", r"WrongSnapshot", r"SkipKvRows", r"SkipIndexerKeys",
+        r"SkipRecurrent \(reply\)", r"WrongSnapshot \(reply\)",
+        r"SkipStoreState \(store\)", r"SkipKvRows \(store\)", r"SkipIndexerKeys \(store\)")],
+    r"^4 conversations at once, #2: slot 1, cached 40 \(reported 40\), copied from busy slot 0$",
+    r"^4 conversations at once: 4 of 4 report the expected cached prefix, 3 waited for the first one's prefill$",
+    r"^plain reply snapshots: B resumed at Q\+12 \(reply\), copied from busy slot 0 ",
+    r"^pool pressure \(fair\): 3 of 3 conversations resumed at their prompt end ",
+    r"^NEGATIVE CONTROL lru: .*\(ok\)$",
+    r"^store, conversation 0 turn 2: slot 0, resumed at \d+ of \d+ \(live end, from the store\), 12 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^store, conversation 0 turn 3: slot 0, resumed at \d+ of \d+ \(prompt end, from the store\), 12 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^store: 10 of 10 later turns resumed from the store \(10 checked against cold runs\); ",
+    r"^store at 84 MiB: 10 of 10 later turns resumed from the store; ",
+    r"^disk tier \(two-tier\): 8 disk hits \(8/8 bit-identical rows\+state\)",
+    r"^disk tier \(0-RAM \+ restart\): .*bit-identical=true",
+    r"^15 hits checked against cold references$",
+    r"^no store: the slot's 32 tokens past the boundary are discarded ",
+    r"^with a store: nothing discarded \(0 discards\), and the holder's next turn resumes from the store at \d+$",
+    end=r"^prefixcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_FAULTS_PATTERN = need_lines_no(
+    r"^faults: sizes: snapshot [1-9]\d* B, row64 [1-9]\d* B, store1 [1-9]\d* B, store2 [1-9]\d* B, long \d+, pool5 [1-9]\d* B, disk [1-9]\d* B$",
+    r"^faults: store copy failure leaks no blocks: 4/4 cases ok \(n_ranges=\d+, n_pieces=\d+\)$",
+    r"^faults: a save that does not fit evicts nothing: entries 2, evictions 0, skipped 1 \(ok\)$",
+    r"^faults: a spill that does not fit keeps the superseded entry: 1 entry \(1 point\) kept, evictions 0, superseded 0 \(ok\)$",
+    r"^faults: a failed resume frees its slot: CopyFault and RestoreFault freed slot 1 \(ok\)$",
+    r"^faults: a failed store resume still frees its slot: StoreFault freed slot 0 \(ok\)$",
+    r"^faults: disk tier controls \(torn header, header\+payload bit-flip, fingerprint mismatch\): ok$",
+    r"^faults: build identity controls \(stale epoch/kernel/picks, trust, older layouts, prune\): ok$",
+    r"^faults: all 7 sections passed$",
+    end=r"^prefixcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_FORK_PATTERN = need_lines_no(
+    r"^n=4: prompt \d+ tokens in calls ending at \[[0-9, ]+\]; 3 choices forked at once from slot 0; \d+ rows fed = prompt \d+ \+ \d+ decode rows$",
+    r"^n=4: at the fork every copy's state is the first choice's \(KV rows, pooled keys, head rows, running state\)$",
+    *[rf"^n=4 choice {i} \(seed\+{i}\): 12 tokens, 12 logits rows bit-identical to its own request split alike$" for i in range(4)],
+    r"^n=4 again with the same seed: identical choices$",
+    r"^greedy n=2: two identical choices, equal to the greedy reference$",
+    r"^n=6 on 4 slots, prefix cache on: choices \[4, 5\] waited for a slot .*; 6 of 6 bit-identical to their references$",
+    r"^n=6 on 4 slots, prefix cache off: choices \[4, 5\] waited for a slot .*; 6 of 6 bit-identical to their references$",
+    r"^n=6, waiting choices copy their rows .*prefix cache on: choices bit-identical to the in-place run's$",
+    r"^n=6, waiting choices copy their rows .*prefix cache off: choices bit-identical to the in-place run's$",
+    r"^n=6 with choice 5 cancelled while waiting: it never ran: true; choices 0\.\.5 unchanged: true; 4 forks$",
+    r"^n=3 with max_new_tokens 0: every choice ended without a token after \d+ rows: true$",
+    r"^NEGATIVE CONTROL fork without the running state: 3 of 3 copies differ from their references, state differs in ",
+    r"^NEGATIVE CONTROL waiting choice started without the saved state: 2 of 2 differ, the others unchanged: true \(ok\)$",
+    end=r"^forkcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_DETAIL = {"sched": r"^(scheduler: .*)$", "sched_inv": r"^(invariants: seed .*, .*0 violations)$",
+               "prefix": r"^(\d+ hits checked against cold references)$",
+               "faults": r"^(faults: all 7 sections passed)$",
+               "fork": r"^(n=6 on 4 slots, prefix cache on: .*)$",
+               "batch": r"^(batchcheck: PASS .*)$"}
+
 # ---- required files, and the test that fails without each ------------------
 # `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
 # `--lib`; the two optional checkpoints' weights and FP8 config have a standalone target each,
@@ -1369,10 +1449,16 @@ SANITIZE_MEMCHECK += ["skinnycoded selftest small", "hccheck small-coded quick",
 SANITIZE_MEMCHECK += ["forwardcheck tiny Inkling", "schedcheck tiny Inkling", "forkcheck tiny Inkling",
                       "inkdecodecheck tiny Inkling", "logprobcheck tiny Inkling", "batchcheck tiny Inkling"] \
     + [f"prefixcheck tiny Inkling pooled, {dt} KV" for dt in INK_KV_DTYPES]
+# tiny NemoChonk's rows: the same core set at its default (fp8) KV format, less
+# kvpoolcheck (its own 172 s, as for the other families)
+SANITIZE_MEMCHECK += ["forwardcheck tiny NemoChonk", "schedcheck tiny NemoChonk, fp8 KV",
+                      "forkcheck tiny NemoChonk, fp8 KV", "batchcheck tiny NemoChonk, fp8 KV",
+                      "prefixcheck tiny NemoChonk pooled, fp8 KV"]
 # shared-memory hazards: the kernels with cp.async pipelines and block reductions
 SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
                       "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small",
-                      "hccheck small-coded quick", "forwardcheck tiny Inkling", "inkdecodecheck tiny Inkling"]
+                      "hccheck small-coded quick", "forwardcheck tiny Inkling", "inkdecodecheck tiny Inkling",
+                      "detcheck tiny NemoChonk T=1, fp8 KV"]
 
 
 def _killpg(pid):
@@ -2231,6 +2317,38 @@ class Gate:
                             end=r"NemoChonk GDP forwardcheck: PASS$",
                             forbid=(r"^.*FAIL",)),
               engine={"drafter": "off"})
+        N = TINY_NEMO_TABLE["paths"]["default"]
+        for dt in ("fp8", "bf16"):
+            kv = {"kv_dtype": dt}
+            check(f"schedcheck tiny NemoChonk, {dt} KV", [f"{T}/schedcheck", N],
+                  NEMO_SCHED_PATTERN, engine=kv, detail_re=NEMO_DETAIL["sched"])
+            check(f"schedcheck tiny NemoChonk invariants, {dt} KV", [f"{T}/schedcheck", N, "--invariants"],
+                  NEMO_SCHED_INV_PATTERN, engine=kv, detail_re=NEMO_DETAIL["sched_inv"])
+            check(f"prefixcheck tiny NemoChonk, {dt} KV", [f"{T}/prefixcheck", N],
+                  NEMO_PREFIX_PATTERN, engine=kv, detail_re=NEMO_DETAIL["prefix"])
+            check(f"prefixcheck tiny NemoChonk pooled, {dt} KV", [f"{T}/prefixcheck", N],
+                  NEMO_PREFIX_PATTERN, engine={**kv, **POOLED}, detail_re=NEMO_DETAIL["prefix"])
+            check(f"prefixcheck tiny NemoChonk faults, {dt} KV", [f"{T}/prefixcheck", N, "--faults"],
+                  NEMO_FAULTS_PATTERN, engine=kv, detail_re=NEMO_DETAIL["faults"])
+            check(f"forkcheck tiny NemoChonk, {dt} KV", [f"{T}/forkcheck", N],
+                  NEMO_FORK_PATTERN, engine=kv, detail_re=NEMO_DETAIL["fork"])
+            check(f"forkcheck tiny NemoChonk pooled, {dt} KV", [f"{T}/forkcheck", N],
+                  NEMO_FORK_PATTERN, engine={**kv, **POOLED}, detail_re=NEMO_DETAIL["fork"])
+            check(f"kvpoolcheck tiny NemoChonk, {dt} KV", [f"{T}/kvpoolcheck", N],
+                  INK_REQUIRE["kvpoolcheck"], engine=kv, detail_re=INK_DETAIL["kvpoolcheck"])
+            check(f"graphcheck tiny NemoChonk, {dt} KV", [f"{T}/graphcheck", N],
+                  INK_REQUIRE["graphcheck"]("nemochonk"), engine=kv, detail_re=INK_DETAIL["graphcheck"])
+            for t in (8, 16):
+                check(f"rowinv tiny NemoChonk T={t}, {dt} KV",
+                      [f"{T}/rowinv", N, "--prompt", FIX["prompt_16k"], "--t", str(t), "--control"],
+                      INK_REQUIRE["rowinv"](t), engine=kv, detail_re=INK_DETAIL["rowinv"])
+            for t in (1, 400):
+                check(f"detcheck tiny NemoChonk T={t}, {dt} KV",
+                      [f"{T}/detcheck", N, "--t", str(t), "--runs", "2", "--control"],
+                      INK_REQUIRE["detcheck"], engine=kv, detail_re=INK_DETAIL["detcheck"])
+            check(f"batchcheck tiny NemoChonk, {dt} KV",
+                  [f"{T}/batchcheck", N, "--lens", "5,1,7,3", "--control", "--isolation"],
+                  BATCH_INK_PATTERN, engine=kv, detail_re=NEMO_DETAIL["batch"])
         ink("schedcheck tiny Inkling", "schedcheck", [f"{T}/schedcheck", I])
         ink("schedcheck tiny Inkling invariants", "schedcheck_inv", [f"{T}/schedcheck", I, "--invariants"])
         ink("prefixcheck tiny Inkling", "prefixcheck", [f"{T}/prefixcheck", I])

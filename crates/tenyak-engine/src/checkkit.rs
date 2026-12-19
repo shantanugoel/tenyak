@@ -209,6 +209,12 @@ pub fn kv_dtype() -> KvDtype {
     flags().kv_dtype.unwrap_or(KvDtype::Bf16)
 }
 
+/// The KV format the engine built for `model` will use: the flag when given,
+/// else the model architecture's default (`NemoChonk` plans fp8).
+pub fn effective_kv_dtype(model: &ModelConfig) -> KvDtype {
+    flags().kv_dtype.unwrap_or(model.caps().default_kv_dtype)
+}
+
 /// `--kv-cache-gb` in bytes; `None`: dense.
 pub fn kv_pool() -> Option<usize> {
     flags().kv_pool

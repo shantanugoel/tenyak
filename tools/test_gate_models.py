@@ -527,9 +527,11 @@ class GateModelsTest(unittest.TestCase):
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
         # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row;
         # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row;
-        # #190 the tiny Inkling batchcheck row
+        # #190 the tiny Inkling batchcheck row; batch 2 added the tiny NemoChonk rows
+        # (sched, prefix incl. pooled/faults, fork, kvpool, graph, rowinv, detcheck, batch
+        # at fp8 and bf16 KV)
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 85, 4, 8])
+                         [11, 113, 4, 8])
         self.assertEqual(len(mod.MULTI_KEYS), 24)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -2942,11 +2944,13 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(cells["sanitize.memcheck_stage"]["cells"]["qwen_bf16"], gm.NOT_RUN)
         self.assertEqual(cells["sanitize.racecheck_stage"]["cells"]["inkling"], gm.NA)
         notes = m["manifest_na"]
-        self.assertEqual(len(notes), 3)
+        self.assertEqual(len(notes), 14)
         md = "\n".join(gm.matrix_markdown(m))
         self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / Inkling:", md)
         self.assertIn("not applicable (bench/models.toml): sanitize · memcheck tiny stagecheck (shared by arch) / Inkling:", md)
         self.assertIn("not applicable (bench/models.toml): sanitize · racecheck tiny stage checks (shared by arch) / Inkling:", md)
+        self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / NemoChonk Nano 95B A7B:", md)
+        self.assertIn("not applicable (bench/models.toml): fast · tiny decodecheck (shared by arch) / NemoChonk Nano 95B A7B:", md)
         # structural N/A is not footnoted as a manifest N/A
         self.assertNotIn("not applicable (bench/models.toml): fast · tiny mtpcheck", md)
 
@@ -3002,6 +3006,12 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(ti["goldens"]["decode_fp32"], "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode")
         self.assertEqual(ti["goldens"]["decode_bf16"], "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode")
         self.assertEqual(sorted(ti["not_applicable"]), ["fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage"])
+        tn = c["tiny"]["nemochonk"]
+        self.assertEqual(sorted(tn["not_applicable"]), sorted([
+            "fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage",
+            "fast.tiny_decode", "fast.tiny_verify", "fast.tiny_logprob", "fast.tiny_serve",
+            "sanitize.memcheck_decode", "sanitize.racecheck_decode", "sanitize.memcheck_logprob",
+            "sanitize.racecheck_forward"]))
 
     def test_synthetic_all_pass_covers_the_167_cells(self):
         """With synthetic PASS evidence for every row the matrix covers, the

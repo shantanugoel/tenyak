@@ -809,7 +809,9 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck")]}), key="tiny")
     add("fast.tiny_batch", "fast · tiny batchcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "batchcheck")],
-                               "inkling": [_c("fast", "batchcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "batchcheck tiny Inkling")],
+                               "nemochonk": [_c("fast", f"batchcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_forward", "fast · tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
                                         _c("fast", "forwardcheck tiny per-expert")],
@@ -826,24 +828,38 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("fast", "schedcheck tiny"), _c("fast", "schedcheck tiny MTP"),
                                         _c("fast", "schedcheck tiny invariants")],
                                "inkling": [_c("fast", "schedcheck tiny Inkling"),
-                                           _c("fast", "schedcheck tiny Inkling invariants")]}), key="tiny")
+                                           _c("fast", "schedcheck tiny Inkling invariants")],
+                               "nemochonk": [_c("fast", f"schedcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]
+                               + [_c("fast", f"schedcheck tiny NemoChonk invariants, {dt} KV")
+                                  for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_prefix", "fast · tiny prefixcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny"), _c("fast", "prefixcheck tiny pooled KV")],
                                "inkling": [_c("fast", "prefixcheck tiny Inkling"),
-                                           _c("fast", "prefixcheck tiny Inkling pooled KV")]}), key="tiny")
+                                           _c("fast", "prefixcheck tiny Inkling pooled KV")],
+                               "nemochonk": [_c("fast", f"prefixcheck tiny NemoChonk{pool}, {dt} KV")
+                                             for dt in ("fp8", "bf16")
+                                             for pool in ("", " pooled")]}), key="tiny")
     add("fast.tiny_prefix_faults", "fast · tiny prefixcheck --faults",
         scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny faults")],
-                               "inkling": [_c("fast", "prefixcheck tiny Inkling faults")]}), key="tiny")
+                               "inkling": [_c("fast", "prefixcheck tiny Inkling faults")],
+                               "nemochonk": [_c("fast", f"prefixcheck tiny NemoChonk faults, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_fork", "fast · tiny forkcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forkcheck tiny"), _c("fast", "forkcheck tiny pooled KV")],
                                "inkling": [_c("fast", "forkcheck tiny Inkling"),
-                                           _c("fast", "forkcheck tiny Inkling pooled KV")]}), key="tiny")
+                                           _c("fast", "forkcheck tiny Inkling pooled KV")],
+                               "nemochonk": [_c("fast", f"forkcheck tiny NemoChonk{pool}, {dt} KV")
+                                             for dt in ("fp8", "bf16")
+                                             for pool in ("", " pooled")]}), key="tiny")
     add("fast.tiny_verify", "fast · tiny verifycheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "verifycheck tiny")],
                                "inkling": [_c("fast", "verifycheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_pool", "fast · tiny kvpoolcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")],
-                               "inkling": [_c("fast", "kvpoolcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "kvpoolcheck tiny Inkling")],
+                               "nemochonk": [_c("fast", f"kvpoolcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_logprob", "fast · tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")],
                                "inkling": [_c("fast", "logprobcheck tiny Inkling")]}), key="tiny")
@@ -853,17 +869,23 @@ def matrix_rows(catalog):
     add("fast.tiny_graph", "fast · tiny graphcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "graphcheck tiny")],
                                "inkling": [_c("fast", "graphcheck tiny Inkling")]
-                               + [_c("fast", f"graphcheck tiny Inkling, {dt} KV") for dt in tiny_q["inkling"]]}),
+                               + [_c("fast", f"graphcheck tiny Inkling, {dt} KV") for dt in tiny_q["inkling"]],
+                               "nemochonk": [_c("fast", f"graphcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}),
         key="tiny")
     add("fast.tiny_rowinv", "fast · tiny rowinv",
         scoped(key="tiny", ev={"qwen": [_c("fast", "rowinv tiny T=8"), _c("fast", "rowinv tiny T=16")],
                                "inkling": [_c("fast", "rowinv tiny Inkling T=8"), _c("fast", "rowinv tiny Inkling T=16")]
-                               + [_c("fast", f"rowinv tiny Inkling T=16, {dt} KV") for dt in tiny_q["inkling"]]}),
+                               + [_c("fast", f"rowinv tiny Inkling T=16, {dt} KV") for dt in tiny_q["inkling"]],
+                               "nemochonk": [_c("fast", f"rowinv tiny NemoChonk T={t}, {dt} KV")
+                                             for t in (8, 16) for dt in ("fp8", "bf16")]}),
         key="tiny")
     add("fast.tiny_detcheck", "fast · tiny detcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", f"detcheck tiny T={t}") for t in (1, 32, 400)],
                                "inkling": [_c("fast", f"detcheck tiny Inkling T={t}") for t in (1, 8, 16, 20, 400)]
-                               + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]]}),
+                               + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]],
+                               "nemochonk": [_c("fast", f"detcheck tiny NemoChonk T={t}, {dt} KV")
+                                             for t in (1, 400) for dt in ("fp8", "bf16")]}),
         key="tiny")
     for dt in qdts:
         add(f"fast.tiny_kv.{dt}", f"fast · tiny {dt} KV (sched/prefix/fork/pool)",
@@ -875,7 +897,12 @@ def matrix_rows(catalog):
                        "inkling": [_c("fast", f"schedcheck tiny Inkling, {dt} KV"),
                                    _c("fast", f"prefixcheck tiny Inkling pooled, {dt} KV"),
                                    _c("fast", f"forkcheck tiny Inkling, {dt} KV"),
-                                   _c("fast", f"kvpoolcheck tiny Inkling, {dt} KV")]}), key="tiny")
+                                   _c("fast", f"kvpoolcheck tiny Inkling, {dt} KV")],
+                       **({"nemochonk": [_c("fast", f"schedcheck tiny NemoChonk, {dt} KV"),
+                                         _c("fast", f"prefixcheck tiny NemoChonk pooled, {dt} KV"),
+                                         _c("fast", f"forkcheck tiny NemoChonk, {dt} KV"),
+                                         _c("fast", f"kvpoolcheck tiny NemoChonk, {dt} KV")]}
+                          if dt == "fp8" else {})}), key="tiny")
     add("fast.qsa_selects", "fast · QSA select/scorer kernels",
         scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("fast", "qsaselcheck")]}), key="arch")
     add("fast.inkling_kernels", "fast · Inkling loop-state / decode-expert kernels",
@@ -895,11 +922,13 @@ def matrix_rows(catalog):
         key="tiny")
     add("sanitize.memcheck_batch", "sanitize · memcheck tiny batchcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck batchcheck")],
-                               "inkling": [_c("sanitize", "memcheck batchcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck batchcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck batchcheck tiny NemoChonk, fp8 KV")]}), key="tiny")
     add("sanitize.memcheck_forward", "sanitize · memcheck tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forwardcheck tiny"),
                                         _c("sanitize", "memcheck forwardcheck tiny, coded")],
-                               "inkling": [_c("sanitize", "memcheck forwardcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck forwardcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck forwardcheck tiny NemoChonk")]}), key="tiny")
     add("sanitize.memcheck_decode", "sanitize · memcheck tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck decodecheck"),
                                         _c("sanitize", "memcheck decodecheck coded")],
@@ -909,10 +938,12 @@ def matrix_rows(catalog):
                ev={"qwen": [_c("sanitize", "memcheck mtpcheck tiny")]}), key="tiny")
     add("sanitize.memcheck_sched", "sanitize · memcheck tiny schedcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck schedcheck tiny MTP")],
-                               "inkling": [_c("sanitize", "memcheck schedcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck schedcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck schedcheck tiny NemoChonk, fp8 KV")]}), key="tiny")
     add("sanitize.memcheck_fork", "sanitize · memcheck tiny forkcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forkcheck tiny")],
-                               "inkling": [_c("sanitize", "memcheck forkcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck forkcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck forkcheck tiny NemoChonk, fp8 KV")]}), key="tiny")
     add("sanitize.memcheck_logprob", "sanitize · memcheck tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck logprobcheck tiny")],
                                "inkling": [_c("sanitize", "memcheck logprobcheck tiny Inkling")]}), key="tiny")
@@ -920,7 +951,9 @@ def matrix_rows(catalog):
         add(f"sanitize.memcheck_prefix.{dt}", f"sanitize · memcheck tiny prefixcheck, {dt} KV",
             scoped(need={"kv": dt}, key="tiny",
                    ev={"qwen": [_c("sanitize", f"memcheck prefixcheck tiny pooled, {dt} KV")],
-                       "inkling": [_c("sanitize", f"memcheck prefixcheck tiny Inkling pooled, {dt} KV")]}), key="tiny")
+                       "inkling": [_c("sanitize", f"memcheck prefixcheck tiny Inkling pooled, {dt} KV")],
+                       **({"nemochonk": [_c("sanitize", f"memcheck prefixcheck tiny NemoChonk pooled, {dt} KV")]}
+                          if dt == "fp8" else {})}), key="tiny")
     add("sanitize.racecheck_stage", "sanitize · racecheck tiny stage checks",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck stagecheck")]}), key="tiny")
     add("sanitize.racecheck_forward", "sanitize · racecheck tiny forwardcheck",

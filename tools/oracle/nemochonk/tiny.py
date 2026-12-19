@@ -408,7 +408,7 @@ def build_tiny_params() -> dict[str, Any]:
         "norm_eps": NORM_EPS,
         "vocab_size": VOCAB_SIZE,
         "tied_embeddings": False,
-        "max_position_embeddings": 4096,
+        "max_position_embeddings": 1048576,
         "ragged_attention": None,
         "nope": "nope",
         "softmax_tanh_gating": None,

@@ -45,7 +45,13 @@ fn driver(arch: ModelArch) -> &'static Driver {
             forward: Some(forwardcheck::run_nemochonk),
             multimodal: None,
             vision: None,
-            graph: None,
+            graph: Some(&GraphCheck {
+                name: "nemochonk",
+                row_boundary: &[Miss, Capture, Miss, Capture, Hit],
+                group_boundary: &[Miss, Capture, Miss, Capture],
+                long_boundary: &[Miss, Capture, Miss, Capture, Hit],
+                verdict: "new key per active slot count, as expected",
+            }),
             verify_window: None,
         },
         ModelArch::Qwen4Moe => &Driver {

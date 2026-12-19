@@ -31,7 +31,7 @@ use tenyak_engine::scheduler::{
     FinishReason, ForkFault, RequestHooks, SchedulerCorrupt, SPEC_MAX_K, SPEC_MAX_ROWS,
 };
 use tenyak_engine::state::{Qwen4StatePool, KV_PAD};
-use tenyak_engine::{Engine, KvDtype, Scheduler};
+use tenyak_engine::{Engine, Scheduler};
 
 /// Temperature sampling with a seeded generator, so two runs that sample the
 /// same rows in the same order produce the same tokens.
@@ -1199,12 +1199,13 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options:
     // ---- section 2: a forked choice is not preempted at its first step --
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
-    let row = Qwen4StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
+    let dtype = checkkit::effective_kv_dtype(cfg);
+    let row = Qwen4StatePool::kv_row_bytes_for_model(cfg, dtype).expect("kv row");
     let rows_per_page = page / row;
     let pos = rows_per_page - KV_PAD - 4;
     let max_len = (2 * rows_per_page).max(16384);
     let mut engine =
-        checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("fork-sizing engine");
+        checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(dtype)).expect("fork-sizing engine");
     let fit = engine.kv_fresh(pos);
     let grown = engine.kv_fresh(pos + SPEC_MAX_K + 1);
     assert!(fit > 0 && grown > fit, "pos={pos} must straddle a KV page boundary (fit={fit}, grown={grown})");
@@ -1301,7 +1302,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options:
                 break;
             }
             let mut engine =
-                checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("2b engine");
+                checkkit::build(checkkit::options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(dtype)).expect("2b engine");
             if engine.drafter_caps().max_k == 0 {
                 println!("invariants: lookup at the KV page boundary: no drafter, skipped");
                 break;
@@ -1445,7 +1446,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options:
     let pos4 = rows_per_page - KV_PAD - 4;
     let max_len4 = (2 * rows_per_page).max(16384);
     let mut engine4 =
-        checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16)).expect("livelock engine");
+        checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(dtype)).expect("livelock engine");
     let fit4 = engine4.kv_fresh(pos4);
     let grown4 = engine4.kv_fresh(pos4 + SPEC_MAX_K + 1);
     assert!(fit4 > 0 && grown4 > fit4, "pos={pos4} must straddle a KV page boundary (fit={fit4}, grown={grown4})");
@@ -1520,7 +1521,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options:
     // `kv_need(0, pos) == 0`, admission walks past the `need > 0` guard and
     // admits the choice in place past the lowered budget (`unfit == 0`, one
     // token instead of none); with an unmapped `dst` it would wait forever.
-    let mut engine4b = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16))
+    let mut engine4b = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(dtype))
         .expect("4b engine");
     let fit4b = engine4b.kv_fresh(pos4);
     assert!(fit4b > 0, "pos={pos4} must need a KV page (fit={fit4b})");
@@ -1615,7 +1616,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options:
     // `kv_room(need, &protect)` protects every slot of the group and can never
     // succeed; only the `[src, dst]` retry (which may evict slot 1, whose rows
     // choice 2 does not need) makes room.
-    let mut engine4c = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16))
+    let mut engine4c = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(dtype))
         .expect("4c engine");
     let fit4c = engine4c.kv_fresh(pos4);
     let grown4c = engine4c.kv_fresh(pos4 + SPEC_MAX_K + 1);
@@ -1732,7 +1733,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64, print_options:
     // default seed of the randomized driver does not reach it.
     let len5 = rows_per_page - KV_PAD + 1;
     let max_len5 = (2 * rows_per_page).max(16384);
-    let mut engine5 = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len5, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(KvDtype::Bf16))
+    let mut engine5 = checkkit::build(checkkit::options(model_dir, 4096, 2, max_len5, SPEC_MAX_ROWS).kv_pool(Some(128 << 20)).kv_dtype(dtype))
         .expect("5 engine");
     // `len5 + KV_PAD` is one row past a page boundary, so the prompt needs a
     // second page that the first prefill call cannot have mapped
@@ -2829,6 +2830,8 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64, rows_per_p
     // The row budget and the prefill chunk are one KV page's worth of rows, so
     // a long prompt is prefilled in a handful of calls instead of 1000 (the
     // driver's own step caps are unchanged).
+    let snap_blocks = engine.prefix_snapshot_bytes().div_ceil(tenyak_engine::prefixstore::BLOCK) as u64;
+    let store_bytes = (16u64 << 20).max(8 * snap_blocks * tenyak_engine::prefixstore::BLOCK as u64) as usize;
     let mut sc = Scheduler::new(engine, 2048, 2048).expect("driver scheduler");
     sc.enable_prefix_cache(PrefixConfig {
         checkpoints: 2,
@@ -2836,7 +2839,7 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64, rows_per_p
         tail: 4,
         min_spacing: 16,
         min_split: 8,
-        store_bytes: 16 << 20,
+        store_bytes,
         // reply snapshots on, so the invariants and the pooled-KV budget see
         // them and the rolling drop
         reply_every: 4,
@@ -3076,13 +3079,14 @@ fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (
     // A prompt must be able to straddle a KV page boundary, or `kv_reserved()`
     // is structurally 0 and `scheduler/kv-budget` cannot be controlled.
     let page = tenyak_cuda::VmmRange::granularity();
-    let row = Qwen4StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
+    let dtype = checkkit::effective_kv_dtype(cfg);
+    let row = Qwen4StatePool::kv_row_bytes_for_model(cfg, dtype).expect("kv row");
     let rows_per_page = page / row;
     let max_len = (2 * rows_per_page).max(16384);
     let long_pos = rows_per_page - KV_PAD + 4;
 
     let mut engine =
-        checkkit::build(checkkit::options(model_dir, 2048, 3, max_len, SPEC_MAX_ROWS).kv_pool(Some(64 << 20))).expect("negative-control engine");
+        checkkit::build(checkkit::options(model_dir, 2048, 3, max_len, SPEC_MAX_ROWS).kv_pool(Some(64 << 20)).kv_dtype(dtype)).expect("negative-control engine");
     let unit = engine.kv_fresh(1);
     if unit == 0 {
         println!("FAIL negative controls: the KV cache is not pooled");
@@ -3174,6 +3178,10 @@ fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (
     }
 
     // ---- stage B: the prefix cache and its store ----------------------
+    // Two entries must fit: each carries up to three snapshots (the live end
+    // and two pool snapshots), whose size is the model's, not a fixed guess.
+    let snap_blocks = engine.prefix_snapshot_bytes().div_ceil(tenyak_engine::prefixstore::BLOCK) as u64;
+    let store_bytes = (16u64 << 20).max(8 * snap_blocks * tenyak_engine::prefixstore::BLOCK as u64) as usize;
     let mut sc = Scheduler::new(engine, 16, 8).expect("stage B scheduler");
     sc.enable_prefix_cache(PrefixConfig {
         checkpoints: 2,
@@ -3181,7 +3189,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (
         tail: 4,
         min_spacing: 16,
         min_split: 8,
-        store_bytes: 16 << 20,
+        store_bytes,
         ..PrefixConfig::default()
     })
     .expect("stage B prefix cache");

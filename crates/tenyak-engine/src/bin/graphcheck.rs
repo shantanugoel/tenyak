@@ -58,15 +58,18 @@ fn argmax(v: &[f32]) -> u32 {
 /// Prompt, then `steps` single-token steps on slot A, then `steps` batched
 /// steps on A and B, then `steps` 3-row steps on A.  Returns every logits
 /// vector in order.  `flip`: replace the token of single step 2.
-fn run(e: &mut Engine, prompt: &[u32], steps: usize, flip: bool) -> Vec<Vec<f32>> {
+fn run(e: &mut Engine, prompt: &[u32], steps: usize, flip: bool, slots_only: bool) -> Vec<Vec<f32>> {
     let v = e.unpadded_vocab_size();
     let mut out = Vec::new();
     let a = e.new_sequence().unwrap();
     let b = e.new_sequence().unwrap();
+    let c = slots_only.then(|| e.new_sequence().unwrap());
     let la = e.forward(a, prompt).unwrap();
     let lb = e.forward(b, &prompt[..prompt.len() / 2]).unwrap();
+    let lc = c.map(|c| e.forward(c, &prompt[..prompt.len() / 2]).unwrap());
     let mut ta = argmax(&la[la.len() - v..]);
     let mut tb = argmax(&lb[lb.len() - v..]);
+    let mut tc = lc.as_ref().map(|l| argmax(&l[l.len() - v..]));
     out.push(la);
     out.push(lb);
     for i in 0..steps {
@@ -82,13 +85,29 @@ fn run(e: &mut Engine, prompt: &[u32], steps: usize, flip: bool) -> Vec<Vec<f32>
         out.push(l);
     }
     for _ in 0..steps {
-        let toks = [ta, (ta + 7) % v as u32, (ta + 13) % v as u32];
-        let l = e.forward(a, &toks).unwrap();
-        ta = argmax(&l[l.len() - v..]);
+        if let (Some(c), Some(tc0)) = (c, tc) {
+            // NemoChonk's decode path takes one row per slot: a 3-row decode
+            // batch uses three slots, not three rows of one slot.
+            let l = e.forward_batch(&[ta, tb, tc0], &[a, b, c]).unwrap();
+            ta = argmax(&l[..v]);
+            tb = argmax(&l[v..2 * v]);
+            tc = Some(argmax(&l[2 * v..]));
+            out.push(l);
+        } else {
+            let toks = [ta, (ta + 7) % v as u32, (ta + 13) % v as u32];
+            let l = e.forward(a, &toks).unwrap();
+            ta = argmax(&l[l.len() - v..]);
+            out.push(l);
+        }
+    }
+    if let Some(l) = lc {
         out.push(l);
     }
     e.free_sequence(a);
     e.free_sequence(b);
+    if let Some(c) = c {
+        e.free_sequence(c);
+    }
     out
 }
 
@@ -451,28 +470,52 @@ fn main() {
     }
     let prompt: Vec<u32> = (0..plen).map(|i| fold_into_vocab(((i * 7919 + 13) % 150000) as u32, vocab)).collect();
 
-    // The permutation cases (T, A, B, C) and the two boundary shapes.
-    let cases: [(usize, &[usize], &[usize], &[usize]); 4] = [
-        (16, &[1, 3, 8, 4], &[4, 4, 4, 4], &[8, 1, 4, 3]),
-        (20, &[16, 2, 1, 1], &[5, 5, 5, 5], &[1, 16, 2, 1]),
-        (32, &[17, 5, 6, 4], &[4, 6, 5, 17], &[20, 4, 4, 4]),
-        (64, &[32, 16, 8, 8], &[8, 8, 16, 32], &[17, 17, 15, 15]),
-    ];
-    let row_boundary_groups: [&[usize]; 5] = [
-        &[16, 2, 1, 1],
-        &[16, 2, 1, 1],
-        &[17, 1, 1, 1],
-        &[17, 1, 1, 1],
-        &[1, 1, 1, 17],
-    ];
-    let group_boundary_groups: [&[usize]; 4] = [&[1, 3, 8, 4], &[1, 3, 8, 4], &[8, 8], &[8, 8]];
-    let long_boundary_groups: [&[usize]; 5] = [
-        &[16, 16, 16, 16],
-        &[16, 16, 16, 16],
-        &[61, 1, 1, 1],
-        &[61, 1, 1, 1],
-        &[1, 1, 1, 61],
-    ];
+    let slots_only = cfg.caps().decode_slots_only;
+    // The permutation cases (T, A, B, C) and the two boundary shapes.  For a
+    // slots-only decode path the shapes are active-slot counts (one row per
+    // slot), not row counts of one slot.
+    let cases: [(usize, &[usize], &[usize], &[usize]); 4] = if slots_only {
+        [
+            (4, &[1, 1, 1, 1], &[1, 1, 1, 1], &[1, 1, 1, 1]),
+            (3, &[1, 1, 1], &[1, 1, 1], &[1, 1, 1]),
+            (2, &[1, 1], &[1, 1], &[1, 1]),
+            (1, &[1], &[1], &[1]),
+        ]
+    } else {
+        [
+            (16, &[1, 3, 8, 4], &[4, 4, 4, 4], &[8, 1, 4, 3]),
+            (20, &[16, 2, 1, 1], &[5, 5, 5, 5], &[1, 16, 2, 1]),
+            (32, &[17, 5, 6, 4], &[4, 6, 5, 17], &[20, 4, 4, 4]),
+            (64, &[32, 16, 8, 8], &[8, 8, 16, 32], &[17, 17, 15, 15]),
+        ]
+    };
+    let row_boundary_groups: [&[usize]; 5] = if slots_only {
+        [&[1, 1, 1, 1], &[1, 1, 1, 1], &[1, 1, 1], &[1, 1, 1], &[1, 1, 1, 1]]
+    } else {
+        [
+            &[16, 2, 1, 1],
+            &[16, 2, 1, 1],
+            &[17, 1, 1, 1],
+            &[17, 1, 1, 1],
+            &[1, 1, 1, 17],
+        ]
+    };
+    let group_boundary_groups: [&[usize]; 4] = if slots_only {
+        [&[1, 1, 1, 1], &[1, 1, 1, 1], &[1, 1], &[1, 1]]
+    } else {
+        [&[1, 3, 8, 4], &[1, 3, 8, 4], &[8, 8], &[8, 8]]
+    };
+    let long_boundary_groups: [&[usize]; 5] = if slots_only {
+        [&[1, 1, 1, 1], &[1, 1, 1, 1], &[1, 1, 1], &[1, 1, 1], &[1, 1, 1, 1]]
+    } else {
+        [
+            &[16, 16, 16, 16],
+            &[16, 16, 16, 16],
+            &[61, 1, 1, 1],
+            &[61, 1, 1, 1],
+            &[1, 1, 1, 61],
+        ]
+    };
     let mut longest = longest_slot(&[&[1, 3, 8, 4]]);
     for (_, a, b, c) in cases {
         let groups = [a, a, b, c];
@@ -499,17 +542,17 @@ fn main() {
     // the counters are never reset, so each window is read as a delta
     let s0 = e.graph_stats();
     e.set_graph_max_t(0);
-    let eager = run(&mut e, &prompt, steps, false);
+    let eager = run(&mut e, &prompt, steps, false, slots_only);
     let s1 = e.graph_stats();
-    let eager2 = run(&mut e, &prompt, steps, false);
-    let flipped = run(&mut e, &prompt, steps, true);
+    let eager2 = run(&mut e, &prompt, steps, false, slots_only);
+    let flipped = run(&mut e, &prompt, steps, true, slots_only);
     e.set_graph_max_t(64);
     let s2 = e.graph_stats();
     let held_before = e.graph_count();
-    let graphed = run(&mut e, &prompt, steps, false);
+    let graphed = run(&mut e, &prompt, steps, false, slots_only);
     let s3 = e.graph_stats();
     let ngraphs = e.graph_count();
-    let graphed2 = run(&mut e, &prompt, steps, false);
+    let graphed2 = run(&mut e, &prompt, steps, false, slots_only);
     let s4 = e.graph_stats();
     let ngraphs2 = e.graph_count();
 
@@ -548,7 +591,13 @@ fn main() {
     for (case_idx, (_, a, b, c)) in cases.into_iter().enumerate() {
         for &use_batch in &[false, true] {
             let groups = [a, a, b, c];
-            let name: &'static str = if use_batch {
+            let name: &'static str = if slots_only {
+                if use_batch {
+                    ["slots=4 batch", "slots=3 batch", "slots=2 batch", "slots=1 batch"][case_idx]
+                } else {
+                    ["slots=4 rows", "slots=3 rows", "slots=2 rows", "slots=1 rows"][case_idx]
+                }
+            } else if use_batch {
                 ["T=16 batch", "T=20 batch", "T=32 batch", "T=64 batch"][case_idx]
             } else {
                 ["T=16 all rows", "T=20 all rows", "T=32 all rows", "T=64 all rows"][case_idx]

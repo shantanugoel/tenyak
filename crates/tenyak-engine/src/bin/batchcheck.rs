@@ -66,9 +66,6 @@ impl Call {
     fn map(&self) -> HashMap<&str, &Vec<f32>> {
         self.caps.iter().map(|(n, v)| (n.as_str(), v)).collect()
     }
-    fn map_i(&self) -> HashMap<&str, &Vec<i64>> {
-        self.caps_i.iter().map(|(n, v)| (n.as_str(), v)).collect()
-    }
 }
 
 /// Deterministic, distinct per slot, with EOS tokens so the PLE n-gram context
@@ -233,44 +230,48 @@ fn main() {
     };
 
     for (bi, call) in batched.iter().enumerate() {
-        let total_rows: usize = call.groups.iter().map(|g| g.1).sum();
         let bm = call.map();
-        let bmi = call.map_i();
         for &(slot, si) in &plan[bi] {
-            let (start, len) = call.groups[slot];
             let seq = &sequential[slot][si];
-            let sm = seq.map();
 
-            for (name, want) in &sm {
-                let Some(got) = bm.get(name) else {
-                    println!("FAIL: batched call {bi} has no capture {name}");
-                    ok = false;
-                    continue;
-                };
+            for (name, want) in &seq.caps {
+                if name == "logits" {
+                    continue; // compared once per group below from the returned logits
+                }
                 if is_state(name) {
                     // group-0-only state: only slot 0's is captured in the batch
                     if slot != 0 {
                         continue;
                     }
+                    let Some(got) = bm.get(name.as_str()) else {
+                        println!("FAIL: batched call {bi} has no capture {name}");
+                        ok = false;
+                        continue;
+                    };
                     let Diff { max_abs: m, scale, .. } = diff(got, want);
                     note(&mut ok, &mut checked, &mut worst, name, bi, slot, m, scale);
                     continue;
                 }
-                let per = got.len() / total_rows;
-                assert_eq!(per * total_rows, got.len(), "{name}: not row-divisible");
-                let g = &got[start * per..(start + len) * per];
+                let Some(g) = capture_for_slot(call, &call.caps, name, slot) else {
+                    println!("FAIL: batched call {bi} has no capture {name} for slot {slot}");
+                    ok = false;
+                    continue;
+                };
+                if g.len() != want.len() {
+                    println!("FAIL {name} call {bi} slot {slot}: capture length {} vs {}", g.len(), want.len());
+                    ok = false;
+                    continue;
+                }
                 let Diff { max_abs: m, scale, .. } = diff(g, want);
                 note(&mut ok, &mut checked, &mut worst, name, bi, slot, m, scale);
             }
 
-            for (name, want) in &seq.map_i() {
-                let Some(got) = bmi.get(name) else {
-                    println!("FAIL: batched call {bi} has no int capture {name}");
+            for (name, want) in &seq.caps_i {
+                let Some(g) = capture_for_slot(call, &call.caps_i, name, slot) else {
+                    println!("FAIL: batched call {bi} has no int capture {name} for slot {slot}");
                     ok = false;
                     continue;
                 };
-                let per = got.len() / total_rows;
-                let g = &got[start * per..(start + len) * per];
                 checked += 1;
                 if g != want.as_slice() {
                     ok = false;
@@ -314,33 +315,29 @@ fn main() {
         }
         let out = engine.forward_batch(&ctoks, &ids).expect("control prefill");
         let ccall = Call::take(&mut engine, groups.clone(), out);
-        let bm = ccall.map();
-        let bmi = ccall.map_i();
         let seq = &sequential[1][0];
-        for (name, want) in &seq.map() {
-            if is_state(name) {
+        for (name, want) in &seq.caps {
+            if is_state(name) || name == "logits" {
                 continue;
             }
-            let Some(got) = bm.get(name) else {
+            let Some(g) = capture_for_slot(&ccall, &ccall.caps, name, 1) else {
                 control_differ += 1;
                 continue;
             };
-            let (start, len) = ccall.groups[1];
-            let per = got.len() / lens.iter().sum::<usize>();
-            let g = &got[start * per..(start + len) * per];
+            if g.len() != want.len() {
+                control_differ += 1;
+                continue;
+            }
             let Diff { max_abs: m, scale, .. } = diff(g, want);
             if over_bound(rel_err(m, scale)) {
                 control_differ += 1;
             }
         }
-        for (name, want) in &seq.map_i() {
-            let Some(got) = bmi.get(name) else {
+        for (name, want) in &seq.caps_i {
+            let Some(g) = capture_for_slot(&ccall, &ccall.caps_i, name, 1) else {
                 control_differ += 1;
                 continue;
             };
-            let (start, len) = ccall.groups[1];
-            let per = got.len() / lens.iter().sum::<usize>();
-            let g = &got[start * per..(start + len) * per];
             if g != want.as_slice() {
                 control_differ += 1;
             }
@@ -431,23 +428,60 @@ fn over_bound(rel: f32) -> bool {
     rel.is_nan() || rel > 0.02
 }
 
+/// The batched capture named `name` for `slot`.  Most runners capture one
+/// buffer for the whole call in row-major order (`[total_rows][width]`).
+/// NemoChonk's non-decode path runs one group at a time into a workspace that
+/// is reused, so it appends one capture per group; then `slot`'s capture is
+/// the entry at its group's index.
+fn capture_for_slot<'a, T>(
+    call: &Call,
+    caps: &'a [(String, Vec<T>)],
+    name: &str,
+    slot: usize,
+) -> Option<&'a [T]> {
+    let total: usize = call.groups.iter().map(|g| g.1).sum();
+    let count = caps.iter().filter(|(n, _)| n == name).count();
+    let (start, len) = *call.groups.get(slot)?;
+    if count == 1 {
+        let (_, v) = caps.iter().find(|(n, _)| n == name)?;
+        let per = v.len() / total;
+        return (per * total == v.len()).then(|| &v[start * per..(start + len) * per]);
+    }
+    if count == call.groups.len() {
+        let idx = call.groups.iter().position(|g| *g == (start, len)).unwrap_or(slot);
+        return caps.iter().filter(|(n, _)| n == name).nth(idx).map(|(_, v)| v.as_slice());
+    }
+    None
+}
+
+fn unique_names<T>(caps: &[(String, Vec<T>)]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (n, _) in caps {
+        if !out.contains(&n.as_str()) {
+            out.push(n.as_str());
+        }
+    }
+    out
+}
+
 /// Print, for the prefill call, the first float capture (in forward order) of `slot` that differs
 /// at all and the first one over the 2 % bound.  Never changes the verdict.
 fn first_difference(call: &Call, seq: &Call, slot: usize) {
-    let total: usize = call.groups.iter().map(|g| g.1).sum();
-    let (start, len) = call.groups[slot];
     let bm = call.map();
     let (mut first, mut over) = (None, None);
     for (name, want) in &seq.caps {
-        let Some(got) = bm.get(name.as_str()) else { continue }; // already a FAIL line
+        if name == "logits" {
+            continue;
+        }
         let g = if is_state(name) {
             if slot != 0 {
                 continue;
             }
+            let Some(got) = bm.get(name.as_str()) else { continue }; // already a FAIL line
             got.as_slice()
         } else {
-            let per = got.len() / total;
-            &got[start * per..(start + len) * per]
+            let Some(got) = capture_for_slot(call, &call.caps, name, slot) else { continue };
+            got
         };
         if same_bits(g, want) {
             continue;
@@ -500,12 +534,6 @@ fn isolation_run(engine: &mut Engine, changed: Option<usize>, vocab: usize, eos:
     calls
 }
 
-/// `slot`'s rows of a capture with `total` rows; None when it is not row-divisible.
-fn rows_of<T>(v: &[T], (start, len): (usize, usize), total: usize) -> Option<&[T]> {
-    let per = v.len() / total;
-    (per * total == v.len()).then(|| &v[start * per..(start + len) * per])
-}
-
 /// Slot separation, bit for bit: the same calls with one slot's prefill tokens changed must leave
 /// every other slot's captures and logits unchanged, through the decode steps that read the state.
 fn isolation(engine: &mut Engine, vocab: usize, eos: u64) -> bool {
@@ -515,8 +543,7 @@ fn isolation(engine: &mut Engine, vocab: usize, eos: u64) -> bool {
         let b = isolation_run(engine, Some(p), vocab, eos);
         let (mut same, mut moved) = (0usize, 0usize);
         for (c, (ca, cb)) in a.iter().zip(&b).enumerate() {
-            let total: usize = ca.groups.iter().map(|g| g.1).sum();
-            let (bf, bi) = (cb.map(), cb.map_i());
+            let bf = cb.map();
             if ca.caps.len() != cb.caps.len() || ca.caps_i.len() != cb.caps_i.len() || ca.logits.len() != cb.logits.len() {
                 println!("FAIL isolation call {c} (slot {p} changed): the two runs captured different tensors");
                 ok = false;
@@ -531,21 +558,29 @@ fn isolation(engine: &mut Engine, vocab: usize, eos: u64) -> bool {
                     }
                     _ => Some("missing or length mismatch".to_string()),
                 };
-                for (name, x) in &ca.caps {
-                    let y = bf.get(name.as_str()).map(|y| y.as_slice());
-                    if is_state(name) {
-                        // slot 0's state only; the changed slot's own state is not evidence
-                        if s == 0 && p != 0 {
-                            found.push((name, float(Some(x), y)));
-                        }
-                        continue;
+                for name in unique_names(&ca.caps) {
+                    if name == "logits" {
+                        continue; // compared per slot below from the returned logits
                     }
-                    let at = ca.groups[s];
-                    found.push((name, float(rows_of(x, at, total), y.and_then(|y| rows_of(y, at, total)))));
+                    let x = if is_state(name) {
+                        if s == 0 && p != 0 {
+                            ca.caps.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        capture_for_slot(ca, &ca.caps, name, s)
+                    };
+                    let y = if is_state(name) {
+                        bf.get(name).map(|v| v.as_slice())
+                    } else {
+                        capture_for_slot(cb, &cb.caps, name, s)
+                    };
+                    found.push((name, float(x, y)));
                 }
-                for (name, x) in &ca.caps_i {
-                    let x = rows_of(x, ca.groups[s], total);
-                    let y = bi.get(name.as_str()).and_then(|y| rows_of(y, ca.groups[s], total));
+                for name in unique_names(&ca.caps_i) {
+                    let x = capture_for_slot(ca, &ca.caps_i, name, s);
+                    let y = capture_for_slot(cb, &cb.caps_i, name, s);
                     found.push((name, match (x, y) {
                         (Some(x), Some(y)) if x.len() == y.len() => {
                             let n = x.iter().zip(y).filter(|(x, y)| x != y).count();
