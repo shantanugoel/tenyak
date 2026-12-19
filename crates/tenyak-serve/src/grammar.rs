@@ -77,7 +77,15 @@ fn token_words(tok: &Tokenizer, vocab: usize) -> Vec<Vec<u8>> {
         .map(|id| {
             let mut w = vec![TokTrie::SPECIAL_TOKEN_MARKER];
             if let Some(name) = specials.get(&id) {
-                w.extend_from_slice(name.as_bytes());
+                if tok.chat_format() == ChatFormat::Mistral {
+                    match *name {
+                        "[THINK]" => w.extend_from_slice(b"<MISTRAL_THINK_OPEN>"),
+                        "[/THINK]" => w.extend_from_slice(b"<MISTRAL_THINK_CLOSE>"),
+                        other => w.extend_from_slice(other.as_bytes()),
+                    }
+                } else {
+                    w.extend_from_slice(name.as_bytes());
+                }
             } else if (id as usize) < n_base {
                 return core.token_bytes(id).unwrap_or_default().to_vec();
             } else {
@@ -242,6 +250,7 @@ pub fn build_lark(
     let g = match format.caps().grammar {
         GrammarDialect::ToolCallXml => build_lark_qwen4(spec, toks, forced, any_strict)?,
         GrammarDialect::MessageBlocks => build_lark_inkling2(spec, forced, any_strict, thinking)?,
+        GrammarDialect::ToolCallArgs => build_lark_mistral(spec, toks, forced, any_strict)?,
         GrammarDialect::Unsupported => {
             return Err(format!("chat grammars are not implemented for {}", format.name()))
         }
@@ -259,6 +268,11 @@ pub fn free_lark(format: ChatFormat) -> Result<String, String> {
              block: {MESSAGE_MODEL} FREE? ({CONTENT_THINKING} | {CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT} | {CONTENT_INVOKE_TOOL_JSON}) FREE {END_MESSAGE}\n\
              start: block*\n"
         )),
+        GrammarDialect::ToolCallArgs => Ok(
+            "FREE: /(?s:.*)/\n\
+             think: <MISTRAL_THINK_OPEN> FREE <MISTRAL_THINK_CLOSE>\n\
+             start: think? FREE\n".to_string()
+        ),
         GrammarDialect::Unsupported => {
             Err(format!("chat grammars are not implemented for {}", format.name()))
         }
@@ -422,6 +436,94 @@ fn inkling2_tool_rules(
         "args{i}: %json {}\n\
          call{i}: {MESSAGE_MODEL} {name_lit} {CONTENT_INVOKE_TOOL_JSON} {prefix_lit} args{i} \"}}\" {END_MESSAGE}\n",
         json_text(&args_schema)
+    ));
+    Ok(())
+}
+
+fn build_lark_mistral(
+    spec: &Spec,
+    toks: Option<ToolTokens>,
+    forced: bool,
+    any_strict: bool,
+) -> Result<String, String> {
+    let content = spec.json.as_ref().map(|s| format!("%json {}", json_text(s)));
+    let uses_tools = forced || !spec.tools.is_empty() && (any_strict || content.is_some());
+    let mut g = String::from("SAFE_WS: /[ \\t\\r\\n]{1,8}/\nFREE: /(?s:.*)/\nthink: <MISTRAL_THINK_OPEN> FREE <MISTRAL_THINK_CLOSE>\n");
+    if uses_tools {
+        let toks = toks.ok_or("this tokenizer has no [TOOL_CALLS] / [ARGS] control tokens")?;
+        let mut alts = Vec::new();
+        match &spec.choice {
+            ToolChoice::Named(name) => {
+                let (i, t) = spec
+                    .tools
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| &t.name == name)
+                    .expect("checked above");
+                mistral_tool_rules(&mut g, i, t, toks)?;
+                alts.push(format!("call{i}"));
+            }
+            _ => {
+                for (i, t) in spec.tools.iter().enumerate() {
+                    mistral_tool_rules(&mut g, i, t, toks)?;
+                    alts.push(format!("call{i}"));
+                }
+            }
+        }
+        g.push_str(&format!("call: {}\n", alts.join(" | ")));
+        let many = spec.parallel && !matches!(spec.choice, ToolChoice::Named(_));
+        g.push_str(if many { "calls: call (call)*\n" } else { "calls: call\n" });
+        if forced {
+            g.push_str("start: think? calls\n");
+        } else if let Some(c) = content {
+            g.push_str(&format!("json_body: SAFE_WS? {c}\n"));
+            g.push_str(r#"pretool: (/[ \t\r\n]+/ | /[^{\[\s](.|\n)*/)+"#);
+            g.push('\n');
+            g.push_str("start: think? (json_body | pretool? calls)\n");
+        } else {
+            g.push_str("content: /(?s:.+)/\n");
+            g.push_str("start: think? (content | content? calls)\n");
+        }
+    } else {
+        let c = content.expect("a content schema");
+        g.push_str(&format!("json_body: SAFE_WS? {c}\nstart: think? json_body\n"));
+    }
+    Ok(g)
+}
+
+fn mistral_tool_rules(
+    g: &mut String,
+    i: usize,
+    t: &ToolDef,
+    toks: ToolTokens,
+) -> Result<(), String> {
+    let schema = if !t.strict {
+        json!({"type": "object"})
+    } else {
+        match &t.parameters {
+            None | Some(Value::Null) | Some(Value::Bool(true)) => {
+                json!({"type": "object", "properties": {}, "additionalProperties": false})
+            }
+            Some(Value::Object(m)) if m.is_empty() => {
+                json!({"type": "object", "properties": {}, "additionalProperties": false})
+            }
+            Some(v @ Value::Object(_)) => v.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "tool {:?}: parameters must be a JSON schema object",
+                    t.name
+                ))
+            }
+        }
+    };
+    let name_lit = lit(&t.name);
+    g.push_str(&format!(
+        "args{i}: %json {}\n\
+         call{i}: <[{}]> SAFE_WS? {} <[{}]> SAFE_WS? args{i} SAFE_WS?\n",
+        json_text(&schema),
+        toks.open,
+        name_lit,
+        toks.close
     ));
     Ok(())
 }
@@ -803,6 +905,7 @@ mod tests {
         for thinking in [true, false] {
             assert!(build_lark(ChatFormat::Qwen4, &spec, None, thinking).unwrap().is_none());
             assert!(build_lark(ChatFormat::Inkling2, &spec, None, thinking).unwrap().is_none());
+            assert!(build_lark(ChatFormat::Mistral, &spec, None, thinking).unwrap().is_none());
         }
     }
 
@@ -1029,6 +1132,125 @@ mod tests {
             &untyped_lark,
             "<|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":123}<|end_message|>"
         ));
+    }
+
+    #[test]
+    fn mistral_grammar_allows_optional_thinking_schema_and_tool_args() {
+        let tok = crate::test_tok::mistral();
+        let eos = tok.special_token_id("</s>").unwrap();
+        let g = Grammars::new(tok.clone(), 262_144, eos);
+        let toks = Some(ToolTokens {
+            open: tok.special_token_id("[TOOL_CALLS]").unwrap(),
+            close: tok.special_token_id("[ARGS]").unwrap(),
+        });
+
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        let lark = build_lark(ChatFormat::Mistral, &schema_spec(schema.clone()), None, true)
+            .unwrap()
+            .unwrap();
+        let accepts = |lark: &str, text: &str| {
+            let mut m = g.compile(lark).unwrap();
+            let ids = tok.encode(text);
+            m.try_consume_tokens(&ids).unwrap() == ids.len()
+                && m.is_accepting().unwrap()
+                && m.compute_mask_or_eos().unwrap().is_allowed(eos)
+        };
+        assert!(accepts(&lark, "{\"a\": 1}"));
+        assert!(accepts(&lark, "[THINK]let me think[/THINK]{\"a\": 1}"));
+        assert!(!accepts(&lark, "[THINK]let me think[/THINK]"));
+        assert!(!accepts(&lark, "{\"a\": \"bad\"}"));
+        // Mistral reasoning cannot be turned off, so thinking stays optional
+        // in the grammar even with the request's thinking flag off.
+        let lark_off = build_lark(ChatFormat::Mistral, &schema_spec(schema.clone()), None, false)
+            .unwrap()
+            .unwrap();
+        assert!(accepts(&lark_off, "[THINK]hmm[/THINK]{\"a\": 1}"));
+
+        let weather = tool(
+            "get_weather",
+            json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer", "minimum": 1}},
+                "required": ["city"],
+                "additionalProperties": false
+            }),
+            true,
+        );
+        let forced = Spec {
+            json: None,
+            tools: vec![weather.clone()],
+            choice: ToolChoice::Required,
+            parallel: true,
+        };
+        let tool_lark = build_lark(ChatFormat::Mistral, &forced, toks, true)
+            .unwrap()
+            .unwrap();
+        let call = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"days\":2}";
+        assert!(accepts(&tool_lark, call));
+        assert!(accepts(
+            &tool_lark,
+            "[THINK]checking[/THINK][TOOL_CALLS] get_weather[ARGS] {\"city\": \"Oslo\"} "
+        ));
+        assert!(accepts(
+            &tool_lark,
+            &format!("{call}[TOOL_CALLS]get_weather[ARGS]{{\"city\":\"Oslo\"}}")
+        ));
+        assert!(!accepts(&tool_lark, "plain text"));
+        assert!(!accepts(
+            &tool_lark,
+            "[TOOL_CALLS]other_tool[ARGS]{\"city\":\"Paris\"}"
+        ));
+        assert!(!accepts(
+            &tool_lark,
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"days\":-1}"
+        ));
+
+        let single = Spec { parallel: false, ..forced.clone() };
+        let single_lark = build_lark(ChatFormat::Mistral, &single, toks, true)
+            .unwrap()
+            .unwrap();
+        assert!(!accepts(
+            &single_lark,
+            &format!("{call}[TOOL_CALLS]get_weather[ARGS]{{\"city\":\"Oslo\"}}")
+        ));
+
+        let named = Spec { choice: ToolChoice::Named("get_weather".into()), ..forced };
+        let named_lark = build_lark(ChatFormat::Mistral, &named, toks, true)
+            .unwrap()
+            .unwrap();
+        assert!(accepts(&named_lark, call));
+
+        let strict_auto = Spec {
+            json: None,
+            tools: vec![weather.clone()],
+            choice: ToolChoice::Auto,
+            parallel: true,
+        };
+        let auto_lark = build_lark(ChatFormat::Mistral, &strict_auto, toks, true)
+            .unwrap()
+            .unwrap();
+        assert!(accepts(&auto_lark, "Sunny today."));
+        assert!(accepts(&auto_lark, call));
+        assert!(accepts(&auto_lark, &format!("Let me look that up. {call}")));
+
+        let schema_and_tools = Spec {
+            json: Some(schema.clone()),
+            tools: vec![weather],
+            choice: ToolChoice::Auto,
+            parallel: true,
+        };
+        let union_lark = build_lark(ChatFormat::Mistral, &schema_and_tools, toks, true)
+            .unwrap()
+            .unwrap();
+        assert!(accepts(&union_lark, "{\"a\": 1}"));
+        assert!(accepts(&union_lark, call));
+        assert!(accepts(&union_lark, &format!("Calling: {call}")));
+        assert!(!accepts(&union_lark, "plain text"));
     }
 
     fn schema_spec(s: Value) -> Spec {

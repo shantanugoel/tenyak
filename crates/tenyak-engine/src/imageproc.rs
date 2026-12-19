@@ -609,6 +609,259 @@ pub fn resize_bicubic(src: &RgbImage, new_w: u32, new_h: u32) -> RgbImage {
 }
 
 // ---------------------------------------------------------------------------
+// OpenCV INTER_AREA for f32 RGB
+// ---------------------------------------------------------------------------
+
+/// Resize an RGB `f32` image in row-major HWC order with OpenCV's
+/// `INTER_AREA`, as `cv2.resize(..., interpolation=cv2.INTER_AREA)` does on a
+/// `float32` array (the filter `mistral-common` uses).  Both the input and
+/// output are `(height, width, 3)` row-major and the input values are left on
+/// the processor's `f32` scale (the caller normalises afterwards).
+///
+/// OpenCV has four paths for `INTER_AREA`:
+/// * equal size: a plain copy;
+/// * downscaling in both axes by exact integers: a box sum times `1 / area`;
+/// * downscaling in both axes by non-integers: the weighted `DecimateAlpha`
+///   box filter;
+/// * anything else (including any upscale): `area_mode` bilinear weights.
+///
+/// The arithmetic follows OpenCV's `f32` paths, including the contracted
+/// `mul_add` rounding used by its compiled kernels, and matches cv2's CPU
+/// output bit for bit.
+pub fn resize_area_rgb_f32(src: &[f32], width: u32, height: u32, new_w: u32, new_h: u32) -> Vec<f32> {
+    let sw = width as usize;
+    let sh = height as usize;
+    let dw = new_w as usize;
+    let dh = new_h as usize;
+    assert_eq!(src.len(), sw * sh * CHANNELS, "source buffer has the wrong length");
+    assert!(dw > 0 && dh > 0, "resize target must be non-zero");
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    // These are `inv_scale_x` and `inv_scale_y` in cv::resize: dst / src.
+    let inv_scale_x = dw as f64 / sw as f64;
+    let inv_scale_y = dh as f64 / sh as f64;
+    let scale_x = 1.0 / inv_scale_x;
+    let scale_y = 1.0 / inv_scale_y;
+    let iscale_x = round_half_even(scale_x).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let iscale_y = round_half_even(scale_y).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let is_area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
+        && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
+    if scale_x >= 1.0 && scale_y >= 1.0 {
+        if is_area_fast && iscale_x > 0 && iscale_y > 0 {
+            return resize_area_fast(src, sw, dw, dh, iscale_x as usize, iscale_y as usize);
+        }
+        return resize_area_decimate(src, sw, sh, dw, dh, scale_x, scale_y);
+    }
+    resize_area_linear(src, sw, sh, dw, dh, scale_x, scale_y, inv_scale_x, inv_scale_y)
+}
+
+fn resize_area_fast(
+    src: &[f32],
+    sw: usize,
+    dw: usize,
+    dh: usize,
+    sx_n: usize,
+    sy_n: usize,
+) -> Vec<f32> {
+    let area = sx_n * sy_n;
+    let inv_area = 1.0f32 / area as f32;
+    let mut ofs = Vec::with_capacity(area);
+    for sy in 0..sy_n {
+        for sx in 0..sx_n {
+            ofs.push((sy * sw + sx) * CHANNELS);
+        }
+    }
+    let mut out = vec![0.0f32; dw * dh * CHANNELS];
+    for dy in 0..dh {
+        let sy0 = dy * sy_n;
+        for dx in 0..dw {
+            let sx0 = dx * sx_n;
+            let base = (sy0 * sw + sx0) * CHANNELS;
+            for c in 0..CHANNELS {
+                let mut sum = 0.0f32;
+                let mut k = 0usize;
+                // The 4-wide unrolled sum (with OpenCV's left-to-right
+                // grouping) followed by the tail.
+                while k + 4 <= area {
+                    let g = ((src[base + ofs[k] + c] + src[base + ofs[k + 1] + c])
+                        + src[base + ofs[k + 2] + c])
+                        + src[base + ofs[k + 3] + c];
+                    sum += g;
+                    k += 4;
+                }
+                while k < area {
+                    sum += src[base + ofs[k] + c];
+                    k += 1;
+                }
+                out[(dy * dw + dx) * CHANNELS + c] = sum * inv_area;
+            }
+        }
+    }
+    out
+}
+
+/// `computeResizeAreaTab` for one axis, returning each output cell's
+/// `(source_pixel, alpha)` taps in OpenCV's order.
+fn area_taps(ssize: usize, dsize: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
+    let mut out = Vec::with_capacity(dsize);
+    for dx in 0..dsize {
+        let mut taps = Vec::new();
+        let fsx1 = dx as f64 * scale;
+        let fsx2 = fsx1 + scale;
+        let cell_width = scale.min(ssize as f64 - fsx1);
+        let sx2 = (fsx2.floor() as i64).min(ssize as i64 - 1);
+        let sx1 = (fsx1.ceil() as i64).min(sx2);
+        if sx1 as f64 - fsx1 > 1e-3 {
+            let alpha = ((sx1 as f64 - fsx1) / cell_width) as f32;
+            taps.push(((sx1 - 1) as usize, alpha));
+        }
+        for sx in sx1..sx2 {
+            taps.push((sx as usize, (1.0 / cell_width) as f32));
+        }
+        if fsx2 - sx2 as f64 > 1e-3 {
+            let a = ((fsx2 - sx2 as f64).min(1.0).min(cell_width) / cell_width) as f32;
+            taps.push((sx2 as usize, a));
+        }
+        out.push(taps);
+    }
+    out
+}
+
+fn resize_area_decimate(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    scale_x: f64,
+    scale_y: f64,
+) -> Vec<f32> {
+    let xtab = area_taps(sw, dw, scale_x);
+    let ytab = area_taps(sh, dh, scale_y);
+    let width = dw * CHANNELS;
+    let mut out = vec![0.0f32; width * dh];
+    let mut buf = vec![0.0f32; width];
+    let mut sum = vec![0.0f32; width];
+    for dy in 0..dh {
+        for (j, &(sy, beta)) in ytab[dy].iter().enumerate() {
+            buf.fill(0.0);
+            let row = &src[sy * sw * CHANNELS..(sy + 1) * sw * CHANNELS];
+            for dx in 0..dw {
+                for &(sx, alpha) in &xtab[dx] {
+                    let s = &row[sx * CHANNELS..sx * CHANNELS + CHANNELS];
+                    let d = &mut buf[dx * CHANNELS..dx * CHANNELS + CHANNELS];
+                    d[0] = s[0].mul_add(alpha, d[0]);
+                    d[1] = s[1].mul_add(alpha, d[1]);
+                    d[2] = s[2].mul_add(alpha, d[2]);
+                }
+            }
+            if j == 0 {
+                for k in 0..width {
+                    sum[k] = beta * buf[k];
+                }
+            } else {
+                for k in 0..width {
+                    sum[k] = buf[k].mul_add(beta, sum[k]);
+                }
+            }
+        }
+        out[dy * width..(dy + 1) * width].copy_from_slice(&sum);
+    }
+    out
+}
+
+fn resize_area_linear(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    scale_x: f64,
+    scale_y: f64,
+    inv_scale_x: f64,
+    inv_scale_y: f64,
+) -> Vec<f32> {
+    // Horizontal coefficients: OpenCV fills xofs/alpha per output pixel and
+    // switches to a one-tap copy at the first pixel whose sx reaches the last
+    // source column (`xmax`).
+    struct XTap {
+        sx: usize,
+        a0: f32,
+        a1: f32,
+        copy: bool,
+    }
+    let mut xtaps = Vec::with_capacity(dw);
+    let mut first_boundary: Option<usize> = None;
+    for dx in 0..dw {
+        let mut sx = (dx as f64 * scale_x).floor() as i32;
+        let mut fx = ((dx + 1) as f64 - (sx + 1) as f64 * inv_scale_x) as f32;
+        fx = if fx <= 0.0 { 0.0 } else { fx - (fx.floor() as i32) as f32 };
+        if sx + 1 >= sw as i32 {
+            if first_boundary.is_none() {
+                first_boundary = Some(dx);
+            }
+            if sx >= sw as i32 - 1 {
+                fx = 0.0;
+                sx = sw as i32 - 1;
+            }
+        }
+        let copy = first_boundary.is_some_and(|b| dx >= b);
+        let sx = sx.clamp(0, sw as i32 - 1) as usize;
+        let (a0, a1) = if copy { (1.0, 0.0) } else { (1.0 - fx, fx) };
+        xtaps.push(XTap { sx, a0, a1, copy });
+    }
+
+    // Vertical coefficients: sy0 = floor(dy * scale_y), fy as OpenCV's
+    // area-mode formula, both rows clipped to the source height.
+    let mut ytaps = Vec::with_capacity(dh);
+    for dy in 0..dh {
+        let sy = (dy as f64 * scale_y).floor() as i32;
+        let mut fy = ((dy + 1) as f64 - (sy + 1) as f64 * inv_scale_y) as f32;
+        fy = if fy <= 0.0 { 0.0 } else { fy - (fy.floor() as i32) as f32 };
+        let y0 = sy.clamp(0, sh as i32 - 1) as usize;
+        let y1 = (sy + 1).clamp(0, sh as i32 - 1) as usize;
+        ytaps.push((y0, y1, 1.0 - fy, fy));
+    }
+
+    let width = dw * CHANNELS;
+    let mut h0 = vec![0.0f32; width];
+    let mut h1 = vec![0.0f32; width];
+    let mut out = vec![0.0f32; width * dh];
+    let horiz = |row: &[f32], dst: &mut [f32]| {
+        for dx in 0..dw {
+            let t = &xtaps[dx];
+            let d = &mut dst[dx * CHANNELS..dx * CHANNELS + CHANNELS];
+            if t.copy {
+                let s = &row[t.sx * CHANNELS..t.sx * CHANNELS + CHANNELS];
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+            } else {
+                let p = &row[t.sx * CHANNELS..t.sx * CHANNELS + 2 * CHANNELS];
+                d[0] = p[0].mul_add(t.a0, p[CHANNELS] * t.a1);
+                d[1] = p[1].mul_add(t.a0, p[CHANNELS + 1] * t.a1);
+                d[2] = p[2].mul_add(t.a0, p[CHANNELS + 2] * t.a1);
+            }
+        }
+    };
+    for dy in 0..dh {
+        let (y0, y1, b0, b1) = ytaps[dy];
+        horiz(&src[y0 * sw * CHANNELS..(y0 + 1) * sw * CHANNELS], &mut h0);
+        if y1 == y0 {
+            h1.copy_from_slice(&h0);
+        } else {
+            horiz(&src[y1 * sw * CHANNELS..(y1 + 1) * sw * CHANNELS], &mut h1);
+        }
+        let o = &mut out[dy * width..(dy + 1) * width];
+        for k in 0..width {
+            o[k] = h0[k].mul_add(b0, h1[k] * b1);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // rescale + normalise + patchify
 // ---------------------------------------------------------------------------
 
@@ -1038,7 +1291,7 @@ fn shift_for_div_255(a: u32) -> u32 {
 }
 
 /// `ImagingAlphaComposite` (`AlphaComposite.c`) with `dst` = opaque white.
-fn alpha_over_white(src: [u8; 3], a: u8) -> [u8; 3] {
+pub(crate) fn alpha_over_white(src: [u8; 3], a: u8) -> [u8; 3] {
     if a == 0 {
         return [255, 255, 255];
     }

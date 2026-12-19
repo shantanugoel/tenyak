@@ -1,5 +1,4 @@
-//! Chat encoding protocols for Qwen4 and Inkling-2-Mini (Mistral's template is
-//! not implemented yet and refuses to render).
+//! Chat encoding protocols for Qwen4, Inkling-2-Mini and Mistral v15 (Tekken).
 //!
 //! Each protocol renders a conversation into a list of [`Segment`]s; every
 //! segment carries an `allow_special` flag that decides whether control
@@ -8,6 +7,7 @@
 //! control-token strings in user text from becoming special token IDs.
 
 mod inkling2;
+mod mistral;
 mod qwen4;
 
 use std::collections::HashMap;
@@ -40,6 +40,8 @@ pub enum GrammarDialect {
     ToolCallXml,
     /// Responses are message/content special-token blocks.
     MessageBlocks,
+    /// Tool calls are `[TOOL_CALLS]name[ARGS]json` blocks (Mistral v15).
+    ToolCallArgs,
     /// No grammar builder for this format (yet).
     Unsupported,
 }
@@ -51,6 +53,8 @@ pub enum StreamProtocol {
     ThinkToolTags,
     /// `message_model` / content-phase special-token messages.
     MessagePhases,
+    /// `[THINK]`/`[/THINK]` and `[TOOL_CALLS]` / `[ARGS]` markers.
+    ThinkArgsTags,
     /// No streaming parser for this format (yet).
     Unsupported,
 }
@@ -62,6 +66,74 @@ pub enum ImagePlaceholders {
     SpatialMerge,
     /// One placeholder per grid cell.
     GridCells,
+    /// Row-wise merged cells: `cols` `[IMG]` tokens then `[IMG_BREAK]` per
+    /// row, with the last row ending in `[IMG_END]` (Mistral).
+    MistralRows,
+}
+
+impl ImagePlaceholders {
+    /// Number of prompt tokens one image with patch grid `[t, h, w]` occupies.
+    pub fn token_count(self, grid: [u32; 3], spatial_merge_size: usize) -> std::result::Result<usize, String> {
+        let merge = spatial_merge_size.max(1) as u64;
+        match self {
+            ImagePlaceholders::SpatialMerge => {
+                let count = grid[0] as u64 * grid[1] as u64 * grid[2] as u64 / (merge * merge);
+                usize::try_from(count).map_err(|_| "image token count overflows".to_string())
+            }
+            ImagePlaceholders::GridCells => {
+                let count = grid[1] as u64 * grid[2] as u64;
+                usize::try_from(count).map_err(|_| "image token count overflows".to_string())
+            }
+            ImagePlaceholders::MistralRows => {
+                let (rows, cols) = row_grid(grid, spatial_merge_size)?;
+                rows.checked_mul(cols + 1).ok_or_else(|| "image token count overflows".to_string())
+            }
+        }
+    }
+
+    /// Expand one image placeholder token into the prompt token layout for a
+    /// patch grid `[t, h, w]`.  Mistral's row layout needs the break and end
+    /// token ids; the other layouts only use `image_token`.
+    pub fn expand(
+        self,
+        grid: [u32; 3],
+        spatial_merge_size: usize,
+        image_token: u32,
+        image_break_token: Option<u32>,
+        image_end_token: Option<u32>,
+    ) -> std::result::Result<Vec<u32>, String> {
+        match self {
+            ImagePlaceholders::SpatialMerge | ImagePlaceholders::GridCells => {
+                let count = self.token_count(grid, spatial_merge_size)?;
+                Ok(vec![image_token; count])
+            }
+            ImagePlaceholders::MistralRows => {
+                let (rows, cols) = row_grid(grid, spatial_merge_size)?;
+                let brk = image_break_token.ok_or_else(|| "image_break_token is missing".to_string())?;
+                let end = image_end_token.ok_or_else(|| "image_end_token is missing".to_string())?;
+                let mut out = Vec::with_capacity(rows * (cols + 1));
+                for row in 0..rows {
+                    out.extend(std::iter::repeat_n(image_token, cols));
+                    out.push(if row + 1 == rows { end } else { brk });
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn row_grid(grid: [u32; 3], spatial_merge_size: usize) -> std::result::Result<(usize, usize), String> {
+    let merge = spatial_merge_size.max(1);
+    let h = grid[1] as usize;
+    let w = grid[2] as usize;
+    if !h.is_multiple_of(merge) || !w.is_multiple_of(merge) {
+        return Err(format!("image patch grid {h}x{w} is not divisible by the spatial merge size {merge}"));
+    }
+    let (rows, cols) = (h / merge, w / merge);
+    if rows == 0 || cols == 0 {
+        return Err("image has an empty patch grid".to_string());
+    }
+    Ok((rows, cols))
 }
 
 /// What starts a message in a rendered segment stream.
@@ -90,12 +162,15 @@ pub struct ChatFormatCaps {
     pub opens_thinking_in_prompt: bool,
     pub tool_delimiters: (&'static str, &'static str),
     pub image_token_name: Option<&'static str>,
+    pub image_break_token_name: Option<&'static str>,
     pub vision_end_token: Option<&'static str>,
     pub role_start: RoleStartMarkers,
     pub grammar: GrammarDialect,
     /// Whether the grammar's tool-call rules use the tool delimiters' control
     /// tokens (resolved by the caller into [`crate::ChatFormat`]-specific ids).
     pub grammar_tool_tokens: bool,
+    /// Whether a tool-call opener implicitly ends an open reasoning block.
+    pub tool_ends_reasoning: bool,
     pub stream: StreamProtocol,
     pub image_placeholders: ImagePlaceholders,
     /// Whether a plain text prompt (`/v1/completions`, `/tokenize`) gets a
@@ -120,10 +195,12 @@ static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
     opens_thinking_in_prompt: true,
     tool_delimiters: (crate::vocab::TOOL_CALL_O, crate::vocab::TOOL_CALL_C),
     image_token_name: None,
+    image_break_token_name: None,
     vision_end_token: Some(crate::vocab::VISION_END),
     role_start: RoleStartMarkers { prefixes: &[crate::vocab::IM_START], exact: &[] },
     grammar: GrammarDialect::ToolCallXml,
     grammar_tool_tokens: true,
+    tool_ends_reasoning: false,
     stream: StreamProtocol::ThinkToolTags,
     image_placeholders: ImagePlaceholders::SpatialMerge,
     text_prompt_bos: false,
@@ -149,6 +226,7 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
     opens_thinking_in_prompt: false,
     tool_delimiters: (crate::vocab::CONTENT_INVOKE_TOOL_JSON, crate::vocab::END_MESSAGE),
     image_token_name: Some(crate::vocab::INKLING_IMAGE_TOKEN),
+    image_break_token_name: None,
     vision_end_token: None,
     role_start: RoleStartMarkers {
         prefixes: &["<|message_"],
@@ -156,6 +234,7 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
     },
     grammar: GrammarDialect::MessageBlocks,
     grammar_tool_tokens: false,
+    tool_ends_reasoning: false,
     stream: StreamProtocol::MessagePhases,
     image_placeholders: ImagePlaceholders::GridCells,
     text_prompt_bos: false,
@@ -163,20 +242,41 @@ static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
 
 static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
     name: "mistral",
-    has_chat_template: false,
-    markers: &["<s>", "</s>", "[INST]", "[/INST]"],
-    end_of_turn_token: "</s>",
-    stop_token_names: &["</s>"],
-    reasoning_delimiters: ("[THINK]", "[/THINK]"),
+    has_chat_template: true,
+    markers: &[
+        crate::vocab::MISTRAL_BOS,
+        crate::vocab::MISTRAL_EOS,
+        crate::vocab::MISTRAL_INST_O,
+        crate::vocab::MISTRAL_INST_C,
+        crate::vocab::MISTRAL_SYSTEM_O,
+        crate::vocab::MISTRAL_SYSTEM_C,
+        crate::vocab::MISTRAL_TOOLS_O,
+        crate::vocab::MISTRAL_TOOLS_C,
+        crate::vocab::MISTRAL_TOOL_RESULTS_O,
+        crate::vocab::MISTRAL_TOOL_RESULTS_C,
+        crate::vocab::MISTRAL_TOOL_CALLS,
+        crate::vocab::MISTRAL_ARGS,
+        crate::vocab::MISTRAL_THINK_O,
+        crate::vocab::MISTRAL_THINK_C,
+        crate::vocab::MISTRAL_SETTINGS_O,
+        crate::vocab::MISTRAL_SETTINGS_C,
+    ],
+    end_of_turn_token: crate::vocab::MISTRAL_EOS,
+    stop_token_names: &[crate::vocab::MISTRAL_EOS],
+    reasoning_delimiters: (crate::vocab::MISTRAL_THINK_O, crate::vocab::MISTRAL_THINK_C),
     opens_thinking_in_prompt: false,
-    tool_delimiters: ("[TOOL_CALLS]", "</s>"),
-    image_token_name: Some("[IMG]"),
-    vision_end_token: Some("[IMG_END]"),
+    // For Mistral the delimiters are the tool-call opener and its `[ARGS]`
+    // separator; the call itself ends at the end-of-turn token.
+    tool_delimiters: (crate::vocab::MISTRAL_TOOL_CALLS, crate::vocab::MISTRAL_ARGS),
+    image_token_name: Some(crate::vocab::MISTRAL_IMG),
+    image_break_token_name: Some(crate::vocab::MISTRAL_IMG_BREAK),
+    vision_end_token: Some(crate::vocab::MISTRAL_IMG_END),
     role_start: RoleStartMarkers { prefixes: &["[INST]"], exact: &[] },
-    grammar: GrammarDialect::Unsupported,
-    grammar_tool_tokens: false,
-    stream: StreamProtocol::Unsupported,
-    image_placeholders: ImagePlaceholders::GridCells,
+    grammar: GrammarDialect::ToolCallArgs,
+    grammar_tool_tokens: true,
+    tool_ends_reasoning: true,
+    stream: StreamProtocol::ThinkArgsTags,
+    image_placeholders: ImagePlaceholders::MistralRows,
     text_prompt_bos: true,
 };
 
@@ -335,6 +435,12 @@ impl ChatFormat {
         self.caps().image_token_name
     }
 
+    /// Image row separator token name when the layout uses one
+    /// (`[IMG_BREAK]` for Mistral).
+    pub fn image_break_token_name(self) -> Option<&'static str> {
+        self.caps().image_break_token_name
+    }
+
     /// Video end marker token name, if this format uses one (`<|vision_end|>`
     /// for Qwen4).
     pub fn vision_end_token(self) -> Option<&'static str> {
@@ -489,6 +595,9 @@ impl ChatOptions {
 /// A tool call parsed out of a generated response.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ParsedToolCall {
+    /// Tool-call id when the protocol carries one (Mistral `[CALL_ID]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub arguments: Map<String, Value>,
     /// Each parameter's text as written, before the JSON-or-string reading
@@ -559,10 +668,7 @@ impl ChatEncoder {
         match self.format {
             ChatFormat::Qwen4 => qwen4::encode(messages, opts),
             ChatFormat::Inkling2 => inkling2::encode(messages, opts),
-            ChatFormat::Mistral => chat_err(format!(
-                "the {} chat template is not implemented yet",
-                self.format.name()
-            )),
+            ChatFormat::Mistral => mistral::encode(messages, opts),
         }
     }
 
@@ -779,10 +885,7 @@ pub fn parse_assistant_response_ids_with_format(
     match format {
         ChatFormat::Qwen4 => qwen4::parse_response_ids(tok, ids),
         ChatFormat::Inkling2 => inkling2::parse_response_ids(tok, ids),
-        ChatFormat::Mistral => chat_err(format!(
-            "{} response parsing is not implemented yet",
-            format.name()
-        )),
+        ChatFormat::Mistral => mistral::parse_response_ids(tok, ids),
     }
 }
 
@@ -1035,6 +1138,7 @@ mod tests {
         let request = serde_json::json!({
             "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
             "messages": [
+                {"role": "system", "content": "be brief"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "reasoning_content": "hm", "content": "ok",
                  "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": {"a": 1}}}]},
@@ -1043,14 +1147,6 @@ mod tests {
         });
         let (messages, opts) = crate::chat_request_from_json(&request).unwrap();
         for format in ChatFormat::ALL {
-            if format == ChatFormat::Mistral {
-                let e = ChatEncoder::with_format(format)
-                    .encode(&messages, &opts)
-                    .expect_err("no mistral template yet")
-                    .to_string();
-                assert!(e.contains("mistral chat template is not implemented"), "{e}");
-                continue;
-            }
             let f = Fixture::new("markers", format.name());
             let tok = crate::Tokenizer::load(&f.0).unwrap();
             let ids = tok.apply_chat_template(&messages, &opts).unwrap();
@@ -1059,6 +1155,26 @@ mod tests {
                 assert!(ids.contains(&id), "{}: {marker} not in the rendered ids", format.name());
             }
         }
+    }
+
+    #[test]
+    fn image_placeholders_cover_all_three_layouts() {
+        let img = 10u32;
+        assert_eq!(
+            ImagePlaceholders::SpatialMerge.expand([1, 4, 6], 2, img, None, None).unwrap(),
+            vec![img; 6]
+        );
+        assert_eq!(
+            ImagePlaceholders::GridCells.expand([1, 4, 6], 2, img, None, None).unwrap(),
+            vec![img; 24]
+        );
+        let rows = ImagePlaceholders::MistralRows
+            .expand([1, 4, 4], 2, img, Some(12), Some(13))
+            .unwrap();
+        assert_eq!(rows, vec![img, img, 12, img, img, 13]);
+        assert_eq!(rows.len(), ImagePlaceholders::MistralRows.token_count([1, 4, 4], 2).unwrap());
+        assert!(ImagePlaceholders::MistralRows.expand([1, 3, 4], 2, img, Some(12), Some(13)).is_err());
+        assert!(ImagePlaceholders::MistralRows.expand([1, 4, 4], 2, img, None, Some(13)).is_err());
     }
 
     #[test]

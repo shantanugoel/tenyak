@@ -2462,7 +2462,9 @@ class Gate:
 
         check("imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
                                "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
-                               f"{OQ['vision']}/manifest.json", "--neg-control"],
+                               f"{OQ['vision']}/manifest.json",
+                               "--nemochonk", "crates/tenyak-engine/tests/fixtures/nemochonk_imgproc",
+                               "--neg-control"],
               r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
         check("jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
               detail_re=r"\d+ files: \d+ identical to PIL")

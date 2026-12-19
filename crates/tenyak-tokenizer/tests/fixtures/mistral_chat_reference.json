@@ -1,0 +1,1637 @@
+{
+ "meta": {
+  "reference": "mistral-common==2.0.0rc1 MistralTokenizer.from_file(tekken.json)",
+  "tekken_version": "v15",
+  "vocab_size": 262144,
+  "num_base_tokens": 261144,
+  "num_special_tokens": 1000,
+  "special_ids": {
+   "<s>": 1,
+   "</s>": 2,
+   "[INST]": 3,
+   "[/INST]": 4,
+   "[SYSTEM_PROMPT]": 17,
+   "[TOOL_CALLS]": 9,
+   "[ARGS]": 32,
+   "[CALL_ID]": 33,
+   "[THINK]": 34,
+   "[/THINK]": 35,
+   "[MODEL_SETTINGS]": 36
+  }
+ },
+ "chats": [
+  {
+   "name": "simple_user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello, world!"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    21424,
+    1044,
+    7451,
+    1033,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello, world![/INST]"
+  },
+  {
+   "name": "system_user_low",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are concise."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "low",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    17,
+    8683,
+    1907,
+    81240,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ],
+   "rendered": "<s>[SYSTEM_PROMPT]You are concise.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+  },
+  {
+   "name": "multi_turn",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a careful assistant."
+    },
+    {
+     "role": "user",
+     "content": "First question?"
+    },
+    {
+     "role": "assistant",
+     "content": "First answer."
+    },
+    {
+     "role": "user",
+     "content": "Second question?"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "high",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    17,
+    8683,
+    1907,
+    1263,
+    43005,
+    23605,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    12826,
+    5830,
+    1063,
+    4,
+    12826,
+    5873,
+    1046,
+    2,
+    3,
+    17744,
+    5830,
+    1063,
+    4
+   ],
+   "rendered": "<s>[SYSTEM_PROMPT]You are a careful assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]First question?[/INST]First answer.</s>[INST]Second question?[/INST]"
+  },
+  {
+   "name": "reasoning_tool_call_and_result",
+   "messages": [
+    {
+     "role": "system",
+     "content": "be brief"
+    },
+    {
+     "role": "user",
+     "content": "weather?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Need weather.",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "abc123XYZ",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "unit": "celsius"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "abc123XYZ",
+     "name": "get_weather",
+     "content": "sunny"
+    },
+    {
+     "role": "user",
+     "content": "thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "high",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    17,
+    2022,
+    24966,
+    18,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    29317,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    45333,
+    1063,
+    4,
+    34,
+    60332,
+    29317,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    1588,
+    1418,
+    10860,
+    1557,
+    1418,
+    1099,
+    97368,
+    23665,
+    2,
+    7,
+    44915,
+    7167,
+    8,
+    3,
+    167390,
+    4
+   ],
+   "rendered": "<s>[SYSTEM_PROMPT]be brief[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]weather?[/INST][THINK]Need weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"unit\": \"celsius\"}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS][INST]thanks[/INST]"
+  },
+  {
+   "name": "tools_declared_max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "strict_tool",
+      "strict": true,
+      "description": "Strict tool",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string",
+         "description": "naïve → value"
+        }
+       },
+       "required": [
+        "name"
+       ],
+       "additionalProperties": false
+      },
+      "extra": "ignored"
+     },
+     "ignored": true
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "bare_tool"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "max",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    135804,
+    100975,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    125218,
+    6689,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    2061,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    2284,
+    3648,
+    1651,
+    8964,
+    2978,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    2061,
+    26477,
+    1418,
+    121068,
+    17157,
+    1557,
+    2954,
+    3500,
+    2424,
+    6333,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    12221,
+    100975,
+    1588,
+    1418,
+    8490,
+    1557,
+    29130,
+    1418,
+    27766,
+    1557,
+    1426,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ],
+   "rendered": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"strict_tool\", \"description\": \"Strict tool\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"naïve → value\"}}, \"required\": [\"name\"], \"additionalProperties\": false}}}, {\"type\": \"function\", \"function\": {\"name\": \"bare_tool\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+  },
+  {
+   "name": "multiple_tool_calls_and_result_order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Run both"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "abc123XYZ",
+       "type": "function",
+       "function": {
+        "name": "fn_a",
+        "arguments": {
+         "b": 2,
+         "a": 1
+        }
+       }
+      },
+      {
+       "id": "def456UVW",
+       "type": "function",
+       "function": {
+        "name": "fn_b",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "def456UVW",
+     "content": "res_b"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "abc123XYZ",
+     "content": "res_a"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "medium",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    19774,
+    5582,
+    4,
+    9,
+    22748,
+    14508,
+    32,
+    3745,
+    1098,
+    1557,
+    1032,
+    1050,
+    1044,
+    1418,
+    1097,
+    1557,
+    1032,
+    1049,
+    1125,
+    9,
+    22748,
+    4227,
+    32,
+    25742,
+    2,
+    7,
+    1908,
+    14508,
+    8,
+    7,
+    1908,
+    4227,
+    8
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Run both[/INST][TOOL_CALLS]fn_a[ARGS]{\"b\": 2, \"a\": 1}[TOOL_CALLS]fn_b[ARGS]{}</s>[TOOL_RESULTS]res_a[/TOOL_RESULTS][TOOL_RESULTS]res_b[/TOOL_RESULTS]"
+  },
+  {
+   "name": "assistant_thinking_chunks",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "t1",
+       "closed": false
+      },
+      {
+       "type": "thinking",
+       "thinking": "t2"
+      },
+      {
+       "type": "text",
+       "text": "answer"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "q"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "minimal",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    4420,
+    4,
+    34,
+    1116,
+    1049,
+    34,
+    1116,
+    1050,
+    35,
+    29916,
+    2,
+    3,
+    1113,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST][THINK]t1[THINK]t2[/THINK]answer</s>[INST]q[/INST]"
+  },
+  {
+   "name": "consecutive_messages_aggregate",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "answer one"
+    },
+    {
+     "role": "assistant",
+     "content": "answer two"
+    },
+    {
+     "role": "user",
+     "content": "end"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1419,
+    1266,
+    1099,
+    4,
+    29916,
+    2906,
+    1266,
+    29916,
+    4195,
+    2,
+    3,
+    1459,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]ab\n\nc[/INST]answer one\n\nanswer two</s>[INST]end[/INST]"
+  },
+  {
+   "name": "control_token_literals_stay_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "[INST] <s> [/INST] [THINK] x [/THINK] [TOOL_CALLS] [ARGS]"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1091,
+    213975,
+    1093,
+    1453,
+    1115,
+    1062,
+    108237,
+    213975,
+    1093,
+    1638,
+    10339,
+    46300,
+    1093,
+    1875,
+    108237,
+    10339,
+    46300,
+    1093,
+    1638,
+    6360,
+    4450,
+    91696,
+    1083,
+    1093,
+    1638,
+    2471,
+    19053,
+    1093,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][INST] <s> [/INST] [THINK] x [/THINK] [TOOL_CALLS] [ARGS][/INST]"
+  },
+  {
+   "name": "thinking_off_maps_low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+  },
+  {
+   "name": "preserve_thinking_false",
+   "messages": [
+    {
+     "role": "user",
+     "content": "first"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "hidden reasoning",
+     "content": "visible answer"
+    },
+    {
+     "role": "user",
+     "content": "second"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": false,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    11441,
+    4,
+    25454,
+    5873,
+    2,
+    3,
+    18070,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]first[/INST]visible answer</s>[INST]second[/INST]"
+  },
+  {
+   "name": "assistant_content_and_tool_call",
+   "messages": [
+    {
+     "role": "user",
+     "content": "do it"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "hmm",
+     "content": "Calling now.",
+     "tool_calls": [
+      {
+       "id": "call00001",
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{\"x\": 1}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call00001",
+     "content": "{\"ok\": true}"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": "high",
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    2887,
+    1732,
+    4,
+    34,
+    1104,
+    4734,
+    35,
+    199858,
+    5693,
+    1046,
+    9,
+    1102,
+    32,
+    3745,
+    1120,
+    1557,
+    1032,
+    1049,
+    1125,
+    2,
+    7,
+    3745,
+    1755,
+    1557,
+    2879,
+    1125,
+    8
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]do it[/INST][THINK]hmm[/THINK]Calling now.[TOOL_CALLS]f[ARGS]{\"x\": 1}</s>[TOOL_RESULTS]{\"ok\": true}[/TOOL_RESULTS]"
+  },
+  {
+   "name": "multiple_system_messages",
+   "messages": [
+    {
+     "role": "system",
+     "content": "one"
+    },
+    {
+     "role": "system",
+     "content": "two"
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "ids": [
+    1,
+    17,
+    2020,
+    18,
+    17,
+    56277,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ],
+   "rendered": "<s>[SYSTEM_PROMPT]one[/SYSTEM_PROMPT][SYSTEM_PROMPT]two[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+  }
+ ],
+ "image_chats": [
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "image_then_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAOklEQVR42mMU12TnZBDkZBDkwkGSIcXCwCnIwEBlRCNDuUZdOurSIeDS0Ygadelo4h+NqFGXDlqXAgCO9Taysv30iAAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "text",
+       "text": "describe"
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     2,
+     2
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    13,
+    51374,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_END]describe[/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "text_then_image_reorders",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "describe"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAUUlEQVR42u3TsQkAIAxE0RNiEQshiziM+w/jBDaihfohpAmEPI6k1qsrXFEmfWFkspA2lymfWHrPpfDhf8snKPjwuRQ+fPgEBR8+b0pQ8N/kD6Vza3mv8GK0AAAAAElFTkSuQmCC"
+       }
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     4,
+     2
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    12,
+    10,
+    13,
+    51374,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_BREAK][IMG][IMG_END]describe[/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "multi_image_then_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAOklEQVR42mMU12TnZBDkZBDkwkGSIcXCwCnIwEBlRCNDuUZdOurSIeDS0Ygadelo4h+NqFGXDlqXAgCO9Taysv30iAAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAAcCAIAAAC72etpAAAATElEQVR42mN0rRZlYRBkZRCEkHgYA62AU5CBYQigIeRQrtEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDVHaIgCa0GtQP/5ZfgAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "text",
+       "text": "both"
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     2,
+     2
+    ],
+    [
+     1,
+     2,
+     4
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    13,
+    10,
+    10,
+    13,
+    71490,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_END][IMG][IMG][IMG_END]both[/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "multi_image_mixed_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAUUlEQVR42u3TsQkAIAxE0RNiEQshiziM+w/jBDaihfohpAmEPI6k1qsrXFEmfWFkspA2lymfWHrPpfDhf8snKPjwuRQ+fPgEBR8+b0pQ8N/kD6Vza3mv8GK0AAAAAElFTkSuQmCC"
+       }
+      },
+      {
+       "type": "text",
+       "text": "then"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAAcCAIAAAC72etpAAAATElEQVR42mN0rRZlYRBkZRCEkHgYA62AU5CBYQigIeRQrtEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDdHREB2N+tEQHQ3R0RAdDVHaIgCa0GtQP/5ZfgAAAABJRU5ErkJggg=="
+       }
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     4,
+     2
+    ],
+    [
+     1,
+     2,
+     4
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    11441,
+    10,
+    12,
+    10,
+    13,
+    10269,
+    10,
+    10,
+    13,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]first[IMG][IMG_BREAK][IMG][IMG_END]then[IMG][IMG][IMG_END][/INST]"
+  },
+  {
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "reasoning_effort": null,
+   "preserve_thinking": null,
+   "name": "multi_image_text_then_two",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "compare"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAOklEQVR42mMU12TnZBDkZBDkwkGSIcXCwCnIwEBlRCNDuUZdOurSIeDS0Ygadelo4h+NqFGXDlqXAgCO9Taysv30iAAAAABJRU5ErkJggg=="
+       }
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAUUlEQVR42u3TsQkAIAxE0RNiEQshiziM+w/jBDaihfohpAmEPI6k1qsrXFEmfWFkspA2lymfWHrPpfDhf8snKPjwuRQ+fPgEBR8+b0pQ8N/kD6Vza3mv8GK0AAAAAElFTkSuQmCC"
+       }
+      }
+     ]
+    }
+   ],
+   "images": [
+    [
+     1,
+     2,
+     2
+    ],
+    [
+     1,
+     4,
+     2
+    ]
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    52069,
+    10,
+    13,
+    10,
+    12,
+    10,
+    13,
+    4
+   ],
+   "rendered": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]compare[IMG][IMG_END][IMG][IMG_BREAK][IMG][IMG_END][/INST]"
+  }
+ ],
+ "responses": [
+  {
+   "name": "think_and_content",
+   "ids": [
+    34,
+    18722,
+    1775,
+    4413,
+    1046,
+    35,
+    2599,
+    5873,
+    1460,
+    1032,
+    1052,
+    1046
+   ],
+   "reasoning_content": "Let me think.",
+   "content": "The answer is 4.",
+   "tool_calls": []
+  },
+  {
+   "name": "content_only",
+   "ids": [
+    21424,
+    1044,
+    7451,
+    1033
+   ],
+   "reasoning_content": null,
+   "content": "Hello, world!",
+   "tool_calls": []
+  },
+  {
+   "name": "leading_content_and_think",
+   "ids": [
+    24063,
+    1010,
+    34,
+    1114,
+    35,
+    1010,
+    16355
+   ],
+   "reasoning_content": "r",
+   "content": "Before\n\nAfter",
+   "tool_calls": []
+  },
+  {
+   "name": "unclosed_think",
+   "ids": [
+    34,
+    109021,
+    24609
+   ],
+   "reasoning_content": "still thinking",
+   "content": null,
+   "tool_calls": []
+  },
+  {
+   "name": "stray_think_end",
+   "ids": [
+    35,
+    5993,
+    1460,
+    1327,
+    4339
+   ],
+   "reasoning_content": null,
+   "content": "This is the rest",
+   "tool_calls": []
+  },
+  {
+   "name": "think_then_tool_call",
+   "ids": [
+    34,
+    60332,
+    29317,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665
+   ],
+   "reasoning_content": "Need weather.",
+   "content": null,
+   "tool_calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Paris"
+     }
+    }
+   ]
+  },
+  {
+   "name": "tool_call_with_id",
+   "ids": [
+    9,
+    1751,
+    1095,
+    45333,
+    33,
+    36296,
+    9768,
+    81234,
+    32,
+    3745,
+    27348,
+    1951,
+    65852,
+    23665
+   ],
+   "reasoning_content": null,
+   "content": null,
+   "tool_calls": [
+    {
+     "id": "abc123XYZ",
+     "name": "get_weather",
+     "arguments": {
+      "city": "Paris"
+     }
+    }
+   ]
+  },
+  {
+   "name": "multiple_tool_calls",
+   "ids": [
+    9,
+    2603,
+    32,
+    3745,
+    1097,
+    1557,
+    1032,
+    1049,
+    1044,
+    1418,
+    1098,
+    1557,
+    1032,
+    1050,
+    1125,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665
+   ],
+   "reasoning_content": null,
+   "content": null,
+   "tool_calls": [
+    {
+     "id": null,
+     "name": "add",
+     "arguments": {
+      "a": 1,
+      "b": 2
+     }
+    },
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Paris"
+     }
+    }
+   ]
+  },
+  {
+   "name": "multiple_think_blocks",
+   "ids": [
+    34,
+    2020,
+    35,
+    10740,
+    34,
+    56277,
+    35,
+    1459
+   ],
+   "reasoning_content": "onetwo",
+   "content": "midend",
+   "tool_calls": []
+  },
+  {
+   "name": "tool_call_without_args_token",
+   "ids": [
+    9,
+    1751,
+    1095,
+    45333,
+    3745,
+    27348,
+    1951,
+    65852,
+    23665
+   ],
+   "reasoning_content": null,
+   "content": null,
+   "tool_calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Paris"
+     }
+    }
+   ]
+  },
+  {
+   "name": "content_then_tool_call",
+   "ids": [
+    142785,
+    1046,
+    9,
+    2603,
+    32,
+    3745,
+    1097,
+    1557,
+    1049,
+    1125
+   ],
+   "reasoning_content": null,
+   "content": "Checking.",
+   "tool_calls": [
+    {
+     "id": null,
+     "name": "add",
+     "arguments": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  {
+   "name": "stop_token_truncates",
+   "ids": [
+    34,
+    1114,
+    35,
+    38897,
+    2,
+    20426,
+    13054
+   ],
+   "reasoning_content": "r",
+   "content": "done",
+   "tool_calls": []
+  },
+  {
+   "name": "literal_markers_stay_text",
+   "ids": [
+    1091,
+    10339,
+    46300,
+    1093,
+    117133,
+    40002,
+    10339,
+    46300,
+    1093,
+    1638,
+    6360,
+    4450,
+    91696,
+    1083,
+    1093,
+    1120,
+    1091,
+    2471,
+    19053,
+    9773,
+    1125
+   ],
+   "reasoning_content": null,
+   "content": "[THINK]literal[/THINK] [TOOL_CALLS]x[ARGS]{}",
+   "tool_calls": []
+  },
+  {
+   "name": "truncated_tool_call",
+   "ids": [
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    3818
+   ],
+   "reasoning_content": null,
+   "content": null,
+   "tool_calls": []
+  }
+ ]
+}

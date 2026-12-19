@@ -43,8 +43,8 @@ pub mod worker;
 pub use api::{Api, ModelDefaults};
 pub use generate::{Finish, GenEvent, GenerateRequest, Timings};
 pub use images::{
-    ImageError, ImageProcessor, ImageRequest, InklingImageProcessor, NoImageProcessor,
-    QwenImageProcessor,
+    ImageError, ImageProcessor, ImageRequest, InklingImageProcessor, NemoChonkImageProcessor,
+    NoImageProcessor, QwenImageProcessor,
 };
 pub use sampler::{Rng, Sampler, SamplingParams, TokenHistory};
 pub use worker::{WorkerHandle, WorkerStats};
@@ -91,6 +91,15 @@ pub(crate) mod test_tok {
             &checkpoint("../../models/inkling-2-mini"),
             ChatFormat::Inkling2,
             &["tokenizer.json", "tiktoken/tokenizer.model", "tokenizer_config.json"],
+        )
+    }
+
+    /// `refdata/nemochonk/hf` (the Mistral v15 `tekken.json`).
+    pub fn mistral() -> Arc<Tokenizer> {
+        load(
+            &checkpoint("../../refdata/nemochonk/hf"),
+            ChatFormat::Mistral,
+            &["tekken.json"],
         )
     }
 }

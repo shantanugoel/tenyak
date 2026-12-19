@@ -45,3 +45,24 @@ refdata/venv-oracle/bin/python tools/oracle/nemochonk/real/realcheck.py \
 The fork is not repeatable: two greedy runs of the same prompt part after 7 to
 35 tokens on three of four prompts, and their first logits differ by 3 to 14%
 (relative L2). Compare layers and likelihoods with it, not token sequences.
+
+## Image input references
+
+The image processor fixtures are generated with the tokenizer venv and
+`mistral-common==2.0.0rc1` plus its OpenCV extra (the image encoder calls
+`cv2.resize(..., INTER_AREA)`):
+
+```bash
+refdata/nemochonk/venv-tok/bin/pip install 'mistral-common[opencv]'
+refdata/nemochonk/venv-tok/bin/python tools/oracle/nemochonk/make_image_reference.py
+refdata/nemochonk/venv-tok/bin/python tools/oracle/nemochonk/make_chat_reference.py
+```
+
+`make_image_reference.py` writes the committed
+`crates/tenyak-engine/tests/fixtures/nemochonk_imgproc/` (eight input images,
+their `pixel_values` packed as raw-f32 PNGs, and tiny direct resizer cases;
+about 100 KB). `make_chat_reference.py` adds the five image chats to
+`crates/tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json`.
+`imgproccheck` checks the image fixture with `--nemochonk <dir>`, and the
+tokenizer `crosscheck` checks the image chats and the row-wise placeholder
+expansion.
