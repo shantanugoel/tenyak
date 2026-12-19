@@ -455,26 +455,28 @@ impl SparseWorkspace {
             let chunk_tiles = ntiles.div_ceil(nchunks);
             let q = unsafe { (self.q_fp8.as_ptr() as *const u8).add(b0 * 512) };
             let sw = unsafe { (self.scaled_w.as_ptr() as *const f32).add(b0 * 4) };
-            Self::cuda(
-                "score prefill",
-                nemochonk::score_prefill(
-                    stream,
-                    q.cast(),
-                    sw,
-                    state.indexer,
-                    state.index_slot_bytes,
-                    slot,
-                    offset + b0,
-                    n,
-                    max_vis,
-                    ntiles,
-                    chunk_tiles,
-                    self.scores.as_ptr().cast(),
-                    self.tmax.as_ptr().cast(),
-                    self.max_len,
-                    ntile_max,
-                ),
-            )?;
+            if max_vis > topk {
+                Self::cuda(
+                    "score prefill",
+                    nemochonk::score_prefill(
+                        stream,
+                        q.cast(),
+                        sw,
+                        state.indexer,
+                        state.index_slot_bytes,
+                        slot,
+                        offset + b0,
+                        n,
+                        max_vis,
+                        ntiles,
+                        chunk_tiles,
+                        self.scores.as_ptr().cast(),
+                        self.tmax.as_ptr().cast(),
+                        self.max_len,
+                        ntile_max,
+                    ),
+                )?;
+            }
             let out = unsafe { (self.selected.as_ptr() as *mut i32).add(b0 * topk) };
             Self::cuda(
                 "select prefill",

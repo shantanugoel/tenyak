@@ -679,6 +679,21 @@ __host__ __device__ __forceinline__ size_t select_smem_bytes(int topk) {
     return (size_t)(SelHistBins + 32 + 8 + 2 * cap_sort) * sizeof(int);
 }
 
+// Runtime capacities need not be multiples of four, so some rows have
+// unaligned starts. Keep the vector loads for aligned rows.
+__device__ __forceinline__ uint4 sel_load_tile_keys(const unsigned *p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15) == 0)
+        return __ldg(reinterpret_cast<const uint4 *>(p));
+    return make_uint4(p[0], p[1], p[2], p[3]);
+}
+
+__device__ __forceinline__ float4 sel_load_scores(const float *p, int count) {
+    if (count >= 4 && (reinterpret_cast<uintptr_t>(p) & 15) == 0)
+        return *reinterpret_cast<const float4 *>(p);
+    return make_float4(p[0], count > 1 ? p[1] : 0.f, count > 2 ? p[2] : 0.f,
+                       count > 3 ? p[3] : 0.f);
+}
+
 // Threshold selection over tile-maximum keys (already sortable uint32 keys).
 __device__ __forceinline__ void sel_tile_threshold(const unsigned *__restrict__ trow, int n_tiles,
                                                    int topk, int *hist, int *sw, int tid, int nth,
@@ -703,7 +718,7 @@ __device__ __forceinline__ void sel_tile_threshold(const unsigned *__restrict__ 
             for (int u = 0; u < 4; ++u) {
                 const int g = base + u * nth;
                 ok4[u] = g < n4;
-                vs[u] = ok4[u] ? __ldg(reinterpret_cast<const uint4 *>(trow) + g)
+                vs[u] = ok4[u] ? sel_load_tile_keys(trow + 4 * g)
                                : make_uint4(0u, 0u, 0u, 0u);
             }
 #pragma unroll
@@ -793,7 +808,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
                 for (int u = 0; u < 4; ++u) {
                     const int g = base + u * nth;
                     ok4[u] = g < n4;
-                    vs[u] = ok4[u] ? __ldg(reinterpret_cast<const uint4 *>(trow) + g)
+                    vs[u] = ok4[u] ? sel_load_tile_keys(trow + 4 * g)
                                    : make_uint4(0u, 0u, 0u, 0u);
                 }
 #pragma unroll
@@ -924,7 +939,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
                 }
                 p4[u] = pos4;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (gok && pos4 < vis) v = *reinterpret_cast<const float4 *>(srow + pos4);
+                if (gok && pos4 < vis) v = sel_load_scores(srow + pos4, vis - pos4);
                 vs[u] = v;
             }
 #pragma unroll
@@ -972,7 +987,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
                 }
                 p4[u] = pos4;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (gok && pos4 < vis) v = *reinterpret_cast<const float4 *>(srow + pos4);
+                if (gok && pos4 < vis) v = sel_load_scores(srow + pos4, vis - pos4);
                 vs[u] = v;
             }
 #pragma unroll
@@ -1007,7 +1022,7 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
                 }
                 p4[u] = pos4;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (gok && pos4 < vis) v = *reinterpret_cast<const float4 *>(srow + pos4);
+                if (gok && pos4 < vis) v = sel_load_scores(srow + pos4, vis - pos4);
                 vs[u] = v;
             }
 #pragma unroll
@@ -1099,6 +1114,7 @@ extern "C" int ty_nemo_select_rows(const float *scores, const int *tmax,
                                    const int *positions, int *out, int rows, int score_stride,
                                    int ntile_max, int topk, int idx_width, int tile, void *stream) {
     if (rows <= 0) return 0;
+    if (topk <= 0 || topk > 2048 || idx_width < topk) return -1;
     const size_t smem = select_smem_bytes(topk);
     static bool attr = false;
     if (!attr) {

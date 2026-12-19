@@ -264,6 +264,9 @@ impl NemoConfig {
             },
             max_context: number("/max_position_embeddings")?,
         };
+        if cfg.index_topk > 2048 {
+            return Err(fail("NemoChonk supports indexer top-k up to 2048".into()));
+        }
         if cfg.expert_topk > cfg.experts
             || [cfg.hidden, cfg.dense, cfg.expert_hidden, cfg.expert_latent]
                 .iter()
