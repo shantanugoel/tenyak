@@ -2221,8 +2221,9 @@ impl Engine {
     /// [`Self::prepare_prefix_on_plan`] on this engine's retained plan, logging
     /// any new downgrade lines and updating its effective peak.
     pub(crate) fn prepare_prefix_config(&mut self, cfg: &PrefixConfig) -> Result<PrefixConfig, String> {
-        if self.arch() == tenyak_model::ModelArch::NemoChonk {
-            return Err("NemoChonk prefix cache unavailable in Batch 1".into());
+        let caps = self.model_cfg().caps();
+        if !caps.supports_sequence_fork() {
+            return Err(format!("{} does not support the prefix cache yet", caps.name));
         }
         let pending_warm = self.rt.store.pending_warm_bytes();
         let mapped = self.kv_used() as u64;
@@ -2264,6 +2265,10 @@ impl Engine {
     }
 
     pub(crate) fn prefix_save_opt(&self, slot: usize, buf: Option<&DeviceBuf>, off: usize) -> Result<(), String> {
+        let caps = self.model_cfg().caps();
+        if !caps.supports_sequence_fork() {
+            return Err(format!("{} does not support prefix snapshots yet", caps.name));
+        }
         let pieces = self.prefix_pieces(slot);
         let total: usize = pieces.iter().map(|p| p.1).sum();
         if total == 0 {
@@ -2284,6 +2289,10 @@ impl Engine {
     /// Copy a snapshot from `buf` at `off` back over `slot`, except its first
     /// `skip` pieces (a negative control).
     pub(crate) fn prefix_restore_opt(&self, slot: usize, buf: Option<&DeviceBuf>, off: usize, skip: usize) -> Result<(), String> {
+        let caps = self.model_cfg().caps();
+        if !caps.supports_sequence_fork() {
+            return Err(format!("{} does not support prefix snapshots yet", caps.name));
+        }
         let armed = self.check_restore_fault();
         let pieces = self.prefix_pieces(slot);
         let total_bytes: usize = pieces.iter().map(|p| p.1).sum();
@@ -2388,6 +2397,10 @@ impl Engine {
     }
 
     pub(crate) fn copy_prefix_parts(&mut self, src: usize, dst: usize, r: usize, aux_rows: usize, what: RowCopy) -> Result<(), String> {
+        let caps = self.model_cfg().caps();
+        if !caps.supports_sequence_fork() {
+            return Err(format!("{} does not support copying sequence state yet", caps.name));
+        }
         let slots = self.slots();
         let max_len = self.max_len();
         if src >= slots || dst >= slots || src == dst {
@@ -2454,8 +2467,9 @@ impl Engine {
     }
 
     pub fn fork_sequence(&mut self, src: usize, dst: usize) -> Result<(), String> {
-        if self.arch() == tenyak_model::ModelArch::NemoChonk {
-            return Err("NemoChonk sequence forks unavailable in Batch 1".into());
+        let caps = self.model_cfg().caps();
+        if !caps.supports_sequence_fork() {
+            return Err(format!("{} does not support sequence forks yet", caps.name));
         }
         if src >= self.slots() || !self.is_slot_in_use(src) {
             return Err(format!("fork_sequence: slot {src} holds no sequence"));

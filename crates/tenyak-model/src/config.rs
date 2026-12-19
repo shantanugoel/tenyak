@@ -566,6 +566,9 @@ pub struct ModelCaps {
     /// The chat format a tokenizer for this architecture has.
     pub chat_format: ChatFormat,
     pub prompt_lookup: bool,
+    /// Whether the engine can fork a live sequence's state (`n > 1` choices
+    /// and prefix snapshots).
+    pub sequence_fork: bool,
     pub coded_weights: bool,
     pub qsa_indexer: bool,
     pub drafters: &'static [DrafterKind],
@@ -600,6 +603,10 @@ impl ModelCaps {
         self.kv_dtypes.contains(&dtype)
     }
 
+    pub fn supports_sequence_fork(&self) -> bool {
+        self.sequence_fork
+    }
+
     /// The refusal text for a KV format the model does not support.
     pub fn kv_refusal(&self, dtype: KvDtype) -> String {
         let mut names = String::new();
@@ -630,6 +637,7 @@ impl ModelArch {
                 quant_methods: &["fp8"],
                 chat_format: ChatFormat::Qwen4,
                 prompt_lookup: true,
+                sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: true,
                 drafters: QWEN4_DRAFTERS,
@@ -652,6 +660,7 @@ impl ModelArch {
                 quant_methods: &["inkling2"],
                 chat_format: ChatFormat::Inkling2,
                 prompt_lookup: false,
+                sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: false,
                 drafters: INKLING2_DRAFTERS,
@@ -674,6 +683,7 @@ impl ModelArch {
                 quant_methods: &[],
                 chat_format: ChatFormat::Mistral,
                 prompt_lookup: false,
+                sequence_fork: false,
                 coded_weights: false,
                 qsa_indexer: false,
                 drafters: &[],
@@ -2201,6 +2211,7 @@ mod tests {
         assert_eq!(c.quant_methods, &["fp8"]);
         assert_eq!(c.chat_format, ChatFormat::Qwen4);
         assert!(c.prompt_lookup);
+        assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(c.qsa_indexer);
         assert_eq!(c.drafters, &[DrafterKind::Mtp, DrafterKind::Dflash2]);
@@ -2222,6 +2233,7 @@ mod tests {
         assert_eq!(c.quant_methods, &["inkling2"]);
         assert_eq!(c.chat_format, ChatFormat::Inkling2);
         assert!(!c.prompt_lookup, "Inkling lookup measured NO-GO in #134");
+        assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(!c.qsa_indexer);
         assert_eq!(c.drafters, &[DrafterKind::Dspark]);
@@ -2242,6 +2254,7 @@ mod tests {
     fn capability_table_has_both_architecture_rows() {
         assert_qwen4_caps(ModelArch::Qwen4Moe.caps());
         assert_inkling2_caps(ModelArch::Inkling2Loop.caps());
+        assert!(!ModelArch::NemoChonk.caps().supports_sequence_fork());
         let refused = ModelArch::Inkling2Loop.caps().kv_refusal(KvDtype::Nvfp4);
         assert_eq!(refused, "Inkling2 supports bf16 and fp8 KV caches (got nvfp4)");
     }

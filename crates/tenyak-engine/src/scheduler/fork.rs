@@ -136,7 +136,7 @@ impl Scheduler {
             return Err("submit_n: no choices".into());
         }
         let mut hooks = hooks.into_iter();
-        if n == 1 || !images.is_empty() {
+        if n == 1 || !images.is_empty() || !self.engine.model_cfg().caps().supports_sequence_fork() {
             // (every choice validates alike: the first error queues nothing)
             let mut ids = Vec::with_capacity(n);
             for h in hooks {
