@@ -196,7 +196,7 @@ pub(in crate::checkkit::driver) fn run(
                 workspace
                     .decode(
                         &stream, &store,
-                        &weights,
+                        &weights, None,
                         GdpDecodeBanks {
                             conv: [conv.as_ptr(), conv.as_ptr()],
                             state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
@@ -323,7 +323,7 @@ pub(in crate::checkkit::driver) fn run(
         workspace
             .decode(
                 &stream, &store,
-                &weights,
+                &weights, None,
                 GdpDecodeBanks {
                     conv: [conv.as_ptr(), conv.as_ptr()],
                     state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
@@ -355,7 +355,7 @@ pub(in crate::checkkit::driver) fn run(
         workspace
             .decode(
                 &stream, &store,
-                &weights,
+                &weights, None,
                 GdpDecodeBanks {
                     conv: [conv.as_ptr(), conv.as_ptr()],
                     state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
@@ -388,7 +388,7 @@ pub(in crate::checkkit::driver) fn run(
         workspace
             .decode(
                 &stream, &store,
-                &weights,
+                &weights, None,
                 GdpDecodeBanks {
                     conv: [conv.as_ptr(), conv.as_ptr()],
                     state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
@@ -495,7 +495,7 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
             workspace
                 .decode(
                     &stream, store,
-                    &weights,
+                    &weights, None,
                     GdpDecodeBanks {
                         conv: [conv.as_ptr(), conv.as_ptr()],
                         state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],

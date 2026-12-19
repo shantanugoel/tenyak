@@ -2333,6 +2333,37 @@ class Gate:
                             r"NemoChonk MTP tiny golden check: .*: PASS$",
                             end=r"NemoChonk GDP forwardcheck: PASS$",
                             forbid=(r"^.*FAIL",)))
+        # the same on lossless coded weights: coded-force packs the tiny model's matrices synchronously
+        # after the first forward; the coded GEMM, stacked router/latent and head paths must stay exact.
+        check("forwardcheck tiny NemoChonk, coded",
+              [f"{T}/forwardcheck", TINY_NEMO_TABLE["paths"]["default"],
+               TINY_NEMO_TABLE["goldens"]["served"],
+               os.path.join(self.dir, "forwardcheck-inject-tiny-nemochonk-coded")],
+              r"(?s)" + CODED_RAN + r"(?=.*^NemoChonk whole tiny forwardcheck: PASS$)"
+              r"(?=.*^NemoChonk MTP tiny golden check: .*: PASS$)"
+              r"(?=.*^NemoChonk GDP forwardcheck: PASS$)(?!.*^.*FAIL)",
+              env=CF)
+
+        def nemo_coded_control():
+            # `forwardcheck`'s bounds on the tiny model tolerate some drift, so the control compares
+            # the model's observed greedy draft tokens with the intact coded run: zeroed trailers
+            # must move them (the same corruption `skinnycoded --zero-trailer` catches on its GEMM).
+            argv = [f"{T}/forwardcheck", TINY_NEMO_TABLE["paths"]["default"],
+                    TINY_NEMO_TABLE["goldens"]["served"],
+                    os.path.join(self.dir, "forwardcheck-inject-tiny-nemochonk-zt")]
+            rc0, out0 = self.run("forwardcheck tiny NemoChonk, coded control force", argv,
+                                 env={"TENYAK_CHECK": "coded-force"})
+            rc1, out1 = self.run("forwardcheck tiny NemoChonk, coded zero-trailer", argv,
+                                 env={"TENYAK_CHECK": "coded-zero-trailer"})
+            rx = r"(?m)^NemoChonk MTP verify greedy tokens: (.+)$"
+            a, b = re.search(rx, out0), re.search(rx, out1)
+            ok = (rc0 == 0 and rc1 == 0 and a and b and a.group(1) != b.group(1)
+                  and re.search(r"(?s)" + CODED_RAN, out1, re.M) is not None)
+            self.check("fast", "forwardcheck tiny NemoChonk, coded negative control", ok,
+                       "zeroed trailers change the observed tiny draft tokens" if ok
+                       else f"the control did not change the draft tokens (rc {rc0}/{rc1})")
+
+        items.append(("fast", "forwardcheck tiny NemoChonk, coded negative control", nemo_coded_control))
         N = TINY_NEMO_TABLE["paths"]["default"]
         for dt in ("fp8", "bf16"):
             kv = {"kv_dtype": dt}

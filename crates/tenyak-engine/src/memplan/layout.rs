@@ -1875,6 +1875,8 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             false,
         ));
     }
+    let (_dense_pack_ids, dense_slab_bytes, dense_pack_bytes) =
+        add_packer_rows(&mut ledger, &inputs.coded.dense_rows).map_err(PlanError::Invalid)?;
     let raw_prefix_snap = if inputs.slots == 0 || inputs.prefix.is_none() { 0 } else { raw_snap };
     let (pre_ids, ring_ids, pre_seg, pre_bytes, ring_bytes) =
         add_pre_prefix(&mut ledger, inputs, raw_prefix_snap).map_err(invalid)?;
@@ -1924,6 +1926,10 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         required_peak,
         pack_base_bytes: required_peak,
         ram_base_bytes: required_peak,
+        dense_slab_bytes,
+        dense_pack_bytes,
+        both_slab_bytes: dense_slab_bytes,
+        both_pack_bytes: dense_pack_bytes,
         prefix_snapshot_seg: pre_seg,
         prefix_snapshot_bytes: pre_bytes,
         disk_ring_bytes: ring_bytes,

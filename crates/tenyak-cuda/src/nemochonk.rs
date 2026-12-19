@@ -123,6 +123,21 @@ extern "C" {
         hidden: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_stacked_decode_coded(
+        x: *const c_void,
+        cw: *const c_void,
+        rawtab: *const c_void,
+        base: c_int,
+        ks: c_int,
+        nblk: c_int,
+        router: *mut f32,
+        latent: *mut c_void,
+        rows: c_int,
+        experts: c_int,
+        latent_n: c_int,
+        hidden: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_stacked_split(
         tmp: *const f32,
         router: *mut f32,
@@ -704,6 +719,42 @@ pub fn stacked_decode(
         ty_nemo_stacked_decode(
             x,
             w,
+            router,
+            latent,
+            rows as c_int,
+            experts as c_int,
+            latent_n as c_int,
+            hidden as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stacked_decode_coded(
+    stream: &Stream,
+    x: *const c_void,
+    cw: *const c_void,
+    rawtab: *const c_void,
+    base: i32,
+    ks: i32,
+    nblk: i32,
+    router: *mut f32,
+    latent: *mut c_void,
+    rows: usize,
+    experts: usize,
+    latent_n: usize,
+    hidden: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_stacked_decode_coded(
+            x,
+            cw,
+            rawtab,
+            base as c_int,
+            ks as c_int,
+            nblk as c_int,
             router,
             latent,
             rows as c_int,

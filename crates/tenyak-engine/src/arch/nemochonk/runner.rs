@@ -19,6 +19,7 @@ use super::{
     sparse::{SparseWeights, SparseWorkspace},
     SparsePlan, StatePlan, StatePool,
 };
+use crate::coded::{coded_mode, CodedLabel, CodedMode, CodedSource, CodedState};
 use crate::profile::Stage;
 use crate::state::PrefixState;
 use crate::runner::{DraftVocabPolicy, GraphKey, Group, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
@@ -104,6 +105,43 @@ struct Block {
 }
 
 /// Plan from the store's tensor metadata without resolving device weights.
+pub(crate) fn plan_coded(store: &ModelStore, cfg: &C, mode: CodedMode) -> CodedState {
+    let mut sources = Vec::new();
+    if mode != CodedMode::Off {
+        let mut add = |name: &str, plain_decode: bool| {
+            if let Some(info) = store.tensor(name) {
+                if let [n, k] = info.shape.as_slice() {
+                    sources.push((
+                        CodedLabel { key: info.id, plain_decode },
+                        CodedSource::StoreRows {
+                            id: info.id,
+                            n: *n,
+                            k: *k,
+                            row_offset: 0,
+                        },
+                    ));
+                }
+            }
+        };
+        add("output.weight", true);
+        for block in &cfg.blocks {
+            let l = block.sublayer;
+            if block.mixer == NemoMixer::Gdp {
+                add(&format!("layers.{l}.attention.input.weight"), true);
+                add(&format!("layers.{l}.attention.wo.weight"), true);
+            }
+            if block.ffn == Some(NemoFfn::Moe) {
+                add(&format!("layers.{l}.moe_input.weight"), true);
+                add(&format!("layers.{l}.routed_expert_up_proj.weight"), true);
+            }
+        }
+        if cfg.mtp_layers > 0 {
+            add("mtp_layers.0.moe_input.weight", false);
+            add("mtp_layers.0.routed_expert_up_proj.weight", false);
+        }
+    }
+    CodedState::from_sources(sources, store, mode)
+}
 
 pub(crate) struct Workspace {
     pub max_tokens: usize,
@@ -324,6 +362,7 @@ pub struct NemoRunner {
     pub(crate) state: StatePool,
     pub(crate) ws: Workspace,
     pub(crate) drafter: ActiveDrafter,
+    pub(crate) coded: CodedState,
 }
 
 #[derive(Clone, Copy)]
@@ -355,6 +394,7 @@ impl NemoRunner {
         kv_dtype: KvDtype,
         include_mtp: bool,
         stream: &tenyak_cuda::Stream,
+        plan: &crate::memplan::MemoryPlan,
     ) -> Result<Self, String> {
         let ArchConfig::NemoChonk(cfg) = &model.arch else {
             unreachable!()
@@ -392,6 +432,11 @@ impl NemoRunner {
             None
         };
         let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built)?;
+        let mut coded = plan_coded(store, cfg, coded_mode());
+        if !plan.effective().dense_coded {
+            coded.disable_silent();
+        }
+        coded.arm_slab_report();
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
             let l = block.sublayer;
@@ -480,6 +525,12 @@ impl NemoRunner {
             )?),
             None => ActiveDrafter::default(),
         };
+        if let Ok(info) = tenyak_cuda::device_info() {
+            let claimed = plan.layout.warm_claim_without_slab as usize
+                + coded.planned_bytes_dense();
+            let budget = info.total_mem.saturating_sub(claimed) as u64;
+            store.set_warm_budget(budget);
+        }
         Ok(Self {
             cfg: (**cfg).clone(),
             blocks,
@@ -489,6 +540,7 @@ impl NemoRunner {
             state,
             ws,
             drafter,
+            coded,
             expert_tables_ready: false,
             capture_stream_tail: false,
             last_rows: 0,
@@ -610,6 +662,15 @@ impl NemoRunner {
             .count()
     }
 
+    fn advance_coded(&mut self, rt: &mut crate::runner::Runtime) {
+        self.coded.advance(&mut crate::coded::LateCtx {
+            plan: &mut rt.memory_plan,
+            store: &rt.store,
+            trunk_bank: &self.state.sparse,
+            drafter_bank: self.drafter.kv_bank(),
+            slots: self.state.slots,
+        });
+    }
 
     pub(crate) fn has_record(&self) -> bool {
         self.ws.record.is_some()
@@ -847,6 +908,7 @@ impl NemoRunner {
                         s,
                         &rt.store,
                         weights,
+                        Some((rt.lt.as_ref(), &self.coded)),
                         state,
                         slots,
                         banks,
@@ -943,7 +1005,18 @@ impl NemoRunner {
                     if batch.origin.is_some() {
                         moe.routed_prefill(s, &rt.lt, &rt.store, weights, table, shortcut, t)?;
                     } else {
-                        moe.routed_decode(s, &rt.store, weights, table, shortcut, t)?;
+                        let coded_input = self.coded.get(weights.input);
+                        let coded_up = self.coded.get(weights.up).map(|cm| (rt.lt.as_ref(), cm));
+                        moe.routed_decode(
+                            s,
+                            &rt.store,
+                            weights,
+                            coded_input,
+                            coded_up,
+                            table,
+                            shortcut,
+                            t,
+                        )?;
                     }
                     if !self.capture_stream_tail {
                         rt.cap_f32(
@@ -1068,12 +1141,14 @@ impl NemoRunner {
         Ok(())
     }
 
-    fn project(&self, rt: &Runtime, rows: usize) -> Result<(), String> {
+    fn project(&self, rt: &Runtime, rows: usize, decode: bool) -> Result<(), String> {
         self.ws.head.project(
             &rt.stream,
             &rt.lt,
             &rt.store,
             &self.head,
+            decode.then(|| self.coded.get(self.head.weight)).flatten(),
+            decode,
             self.ws.hidden.as_ptr(),
             rows,
             self.ws.logits.as_ptr().cast(),
@@ -1188,11 +1263,17 @@ impl NemoRunner {
                 mrope: false,
                 context_bucket: visible,
             };
-            rt.graph_pass("NemoChonk", key, true, self.expert_tables_ready, |rt| {
+            rt.graph_pass(
+                "NemoChonk",
+                key,
+                true,
+                self.expert_tables_ready && self.coded.settled(),
+                |rt| {
                 self.trunk(rt, batch)?;
-                self.project(rt, rows.len())?;
+                self.project(rt, rows.len(), true)?;
                 Ok(false)
-            })?;
+            },
+            )?;
         } else {
             // The prefill path takes slot and position as host arguments, so
             // it is never graphable; still go through graph_pass so its pass
@@ -1220,12 +1301,13 @@ impl NemoRunner {
                         },
                     )?;
                 }
-                self.project(rt, rows.len())?;
+                self.project(rt, rows.len(), false)?;
                 Ok(false)
             })?;
         }
         cuda("forward sync", rt.stream.sync())?;
         rt.store.release_expert_warmer();
+        self.advance_coded(rt);
         for g in &groups {
             self.state.seq_len[g.slot] += g.len;
             self.state.flip_live_bank(g.slot);
@@ -1252,7 +1334,7 @@ impl NemoRunner {
         out.clear();
         for batch in rows.chunks(EXTRA_LOGITS_ROWS) {
             self.ws.head.stage_rows(batch)?;
-            self.project(rt, batch.len())?;
+            self.project(rt, batch.len(), false)?;
             cuda("prompt logits sync", rt.stream.sync())?;
             let f32s = rt.download_f32_logits_ptr(
                 self.ws.logits.as_ptr(),

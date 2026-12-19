@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
+use tenyak_cuda::coded::{CodedMat, W};
 use tenyak_cuda::{inkling2, inkling2_mma, kernels, nemochonk, DeviceBuf, Lt, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
@@ -248,6 +249,7 @@ impl MoeWorkspace {
         stream: &Stream,
         store: &ModelStore,
         weights: &MoeWeights,
+        coded: Option<&CodedMat>,
         shortcut: *const c_void,
         router_out: *mut f32,
         latent_out: *mut c_void,
@@ -258,6 +260,29 @@ impl MoeWorkspace {
             rows,
             self.capacity.min(crate::ROW_INVARIANT_MAX_T),
         );
+        if let Some(cm) = coded {
+            if cm.n == self.experts + self.latent && cm.k == self.hidden {
+                Self::cuda(
+                    "router/latent decode coded",
+                    nemochonk::stacked_decode_coded(
+                        stream,
+                        shortcut,
+                        cm.cw,
+                        cm.rawtab,
+                        cm.base,
+                        cm.ks,
+                        cm.nblk,
+                        router_out,
+                        latent_out,
+                        rows,
+                        self.experts,
+                        self.latent,
+                        self.hidden,
+                    ),
+                )?;
+                return Ok(());
+            }
+        }
         Self::cuda(
             "router/latent decode",
             nemochonk::stacked_decode(
@@ -540,6 +565,7 @@ impl MoeWorkspace {
         stream: &Stream,
         store: &ModelStore,
         weights: &MoeWeights,
+        coded: Option<(&Lt, &CodedMat)>,
         normed: *const c_void,
         out: *mut c_void,
         rows: usize,
@@ -549,6 +575,20 @@ impl MoeWorkspace {
             rows,
             self.capacity.min(crate::ROW_INVARIANT_MAX_T),
         );
+        if let Some((lt, cm)) = coded {
+            let raw = Self::w(store, weights.up)?;
+            return lt
+                .gemm_w(
+                    stream,
+                    normed,
+                    W::Coded { raw, c: cm },
+                    out,
+                    rows,
+                    self.hidden,
+                    self.latent,
+                )
+                .map_err(|e| format!("NemoChonk MoE up decode: CUDA error {e}"));
+        }
         Self::cuda(
             "up decode",
             kernels::skinny_gemm(
@@ -591,6 +631,8 @@ impl MoeWorkspace {
         stream: &Stream,
         store: &ModelStore,
         weights: &MoeWeights,
+        coded_input: Option<&CodedMat>,
+        coded_up: Option<(&Lt, &CodedMat)>,
         table: &DeviceBuf,
         shortcut: *const c_void,
         rows: usize,
@@ -599,6 +641,7 @@ impl MoeWorkspace {
             stream,
             store,
             weights,
+            coded_input,
             shortcut,
             self.router_logits.as_ptr() as *mut f32,
             self.latent_in.as_ptr(),
@@ -629,6 +672,7 @@ impl MoeWorkspace {
             stream,
             store,
             weights,
+            coded_up,
             self.normed.as_ptr(),
             self.routed_out.as_ptr(),
             rows,

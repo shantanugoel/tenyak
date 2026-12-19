@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::ptr;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
+use tenyak_cuda::coded::W;
 use tenyak_cuda::{kernels, nemochonk, DeviceBuf, Lt, Stream};
+use crate::coded::CodedState;
 use tenyak_model::{nemochonk::NemoConfig as C, ModelStore};
 
 const GATE: usize = C::GDP_HEADS * C::GDP_V;
@@ -216,6 +218,7 @@ impl GdpWorkspace {
         stream: &Stream,
         store: &ModelStore,
         weights: &GdpWeights,
+        coded: Option<(&Lt, &CodedState)>,
         state: GdpDecodeBanks,
         slots: *const i32,
         banks: *const i32,
@@ -229,17 +232,30 @@ impl GdpWorkspace {
     ) -> Result<(), String> {
         assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
         let w = |id| store.device_ptr(id);
-        cuda(
+        let gemm = |id: usize,
+                    x: *const c_void,
+                    y: *mut c_void,
+                    n: usize,
+                    k: usize,
+                    op: &'static str|
+         -> Result<(), String> {
+            let raw = w(id)?;
+            if let Some((lt, coded)) = coded {
+                if let Some(cm) = coded.get(id) {
+                    return lt
+                        .gemm_w(stream, x, W::Coded { raw, c: cm }, y, rows, n, k)
+                        .map_err(|e| format!("NemoChonk GDP {op}: CUDA error {e}"));
+                }
+            }
+            cuda(op, kernels::skinny_gemm(stream, x, raw, y, rows, n, k))
+        };
+        gemm(
+            weights.input,
+            input,
+            self.projection.as_ptr(),
+            PROJECTION,
+            hidden,
             "input projection",
-            kernels::skinny_gemm(
-                stream,
-                input,
-                w(weights.input)?,
-                self.projection.as_ptr(),
-                rows,
-                PROJECTION,
-                hidden,
-            ),
         )?;
         let (g, beta) = GdpCapture::pointers(capture);
         cuda(
@@ -267,17 +283,13 @@ impl GdpWorkspace {
                 rows,
             ),
         )?;
-        cuda(
+        gemm(
+            weights.output,
+            self.normed.as_ptr(),
+            output,
+            hidden,
+            GATE,
             "output projection",
-            kernels::skinny_gemm(
-                stream,
-                self.normed.as_ptr(),
-                w(weights.output)?,
-                output,
-                rows,
-                hidden,
-                GATE,
-            ),
         )
     }
 

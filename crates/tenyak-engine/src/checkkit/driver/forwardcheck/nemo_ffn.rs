@@ -371,7 +371,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     if decode_step {
                         fx.moe.router_latent_decode(
                             &fx.stream, store,
-                            &moe,
+                            &moe, None,
                             fx.input.as_ptr(),
                             fx.moe.router_logits.as_ptr() as *mut f32,
                             fx.moe.latent_in.as_ptr(),
@@ -490,7 +490,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                     if decode_step {
                         fx.moe.up_decode(
                             &fx.stream, store,
-                            &moe,
+                            &moe, None,
                             fx.moe.normed.as_ptr(),
                             fx.output.as_ptr(),
                             count,
@@ -534,7 +534,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
             &fx.stream,
             &fx.lt,
             store,
-            &head,
+            &head, None, false,
             fx.input.as_ptr(),
             order.len(),
             fx.logits.as_ptr() as *mut f32,
@@ -556,7 +556,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                 &fx.stream,
                 &fx.lt,
                 store,
-                &head,
+                &head, None, false,
                 fx.input.as_ptr(),
                 order.len(),
                 fx.logits.as_ptr() as *mut f32,
@@ -757,7 +757,7 @@ fn ffn_negative_controls(
     fx.moe
         .router_latent_decode(
             &fx.stream, store,
-            &moe,
+            &moe, None,
             fx.input.as_ptr(),
             fx.moe.router_logits.as_ptr() as *mut f32,
             fx.moe.latent_in.as_ptr(),
@@ -837,7 +837,7 @@ fn ffn_negative_controls(
             &fx.stream,
             &fx.lt,
             store,
-            &head,
+            &head, None, false,
             fx.input.as_ptr(),
             order.len(),
             fx.logits.as_ptr() as *mut f32,
@@ -895,7 +895,7 @@ fn decode_row_invariance(
     for r in 0..4 {
         // Copy the target shortcut row into the reusable input buffer.
         fx.upload(&fx.input, &shortcut[r * hidden..(r + 1) * hidden]);
-        fx.moe.routed_decode(&fx.stream, store, &moe, &fx.expert_table, fx.input.as_ptr(), 1).unwrap();
+        fx.moe.routed_decode(&fx.stream, store, &moe, None, None, &fx.expert_table, fx.input.as_ptr(), 1).unwrap();
         fx.stream.sync().unwrap();
         let router = fx.download_f32(&fx.moe.router_logits, experiments);
         let ids = fx.download_i32(&fx.moe.topk_ids, topk);
@@ -908,7 +908,7 @@ fn decode_row_invariance(
         downs.push(routed);
     }
     fx.upload(&fx.input, &shortcut[..4 * hidden]);
-    fx.moe.routed_decode(&fx.stream, store, &moe, &fx.expert_table, fx.input.as_ptr(), 4).unwrap();
+    fx.moe.routed_decode(&fx.stream, store, &moe, None, None, &fx.expert_table, fx.input.as_ptr(), 4).unwrap();
     fx.stream.sync().unwrap();
     let router = fx.download_f32(&fx.moe.router_logits, 4 * experiments);
     let ids = fx.download_i32(&fx.moe.topk_ids, 4 * topk);
@@ -941,7 +941,7 @@ fn decode_row_invariance(
             &fx.stream,
             &fx.lt,
             store,
-            &head,
+            &head, None, false,
             fx.input.as_ptr(),
             one.len(),
             fx.logits.as_ptr() as *mut f32,
@@ -957,7 +957,7 @@ fn decode_row_invariance(
             &fx.stream,
             &fx.lt,
             store,
-            &head,
+            &head, None, false,
             fx.input.as_ptr(),
             four.len(),
             fx.logits.as_ptr() as *mut f32,
@@ -1304,7 +1304,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                         fx.moe
                             .router_latent_decode(
                                 &fx.stream, store,
-                                &moe,
+                                &moe, None,
                                 shortcut.as_ptr(),
                                 fx.moe.router_logits.as_ptr() as *mut f32,
                                 fx.moe.latent_in.as_ptr(),
@@ -1457,7 +1457,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                         fx.moe
                             .up_decode(
                                 &fx.stream, store,
-                                &moe,
+                                &moe, None,
                                 fx.moe.normed.as_ptr(),
                                 fx.output.as_ptr(),
                                 rows,
@@ -1544,7 +1544,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                 &fx.stream,
                 &fx.lt,
                 store,
-                &head,
+                &head, None, false,
                 fx.input.as_ptr(),
                 order.len(),
                 fx.logits.as_ptr() as *mut f32,

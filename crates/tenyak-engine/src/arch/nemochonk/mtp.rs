@@ -860,12 +860,16 @@ fn layer_core(
         ),
     )?;
     if !prefill {
+        let coded_input = n.coded.get(moe_weights.input);
+        let coded_up = n.coded.get(moe_weights.up).map(|cm| (rt.lt.as_ref(), cm));
         checkpoint(
             "routed decode",
             moe.routed_decode(
                 s,
                 &rt.store,
                 moe_weights,
+                coded_input,
+                coded_up,
                 &mtp.expert_table,
                 mtp.routed_in.as_ptr(),
                 rows,

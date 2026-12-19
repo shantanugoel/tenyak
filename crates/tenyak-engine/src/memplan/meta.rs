@@ -222,7 +222,13 @@ pub fn collect_inputs(
 
     // Coded copy projections: metadata only.
     let coded = match arch {
-        PlanArch::NemoChonk => CodedInfo::none(),
+        PlanArch::NemoChonk => {
+            let cfg = nemo.as_ref().ok_or("missing NemoChonk config")?;
+            let st = crate::arch::nemochonk::runner::plan_coded(store, cfg, coded_mode());
+            let dense_rows = st.packer_rows_dense().rows().to_vec();
+            let requested = !dense_rows.is_empty();
+            CodedInfo { both_rows: dense_rows.clone(), dense_rows, requested }
+        }
         PlanArch::Qwen4Moe => {
             let mode = coded_mode();
             let tc = qwen.as_ref().map(|q| &q.cfg).ok_or("missing QwenInfo")?;

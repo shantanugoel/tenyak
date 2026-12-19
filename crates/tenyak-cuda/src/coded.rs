@@ -115,8 +115,10 @@ pub fn skinny_ks_with_opts(n: usize, k: usize, opts: SkinnyOpts) -> Option<Skinn
 
 /// `Some(ks)` when an (n, k) matrix gets a coded copy: `k` a multiple of 8, a K split of 1 or 2
 /// and, unless `force`, the shapes where coding wins:
-/// * `n >= 768` and every K slice at least 128 chunks (1,024 * KS columns), where the microbench
-///   measured a win (a KS = 4 slice is half padding: 1.34-1.45x slower);
+/// * `n >= 768` and every K slice at least one full block of its format
+///   (`256 * chunks_per_lane(k) * KS` columns: 1,024 * KS for four-chunk shapes and 768 * KS for
+///   the three-chunk shapes 768, 1536, 2304 and 3072), where the microbench measured a win
+///   (a KS = 4 slice is half padding: 1.34-1.45x slower);
 /// * coded rows strictly smaller than raw: `coded_row_bytes(k, ks) < 2 * k`.
 ///   The row count determines the K split, and K determines the block size.
 ///   The final block in each slice includes its padding in this comparison.
@@ -130,7 +132,11 @@ pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
     if ks != 1 && ks != 2 {
         return None;
     }
-    if !force && (n < 768 || k < 1024 * ks as usize || coded_row_bytes(k, ks as usize) >= k.saturating_mul(2)) {
+    if !force
+        && (n < 768
+            || k < 256 * chunks_per_lane(k) * ks as usize
+            || coded_row_bytes(k, ks as usize) >= k.saturating_mul(2))
+    {
         return None;
     }
     Some(ks)
@@ -155,7 +161,7 @@ pub fn plan_hc_up(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32
 // the same layout from K, including row views and the scratch benchmark.
 const fn chunks_per_lane(k: usize) -> usize {
     match k {
-        2304 | 3072 => 3,
+        768 | 1536 | 2304 | 3072 => 3,
         _ => 4,
     }
 }
@@ -1009,6 +1015,34 @@ mod tests {
                 assert_eq!(plan_ks(n, k, force), Some(ks), "{n}x{k} force={force}");
             }
         }
+    }
+
+    #[test]
+    fn plan_ks_accepts_nemochonk_shapes() {
+        default_split();
+        // (name, n, k, ks): the head, GDP input/wo, the stacked MoE router+down and the latent up.
+        for (name, n, k, ks) in [
+            ("head", 262144, 3072, 1),
+            ("gdp input", 18528, 3072, 1),
+            ("gdp wo", 3072, 1536, 1),
+            ("moe stacked", 1280, 3072, 2),
+            ("moe up", 3072, 768, 1),
+        ] {
+            assert_eq!(skinny_ks(n, k), ks, "{name}: K split");
+            assert_eq!(plan_ks(n, k, false), Some(ks), "{name}");
+            assert_eq!(plan_ks(n, k, true), Some(ks), "{name}: force");
+            assert!(coded_row_bytes(k, ks as usize) < 2 * k, "{name}: row bytes");
+            assert_eq!(block_bytes(k), if matches!(k, 768 | 1536 | 2304 | 3072) { 1168 } else { 1552 });
+        }
+        // The router alone (N = 512) is KS 4 and stays refused; pairing it with the down
+        // projection makes the stacked 1,280-row matrix KS 2.
+        assert_eq!(skinny_ks(512, 3072), 4);
+        assert_eq!(plan_ks(512, 3072, true), None);
+        assert_eq!(nblk_for(1536, 1), 2);
+        assert_eq!(nblk_for(768, 1), 1);
+        assert_eq!(nblk_for(3072, 2), 2);
+        assert_eq!(coded_row_bytes(1536, 1), 2 * 1168);
+        assert_eq!(coded_row_bytes(768, 1), 1168);
     }
 
     #[test]

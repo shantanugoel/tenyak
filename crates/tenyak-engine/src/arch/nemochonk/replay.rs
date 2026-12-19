@@ -156,6 +156,8 @@ impl NemoRunner {
             &rt.lt,
             &rt.store,
             &self.head,
+            self.coded.get(self.head.weight),
+            false,
             hidden,
             rows,
             self.ws.logits.as_ptr().cast(),

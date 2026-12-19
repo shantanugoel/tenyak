@@ -179,7 +179,7 @@ impl Engine {
         let runner = match common_cfg.arch {
             ModelArch::NemoChonk => ModelRunner::Nemo(Box::new(crate::arch::nemochonk::runner::NemoRunner::build(
                 &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype, include_mtp,
-                &stream,
+                &stream, &plan,
             )?)),
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
                 &model_cfg,
@@ -784,7 +784,13 @@ impl Engine {
         let plan = &mut self.rt.memory_plan;
         let store = &self.rt.store;
         match &mut self.runner {
-            ModelRunner::Nemo(_) => Ok(()),
+            ModelRunner::Nemo(n) => {
+                let slots = n.state.slots;
+                let mut ctx = crate::coded::LateCtx {
+                    plan, store, trunk_bank: &n.state.sparse, drafter_bank: n.drafter.kv_bank(), slots,
+                };
+                n.coded.wait(&mut ctx)
+            }
             ModelRunner::Qwen4(q) => {
                 let slots = q.state.slots;
                 let mut ctx = crate::coded::LateCtx {
@@ -807,7 +813,7 @@ impl Engine {
         let coded = match &self.runner {
             ModelRunner::Qwen4(q) => &q.coded,
             ModelRunner::Inkling2(i) => &i.coded,
-            ModelRunner::Nemo(_) => return None,
+            ModelRunner::Nemo(n) => &n.coded,
         };
         coded.ready().then(|| (coded.len(), coded.ready_after_s.unwrap_or(0.0)))
     }
@@ -817,7 +823,7 @@ impl Engine {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.coded.phase(),
             ModelRunner::Inkling2(i) => i.coded.phase(),
-            ModelRunner::Nemo(_) => CodedPhase::Absent,
+            ModelRunner::Nemo(n) => n.coded.phase(),
         }
     }
 

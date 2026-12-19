@@ -99,6 +99,18 @@ int ty_nemo_head_rescore(const void *x, const void *w, const int *cand_i, const 
                          const float *sm_m, const float *sm_s, float *cand_scores,
                          int *out_tok, float *out_prob, int rows, int cols, int h, void *stream);
 
+/* ---- tenyak_nemochonk_coded.cu ---- */
+TY_CUDA_ONLY int ty_skinny_gemm_coded_extra(const void *x, const void *cw, const void *rawtab,
+                                            int base, int ks, int nblk, void *y, int m, int n,
+                                            int k, void *stream);
+TY_CUDA_ONLY int ty_nemo_lm_head_f32_coded_extra(const void *x, const void *cw,
+                                                 const void *rawtab, int base, int ks, int nblk,
+                                                 float *out, int m, int n, int k, float cap,
+                                                 void *stream);
+int ty_nemo_stacked_decode_coded(const void *x, const void *cw, const void *rawtab, int base,
+                                 int ks, int nblk, float *router, void *latent, int rows,
+                                 int experts, int latent_n, int hidden, void *stream);
+
 /* ---- tenyak_nemochonk_sparse.cu ---- */
 int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const void *wq, const void *ws,
                               void *out, int M, int N, int K, void *stream);
