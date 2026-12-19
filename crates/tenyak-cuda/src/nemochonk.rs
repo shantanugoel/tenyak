@@ -205,6 +205,18 @@ extern "C" {
         max_tiles: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_fp8_linear_kahan(
+        xq: *const c_void,
+        xs: *const c_void,
+        wq: *const c_void,
+        ws: *const c_void,
+        out: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_bf16_linear_kahan(
         x: *const c_void,
         w: *const c_void,
@@ -212,6 +224,58 @@ extern "C" {
         m: c_int,
         n: c_int,
         k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_score_prefill(
+        q_fp8: *const c_void,
+        scaled_w: *const f32,
+        index_layer: *const c_void,
+        index_slot_bytes: i64,
+        slot: c_int,
+        pos0: c_int,
+        nrows: c_int,
+        max_vis: c_int,
+        ntiles: c_int,
+        chunk_tiles: c_int,
+        scores: *mut f32,
+        tmax: *mut i32,
+        score_stride: c_int,
+        ntile_max: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_attention_decode(
+        q: *const c_void,
+        kv: *const c_void,
+        k_bank: *const c_void,
+        v_bank: *const c_void,
+        kv_slot_bytes: i64,
+        slots: *const i32,
+        selected: *const i32,
+        rows: c_int,
+        idx_width: c_int,
+        topk: c_int,
+        fp8_kv: c_int,
+        partial: *mut c_void,
+        ml: *mut c_void,
+        out: *mut c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_attention_prefill(
+        q: *const c_void,
+        kv: *const c_void,
+        k_bank: *const c_void,
+        v_bank: *const c_void,
+        kv_slot_bytes: i64,
+        slot: c_int,
+        selected: *const i32,
+        rows: c_int,
+        idx_width: c_int,
+        topk: c_int,
+        fp8_kv: c_int,
+        out: *mut c_void,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_layer_norm(
@@ -1022,6 +1086,150 @@ pub fn bf16_linear_kahan(
         ty_nemo_bf16_linear_kahan(
             x,
             w,
+            out,
+            m as c_int,
+            n as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score_prefill(
+    stream: &Stream,
+    q_fp8: *const c_void,
+    scaled_w: *const f32,
+    index_layer: *const c_void,
+    index_slot_bytes: usize,
+    slot: usize,
+    pos0: usize,
+    nrows: usize,
+    max_vis: usize,
+    ntiles: usize,
+    chunk_tiles: usize,
+    scores: *mut f32,
+    tmax: *mut i32,
+    score_stride: usize,
+    ntile_max: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_score_prefill(
+            q_fp8,
+            scaled_w,
+            index_layer,
+            index_slot_bytes as i64,
+            slot as c_int,
+            pos0 as c_int,
+            nrows as c_int,
+            max_vis as c_int,
+            ntiles as c_int,
+            chunk_tiles as c_int,
+            scores,
+            tmax,
+            score_stride as c_int,
+            ntile_max as c_int,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_prefill(
+    stream: &Stream,
+    q: *const c_void,
+    kv: *const c_void,
+    k_bank: *const c_void,
+    v_bank: *const c_void,
+    kv_slot_bytes: usize,
+    slot: usize,
+    selected: *const i32,
+    rows: usize,
+    idx_width: usize,
+    topk: usize,
+    fp8_kv: bool,
+    out: *mut c_void,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_attention_prefill(
+            q,
+            kv,
+            k_bank,
+            v_bank,
+            kv_slot_bytes as i64,
+            slot as c_int,
+            selected,
+            rows as c_int,
+            idx_width as c_int,
+            topk as c_int,
+            fp8_kv as c_int,
+            out,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_decode(
+    stream: &Stream,
+    q: *const c_void,
+    kv: *const c_void,
+    k_bank: *const c_void,
+    v_bank: *const c_void,
+    kv_slot_bytes: usize,
+    slots: *const i32,
+    selected: *const i32,
+    rows: usize,
+    idx_width: usize,
+    topk: usize,
+    fp8_kv: bool,
+    partial: *mut c_void,
+    ml: *mut c_void,
+    out: *mut c_void,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_attention_decode(
+            q,
+            kv,
+            k_bank,
+            v_bank,
+            kv_slot_bytes as i64,
+            slots,
+            selected,
+            rows as c_int,
+            idx_width as c_int,
+            topk as c_int,
+            fp8_kv as c_int,
+            partial,
+            ml,
+            out,
+            stream.as_ptr(),
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_linear_kahan(
+    stream: &Stream,
+    xq: *const c_void,
+    xs: *const c_void,
+    wq: *const c_void,
+    ws: *const c_void,
+    out: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_fp8_linear_kahan(
+            xq,
+            xs,
+            wq,
+            ws,
             out,
             m as c_int,
             n as c_int,

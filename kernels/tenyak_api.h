@@ -91,6 +91,8 @@ int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *t
                              int topk, int latent, void *stream);
 
 /* ---- tenyak_nemochonk_sparse.cu ---- */
+int ty_nemo_fp8_linear_kahan(const void *xq, const void *xs, const void *wq, const void *ws,
+                             void *out, int M, int N, int K, void *stream);
 int ty_nemo_bf16_linear_kahan(const void *x, const void *w, void *out, int M, int N, int K,
                               void *stream);
 int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void *out, int rows,
@@ -122,6 +124,20 @@ int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *ta
                             void *stream);
 int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, const void *ws,
                                void *out, int M, int N, int K, void *stream);
+
+/* ---- tenyak_nemochonk_sparse_mma.cu ---- */
+int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *index_layer,
+                          long long index_slot_bytes, int slot, int pos0, int nrows, int max_vis,
+                          int ntiles, int chunk_tiles, float *scores, int *tmax,
+                          int score_stride, int ntile_max, void *stream);
+int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
+                              const void *v_bank, long long kv_slot_bytes, int slot,
+                              const int *selected, int rows, int idx_width, int topk, int fp8_kv,
+                              void *out, void *stream);
+int ty_nemo_attention_decode(const void *q, const void *kv, const void *k_bank,
+                             const void *v_bank, long long kv_slot_bytes, const int *slots,
+                             const int *selected, int rows, int idx_width, int topk, int fp8_kv,
+                             void *partial, void *ml, void *out, void *stream);
 
 /* ---- tenyak_dflash.cu ---- */
 int ty_df_tap_copy(const void *src, void *dst, int rows, int h, int ntap, int tap, void *stream);

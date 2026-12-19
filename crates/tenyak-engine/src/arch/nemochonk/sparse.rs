@@ -10,9 +10,8 @@ use tenyak_model::ModelStore;
 
 use super::state::SparseLayerView;
 
-pub(crate) const DECODE_TILE: usize = 16;
-pub(crate) const PREFILL_TILE: usize = 64;
-pub(crate) const SCORE_BYTES: usize = 256 << 20;
+pub(crate) const DECODE_TILE: usize = 8;
+pub(crate) const PREFILL_TILE: usize = 8;
 
 pub(crate) struct SparseWeights<'a> {
     pub(crate) store: &'a ModelStore,
@@ -31,11 +30,10 @@ pub(crate) struct SparseWeights<'a> {
     pub(crate) q_norm_b: usize,
     pub(crate) k_norm: usize,
     pub(crate) k_norm_b: usize,
-    pub(crate) hidden: usize,
 }
 
 impl<'a> SparseWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, layer: usize, cfg: &C) -> Result<Self, String> {
+    pub(crate) fn resolve(store: &'a ModelStore, layer: usize, _cfg: &C) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("layers.{layer}.attention.{name}"))
@@ -58,7 +56,6 @@ impl<'a> SparseWeights<'a> {
             q_norm_b: id("indexer.q_input_norm.bias")?,
             k_norm: id("indexer.k_norm.weight")?,
             k_norm_b: id("indexer.k_norm.bias")?,
-            hidden: cfg.hidden,
         })
     }
 }
@@ -88,13 +85,12 @@ pub(crate) struct SparseWorkspace {
     pub(crate) scores: DeviceBuf,
     pub(crate) tmax: DeviceBuf,
     pub(crate) selected: DeviceBuf,
-    pub(crate) slots: DeviceBuf,
     pub(crate) positions: DeviceBuf,
     pub(crate) decode_partial: DeviceBuf,
     pub(crate) decode_ml: DeviceBuf,
 }
 
-const SELECTED_Q: usize = 4 * 128;
+const SELECTED_Q: usize = 16 * 256;
 
 impl SparseWorkspace {
     pub(crate) fn specs(
@@ -106,7 +102,6 @@ impl SparseWorkspace {
     ) -> BufTable {
         assert!(capacity >= 1 && hidden >= 1 && max_len >= 1 && topk >= 1);
         let ntile_dec = max_len.div_ceil(DECODE_TILE).max(1);
-        let ntile_pre = max_len.div_ceil(PREFILL_TILE).max(1);
         let per_row = max_len * 4 + ntile_dec * 4;
         let batch_rows = (score_bytes / per_row).clamp(1, capacity).max(capacity.min(16));
         let decode_rows = capacity.min(16);
@@ -130,7 +125,6 @@ impl SparseWorkspace {
                 BufRow::device("scores", batch_rows * max_len * 4),
                 BufRow::device("tmax", batch_rows * ntile_dec * 4),
                 BufRow::device("selected", capacity * topk * 4),
-                BufRow::device("slots", capacity.max(decode_rows) * 4),
                 BufRow::device("positions", capacity.max(decode_rows) * 4),
                 BufRow::device("decode_partial", decode_rows * decode_chunks * 16 * 256 * 4),
                 BufRow::device("decode_ml", decode_rows * decode_chunks * 16 * 2 * 4),
@@ -168,7 +162,6 @@ impl SparseWorkspace {
         let scores = alloc!("scores");
         let tmax = alloc!("tmax");
         let selected = alloc!("selected");
-        let slots = alloc!("slots");
         let positions = alloc!("positions");
         let decode_partial = alloc!("decode_partial");
         let decode_ml = alloc!("decode_ml");
@@ -201,7 +194,6 @@ impl SparseWorkspace {
             scores,
             tmax,
             selected,
-            slots,
             positions,
             decode_partial,
             decode_ml,
@@ -282,6 +274,34 @@ impl SparseWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn fp8_linear_kahan(
+        &self,
+        stream: &Stream,
+        weights: &SparseWeights<'_>,
+        w: usize,
+        w_s: usize,
+        out: *mut c_void,
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        Self::cuda(
+            "fp8 linear kahan",
+            nemochonk::fp8_linear_kahan(
+                stream,
+                self.quant_q.as_ptr(),
+                self.quant_s.as_ptr(),
+                Self::w(weights, w)?,
+                Self::w(weights, w_s)?,
+                out,
+                rows,
+                n,
+                k,
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn bf16_linear(
         &self,
         stream: &Stream,
@@ -355,9 +375,8 @@ impl SparseWorkspace {
             ),
         )?;
         self.quantize(stream, self.q_in_normed.as_ptr(), rows, h)?;
-        self.fp8_linear(
+        self.fp8_linear_kahan(
             stream,
-            Some(lt),
             weights,
             weights.wq_b,
             weights.wq_b_s,
@@ -365,7 +384,6 @@ impl SparseWorkspace {
             rows,
             512,
             h,
-            prefill,
         )?;
         self.bf16_linear(stream, lt, weights, weights.kw, input, self.kw_lin.as_ptr(), rows, 132, h, prefill)?;
         Self::cuda(
@@ -416,40 +434,45 @@ impl SparseWorkspace {
         &self,
         stream: &Stream,
         state: SparseLayerView,
+        slot: usize,
         offset: usize,
         rows: usize,
     ) -> Result<(), String> {
         let topk = self.topk;
         let mut b0 = 0usize;
-        let slots_host = vec![0i32; self.batch_rows];
         let mut pos_host = vec![0i32; self.batch_rows];
         while b0 < rows {
             let n = (rows - b0).min(self.batch_rows);
             for i in 0..n {
                 pos_host[i] = (offset + b0 + i) as i32;
             }
-            self.slots.copy_from_host(&slots_host[..n]).map_err(|e| e.to_string())?;
             self.positions.copy_from_host(&pos_host[..n]).map_err(|e| e.to_string())?;
             let max_vis = offset + b0 + n;
+            let ntiles = max_vis.div_ceil(64).max(1);
+            let ntile_max = self.ntile_pre;
+            let qblocks = n.div_ceil(64);
+            let nchunks = (96usize.div_ceil(qblocks)).clamp(1, ntiles);
+            let chunk_tiles = ntiles.div_ceil(nchunks);
             let q = unsafe { (self.q_fp8.as_ptr() as *const u8).add(b0 * 512) };
             let sw = unsafe { (self.scaled_w.as_ptr() as *const f32).add(b0 * 4) };
             Self::cuda(
                 "score prefill",
-                nemochonk::score_decode(
+                nemochonk::score_prefill(
                     stream,
                     q.cast(),
                     sw,
                     state.indexer,
                     state.index_slot_bytes,
-                    self.slots.as_ptr().cast(),
-                    self.positions.as_ptr().cast(),
+                    slot,
+                    offset + b0,
+                    n,
+                    max_vis,
+                    ntiles,
+                    chunk_tiles,
                     self.scores.as_ptr().cast(),
                     self.tmax.as_ptr().cast(),
                     self.max_len,
-                    self.ntile_dec,
-                    n,
-                    topk,
-                    max_vis,
+                    ntile_max,
                 ),
             )?;
             let out = unsafe { (self.selected.as_ptr() as *mut i32).add(b0 * topk) };
@@ -463,10 +486,10 @@ impl SparseWorkspace {
                     out,
                     n,
                     self.max_len,
-                    self.ntile_dec,
+                    ntile_max,
                     topk,
                     topk,
-                    DECODE_TILE,
+                    PREFILL_TILE,
                 ),
             )?;
             b0 += n;
@@ -525,4 +548,166 @@ impl SparseWorkspace {
             ),
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_decode(
+        &self,
+        stream: &Stream,
+        state: SparseLayerView,
+        rows: usize,
+        slots: *const i32,
+    ) -> Result<(), String> {
+        let fp8 = state.dtype == crate::KvDtype::Fp8;
+        Self::cuda(
+            "attention decode",
+            nemochonk::attention_decode(
+                stream,
+                self.q.as_ptr(),
+                state.kv,
+                state.k,
+                state.v,
+                state.kv_slot_bytes,
+                slots,
+                self.selected.as_ptr().cast(),
+                rows,
+                self.topk,
+                self.topk,
+                fp8,
+                self.decode_partial.as_ptr(),
+                self.decode_ml.as_ptr(),
+                self.attn.as_ptr(),
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &SparseWeights<'_>,
+        state: SparseLayerView,
+        slot: usize,
+        input: *const c_void,
+        output: *mut c_void,
+        offset: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.prepare(
+            stream,
+            lt,
+            weights,
+            state,
+            input,
+            rows,
+            slot as i32,
+            offset as i32,
+            std::ptr::null(),
+            std::ptr::null(),
+            true,
+        )?;
+        self.select_prefill(stream, state, slot, offset, rows)?;
+        self.finish_prefill(
+            stream,
+            lt,
+            weights,
+            state,
+            slot,
+            self.selected.as_ptr().cast(),
+            rows,
+            output,
+        )
+    }
+
+    /// Attention over an explicit selection (the layer uses its own; the
+    /// check's negative control replaces it) followed by wo.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_prefill(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &SparseWeights<'_>,
+        state: SparseLayerView,
+        slot: usize,
+        selected: *const i32,
+        rows: usize,
+        output: *mut c_void,
+    ) -> Result<(), String> {
+        let fp8 = state.dtype == crate::KvDtype::Fp8;
+        Self::cuda(
+            "attention prefill",
+            nemochonk::attention_prefill(
+                stream,
+                self.q.as_ptr(),
+                state.kv,
+                state.k,
+                state.v,
+                state.kv_slot_bytes,
+                slot,
+                selected,
+                rows,
+                self.topk,
+                self.topk,
+                fp8,
+                self.attn.as_ptr(),
+            ),
+        )?;
+        self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
+        self.fp8_linear(
+            stream,
+            Some(lt),
+            weights,
+            weights.wo,
+            weights.wo_s,
+            output,
+            rows,
+            self.hidden,
+            SELECTED_Q,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode(
+        &self,
+        stream: &Stream,
+        lt: &Lt,
+        weights: &SparseWeights<'_>,
+        state: SparseLayerView,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: usize,
+        slots: *const i32,
+        positions: *const i32,
+        max_vis: usize,
+    ) -> Result<(), String> {
+        self.prepare(
+            stream,
+            lt,
+            weights,
+            state,
+            input,
+            rows,
+            0,
+            0,
+            slots,
+            positions,
+            false,
+        )?;
+        self.select_decode(stream, state, rows, slots, positions, max_vis)?;
+        self.attention_decode(stream, state, rows, slots)?;
+        self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
+        self.fp8_linear(
+            stream,
+            Some(lt),
+            weights,
+            weights.wo,
+            weights.wo_s,
+            output,
+            rows,
+            self.hidden,
+            SELECTED_Q,
+            false,
+        )
+    }
+
 }

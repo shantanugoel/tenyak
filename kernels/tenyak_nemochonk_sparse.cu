@@ -54,46 +54,163 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float reduce_v4u4_lane(float lane_sum, int lane) {
+    const int v = lane & 3;
+    const float u0 = __shfl_sync(0xffffffffu, lane_sum, v);
+    const float u1 = __shfl_sync(0xffffffffu, lane_sum, v + 4);
+    const float u2 = __shfl_sync(0xffffffffu, lane_sum, v + 8);
+    const float u3 = __shfl_sync(0xffffffffu, lane_sum, v + 12);
+    const float su = __fadd_rn(__fadd_rn(__fadd_rn(u0, u1), u2), u3);
+    const float t0 = __shfl_sync(0xffffffffu, su, 0);
+    const float t1 = __shfl_sync(0xffffffffu, su, 1);
+    const float t2 = __shfl_sync(0xffffffffu, su, 2);
+    const float t3 = __shfl_sync(0xffffffffu, su, 3);
+    return __fadd_rn(__fadd_rn(__fadd_rn(t0, t1), t2), t3);
+}
+
+// One warp per row, 16 lane accumulators matching PyTorch CPU's vectorised
+// reduction order so the q_input LayerNorm rounds to the same bf16 values.
+__device__ __forceinline__ float multi_sum_v4i4(const bf16 *row, int width, int lane, float mean,
+                                                bool squared) {
+    const int size_ilp = width / 16;
+    const int ceil_log = size_ilp > 1 ? 32 - __clz(size_ilp - 1) : 0;
+    const int level_power = max(4, ceil_log / 4);
+    const int level_step = 1 << level_power;
+    const int level_mask = level_step - 1;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    auto load = [&](int i) {
+        float v = ty_to_f(row[16 * i + lane]);
+        if (squared) {
+            v = __fsub_rn(v, mean);
+            v = __fmul_rn(v, v);
+        }
+        return v;
+    };
+    int i = 0;
+    while (i + level_step <= size_ilp) {
+        for (int j = 0; j < level_step; ++j)
+            acc[0] = __fadd_rn(acc[0], load(i + j));
+        i += level_step;
+        for (int lev = 1; lev < 4; ++lev) {
+            acc[lev] = __fadd_rn(acc[lev], acc[lev - 1]);
+            acc[lev - 1] = 0.f;
+            const int mask = level_mask << (lev * level_power);
+            if ((i & mask) != 0) break;
+        }
+    }
+    for (; i < size_ilp; ++i) acc[0] = __fadd_rn(acc[0], load(i));
+    for (int lev = 1; lev < 4; ++lev) acc[0] = __fadd_rn(acc[0], acc[lev]);
+    return acc[0];
+}
+
+// One warp per row, 16 lane accumulators matching PyTorch CPU's vectorised
+// reduction cascade so the q_input LayerNorm rounds to the same bf16 values.
 __global__ void k_nemo_layer_norm(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
                                   const bf16 *__restrict__ b, bf16 *__restrict__ out,
-                                  int width, float eps) {
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
+                                  int rows, int width, float eps) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= rows) return;
     const bf16 *xr = x + (size_t)r * width;
-    __shared__ float red[8];
     float sum = 0.f;
-    for (int i = tid; i < width; i += blockDim.x) sum += ty_to_f(xr[i]);
-    sum = warp_sum(sum);
-    if (lane == 0) red[warp] = sum;
-    __syncthreads();
-    float total = 0.f;
-    for (int k = 0; k < (blockDim.x >> 5); ++k) total += red[k];
-    const float mean = total / (float)width;
+    if (lane < 16) sum = multi_sum_v4i4(xr, width, lane, 0.f, false);
+    const float total = reduce_v4u4_lane(sum, lane);
+    const float mean = __fdiv_rn(total, (float)width);
     float var = 0.f;
-    for (int i = tid; i < width; i += blockDim.x) {
-        const float d = ty_to_f(xr[i]) - mean;
-        var = fmaf(d, d, var);
-    }
-    var = warp_sum(var);
-    __syncthreads();
-    if (lane == 0) red[warp] = var;
-    __syncthreads();
-    total = 0.f;
-    for (int k = 0; k < (blockDim.x >> 5); ++k) total += red[k];
-    const float inv = rsqrtf(total / (float)width + eps);
-    bf16 *orow = out + (size_t)r * width;
-    for (int i = tid; i < width; i += blockDim.x) {
-        const float y = (ty_to_f(xr[i]) - mean) * inv * ty_to_f(w[i]) + ty_to_f(b[i]);
-        orow[i] = __float2bfloat16_rn(y);
+    if (lane < 16) var = multi_sum_v4i4(xr, width, lane, mean, true);
+    const float vsum = reduce_v4u4_lane(var, lane);
+    const float inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(vsum, (float)width), eps)));
+    if (lane < 16) {
+        bf16 *orow = out + (size_t)r * width;
+        for (int base = 0; base < width; base += 16) {
+            const int i = base + lane;
+            const float d = __fsub_rn(ty_to_f(xr[i]), mean);
+            const float y = __fadd_rn(__fmul_rn(__fmul_rn(d, inv), ty_to_f(w[i])), ty_to_f(b[i]));
+            orow[i] = __float2bfloat16_rn(y);
+        }
     }
 }
 
+__device__ __forceinline__ float e4m3_one(uint8_t c) {
+    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3);
+    return __half2float(*reinterpret_cast<const __half *>(&h));
+}
 
-// BF16 linear with Kahan-compensated fp32 accumulation: the indexer [wk;
-// weights_proj] projection feeds a bf16 LayerNorm and FP8 rounding, where a
-// one-ulp GEMM-order difference can flip a boundary code. The Kahan sum lands
-// on the same side as the fp64 reference.
+__device__ __forceinline__ float e8m0_val(uint8_t e) {
+    if (e == 0) return ldexpf(1.f, -127);
+    return __uint_as_float((uint32_t)e << 23);
+}
+
+// Serial-K FP8 linear for the indexer q projection: its bf16 output feeds
+// per-head FP8 rounding, where an accumulation-order ulp can flip a boundary
+// code; matching the CPU reference's ascending K order removes those flips.
+__global__ __launch_bounds__(256) void k_nemo_fp8_linear_kahan(
+    const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
+    const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws, bf16 *__restrict__ out,
+    int M, int N, int K) {
+    constexpr int MR = 8;
+    constexpr int BK = 64;
+    __shared__ __align__(16) uint8_t swq[512][BK];
+    __shared__ uint8_t sws[512][2];
+    __shared__ float sx[MR][BK];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.x * MR;
+    const int nr = min(MR, M - m0);
+    const int K32 = K >> 5;
+    float sum[MR][2];
+#pragma unroll
+    for (int r = 0; r < MR; ++r)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) sum[r][j] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int ks0 = k0 >> 5;
+        for (int idx = tid; idx < N * 4; idx += blockDim.x) {
+            const int n = idx >> 2, ch = idx & 3;
+            *reinterpret_cast<uint4 *>(&swq[n][ch * 16]) =
+                *reinterpret_cast<const uint4 *>(wq + (size_t)n * K + k0 + ch * 16);
+        }
+        for (int idx = tid; idx < N * 2; idx += blockDim.x) {
+            const int n = idx >> 1, b = idx & 1;
+            sws[n][b] = ws[(size_t)n * K32 + ks0 + b];
+        }
+        for (int idx = tid; idx < MR * BK; idx += blockDim.x) {
+            const int r = idx / BK, c = idx % BK;
+            float v = 0.f;
+            if (r < nr) {
+                const uint8_t code = xs[(size_t)(m0 + r) * K32 + ks0 + (c >> 5)];
+                v = e4m3_one(xq[(size_t)(m0 + r) * K + k0 + c]) * e8m0_val(code);
+            }
+            sx[r][c] = v;
+        }
+        __syncthreads();
+        const int n0 = tid * 2;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n0 + j;
+            if (n >= N) continue;
+            for (int c = 0; c < BK; ++c) {
+                const float wv = e4m3_one(swq[n][c]) * e8m0_val(sws[n][c >> 5]);
+#pragma unroll
+                for (int r = 0; r < MR; ++r) {
+                    if (r < nr) sum[r][j] = fmaf(sx[r][c], wv, sum[r][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int n0 = tid * 2;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int n = n0 + j;
+        if (n >= N) continue;
+        for (int r = 0; r < nr; ++r)
+            out[(size_t)(m0 + r) * N + n] = __float2bfloat16_rn(sum[r][j]);
+    }
+}
+// Serial-K BF16 linear for the indexer [wk; weights_proj] projection: matching
+// the CPU reference's ascending K fma order keeps its bf16 LayerNorm input on
+// the same side of the FP8 rounding boundaries.
 __global__ __launch_bounds__(256) void k_nemo_bf16_linear_kahan(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out, int M, int N,
     int K) {
@@ -104,12 +221,9 @@ __global__ __launch_bounds__(256) void k_nemo_bf16_linear_kahan(
     const int tid = threadIdx.x;
     const int m0 = blockIdx.x * MR;
     const int nr = min(MR, M - m0);
-    float sum[MR], comp[MR];
+    float sum[MR];
 #pragma unroll
-    for (int r = 0; r < MR; ++r) {
-        sum[r] = 0.f;
-        comp[r] = 0.f;
-    }
+    for (int r = 0; r < MR; ++r) sum[r] = 0.f;
     for (int k0 = 0; k0 < K; k0 += BK) {
         for (int e = tid; e < MR * BK; e += blockDim.x) {
             const int r = e / BK, c = e % BK;
@@ -127,13 +241,7 @@ __global__ __launch_bounds__(256) void k_nemo_bf16_linear_kahan(
                 const float wv = ty_to_f(wr[c]);
 #pragma unroll
                 for (int r = 0; r < MR; ++r) {
-                    if (r < nr) {
-                        const float prod = ty_to_f(sx[r][c]) * wv;
-                        const float y = prod - comp[r];
-                        const float t = sum[r] + y;
-                        comp[r] = (t - sum[r]) - y;
-                        sum[r] = t;
-                    }
+                    if (r < nr) sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
                 }
             }
         }
@@ -179,45 +287,49 @@ __global__ __launch_bounds__(160) void k_nemo_indexer_prep(
             scaled_w[(size_t)r * IdxHeads + warp] = wraw * scale * WeightScale;
         }
     } else if (warp == IdxHeads) {
-        const uint2 raw = *reinterpret_cast<const uint2 *>(kw + lane * 4);
-        const __nv_bfloat162 *p = reinterpret_cast<const __nv_bfloat162 *>(&raw);
-        float v[4];
-        const float2 a = __bfloat1622float2(p[0]);
-        const float2 b = __bfloat1622float2(p[1]);
-        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
-        float sum = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) sum += v[i];
-        const float mean = warp_sum(sum) * (1.f / (float)IdxD);
-        float var = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float d = v[i] - mean;
-            var = fmaf(d, d, var);
+        float vals[8];
+        if (lane < 16) {
+            for (int i = 0; i < 8; ++i) vals[i] = ty_to_f(kw[i * 16 + lane]);
+        } else {
+            for (int i = 0; i < 8; ++i) vals[i] = 0.f;
         }
-        const float inv_std = rsqrtf(warp_sum(var) * (1.f / (float)IdxD) + 1e-6f);
-        const uint2 nwraw = *reinterpret_cast<const uint2 *>(k_norm_w + lane * 4);
-        const uint2 nbraw = *reinterpret_cast<const uint2 *>(k_norm_b + lane * 4);
-        const __nv_bfloat162 *nwp = reinterpret_cast<const __nv_bfloat162 *>(&nwraw);
-        const __nv_bfloat162 *nbp = reinterpret_cast<const __nv_bfloat162 *>(&nbraw);
-        float2 nwf[2] = {__bfloat1622float2(nwp[0]), __bfloat1622float2(nwp[1])};
-        float2 nbf[2] = {__bfloat1622float2(nbp[0]), __bfloat1622float2(nbp[1])};
-        float nw[4] = {nwf[0].x, nwf[0].y, nwf[1].x, nwf[1].y};
-        float nb[4] = {nbf[0].x, nbf[0].y, nbf[1].x, nbf[1].y};
-        float y[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            y[i] = bf16_round((v[i] - mean) * inv_std * nw[i] + nb[i]);
+        float sum = 0.f;
+        if (lane < 16)
+            for (int i = 0; i < 8; ++i) sum = __fadd_rn(sum, vals[i]);
+        const float total = reduce_v4u4_lane(sum, lane);
+        const float mean = __fdiv_rn(total, (float)IdxD);
+        float var = 0.f;
+        if (lane < 16) {
+            for (int i = 0; i < 8; ++i) {
+                const float d = __fsub_rn(vals[i], mean);
+                var = __fadd_rn(var, __fmul_rn(d, d));
+            }
+        }
+        const float vsum = reduce_v4u4_lane(var, lane);
+        const float inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(vsum, (float)IdxD), 1e-6f)));
+        float y[8];
         float amax = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(y[i]));
+        if (lane < 16) {
+            for (int i = 0; i < 8; ++i) {
+                const int idx = i * 16 + lane;
+                const float d = __fsub_rn(vals[i], mean);
+                const float n = __fmul_rn(__fmul_rn(d, inv), ty_to_f(k_norm_w[idx]));
+                y[i] = bf16_round(__fadd_rn(n, ty_to_f(k_norm_b[idx])));
+                amax = fmaxf(amax, fabsf(y[i]));
+            }
+        }
         amax = warp_max(amax);
         const uint32_t sb = pow2_scale_bits(amax);
-        const float inv = inv_scale_of(sb);
-        const uint32_t out = e4m3x4(y[0] * inv, y[1] * inv, y[2] * inv, y[3] * inv);
+        const float invs = inv_scale_of(sb);
         uint8_t *row = index_rows + (size_t)r * IndexRow;
-        *reinterpret_cast<uint32_t *>(row + lane * 4) = out;
-        if (lane == 0) *reinterpret_cast<float *>(row + IdxD) = __uint_as_float(sb);
+        if (lane < 16) {
+            for (int i = 0; i < 8; ++i) {
+                const int idx = i * 16 + lane;
+                const float qv = fminf(fmaxf(y[i] * invs, -448.f), 448.f);
+                row[idx] = (uint8_t)__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3);
+            }
+            if (lane == 0) *reinterpret_cast<float *>(row + IdxD) = __uint_as_float(sb);
+        }
     }
 }
 
@@ -309,91 +421,42 @@ __device__ __forceinline__ int nemo_block_max(int v, int *sw, int nwarps, int ti
     return total;
 }
 
-__device__ __forceinline__ int nemo_block_scan(int v, int *scan, int tid, int nthreads) {
-    scan[tid] = v;
+__device__ __forceinline__ int nemo_block_scan_fast(int v, int *sw, int tid, int nth, int &total) {
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nw = nth >> 5;
+    int x = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, off);
+        if (lane >= off) x += y;
+    }
+    if (lane == 31) sw[warp] = x;
     __syncthreads();
-    for (int off = 1; off < nthreads; off <<= 1) {
-        const int t = (tid >= off) ? scan[tid - off] : 0;
-        __syncthreads();
-        scan[tid] += t;
-        __syncthreads();
+    if (warp == 0) {
+        int t = (lane < nw) ? sw[lane] : 0;
+        const int u = t;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, t, off);
+            if (lane >= off) t += y;
+        }
+        if (lane < nw) sw[lane] = t - u;
+        if (lane == nw - 1) sw[nw] = t;
     }
-    const int base = scan[tid] - v;
     __syncthreads();
-    return base;
+    total = sw[nw];
+    const int base = sw[warp];
+    const int result = base + x - v;
+    __syncthreads();
+    return result;
 }
 
-static __device__ __forceinline__ void nemo_bitonic_int(int *a, int n, int tid, int nth) {
-    for (int k = 2; k <= n; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = tid; i < n; i += nth) {
-                const int l = i ^ j;
-                if (l > i) {
-                    const bool dir = ((i & k) == 0);
-                    const int ai = a[i], al = a[l];
-                    if (dir ? (ai > al) : (ai < al)) {
-                        a[i] = al;
-                        a[l] = ai;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-    }
+constexpr int DecTilePos = 256;
+
+__host__ __device__ __forceinline__ size_t score_decode_smem() {
+    return (size_t)DecTilePos * IndexRow;
 }
 
-template <typename KeyFn>
-__device__ void nemo_radix_kth(KeyFn keyfn, int N, int k_sel, int *hist, int *sw, int *scan,
-                               unsigned &v_out, int &above_out) {
-    const int tid = threadIdx.x, nth = blockDim.x;
-    const int lane = tid & 31, warp = tid >> 5, nwarps = nth >> 5;
-    unsigned v = 0u, vmask = 0u;
-    int above = 0;
-    const int per = (N + nth - 1) / nth;
-    const int lo = tid * per, hi = min(N, lo + per);
-    for (int pass = 0; pass < 3; ++pass) {
-        const int sh = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
-        const int nb = pass == 2 ? 10 : 11;
-        const unsigned bm = (1u << nb) - 1u;
-        const int bins = 1 << nb;
-        for (int b = tid; b < bins; b += nth) hist[b] = 0;
-        __syncthreads();
-        for (int e = lo; e < hi; ++e) {
-            bool valid = false;
-            unsigned key = 0u;
-            keyfn(e, valid, key);
-            if (valid && ((key & vmask) == v)) atomicAdd(&hist[(key >> sh) & bm], 1);
-        }
-        __syncthreads();
-        const int bper = bins / nth;
-        int loc = 0;
-        for (int i = 0; i < bper; ++i) loc += hist[tid * bper + i];
-        const int total = nemo_block_sum(loc, sw, nwarps, tid, lane, warp);
-        const int base = nemo_block_scan(loc, scan, tid, nth);
-        const int limit = total - (k_sel - above);
-        int my_found = -1, my_add = 0;
-        int pref = base;
-        for (int i = 0; i < bper; ++i) {
-            const int b = tid * bper + i;
-            const int h = hist[b];
-            if (pref <= limit && pref + h > limit) {
-                my_found = b;
-                my_add = total - pref - h;
-            }
-            pref += h;
-        }
-        const int found = nemo_block_max(my_found, sw, nwarps, tid, lane, warp);
-        above += nemo_block_sum(my_add, sw, nwarps, tid, lane, warp);
-        v |= ((unsigned)found) << sh;
-        vmask |= bm << sh;
-        __syncthreads();
-    }
-    v_out = v;
-    above_out = above;
-}
-
-// Decode scorer: one block owns 128 positions (8 warps x 16-key tiles); each
-// warp scores its 16 positions and writes the tile maximum.
 __global__ __launch_bounds__(256) void k_nemo_score_decode(
     const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
     const uint8_t *__restrict__ index_layer, long long index_slot_bytes,
@@ -403,165 +466,664 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
     const int row = blockIdx.y;
     const int vis = positions[row] + 1;
     if (vis <= topk) return;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int tile = blockIdx.x * 8 + warp;
-    const int tile_pos = tile * 16;
-    if (tile_pos >= vis) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int grp = lane >> 3, loc = lane & 7;
+    const int pos0 = blockIdx.x * DecTilePos;
+    if (pos0 >= vis) return;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const uint8_t *slotbase = index_layer + (size_t)slots[row] * (size_t)index_slot_bytes;
+    const uint8_t *src = slotbase + (size_t)pos0 * IndexRow;
+    const int npos = min(DecTilePos, vis - pos0);
+    const int nbytes = npos * IndexRow;
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        const int nvec = nbytes >> 4;
+        const uint4 *s4 = reinterpret_cast<const uint4 *>(src);
+        uint4 *d4 = reinterpret_cast<uint4 *>(smem);
+        for (int c = tid; c < nvec; c += 256) d4[c] = __ldcs(s4 + c);
+        const int done = nvec << 4;
+        const int nw = (nbytes - done) >> 2;
+        for (int w = tid; w < nw; w += 256)
+            *reinterpret_cast<uint32_t *>(smem + done + w * 4) =
+                __ldcs(reinterpret_cast<const uint32_t *>(src + done + w * 4));
+    } else {
+        const int nw = nbytes >> 2;
+        for (int w = tid; w < nw; w += 256)
+            *reinterpret_cast<uint32_t *>(smem + w * 4) =
+                __ldcs(reinterpret_cast<const uint32_t *>(src + w * 4));
+    }
+    __syncthreads();
     const uint8_t *qrow = q_fp8 + (size_t)row * (IdxHeads * IdxD);
-    float qv[IdxHeads][4];
+    float qv[IdxHeads][16];
 #pragma unroll
-    for (int h = 0; h < IdxHeads; ++h)
-        fp8x4_to_f32(*reinterpret_cast<const uint32_t *>(qrow + h * IdxD + lane * 4), qv[h][0],
-                     qv[h][1], qv[h][2], qv[h][3]);
+    for (int h = 0; h < IdxHeads; ++h) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t raw = *reinterpret_cast<const uint32_t *>(
+                qrow + h * IdxD + loc * 4 + j * 32);
+            fp8x4_to_f32(raw, qv[h][j * 4], qv[h][j * 4 + 1], qv[h][j * 4 + 2],
+                         qv[h][j * 4 + 3]);
+        }
+    }
     float sw[IdxHeads];
 #pragma unroll
     for (int h = 0; h < IdxHeads; ++h) sw[h] = scaled_w[(size_t)row * IdxHeads + h];
-    const uint8_t *cache = index_layer +
-                           (size_t)slots[row] * (size_t)index_slot_bytes;
-    unsigned mx = 0u;
-    for (int j = 0; j < 16; ++j) {
-        const int pos = tile_pos + j;
-        if (pos >= vis) break;
-        const uint8_t *rp = cache + (size_t)pos * IndexRow;
-        const uint32_t kraw = __ldcs(reinterpret_cast<const uint32_t *>(rp + lane * 4));
-        const float ks = __ldcs(reinterpret_cast<const float *>(rp + IdxD));
-        float kf[4];
-        fp8x4_to_f32(kraw, kf[0], kf[1], kf[2], kf[3]);
+    const int base_local = warp * 32 + grp * 8;
+    unsigned gmx = 0u;
+    for (int it = 0; it < 8; ++it) {
+        const int pos = pos0 + base_local + it;
+        const bool active = pos < vis;
+        const uint8_t *rp = smem + (base_local + it) * IndexRow;
+        float kf[16];
+        float ks = 0.f;
+        if (active && loc == 0) ks = *reinterpret_cast<const float *>(rp + IdxD);
+        ks = __shfl_sync(0xffffffffu, ks, grp * 8);
+        if (active) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) kf[i] *= ks;
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t raw =
+                    *reinterpret_cast<const uint32_t *>(rp + loc * 4 + j * 32);
+                fp8x4_to_f32(raw, kf[j * 4], kf[j * 4 + 1], kf[j * 4 + 2], kf[j * 4 + 3]);
+            }
+#pragma unroll
+            for (int i = 0; i < 16; ++i) kf[i] *= ks;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) kf[i] = 0.f;
+        }
         float dot[IdxHeads];
 #pragma unroll
         for (int h = 0; h < IdxHeads; ++h) {
-            float d = qv[h][0] * kf[0];
-            d = fmaf(qv[h][1], kf[1], d);
-            d = fmaf(qv[h][2], kf[2], d);
-            d = fmaf(qv[h][3], kf[3], d);
-            dot[h] = warp_sum(d);
+            float d = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) d = fmaf(qv[h][i], kf[i], d);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            d += __shfl_xor_sync(0xffffffffu, d, 4);
+            dot[h] = d;
         }
-        if (lane == 0) {
+        if (active && loc == 0) {
             float score = 0.f;
 #pragma unroll
             for (int h = 0; h < IdxHeads; ++h)
                 if (dot[h] > 0.f) score += sw[h] * dot[h];
             scores[(size_t)row * score_stride + pos] = score;
-            mx = max(mx, nemo_key(score));
+            gmx = max(gmx, nemo_key(score));
         }
     }
-    if (lane == 0) tmax[(size_t)row * ntile_max + tile] = mx;
+#pragma unroll
+    for (int off = 1; off <= 4; off <<= 1)
+        gmx = max(gmx, __shfl_xor_sync(0xffffffffu, gmx, off));
+    if (loc == 0) {
+        const int t8 = (pos0 >> 3) + warp * 4 + grp;
+        if (t8 * 8 < vis)
+            tmax[(size_t)row * ntile_max + t8] = gmx;
+    }
 }
 
-// Exact top-k over one row: tile-max threshold prunes the score read, then a
-// radix threshold plus an ascending position scan selects with lowest-position
-// tie breaks.
-__global__ __launch_bounds__(256) void k_nemo_select_rows(
+constexpr int SelHistBins = 2048;
+
+__host__ __device__ __forceinline__ int sel_next_pow2(int n) {
+    int p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+__device__ __forceinline__ void sel_hist_add(int *hist, unsigned bin, bool active) {
+    if (active) atomicAdd(&hist[bin], 1);
+}
+
+__device__ __forceinline__ void sel_hist_pick(int *hist, int *sw, int tid, int nth, int k_in,
+                                              int *found_out, int *higher_out, int *equal_out) {
+    const int lane = tid & 31, warp = tid >> 5, nwarps = nth >> 5;
+    const int bper = SelHistBins / nth;
+    int loc = 0;
+    for (int i = 0; i < bper; ++i) loc += hist[tid * bper + i];
+    int total;
+    const int base = nemo_block_scan_fast(loc, sw, tid, nth, total);
+    const int limit = total - k_in;
+    int my_found = -1, my_add = 0;
+    int pref = base;
+    for (int i = 0; i < bper; ++i) {
+        const int b = tid * bper + i;
+        const int h = hist[b];
+        if (pref <= limit && pref + h > limit) {
+            my_found = b;
+            my_add = total - pref - h;
+        }
+        pref += h;
+    }
+    const int found = nemo_block_max(my_found, sw, nwarps, tid, lane, warp);
+    const int higher = nemo_block_sum(my_add, sw, nwarps, tid, lane, warp);
+    __syncthreads();
+    *found_out = found;
+    *higher_out = higher;
+    *equal_out = hist[found];
+}
+
+__device__ __forceinline__ void sel_bitonic_sort_simple(int *a, int n, int tid, int nth) {
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n; i += nth) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int x = a[i], y = a[ixj];
+                    const bool asc = (i & k) == 0;
+                    if (asc ? (x > y) : (x < y)) {
+                        a[i] = y;
+                        a[ixj] = x;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Bitonic sort with warp-shuffle and register-local stages; shared-memory
+// exchange only for the cross-warp j=32/64/128 stages.
+__device__ __forceinline__ void sel_bitonic_sort(int *a, int n, int tid, int nth) {
+    if ((nth & (nth - 1)) != 0 || nth < 32 || nth > 1024 || n < nth || n > nth * 8 ||
+        n > 2048) {
+        sel_bitonic_sort_simple(a, n, tid, nth);
+        return;
+    }
+    const int E = n / nth;
+    const int lane = tid & 31;
+    int r[8];
+    for (int e = 0; e < E; ++e) r[e] = a[e * nth + tid];
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (j < 32) {
+                for (int e = 0; e < E; ++e) {
+                    const int other = __shfl_xor_sync(0xffffffffu, r[e], j);
+                    const int x = r[e], y = other;
+                    const int mn = min(x, y), mx = max(x, y);
+                    const bool low = (lane & j) == 0;
+                    const bool asc = (((e * nth + tid) & k) == 0);
+                    r[e] = (low == asc) ? mn : mx;
+                }
+            } else if (j < nth) {
+                for (int e = 0; e < E; ++e) a[e * nth + tid] = r[e];
+                __syncthreads();
+                for (int e = 0; e < E; ++e) {
+                    const int other = a[e * nth + (tid ^ j)];
+                    const int x = r[e], y = other;
+                    const int mn = min(x, y), mx = max(x, y);
+                    const bool low = (tid & j) == 0;
+                    const bool asc = (((e * nth + tid) & k) == 0);
+                    r[e] = (low == asc) ? mn : mx;
+                }
+                __syncthreads();
+            } else {
+                const int je = j / nth;
+                for (int e = 0; e < E; ++e) {
+                    if ((e & je) == 0) {
+                        const int p = e | je;
+                        const int x = r[e], y = r[p];
+                        const int mn = min(x, y), mx = max(x, y);
+                        const bool asc = (((e * nth + tid) & k) == 0);
+                        r[e] = asc ? mn : mx;
+                        r[p] = asc ? mx : mn;
+                    }
+                }
+            }
+        }
+    }
+    for (int e = 0; e < E; ++e) a[e * nth + tid] = r[e];
+    __syncthreads();
+}
+
+__host__ __device__ __forceinline__ size_t select_smem_bytes(int topk) {
+    const int cap_sort = sel_next_pow2(topk);
+    return (size_t)(SelHistBins + 32 + 8 + 2 * cap_sort) * sizeof(int);
+}
+
+// Threshold selection over tile-maximum keys (already sortable uint32 keys).
+__device__ __forceinline__ void sel_tile_threshold(const unsigned *__restrict__ trow, int n_tiles,
+                                                   int topk, int *hist, int *sw, int tid, int nth,
+                                                   unsigned &u_out, int &above_out, int &tie_out) {
+    unsigned v = 0u, vmask = 0u;
+    int above = 0;
+    const int n4 = n_tiles >> 2;
+    const int tail = n_tiles - (n4 << 2);
+    const int groups = nth * 4;
+    const int nsteps4 = (n4 + groups - 1) / groups;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+        const int nb = pass == 2 ? 10 : 11;
+        const unsigned bm = (1u << nb) - 1u;
+        for (int b = tid; b < SelHistBins; b += nth) hist[b] = 0;
+        __syncthreads();
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * groups + tid;
+            uint4 vs[4];
+            bool ok4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                ok4[u] = g < n4;
+                vs[u] = ok4[u] ? __ldg(reinterpret_cast<const uint4 *>(trow) + g)
+                               : make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (!ok4[u]) continue;
+                const unsigned ks[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const bool match = (ks[j] & vmask) == v;
+                    sel_hist_add(hist, (ks[j] >> sh) & bm, match);
+                }
+            }
+        }
+        if (tid < tail) {
+            const unsigned key = trow[(n4 << 2) + tid];
+            const bool match = (key & vmask) == v;
+            sel_hist_add(hist, (key >> sh) & bm, match);
+        }
+        __syncthreads();
+        int found, higher, equal;
+        sel_hist_pick(hist, sw, tid, nth, topk - above, &found, &higher, &equal);
+        above += higher;
+        v |= (unsigned)found << sh;
+        vmask |= bm << sh;
+        if (pass == 2) {
+            u_out = v;
+            above_out = above;
+            tie_out = equal;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(512) void k_nemo_select_rows(
     const float *__restrict__ scores, const unsigned *__restrict__ tmax,
     const int *__restrict__ positions, int *__restrict__ out, int score_stride, int ntile_max,
     int topk, int idx_width, int tile) {
-    __shared__ int hist[2048];
-    __shared__ int sw[32];
-    __shared__ int scan[256];
-    __shared__ int surv[4096];
-    __shared__ int nsurv_s;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    const int cap_sort = sel_next_pow2(topk);
+    const int tile_shift = __ffs(tile) - 1;
+    const int tile_mask = tile - 1;
+    int *hist = reinterpret_cast<int *>(smem_raw);
+    int *sw = hist + SelHistBins;
+    int *meta = sw + 32;
+    int *outb = meta + 8;
+    int *surv = outb + cap_sort;
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int nthreads = 256;
+    const int nth = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5, nwarps = nth >> 5;
     const int vis = positions[row] + 1;
     int *orow = out + (size_t)row * idx_width;
     if (vis <= topk) {
-        for (int e = tid; e < idx_width; e += nthreads) orow[e] = e < vis ? e : -1;
+        for (int e = tid; e < idx_width; e += nth) orow[e] = e < vis ? e : -1;
         return;
     }
+    if (tid == 0) {
+        meta[0] = 0;
+        meta[1] = 0;
+        meta[2] = 0;
+    }
     const float *srow = scores + (size_t)row * score_stride;
-    unsigned v = 0u;
-    int above = 0;
-    int n_tiles = (vis + tile - 1) / tile;
-    bool use_tiles = tmax != nullptr && n_tiles > topk;
-    int cand_n = vis;
-    int surv_n = 0;
-    if (use_tiles) {
-        const unsigned *trow = tmax + (size_t)row * ntile_max;
-        unsigned U;
-        int dummy;
-        nemo_radix_kth(
-            [&](int e, bool &valid, unsigned &key) {
-                valid = true;
-                key = trow[e];
-            },
-            n_tiles, topk, hist, sw, scan, U, dummy);
-        if (tid == 0) nsurv_s = 0;
+    const unsigned *trow = tmax + (size_t)row * ntile_max;
+    const int n_tiles = (vis + tile_mask) >> tile_shift;
+    int S;
+    if (n_tiles <= topk) {
+        S = n_tiles;
+        for (int e = tid; e < S; e += nth) surv[e] = e;
         __syncthreads();
-        for (int m = tid; m < n_tiles; m += nthreads) {
-            if (trow[m] >= U) {
-                const int q = atomicAdd(&nsurv_s, 1);
-                if (q < 4096) surv[q] = m;
+    } else {
+        unsigned U;
+        int above_tiles, tie_tiles;
+        sel_tile_threshold(trow, n_tiles, topk, hist, sw, tid, nth, U, above_tiles, tie_tiles);
+        __syncthreads();
+        const int need_tiles = topk - above_tiles;
+        const int nsteps = (n_tiles + nth * 8 - 1) / (nth * 8);
+        if (tie_tiles == need_tiles) {
+            const int n4 = n_tiles >> 2;
+            const int tail = n_tiles - (n4 << 2);
+            const int groups = nth * 4;
+            const int nsteps4 = (n4 + groups - 1) / groups;
+            for (int it = 0; it < nsteps4; ++it) {
+                const int base = it * groups + tid;
+                uint4 vs[4];
+                bool ok4[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int g = base + u * nth;
+                    ok4[u] = g < n4;
+                    vs[u] = ok4[u] ? __ldg(reinterpret_cast<const uint4 *>(trow) + g)
+                                   : make_uint4(0u, 0u, 0u, 0u);
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    if (!ok4[u]) continue;
+                    const int g = base + u * nth;
+                    const unsigned ks[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (ks[j] >= U) {
+                            const int slot = atomicAdd(&meta[0], 1);
+                            surv[slot] = (g << 2) + j;
+                        }
+                    }
+                }
+            }
+            if (tid < tail) {
+                const int e = (n4 << 2) + tid;
+                if (trow[e] >= U) {
+                    const int slot = atomicAdd(&meta[0], 1);
+                    surv[slot] = e;
+                }
+            }
+            __syncthreads();
+        } else if (tie_tiles <= SelHistBins) {
+            if (tid == 0) meta[1] = 0;
+            __syncthreads();
+            for (int it = 0; it < nsteps; ++it) {
+                const int base = it * nth * 8 + tid;
+                unsigned ks[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int e = base + u * nth;
+                    ks[u] = e < n_tiles ? trow[e] : 0u;
+                }
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int e = base + u * nth;
+                    if (e >= n_tiles) continue;
+                    if (ks[u] > U) {
+                        const int slot = atomicAdd(&meta[0], 1);
+                        surv[slot] = e;
+                    } else if (ks[u] == U) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        hist[slot] = e;
+                    }
+                }
+            }
+            __syncthreads();
+            const int tc = meta[1];
+            const int cap_t = sel_next_pow2(tc);
+            for (int e = tc + tid; e < cap_t; e += nth) hist[e] = INT_MAX;
+            __syncthreads();
+            sel_bitonic_sort(hist, cap_t, tid, nth);
+            for (int e = tid; e < need_tiles; e += nth) surv[above_tiles + e] = hist[e];
+            __syncthreads();
+        } else {
+            const int seg = (n_tiles + nwarps - 1) / nwarps;
+            const int wlo = warp * seg, whi = min(n_tiles, wlo + seg);
+            int my_ties = 0;
+            for (int base = wlo; base < whi; base += 32) {
+                const int e = base + lane;
+                if (e < whi) {
+                    const unsigned key = trow[e];
+                    if (key > U) {
+                        const int slot = atomicAdd(&meta[0], 1);
+                        surv[slot] = e;
+                    } else if (key == U) {
+                        ++my_ties;
+                    }
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1)
+                my_ties += __shfl_xor_sync(0xffffffffu, my_ties, off);
+            if (lane == 0) sw[warp] = my_ties;
+            __syncthreads();
+            int warp_base = 0;
+            for (int w = 0; w < warp; ++w) warp_base += sw[w];
+            int tie_seen = warp_base;
+            for (int base = wlo; base < whi; base += 32) {
+                const int e = base + lane;
+                const bool is_tie = e < whi && trow[e] == U;
+                const unsigned mask = __ballot_sync(0xffffffffu, is_tie);
+                if (is_tie) {
+                    const int rank = __popc(mask & ((1u << lane) - 1u));
+                    const int block_rank = tie_seen + rank;
+                    if (block_rank < need_tiles) surv[above_tiles + block_rank] = e;
+                }
+                tie_seen += __popc(mask);
+            }
+            __syncthreads();
+        }
+        S = topk;
+    }
+    __syncthreads();
+    const int C = S << tile_shift;
+    auto cpos = [&](int e) -> int {
+        return (surv[e >> tile_shift] << tile_shift) + (e & tile_mask);
+    };
+    // Radix selection over candidate scores in the surviving tiles.
+    unsigned v = 0u, vmask = 0u;
+    int above = 0;
+    int tie_total = 0;
+    const int nstepsC = (C + nth * 8 - 1) / (nth * 8);
+    const int cpt = tile >> 2;
+    const int cpt_shift = tile_shift - 2;
+    const int cpt_mask = cpt - 1;
+    const int nchunks = C >> 2;
+    const int nsteps4 = (nchunks + nth * 4 - 1) / (nth * 4);
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+        const int nb = pass == 2 ? 10 : 11;
+        const unsigned bm = (1u << nb) - 1u;
+        for (int b = tid; b < SelHistBins; b += nth) hist[b] = 0;
+        __syncthreads();
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * nth * 4 + tid;
+            float4 vs[4];
+            int p4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                const bool gok = g < nchunks;
+                int pos4 = -1000000;
+                if (gok) {
+                    const int tileid = surv[g >> cpt_shift];
+                    pos4 = (tileid << tile_shift) + ((g & cpt_mask) << 2);
+                }
+                p4[u] = pos4;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (gok && pos4 < vis) v = *reinterpret_cast<const float4 *>(srow + pos4);
+                vs[u] = v;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vals[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos = p4[u] + j;
+                    if (p4[u] >= 0 && pos < vis) {
+                        const unsigned key = nemo_key(vals[j]);
+                        const bool match = ((key & vmask) == v);
+                        sel_hist_add(hist, (key >> sh) & bm, match);
+                    }
+                }
             }
         }
         __syncthreads();
-        surv_n = nsurv_s;
+        int found, higher, equal;
+        sel_hist_pick(hist, sw, tid, nth, topk - above, &found, &higher, &equal);
+        above += higher;
+        v |= (unsigned)found << sh;
+        vmask |= bm << sh;
+        if (pass == 2) tie_total = equal;
         __syncthreads();
-        if (surv_n <= 4096) {
-            int np = 1;
-            while (np < surv_n) np <<= 1;
-            for (int i = surv_n + tid; i < np; i += nthreads) surv[i] = 0x7fffffff;
-            __syncthreads();
-            nemo_bitonic_int(surv, np, tid, nthreads);
-            cand_n = surv_n * tile;
-        } else {
-            use_tiles = false;
-        }
     }
-    auto key_at = [&](int e, bool &valid, unsigned &key) {
-        int pos;
-        if (use_tiles) {
-            const int t = surv[e / tile];
-            pos = t * tile + (e % tile);
-        } else {
-            pos = e;
-        }
-        valid = pos < vis;
-        key = valid ? nemo_key(srow[pos]) : 0u;
-    };
-    nemo_radix_kth(key_at, cand_n, topk, hist, sw, scan, v, above);
     const int need = topk - above;
-    const int per = (cand_n + nthreads - 1) / nthreads;
-    const int lo = tid * per, hi = min(cand_n, lo + per);
-    int ties = 0, gt = 0;
-    for (int e = lo; e < hi; ++e) {
-        bool valid = false;
-        unsigned key = 0u;
-        key_at(e, valid, key);
-        if (!valid) continue;
-        if (key > v) ++gt;
-        else if (key == v) ++ties;
+    if (tid == 0) {
+        meta[1] = 0;
+        meta[2] = 0;
     }
-    const int tie_base = nemo_block_scan(ties, scan, tid, nthreads);
-    const int take_ties = max(0, min(ties, need - tie_base));
-    const int sel = gt + take_ties;
-    const int out_base = nemo_block_scan(sel, scan, tid, nthreads);
-    int written = 0;
-    int out_at = out_base;
-    for (int e = lo; e < hi; ++e) {
-        bool valid = false;
-        unsigned key = 0u;
-        key_at(e, valid, key);
-        if (!valid) continue;
-        int pos;
-        if (use_tiles) pos = surv[e / tile] * tile + (e % tile);
-        else pos = e;
-        if (key > v) {
-            orow[out_at++] = pos;
-        } else if (key == v && written < take_ties) {
-            orow[out_at++] = pos;
-            ++written;
+    __syncthreads();
+    if (need == tie_total) {
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * nth * 4 + tid;
+            float4 vs[4];
+            int p4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                const bool gok = g < nchunks;
+                int pos4 = -1000000;
+                if (gok) {
+                    const int tileid = surv[g >> cpt_shift];
+                    pos4 = (tileid << tile_shift) + ((g & cpt_mask) << 2);
+                }
+                p4[u] = pos4;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (gok && pos4 < vis) v = *reinterpret_cast<const float4 *>(srow + pos4);
+                vs[u] = v;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vals[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos = p4[u] + j;
+                    if (p4[u] >= 0 && pos < vis && nemo_key(vals[j]) >= v) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        outb[slot] = pos;
+                    }
+                }
+            }
         }
-    }
-    if (idx_width > topk) {
         __syncthreads();
-        for (int e = topk + tid; e < idx_width; e += nthreads) orow[e] = -1;
+    } else if (tie_total <= SelHistBins) {
+        if (tid == 0) meta[2] = 0;
+        __syncthreads();
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * nth * 4 + tid;
+            float4 vs[4];
+            int p4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                const bool gok = g < nchunks;
+                int pos4 = -1000000;
+                if (gok) {
+                    const int tileid = surv[g >> cpt_shift];
+                    pos4 = (tileid << tile_shift) + ((g & cpt_mask) << 2);
+                }
+                p4[u] = pos4;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (gok && pos4 < vis) v = *reinterpret_cast<const float4 *>(srow + pos4);
+                vs[u] = v;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vals[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos = p4[u] + j;
+                    if (p4[u] < 0 || pos >= vis) continue;
+                    const unsigned key = nemo_key(vals[j]);
+                    if (key > v) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        outb[slot] = pos;
+                    } else if (key == v) {
+                        const int slot = atomicAdd(&meta[2], 1);
+                        hist[slot] = pos;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int tc = meta[2];
+        const int cap_t = sel_next_pow2(tc);
+        for (int e = tc + tid; e < cap_t; e += nth) hist[e] = INT_MAX;
+        __syncthreads();
+        sel_bitonic_sort(hist, cap_t, tid, nth);
+        for (int e = tid; e < need; e += nth) outb[above + e] = hist[e];
+        __syncthreads();
+    } else {
+        // Huge threshold ties: sort the surviving tile ids so candidate index
+        // order is position order, then pick the first `need` ties by position.
+        for (int e = S + tid; e < cap_sort; e += nth) surv[e] = INT_MAX;
+        __syncthreads();
+        sel_bitonic_sort(surv, cap_sort, tid, nth);
+        __syncthreads();
+        const int seg = (C + nwarps - 1) / nwarps;
+        const int wlo = warp * seg, whi = min(C, wlo + seg);
+        int my_ties = 0;
+        for (int base = wlo; base < whi; base += 32) {
+            const int e = base + lane;
+            if (e < whi) {
+                const int pos = cpos(e);
+                if (pos < vis) {
+                    const unsigned key = nemo_key(srow[pos]);
+                    if (key > v) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        outb[slot] = pos;
+                    } else if (key == v) {
+                        ++my_ties;
+                    }
+                }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            my_ties += __shfl_xor_sync(0xffffffffu, my_ties, off);
+        if (lane == 0) sw[warp] = my_ties;
+        __syncthreads();
+        int warp_base = 0;
+        for (int w = 0; w < warp; ++w) warp_base += sw[w];
+        int tie_seen = warp_base;
+        for (int base = wlo; base < whi; base += 32) {
+            const int e = base + lane;
+            bool is_tie = false;
+            if (e < whi) {
+                const int pos = cpos(e);
+                if (pos < vis) is_tie = nemo_key(srow[pos]) == v;
+            }
+            const unsigned mask = __ballot_sync(0xffffffffu, is_tie);
+            if (is_tie) {
+                const int pos = cpos(e);
+                const int rank = __popc(mask & ((1u << lane) - 1u));
+                const int block_rank = tie_seen + rank;
+                if (block_rank < need) outb[above + block_rank] = pos;
+            }
+            tie_seen += __popc(mask);
+        }
+        __syncthreads();
     }
+    for (int e = topk + tid; e < cap_sort; e += nth) outb[e] = INT_MAX;
+    __syncthreads();
+    sel_bitonic_sort(outb, cap_sort, tid, nth);
+    for (int e = tid; e < idx_width; e += nth) orow[e] = e < topk ? outb[e] : -1;
 }
 
+
 } // namespace
+
+extern "C" int ty_nemo_select_rows(const float *scores, const int *tmax,
+                                   const int *positions, int *out, int rows, int score_stride,
+                                   int ntile_max, int topk, int idx_width, int tile, void *stream) {
+    if (rows <= 0) return 0;
+    const size_t smem = select_smem_bytes(topk);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_select_rows,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        attr = true;
+    }
+    const int threads = (rows <= 8 || topk >= 512) ? 512 : 256;
+    k_nemo_select_rows<<<rows, threads, smem, (cudaStream_t)stream>>>(
+        scores, reinterpret_cast<const unsigned *>(tmax), positions, out, score_stride,
+        ntile_max, topk, idx_width, tile);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_fp8_linear_kahan(const void *xq, const void *xs, const void *wq,
+                                         const void *ws, void *out, int M, int N, int K,
+                                         void *stream) {
+    if (M <= 0) return 0;
+    if (N <= 0 || N > 512 || K <= 0 || (K % 64) != 0) return -1;
+    const int blocks = (M + 7) / 8;
+    k_nemo_fp8_linear_kahan<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq, (const uint8_t *)ws,
+        (bf16 *)out, M, N, K);
+    return (int)cudaGetLastError();
+}
 
 extern "C" int ty_nemo_bf16_linear_kahan(const void *x, const void *w, void *out, int M, int N,
                                          int K, void *stream) {
@@ -577,8 +1139,8 @@ extern "C" int ty_nemo_layer_norm(const void *x, const void *weight, const void 
                                   int rows, int width, float eps, void *stream) {
     if (rows <= 0) return 0;
     if (width <= 0) return -1;
-    k_nemo_layer_norm<<<rows, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)weight, (const bf16 *)bias, (bf16 *)out, width, eps);
+    k_nemo_layer_norm<<<(rows + 7) / 8, 256, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)weight, (const bf16 *)bias, (bf16 *)out, rows, width, eps);
     return (int)cudaGetLastError();
 }
 
@@ -612,19 +1174,10 @@ extern "C" int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w,
                                     int *tmax, int score_stride, int ntile_max, int rows,
                                     int topk, int max_vis, void *stream) {
     if (rows <= 0) return 0;
-    const int chunks = (max_vis + 127) / 128;
+    const int chunks = (max_vis + DecTilePos - 1) / DecTilePos;
     if (chunks <= 0) return 0;
-    k_nemo_score_decode<<<dim3(chunks, rows), 256, 0, (cudaStream_t)stream>>>(
+    k_nemo_score_decode<<<dim3(chunks, rows), 256, score_decode_smem(), (cudaStream_t)stream>>>(
         (const uint8_t *)q_fp8, scaled_w, (const uint8_t *)index_layer, index_slot_bytes, slots,
         positions, scores, reinterpret_cast<unsigned *>(tmax), score_stride, ntile_max, topk);
-    return (int)cudaGetLastError();
-}
-
-extern "C" int ty_nemo_select_rows(const float *scores, const int *tmax,
-                                   const int *positions, int *out, int rows, int score_stride,
-                                   int ntile_max, int topk, int idx_width, int tile, void *stream) {
-    if (rows <= 0) return 0;
-    k_nemo_select_rows<<<rows, 256, 0, (cudaStream_t)stream>>>(
-        scores, reinterpret_cast<const unsigned *>(tmax), positions, out, score_stride, ntile_max, topk, idx_width, tile);
     return (int)cudaGetLastError();
 }

@@ -11,7 +11,7 @@ use crate::state::Layered;
 use crate::KvDtype;
 
 pub const KV_ROW_FP8: usize = 2 * NemoConfig::SPARSE_DIM + 4 * size_of::<f32>();
-pub const KV_ROW_BF16: usize = 2 * NemoConfig::SPARSE_DIM * 2;
+pub const KV_ROW_BF16: usize = NemoConfig::SPARSE_DIM * 2;
 pub const INDEX_ROW_BYTES: usize = NemoConfig::INDEX_DIM + size_of::<f32>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,7 +483,13 @@ mod tests {
         table.validate().unwrap();
         let rows = table.rows();
         let names: Vec<&str> = rows.iter().map(|r| r.spec.name).collect();
-        assert_eq!(names, ["kv", "indexer", "gdp_input", "gdp_output", "conv", "gdp_input", "gdp_output", "conv"]);
+        assert_eq!(
+            names,
+            [
+                "kv", "indexer", "gdp_input", "gdp_output", "conv", "gdp_input", "gdp_output",
+                "conv", "gdp_input", "gdp_output", "conv"
+            ]
+        );
         assert_eq!(rows[0].backing, BufBacking::Reserve);
         assert_eq!(rows[0].spec.bytes, 2 * 4 * fp8.kv_per);
         assert_eq!(rows[3].backing, BufBacking::Device);

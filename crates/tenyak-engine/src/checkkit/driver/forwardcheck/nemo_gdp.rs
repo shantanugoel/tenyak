@@ -105,8 +105,9 @@ pub(in crate::checkkit::driver) fn run(
             .expect("open checkpoint");
     if golden_dir.join("text600.safetensors").is_file() {
         let ffn_ok = super::nemo_ffn::run_real(cfg_nemo, &store, golden_dir);
+        let sparse_ok = super::nemo_sparse::run_real(cfg_nemo, &store, golden_dir);
         real(cfg_nemo, &store, golden_dir);
-        if !ffn_ok {
+        if !(ffn_ok && sparse_ok) {
             std::process::exit(1);
         }
         return;

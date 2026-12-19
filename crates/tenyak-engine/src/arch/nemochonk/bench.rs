@@ -786,6 +786,276 @@ pub fn run(model_dir: &Path) -> Result<(), String> {
         },
     );
 
+    // 8b. Sparse attention: decode indexer scan/select, decode attention and
+    // prefill scoring/selection and attention at long contexts.
+    {
+        use crate::arch::nemochonk::sparse::{SparseWorkspace, DECODE_TILE, PREFILL_TILE};
+        use crate::arch::nemochonk::state::SparseLayerView;
+        let max_ctx = 1_048_576usize;
+        let topk = ncfg.index_topk;
+        let idx_row = 132usize;
+        let idx_slot = max_ctx * idx_row;
+        let kv_row = 528usize;
+        let kv_slot = max_ctx * kv_row;
+        let ws = SparseWorkspace::new(MAX_ROWS, hidden, max_ctx, topk, 256 << 20).unwrap();
+        let mut host_q = vec![0u8; MAX_ROWS * 512];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        for b in &mut host_q {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut v = ((seed >> 24) as u8) & 0x3f;
+            if v == 0x3f { v = 0x3e; }
+            *b = v;
+        }
+        ws.q_fp8.copy_from_host(&host_q).unwrap();
+        let mut host_sw = vec![0f32; MAX_ROWS * 4];
+        for (i, v) in host_sw.iter_mut().enumerate() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+            *v = if i % 7 == 0 { -u * 0.05 } else { u * 0.05 };
+        }
+        ws.scaled_w.copy_from_host(&host_sw).unwrap();
+        // Deterministic non-repeating index cache over four slots, with
+        // power-of-two scales in [2^-9, 2^6].
+        let mut host_idx = vec![0u8; 4 * idx_slot];
+        for slot in 0..4usize {
+            for p in 0..max_ctx {
+                let off = slot * idx_slot + p * idx_row;
+                for w in 0..16usize {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let mut v = seed;
+                    for b in 0..8usize {
+                        let mut c = (v & 0xff) as u8;
+                        if (c & 0x7f) == 0x7f { c ^= 1; }
+                        host_idx[off + w * 8 + b] = c;
+                        v >>= 8;
+                    }
+                }
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let exp = 118u32 + ((seed >> 56) as u32 % 15);
+                host_idx[off + 128..off + 132].copy_from_slice(&(exp << 23).to_le_bytes());
+            }
+        }
+        let index_bank = DeviceBuf::new(4 * idx_slot).unwrap();
+        index_bank.copy_from_host(&host_idx).unwrap();
+        drop(host_idx);
+        let state = SparseLayerView {
+            kv: std::ptr::null_mut(),
+            k: std::ptr::null_mut(),
+            v: std::ptr::null_mut(),
+            indexer: index_bank.as_ptr(),
+            kv_slot_bytes: kv_slot,
+            index_slot_bytes: idx_slot,
+            kv_row,
+            index_row: idx_row,
+            dtype: crate::KvDtype::Fp8,
+        };
+        let slots_dev = DeviceBuf::new(16).unwrap();
+        let pos_dev = DeviceBuf::new(16).unwrap();
+        for (rows, slot_ids) in [(1usize, vec![0i32]), (4usize, vec![0, 1, 2, 3])] {
+            slots_dev.copy_from_host(&slot_ids).unwrap();
+            for &ctx in &[8192usize, 65536, 262144, 1_048_576] {
+                let pos = vec![(ctx - 1) as i32; rows];
+                pos_dev.copy_from_host(&pos).unwrap();
+                let bytes = rows as u64 * ctx as u64 * idx_row as u64;
+                let iters = if ctx >= 1_048_576 { 2 } else if ctx >= 262_144 { 3 } else { 5 };
+                bench(
+                    &stream,
+                    "sparse_decode_select",
+                    rows,
+                    &format!("ctx={ctx}"),
+                    bytes,
+                    iters,
+                    1,
+                    || {
+                        ws.select_decode(
+                            &stream,
+                            state,
+                            rows,
+                            slots_dev.as_ptr().cast(),
+                            pos_dev.as_ptr().cast(),
+                            ctx,
+                        )
+                        .unwrap();
+                    },
+                );
+            }
+        }
+        // Split decode selection at 1M context into score and select kernels.
+        {
+            let rows = 1usize;
+            slots_dev.copy_from_host(&[0i32]).unwrap();
+            pos_dev.copy_from_host(&[(1_048_576usize - 1) as i32]).unwrap();
+            let ctx = 1_048_576usize;
+            stream.sync().unwrap();
+            let t = Instant::now();
+            nemochonk::score_decode(
+                &stream, ws.q_fp8.as_ptr().cast(), ws.scaled_w.as_ptr().cast(),
+                state.indexer, state.index_slot_bytes,
+                slots_dev.as_ptr().cast(), pos_dev.as_ptr().cast(),
+                ws.scores.as_ptr().cast(), ws.tmax.as_ptr().cast(),
+                ws.max_len, ws.ntile_dec, rows, topk, ctx,
+            ).unwrap();
+            stream.sync().unwrap();
+            let t_score = t.elapsed();
+            let t = Instant::now();
+            nemochonk::select_rows(
+                &stream, ws.scores.as_ptr().cast(), ws.tmax.as_ptr().cast(),
+                pos_dev.as_ptr().cast(), ws.selected.as_ptr().cast(),
+                rows, ws.max_len, ws.ntile_dec, topk, topk, DECODE_TILE,
+            ).unwrap();
+            stream.sync().unwrap();
+            let t_sel = t.elapsed();
+            println!("split decode select: score {:.3} ms, select {:.3} ms",
+                t_score.as_secs_f64()*1e3, t_sel.as_secs_f64()*1e3);
+        }
+        // Decode attention over 2,048 selected rows per query from 528-byte cache rows.
+        let kval = DeviceBuf::new(4 * kv_slot).unwrap();
+        kval.zero().unwrap();
+        let mut host_sel = vec![0i32; 4 * topk];
+        let step = max_ctx / topk;
+        for r in 0..4usize {
+            for i in 0..topk {
+                host_sel[r * topk + i] = (i * step + r * 7) as i32;
+            }
+        }
+        ws.selected.copy_from_host(&host_sel).unwrap();
+        for (rows, slot_ids) in [(1usize, vec![0i32]), (4usize, vec![0, 1, 2, 3])] {
+            slots_dev.copy_from_host(&slot_ids).unwrap();
+            let bytes = rows as u64 * topk as u64 * kv_row as u64;
+            bench(
+                &stream,
+                "sparse_decode_attn",
+                rows,
+                &format!("sel={topk}"),
+                bytes,
+                20,
+                3,
+                || {
+                    nemochonk::attention_decode(
+                        &stream,
+                        ws.q.as_ptr(),
+                        kval.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        kv_slot,
+                        slots_dev.as_ptr().cast(),
+                        ws.selected.as_ptr().cast(),
+                        rows,
+                        topk,
+                        topk,
+                        true,
+                        ws.decode_partial.as_ptr(),
+                        ws.decode_ml.as_ptr(),
+                        ws.attn.as_ptr(),
+                    )
+                    .unwrap();
+                },
+            );
+        }
+        // Prefill: 8,192-row chunk at 8k, 64k and 256k contexts.
+        let mut host_pre_sel = vec![0i32; MAX_ROWS * topk];
+        for r in 0..MAX_ROWS {
+            let last = 262_144 + r;
+            let first = last + 1 - topk;
+            for i in 0..topk {
+                host_pre_sel[r * topk + i] = (first + i) as i32;
+            }
+        }
+        ws.selected.copy_from_host(&host_pre_sel).unwrap();
+        drop(host_pre_sel);
+        ws.q.zero().unwrap();
+        for &ctx in &[8192usize, 65536, 262144] {
+            let qblocks = MAX_ROWS.div_ceil(64) as u64;
+            let bytes = qblocks * idx_row as u64 * (ctx as u64 + MAX_ROWS as u64 / 2) + (MAX_ROWS * 512) as u64;
+            let iters = if ctx >= 262_144 { 2 } else if ctx >= 65_536 { 3 } else { 5 };
+            bench(
+                &stream,
+                "sparse_prefill_select",
+                MAX_ROWS,
+                &format!("ctx={ctx}"),
+                bytes,
+                iters,
+                1,
+                || {
+                    ws.select_prefill(&stream, state, 0, ctx, MAX_ROWS).unwrap();
+                },
+            );
+            if ctx == 262_144 {
+                let mut b0 = 0usize;
+                let mut t_score = std::time::Duration::ZERO;
+                let mut t_sel = std::time::Duration::ZERO;
+                let mut pos_host = vec![0i32; ws.batch_rows];
+                while b0 < MAX_ROWS {
+                    let n = (MAX_ROWS - b0).min(ws.batch_rows);
+                    for i in 0..n { pos_host[i] = (ctx + b0 + i) as i32; }
+                    ws.positions.copy_from_host(&pos_host[..n]).unwrap();
+                    let max_vis = ctx + b0 + n;
+                    let ntiles = max_vis.div_ceil(64).max(1);
+                    let ntile_max = ws.ntile_pre;
+                    let qblocks = n.div_ceil(64);
+                    let nchunks = (96usize.div_ceil(qblocks)).clamp(1, ntiles);
+                    let chunk_tiles = ntiles.div_ceil(nchunks);
+                    let q = unsafe { (ws.q_fp8.as_ptr() as *const u8).add(b0 * 512) };
+                    let sw = unsafe { (ws.scaled_w.as_ptr() as *const f32).add(b0 * 4) };
+                    stream.sync().unwrap();
+                    let t = Instant::now();
+                    nemochonk::score_prefill(
+                        &stream, q.cast(), sw, state.indexer, state.index_slot_bytes,
+                        0, ctx + b0, n, max_vis, ntiles, chunk_tiles,
+                        ws.scores.as_ptr().cast(), ws.tmax.as_ptr().cast(),
+                        ws.max_len, ntile_max,
+                    ).unwrap();
+                    stream.sync().unwrap();
+                    t_score += t.elapsed();
+                    let out = unsafe { (ws.selected.as_ptr() as *mut i32).add(b0 * topk) };
+                    let t = Instant::now();
+                    nemochonk::select_rows(
+                        &stream, ws.scores.as_ptr().cast(), ws.tmax.as_ptr().cast(),
+                        ws.positions.as_ptr().cast(), out, n, ws.max_len, ntile_max,
+                        topk, topk, PREFILL_TILE,
+                    ).unwrap();
+                    stream.sync().unwrap();
+                    t_sel += t.elapsed();
+                    b0 += n;
+                }
+                println!("split prefill select: score {:.3} ms, select {:.3} ms (batches {})",
+                    t_score.as_secs_f64()*1e3, t_sel.as_secs_f64()*1e3, MAX_ROWS.div_ceil(ws.batch_rows));
+            }
+            let attn_bytes = MAX_ROWS as u64 * topk as u64 * kv_row as u64;
+            let iters = if ctx >= 262_144 { 2 } else if ctx >= 65_536 { 3 } else { 5 };
+            bench(
+                &stream,
+                "sparse_prefill_attn",
+                MAX_ROWS,
+                &format!("ctx={ctx} sel={topk}"),
+                attn_bytes,
+                iters,
+                1,
+                || {
+                    nemochonk::attention_prefill(
+                        &stream,
+                        ws.q.as_ptr(),
+                        kval.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        kv_slot,
+                        0,
+                        ws.selected.as_ptr().cast(),
+                        MAX_ROWS,
+                        topk,
+                        topk,
+                        true,
+                        ws.attn.as_ptr(),
+                    )
+                    .unwrap();
+                },
+            );
+        }
+        let _ = PREFILL_TILE;
+        let _ = ws.max_len;
+        let _ = (ws.ntile_pre, ws.ntile_dec);
+    }
+
     // 9. Output head: selected rows only; full-vocab logits for the requested rows.
     let logits = DeviceBuf::new(MAX_ROWS * vocab * 4).unwrap();
     for &r in &[1usize, 4, 16] {
