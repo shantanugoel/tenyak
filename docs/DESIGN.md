@@ -2,7 +2,7 @@
 
 tenyak is an inference engine for the NVIDIA DGX Spark (GB10). This document
 covers the machine (§1, every model), the first model, **Qwen/Qwen4-35B-A3B**,
-in BF16 and FP8 (§2), the memory plan (§3) and the engine's architecture
+in BF16 and FP8 (§2), what NemoChonk does differently (§2.4), the memory plan (§3) and the engine's architecture
 (§4–5). Measured numbers are in [`bench/`](bench/README.md); what was tried
 and dropped is in [`research/`](research/README.md).
 
@@ -263,6 +263,34 @@ k=2 prose 31.9 → 43.7 tok/s BF16 (1.37×), 36.8 → 56.7 FP8 (1.54×); code pe
 at k=3–4. A verify costs ~32 ms + ~7.7 ms per extra row (each distinct token
 reads ~8 fresh experts), so the ceiling is ~1.3–1.5×, not the 2–3× published
 for other setups (those are tokens/step, random-id prompts or dense models).
+
+### 2.4 NemoChonk-Nano-95B-A7B
+
+The reference is Mistral's vLLM fork; `tools/oracle/nemochonk/tiny.py` is its
+math in plain PyTorch. 40 blocks: 32 with linear attention (GDP), 8 with sparse
+attention, 28 with a MoE and 4 with a dense FFN; the block before each sparse one
+has no FFN. There is no position encoding. What differs from Qwen4:
+
+* **Residual.** Three streams of 3,072. A MoE block reads them twice at its start:
+  the router and the routed experts take that early read, from *before* the mixer,
+  and only the shared expert sees the mixer's output.
+* **GDP.** 24 heads and three delta-rule updates per token, with one decay. The
+  state is `[24, 64, 128]` fp32 per layer plus three conv inputs, whatever the context.
+* **Sparse attention.** 16 query heads share one K/V head. Each sparse layer's
+  indexer scores every earlier position (no pooling) and keeps the best 2,048; a
+  tie goes to the lowest position.
+* **Weights.** Routed experts stay in the published MXFP4 and take MXFP8 inputs,
+  in decode and prefill. Matrices with a `qscale_weight` sibling (sparse attention,
+  dense and shared FFN) are rounded to MXFP8 at load, the rest is BF16. Scales are
+  powers of two, one per 32 values.
+* **KV.** The default is the model's own FP8 format with a power-of-two scale per
+  128 values: 528 B of K/V and 132 B of indexer key per token and sparse layer,
+  5.2 KiB per token in all. `--kv-cache-dtype bf16` works too.
+* **Text prompts** start with `<s>`, as on Mistral's server, unless the request
+  sets `add_special_tokens: false`.
+
+Matrices that read the same input are stored as one (the six GDP projections; the
+router and the experts' down projection), so each needs one GEMM.
 
 ## 3. Memory plan
 

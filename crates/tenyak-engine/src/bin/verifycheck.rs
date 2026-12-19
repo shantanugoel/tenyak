@@ -31,7 +31,7 @@ use tenyak_engine::runner::SlotReset;
 use tenyak_engine::spec::{SpecSeq, SpecStep};
 use tenyak_engine::Engine;
 use tenyak_engine::ROW_INVARIANT_MAX_T;
-use tenyak_model::ModelConfig;
+use tenyak_engine::checkkit::driver;
 
 const SLOTS: usize = 4;
 /// Covers the 32-row ring case and three short sequences in one verify.
@@ -378,20 +378,20 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let cfg = ModelConfig::from_dir(dir).expect("config");
+    let cfg = driver::model_config(dir);
     let vocab = cfg.common.unpadded_vocab_size;
-    // Inkling's trunk keeps the SWA ring; its window decides how long "wrapped" is
-    let window = match &cfg.arch {
-        tenyak_model::ArchConfig::Inkling2Loop(tc) => Some(tc.sliding_window_size),
-        tenyak_model::ArchConfig::Qwen4Moe(_) => None,
-    };
+    let verify_window = driver::require(&cfg, "verifycheck", |d| d.verify_window);
+    let window = verify_window(&cfg);
     let max_len = window.map_or(256, |w| w + SWA_RING_SLACK + 64);
     let opts = checkkit::options(dir, MAX_TOKENS, SLOTS, max_len, LOGITS_ROWS);
     let mut e = checkkit::build(opts).expect("engine");
     e.enable_planned_dflash().expect("dflash");
     let caps = e.drafter_caps();
     let k = caps.max_k;
-    assert!(k >= 2, "verifycheck needs a drafter with max_k >= 2, got {k} ({})", caps.name);
+    if k < 2 {
+        eprintln!("verifycheck needs a drafter with max_k >= 2, got {k} ({})", caps.name);
+        std::process::exit(1);
+    }
     println!("verifycheck: {} drafter, K = {k}", caps.name);
     let mut c = Ctx { e, vocab, mtp: caps.needs_post_sync, failures: 0 };
 

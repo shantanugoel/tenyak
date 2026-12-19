@@ -17,6 +17,9 @@ pub enum QuantFormat {
         amax: TensorId,
         denom: TensorId,
     },
+    Mxfp4 {
+        scale: TensorId,
+    },
     Mxfp8 {
         scale: TensorId,
     },
@@ -28,7 +31,7 @@ impl QuantFormat {
     pub const fn companion_ids(self) -> [Option<TensorId>; 3] {
         match self {
             QuantFormat::Bf16 | QuantFormat::F32 => [None, None, None],
-            QuantFormat::Fp8Block128 { scale } | QuantFormat::Mxfp8 { scale } => {
+            QuantFormat::Fp8Block128 { scale } | QuantFormat::Mxfp8 { scale } | QuantFormat::Mxfp4 { scale } => {
                 [Some(scale), None, None]
             }
             QuantFormat::Nvfp4 { scale, amax, denom } => [Some(scale), Some(amax), Some(denom)],
@@ -41,7 +44,7 @@ impl QuantFormat {
             QuantFormat::Bf16 => Dtype::BF16,
             QuantFormat::F32 => Dtype::F32,
             QuantFormat::Fp8Block128 { .. } | QuantFormat::Mxfp8 { .. } => Dtype::F8E4M3,
-            QuantFormat::Nvfp4 { .. } => Dtype::U8,
+            QuantFormat::Nvfp4 { .. } | QuantFormat::Mxfp4 { .. } => Dtype::U8,
         }
     }
 }

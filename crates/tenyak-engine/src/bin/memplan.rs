@@ -32,7 +32,7 @@ usage: memplan MODEL_DIR [options]\n\
   --len N                    max context per sequence in tokens (default 32768)\n\
   --tokens N, --row-budget N rows one forward may feed (default 16384)\n\
   --kv-cache-gb G            pooled KV cache budget in GiB; normalized like tenyak-serve\n\
-  --kv-cache-dtype T         bf16 (default), fp8 or nvfp4 (Inkling: bf16 or fp8)\n\
+  --kv-cache-dtype T         bf16, fp8 or nvfp4 (default: model-specific)\n\
   --kv-slot-floor N          per-slot KV floor rows (requires a pooled cache; without\n\
                              --kv-cache-gb prints the needed budget rounded up at 4 decimals)\n\
   --drafter D                auto (default), dflash2, mtp or off\n\
@@ -74,7 +74,7 @@ fn main() {
     let mut choice = tenyak_engine::drafter::DrafterChoice::Auto;
     let mut kv_gb: Option<f64> = None;
     let mut kv_slot_floor: Option<usize> = None;
-    let mut dtype = KvDtype::Bf16;
+    let mut dtype = None;
     let mut prefix_ram_gb = 0.0f64;
     let mut prefix_disk_gb: Option<f64> = None;
     let mut store_dir: Option<std::path::PathBuf> = None;
@@ -136,10 +136,10 @@ fn main() {
                 }
                 "--kv-slot-floor" => kv_slot_floor = Some(parse_usize(value)),
                 "--kv-cache-dtype" => {
-                    dtype = KvDtype::parse(value).unwrap_or_else(|e| {
+                    dtype = Some(KvDtype::parse(value).unwrap_or_else(|e| {
                         eprintln!("memplan: --kv-cache-dtype: {e}");
                         std::process::exit(2);
-                    })
+                    }));
                 }
                 "--prefix-cache-gb" => {
                     let gb = parse_f64(value);
@@ -217,6 +217,12 @@ fn main() {
     };
     println!("{}", resolved.describe(active, None));
     match &model_cfg.arch {
+        ArchConfig::NemoChonk(tc) => {
+            let sparse = tc.attention_layers().count();
+            println!("config: NemoChonk {} blocks ({} GDP, {sparse} sparse), hidden {}, vocab {}, {} experts top-{}",
+                tc.blocks.len(), tc.blocks.len() - sparse, tc.hidden, tc.vocab, tc.experts, tc.expert_topk);
+        }
+
         ArchConfig::Qwen4Moe(tc) => {
             println!(
                 "config: Qwen4 {} layers ({} DeltaNet, {} QSA), hidden {}, hc {}x{}, vocab {}, {} experts top-{}",
@@ -288,7 +294,7 @@ fn main() {
     let vision_on = vision_flag.unwrap_or(model_cfg.vision.is_some());
     // the server's sizing and the engine's own refusals, from the one place
     let spec = EngineOptions::serving(model_dir, slots, max_len, max_tokens)
-        .kv_dtype(dtype)
+        .kv_dtype_override(dtype)
         .kv_pool(kv_pool)
         .drafter(resolved.into())
         .spec_k(spec_k)
@@ -315,7 +321,7 @@ fn main() {
     let mut req = spec.plan_request(granularity, source);
     req.assumptions = vec!["cold CLI plan: no tenyak-hold credit (weights counted as not resident)".into()];
 
-    let (_store, mut inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
+    let (store, mut inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
         Ok(v) => v,
         Err(e) => {
             let missing_weights = e.contains("no model.safetensors")
@@ -401,6 +407,20 @@ fn main() {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     // weights line
     let raw = inputs.weights.warmable;
+    if let (Some(inv), Some(cfg)) = (store.nemo_inventory(), &inputs.nemo) {
+        use tenyak_model::nemochonk::NemoConfig as C;
+        let sparse = cfg.attention_layers().count();
+        let row_bytes = C::kv_row_bytes(inputs.kv_dtype) + C::INDEX_ROW_BYTES;
+        let gdp = cfg.blocks.len() - sparse;
+        println!("NemoChonk checkpoint: {} tensors, {:.2} GiB packed including deferred vision {:.2} GiB ({} tensors) and MTP {:.2} GiB ({} tensors)",
+            inv.source_tensors, gib(raw + inv.vision_bytes + inv.mtp_bytes),
+            gib(inv.vision_bytes), inv.vision_tensors, gib(inv.mtp_bytes), inv.mtp_tensors);
+        println!("NemoChonk KV: {} bytes/token across {sparse} sparse layers ({}, including the indexer); {} bytes/token with {} deferred MTP layer(s) at the same dtype",
+            sparse * row_bytes, inputs.kv_dtype.name(), (sparse + cfg.mtp_layers) * row_bytes, cfg.mtp_layers);
+        println!("NemoChonk state per slot: GDP {:.3} MiB in each of two buffers, conv {:.3} MiB",
+            (gdp * C::GDP_STATE_BYTES) as f64 / (1 << 20) as f64,
+            (gdp * C::CONV_STATE_BYTES) as f64 / (1 << 20) as f64);
+    }
     let resident = inputs.weights.resident;
     let coded_eff = if plan.effective().dense_coded {
         if plan.effective().hc_coded { plan.layout.both_slab_bytes } else { plan.layout.dense_slab_bytes }

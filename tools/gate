@@ -816,6 +816,7 @@ def _project(c):
     dflash = entry("drafters", "dflash", ("path", "engine", "with_head", "fp8_drafter"))
     tq = entry("tiny", "qwen", ("paths", "goldens", "tokenizer"))
     ti = entry("tiny", "inkling", ("paths", "goldens", "tokenizer"))
+    tn = entry("tiny", "nemochonk", ("paths", "goldens"))
     for k in ("stacked", "mtp", "per_expert"):
         need(k in tq["paths"], f"tiny.qwen.paths.{k}", "the gate's tiny recipes need it")
     for k in ("bf16", "fp32", "mtp"):
@@ -825,6 +826,8 @@ def _project(c):
         need(k in ti["goldens"], f"tiny.inkling.goldens.{k}", "the gate's tiny recipes need it")
     need(isinstance(ti.get("tokenizer"), str) and ti["tokenizer"], "tiny.inkling.tokenizer",
          "the gate's tiny Inkling recipes need it")
+    need("default" in tn["paths"], "tiny.nemochonk.paths.default", "the gate's tiny recipes need it")
+    need("served" in tn["goldens"], "tiny.nemochonk.goldens.served", "the gate's tiny recipes need it")
     oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
     oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc", "forward_fp32", "forward_bf16"))
 
@@ -892,6 +895,7 @@ def _project(c):
         "EXACT_HELD": holder("exact"),
         "TINY_MODELS": [tq["paths"][k] for k in ("stacked", "mtp", "per_expert")],
         "TINY_INKLING": ti["paths"]["default"],
+        "TINY_NEMO": tn,
         "GOLD": oi["imageproc"],
         "TINY_QWEN": tq, "TINY_INKLING_TABLE": ti, "ORACLES_QWEN": oq, "ORACLES_INKLING": oi,
         "FIXTURES": fixtures,
@@ -1208,6 +1212,7 @@ OQ = _P["ORACLES_QWEN"]
 OI = _P["ORACLES_INKLING"]
 TINY_QWEN = _P["TINY_QWEN"]
 TINY_INKLING_TABLE = _P["TINY_INKLING_TABLE"]
+TINY_NEMO_TABLE = _P["TINY_NEMO"]
 FILE_TEST = {
     "unit": {
         f"{MODEL}/config.json": "loads_qwen4_checkpoints",
@@ -1249,7 +1254,8 @@ NEEDS = {
              _P["TINY_INKLING_TABLE"]["goldens"]["dspark"],
              _P["TINY_INKLING_TABLE"]["goldens"]["fp32"], _P["TINY_INKLING_TABLE"]["goldens"]["bf16"],
              _P["TINY_INKLING_TABLE"]["goldens"]["decode_fp32"],
-             _P["TINY_INKLING_TABLE"]["goldens"]["decode_bf16"]],
+             _P["TINY_INKLING_TABLE"]["goldens"]["decode_bf16"],
+             TINY_NEMO_TABLE["paths"]["default"], TINY_NEMO_TABLE["goldens"]["served"]],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
                 _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
@@ -2213,6 +2219,14 @@ class Gate:
         ink("forwardcheck tiny Inkling", "forwardcheck",
             [f"{T}/forwardcheck", I, GI["fp32"], GI["bf16"],
              os.path.join(self.dir, "forwardcheck-inject-tiny-inkling")])
+        check("forwardcheck tiny NemoChonk",
+              [f"{T}/forwardcheck", TINY_NEMO_TABLE["paths"]["default"],
+               TINY_NEMO_TABLE["goldens"]["served"],
+               os.path.join(self.dir, "forwardcheck-inject-tiny-nemochonk")],
+              need_lines_no(r"NemoChonk whole tiny forwardcheck: PASS$",
+                            end=r"NemoChonk GDP forwardcheck: PASS$",
+                            forbid=(r"^.*FAIL",)),
+              engine={"drafter": "off"})
         ink("schedcheck tiny Inkling", "schedcheck", [f"{T}/schedcheck", I])
         ink("schedcheck tiny Inkling invariants", "schedcheck_inv", [f"{T}/schedcheck", I, "--invariants"])
         ink("prefixcheck tiny Inkling", "prefixcheck", [f"{T}/prefixcheck", I])
@@ -3177,6 +3191,8 @@ class Gate:
         for mid in CATALOG["perf_order"]:
             m = CATALOG["models"][mid]
             pre, path = m["prefix"], m["path"]
+            if "perf" not in m["stages"]:
+                continue
             if m["optional"] and m["exact_stage"] not in self.stages and not any(k.startswith(pre) for k in which or []):
                 continue
             label = f"{pre.rstrip('_')} " if pre else ""

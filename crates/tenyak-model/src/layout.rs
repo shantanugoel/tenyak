@@ -351,7 +351,7 @@ pub fn fuse_inkling_attn(
 /// Remove the absorbed source tensors, append the fused ones, and renumber
 /// ids and rebuild `index`.  `origin` names the fused source kind in the
 /// existing-name error.
-fn replace_with_fused(
+pub(crate) fn replace_with_fused(
     infos: &mut Vec<TensorInfo>,
     index: &mut HashMap<String, usize>,
     absorbed: Vec<bool>,

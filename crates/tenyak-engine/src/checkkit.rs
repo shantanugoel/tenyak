@@ -27,6 +27,8 @@ use crate::options::{effective_spec_k, DrafterPlan, EngineOptions};
 use crate::scheduler::SPEC_MAX_K;
 use crate::Engine;
 
+pub mod driver;
+
 /// Which sizing flags a binary takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accept {
@@ -57,7 +59,7 @@ enum Drafter {
 
 #[derive(Clone, Debug)]
 struct Flags {
-    kv_dtype: KvDtype,
+    kv_dtype: Option<KvDtype>,
     kv_pool: Option<usize>,
     drafter: Drafter,
     spec_k: Option<usize>,
@@ -175,7 +177,7 @@ fn parse(args: &mut Vec<String>, accept: Accept) -> Result<Flags, String> {
         Some((_, None)) => Drafter::Find { head: mtp_head.is_some() },
     };
     Ok(Flags {
-        kv_dtype: kv_dtype.unwrap_or(KvDtype::Bf16),
+        kv_dtype,
         kv_pool: kv_pool.flatten(),
         drafter,
         spec_k,
@@ -204,7 +206,7 @@ pub fn drafter(model_dir: &Path) -> DrafterPlan {
 
 /// `--kv-cache-dtype`, bf16 by default.
 pub fn kv_dtype() -> KvDtype {
-    flags().kv_dtype
+    flags().kv_dtype.unwrap_or(KvDtype::Bf16)
 }
 
 /// `--kv-cache-gb` in bytes; `None`: dense.
@@ -224,7 +226,7 @@ pub fn sizing() -> Sizing {
 
 fn fill(opts: EngineOptions) -> EngineOptions {
     let dir = opts.model_dir.clone();
-    opts.kv_dtype(kv_dtype()).kv_pool(kv_pool()).drafter(drafter(&dir)).spec_k(flags().spec_k)
+    opts.kv_dtype_override(flags().kv_dtype).kv_pool(kv_pool()).drafter(drafter(&dir)).spec_k(flags().spec_k)
 }
 
 /// A binary's own sizes with the parsed engine flags.
@@ -265,7 +267,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rest, ["bin", "model", "--decode", "8", "tail"]);
-        assert_eq!((f.kv_pool, f.kv_dtype, f.spec_k, f.print_options), (Some(2 << 30), KvDtype::Fp8, Some(0), true));
+        assert_eq!((f.kv_pool, f.kv_dtype, f.spec_k, f.print_options), (Some(2 << 30), Some(KvDtype::Fp8), Some(0), true));
         assert_eq!(f.drafter, Drafter::Plan(DrafterPlan::head()));
     }
 
@@ -311,9 +313,9 @@ mod tests {
     #[test]
     fn defaults_and_spellings() {
         let (f, _) = run("", Accept::NONE).unwrap();
-        assert_eq!((f.kv_dtype, f.kv_pool, f.spec_k, f.print_options), (KvDtype::Bf16, None, None, false));
+        assert_eq!((f.kv_dtype, f.kv_pool, f.spec_k, f.print_options), (None, None, None, false));
         assert_eq!(f.drafter, Drafter::Plan(DrafterPlan::head()));
         let (f, _) = run("--kv-cache-gb 0 --kv-cache-dtype e4m3 --spec-k 7", Accept::NONE).unwrap();
-        assert_eq!((f.kv_dtype, f.kv_pool, f.spec_k), (KvDtype::Fp8, None, Some(SPEC_MAX_K)));
+        assert_eq!((f.kv_dtype, f.kv_pool, f.spec_k), (Some(KvDtype::Fp8), None, Some(SPEC_MAX_K)));
     }
 }

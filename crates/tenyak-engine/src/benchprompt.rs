@@ -34,6 +34,9 @@ pub struct PromptLoader {
     /// only saved ids can be read, checked against the vocabulary.
     tok: Option<Tokenizer>,
     vocab: usize,
+    /// NemoChonk has no chat template yet; its benchmarks pass saved ids
+    /// tokenized with its own tokenizer (checked against the vocabulary).
+    saved_ids: bool,
 }
 
 impl PromptLoader {
@@ -54,7 +57,11 @@ impl PromptLoader {
         };
         // the unpadded vocabulary: rows past it are padding the logits never
         // carry
-        Ok(Self { tok, vocab: cfg.common.unpadded_vocab_size })
+        Ok(Self {
+            tok,
+            vocab: cfg.common.unpadded_vocab_size,
+            saved_ids: !cfg.caps().chat_format.has_chat_template(),
+        })
     }
 
     pub fn tokenizer(&self) -> Option<&Tokenizer> {
@@ -65,9 +72,11 @@ impl PromptLoader {
     /// tokenizer is Qwen4's (its chat format *and* its vocabulary; the tiny
     /// test tokenizer has the format but 532 tokens), or there is none.
     pub fn takes_saved_ids(&self) -> bool {
-        self.tok
-            .as_ref()
-            .is_none_or(|t| t.chat_format() == ChatFormat::Qwen4 && t.vocab_size() == SAVED_IDS_VOCAB)
+        self.saved_ids
+            || self
+                .tok
+                .as_ref()
+                .is_none_or(|t| t.chat_format() == ChatFormat::Qwen4 && t.vocab_size() == SAVED_IDS_VOCAB)
     }
 
     fn tok(&self, path: &Path) -> Result<&Tokenizer, String> {
@@ -236,12 +245,12 @@ mod tests {
         let refused = PromptLoader::with_tokenizer(&tiny, &dir).map(|_| ());
         let _ = std::fs::remove_dir_all(&dir);
         let e = refused.unwrap_err();
-        assert!(e.contains("unknown chat format"), "{e}");
+        assert!(e.contains("qwen4 lacks") && e.contains("Qwen4 models use qwen4"), "{e}");
 
         // another architecture's tokenizer is refused too
         let other = root().join("tools/oracle/tiny-inkling2-tokenizer");
         let e = PromptLoader::with_tokenizer(&tiny, &other).map(|_| ()).unwrap_err();
-        assert!(e.contains("Qwen4 models use qwen4"), "{e}");
+        assert!(e.contains("qwen4 lacks") && e.contains("Qwen4 models use qwen4"), "{e}");
     }
 
     /// Qwen4 reads saved ids as they are, and re-tokenizing their sources

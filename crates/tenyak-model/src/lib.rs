@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod layout;
+pub mod nemochonk;
 pub mod ngram;
 pub mod ngram_table;
 pub mod ple;

@@ -98,7 +98,7 @@ pub struct EngineOptions {
     pub slots: usize,
     pub max_len: usize,
     pub logits_rows: usize,
-    pub kv_dtype: KvDtype,
+    pub kv_dtype: Option<KvDtype>,
     /// Bytes of one pooled KV budget; `None`: `slots x max_len` allocated up front.
     pub kv_pool: Option<usize>,
     pub drafter: DrafterPlan,
@@ -108,7 +108,7 @@ pub struct EngineOptions {
 }
 
 impl EngineOptions {
-    /// Dense bf16 KV, the checkpoint's own drafter, the default draft length and no attachments.
+    /// Dense KV in the checkpoint’s default format, the checkpoint's own drafter, the default draft length and no attachments.
     pub fn new(model_dir: impl Into<PathBuf>, max_tokens: usize, slots: usize, max_len: usize, logits_rows: usize) -> Self {
         Self {
             model_dir: model_dir.into(),
@@ -116,7 +116,7 @@ impl EngineOptions {
             slots,
             max_len,
             logits_rows,
-            kv_dtype: KvDtype::Bf16,
+            kv_dtype: None,
             kv_pool: None,
             drafter: DrafterPlan::head(),
             spec_k: None,
@@ -131,6 +131,11 @@ impl EngineOptions {
     }
 
     pub fn kv_dtype(mut self, dtype: KvDtype) -> Self {
+        self.kv_dtype = Some(dtype);
+        self
+    }
+
+    pub fn kv_dtype_override(mut self, dtype: Option<KvDtype>) -> Self {
         self.kv_dtype = dtype;
         self
     }
@@ -162,8 +167,9 @@ impl EngineOptions {
         crate::knobs::scan();
         let model = ModelConfig::from_dir(&self.model_dir)?;
         let caps = model.caps();
-        if !caps.supports_kv(self.kv_dtype) {
-            return Err(caps.kv_refusal(self.kv_dtype));
+        let kv_dtype = self.kv_dtype.unwrap_or(caps.default_kv_dtype);
+        if !caps.supports_kv(kv_dtype) {
+            return Err(caps.kv_refusal(kv_dtype));
         }
         if caps.uses_moed_threshold {
             crate::arch::inkling2::runner::inkling2_moed_max_t_ok()?;
@@ -194,6 +200,7 @@ impl EngineOptions {
         };
         Ok(EngineSpec {
             opts: self,
+            kv_dtype,
             model,
             check,
             warm,
@@ -242,6 +249,7 @@ pub struct WarmKnobs {
 #[derive(Clone, Debug)]
 pub struct EngineSpec {
     opts: EngineOptions,
+    kv_dtype: KvDtype,
     model: ModelConfig,
     check: CheckValues,
     warm: WarmKnobs,
@@ -250,6 +258,10 @@ pub struct EngineSpec {
 }
 
 impl EngineSpec {
+    pub fn kv_dtype(&self) -> KvDtype {
+        self.kv_dtype
+    }
+
     pub fn opts(&self) -> &EngineOptions {
         &self.opts
     }
@@ -279,7 +291,7 @@ impl EngineSpec {
             max_len: o.max_len,
             max_tokens: o.max_tokens,
             logits_rows: o.logits_rows,
-            kv_dtype: o.kv_dtype,
+            kv_dtype: self.kv_dtype,
             kv_pool: o.kv_pool.map(|v| v as u64),
             granularity,
             granularity_source: source,
@@ -317,7 +329,7 @@ impl EngineSpec {
                 "slots": o.slots,
                 "max_len": o.max_len,
                 "logits_rows": o.logits_rows,
-                "kv_dtype": o.kv_dtype.name(),
+                "kv_dtype": self.kv_dtype.name(),
                 "kv_pool": o.kv_pool,
                 "drafter": {
                     "head": o.drafter.head,
@@ -344,7 +356,7 @@ impl EngineSpec {
             "slots": o.slots,
             "max_len": o.max_len,
             "logits_rows": o.logits_rows,
-            "kv_dtype": o.kv_dtype.name(),
+            "kv_dtype": self.kv_dtype.name(),
             "kv_pool": o.kv_pool,
             "drafter": { "head": o.drafter.head, "dflash2": o.drafter.dflash.is_some() },
             "spec_k": o.spec_k,

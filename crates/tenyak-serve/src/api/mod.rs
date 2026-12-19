@@ -98,6 +98,7 @@ pub struct Api {
     pub worker: WorkerHandle,
     pub tok: Arc<Tokenizer>,
     pub model_id: String,
+    pub text_completions_only: bool,
     pub processor: Arc<dyn ImageProcessor>,
     pub video: Arc<dyn VideoProcessor>,
     /// Where media may be fetched from.
@@ -290,6 +291,7 @@ impl Api {
             worker,
             tok,
             model_id,
+            text_completions_only: false,
             processor,
             video: Arc::new(NoVideoProcessor),
             media: MediaPolicy::default(),
@@ -526,8 +528,8 @@ impl Api {
                 if f.add_generation_prompt.is_some() || f.continue_final_message.is_some() {
                     return conn.send(&bad("add_generation_prompt and continue_final_message go with messages, not prompt"));
                 }
-                // this tokenizer adds no BOS/EOS, so add_special_tokens changes nothing
-                self.tok.encode_ordinary(text)
+                self.tok
+                    .encode_prompt(text, f.add_special_tokens.unwrap_or(true))
             }
             (Some(_), false) => return conn.send(&bad("prompt must be a string")),
             (None, true) => {
@@ -780,6 +782,11 @@ impl Handler for Api {
         if !public && !self.authorised(req) {
             return conn.send(&shape(error(401, "authentication_error", "missing or wrong API key")));
         }
+        if self.text_completions_only && req.method == "POST"
+            && matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses")
+        {
+            return conn.send(&shape(error(400, "invalid_request_error", "This model does not support chat completions, messages or responses yet; use /v1/completions")));
+        }
         let generate = req.method == "POST"
             && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses");
         // counted before the draining check, so a drain that finds none in
@@ -869,9 +876,9 @@ impl SamplingFields {
 struct TokenizeFields {
     #[serde(default)]
     prompt: Option<Value>,
-    /// Accepted for vLLM compatibility: this tokenizer adds no BOS or EOS.
+    /// Whether a text prompt gets the tokenizer family's leading BOS (default
+    /// true; Qwen4 and Inkling-2 add none, Mistral adds `<s>`).
     #[serde(default)]
-    #[allow(dead_code)]
     add_special_tokens: Option<bool>,
     #[serde(default)]
     add_generation_prompt: Option<bool>,

@@ -55,7 +55,8 @@ impl Api {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let prompts = match self.prompt_list(&parsed.prompt) {
+        let add_special_tokens = parsed.add_special_tokens.unwrap_or(true);
+        let prompts = match self.prompt_list(&parsed.prompt, add_special_tokens) {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
@@ -457,24 +458,29 @@ impl Api {
 
     /// A completions `prompt`: one prompt, or a list of them (strings or
     /// token-id lists), each answered as its own choice.
-    fn prompt_list(&self, prompt: &Value) -> Result<Vec<Vec<u32>>, String> {
+    fn prompt_list(&self, prompt: &Value, add_special_tokens: bool) -> Result<Vec<Vec<u32>>, String> {
         match prompt {
             Value::Array(items) if items.len() > 1 && items.iter().all(|v| v.is_string() || v.is_array()) => {
                 if items.len() > 256 {
                     return Err(format!("{} prompts in one request; at most 256", items.len()));
                 }
-                items.iter().map(|v| self.prompt_tokens(v)).collect()
+                items.iter().map(|v| self.prompt_tokens(v, add_special_tokens)).collect()
             }
-            Value::Array(items) if items.len() == 1 && items[0].is_array() => Ok(vec![self.prompt_tokens(&items[0])?]),
-            other => Ok(vec![self.prompt_tokens(other)?]),
+            Value::Array(items) if items.len() == 1 && items[0].is_array() => {
+                Ok(vec![self.prompt_tokens(&items[0], add_special_tokens)?])
+            }
+            other => Ok(vec![self.prompt_tokens(other, add_special_tokens)?]),
         }
     }
 
-    fn prompt_tokens(&self, prompt: &Value) -> Result<Vec<u32>, String> {
+    fn prompt_tokens(&self, prompt: &Value, add_special_tokens: bool) -> Result<Vec<u32>, String> {
         match prompt {
-            Value::String(s) => Ok(self.tok.encode_ordinary(s)),
+            Value::String(s) => Ok(self.tok.encode_prompt(s, add_special_tokens)),
             Value::Array(items) if items.len() == 1 && items[0].is_string() => {
-                Ok(self.tok.encode_ordinary(items[0].as_str().unwrap_or_default()))
+                Ok(self.tok.encode_prompt(
+                    items[0].as_str().unwrap_or_default(),
+                    add_special_tokens,
+                ))
             }
             Value::Array(items) => {
                 if items.iter().all(|v| v.is_u64()) {
@@ -540,6 +546,8 @@ pub struct CompletionRequest {
     /// vLLM's extension: logprobs of the prompt's tokens.
     #[serde(default)]
     pub prompt_logprobs: Option<Value>,
+    #[serde(default)]
+    pub add_special_tokens: Option<bool>,
     #[serde(default)]
     pub logit_bias: Option<Value>,
     #[serde(default)]

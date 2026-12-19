@@ -15,12 +15,10 @@ use tenyak_engine::arch::inkling2::imageproc_inkling2::ImageProcessor as ArchIma
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::SPEC_MAX_K;
 use tenyak_engine::{EngineOptions, PlannedStartup};
-use tenyak_model::{ModelArch, ModelConfig};
+use tenyak_model::ModelConfig;
 use tenyak_serve::api::{parse_effort, Api, ChatDefaults, ModelDefaults};
 use tenyak_serve::http::{Cors, Server};
-use tenyak_serve::images::{
-    ImageProcessor, InklingImageProcessor, NoImageProcessor, QwenImageProcessor,
-};
+use tenyak_serve::images::{ImageProcessor, NoImageProcessor};
 use tenyak_serve::media::MediaPolicy;
 use tenyak_serve::signals;
 use tenyak_serve::video::{FfmpegVideoProcessor, NoVideoProcessor, VideoProcessor};
@@ -34,7 +32,7 @@ struct Args {
     max_len: usize,
     kv_cache_gb: Option<f64>,
     kv_slot_floor: Option<usize>,
-    kv_dtype: tenyak_engine::KvDtype,
+    kv_dtype: Option<tenyak_engine::KvDtype>,
     row_budget: usize,
     prefill_chunk: usize,
     model_id: String,
@@ -111,12 +109,13 @@ fn usage() -> ! {
                             that cannot grow is preempted (default: off)
   --kv-slot-floor N         pooled KV cache per-slot floor in rows (requires
                             --kv-cache-gb; must be below --max-len)
-  --kv-cache-dtype T        the KV cache's format: bf16 (default), fp8 (E4M3,
+  --kv-cache-dtype T        the KV cache's format: bf16 (Qwen4 and Inkling default), fp8 (E4M3,
                             a scale per token and head: 1.89x the tokens per
                             GiB) or nvfp4 (E2M1 + E4M3 block scales:
                             3.14x; experimental, see docs/bench/qwen4-35b-a3b.md); the
                             indexer keys stay bf16.  Inkling-2-Mini takes
-                            bf16 or fp8 only (nvfp4 is refused)
+                            bf16 or fp8 only (nvfp4 is refused). NemoChonk
+                            plans fp8 by default and also accepts bf16.
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)
@@ -252,7 +251,7 @@ fn parse() -> Args {
         max_len: 131072,
         kv_cache_gb: None,
         kv_slot_floor: None,
-        kv_dtype: tenyak_engine::KvDtype::Bf16,
+        kv_dtype: None,
         row_budget: 16384,
         prefill_chunk: 1024,
         model_id: String::new(),
@@ -325,10 +324,10 @@ fn parse() -> Args {
             "--kv-cache-gb" => a.kv_cache_gb = Some(num(flag, value(&mut i))),
             "--kv-slot-floor" => a.kv_slot_floor = Some(num(flag, value(&mut i))),
             "--kv-cache-dtype" => {
-                a.kv_dtype = tenyak_engine::KvDtype::parse(&value(&mut i)).unwrap_or_else(|e| {
+                a.kv_dtype = Some(tenyak_engine::KvDtype::parse(&value(&mut i)).unwrap_or_else(|e| {
                     eprintln!("--kv-cache-dtype: {e}");
                     std::process::exit(2);
-                })
+                }))
             }
             "--row-budget" => a.row_budget = value(&mut i).parse().expect("row-budget"),
             "--prefill-chunk" => a.prefill_chunk = value(&mut i).parse().expect("prefill-chunk"),
@@ -455,7 +454,7 @@ fn main() {
     // before any thread exists, so that every thread inherits the mask and
     // the signals reach only the shutdown thread's sigwait
     let signal_set = signals::block_termination();
-    let a = parse();
+    let mut a = parse();
     // host-only mark: no CUDA call before masking, parsing and the memory plan
     tenyak_engine::memledger::mark_host("process_start");
     if let Some(rows) = a.kv_slot_floor {
@@ -509,6 +508,15 @@ fn main() {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
     });
+    let caps = model_cfg.caps();
+    let text_completions_only = !caps.chat_format.has_chat_template();
+    if !caps.sequence_fork {
+        if a.prefix_cache_gb.is_some() || a.prefix_store_dir.is_some() {
+            eprintln!("{} does not support prefix caching yet", caps.name);
+            std::process::exit(1);
+        }
+        a.prefix_cache = false;
+    }
     let drafter = tenyak_engine::drafter::resolve(
         &a.model,
         &model_cfg,
@@ -546,7 +554,7 @@ fn main() {
         ..PrefixConfig::default()
     });
     let spec = EngineOptions::serving(&a.model, a.slots, a.max_len, a.row_budget)
-        .kv_dtype(a.kv_dtype)
+        .kv_dtype_override(a.kv_dtype)
         .kv_pool(a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes))
         .drafter(drafter.into())
         .spec_k(a.spec_k)
@@ -673,34 +681,12 @@ fn main() {
     }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
-        let (proc, desc) = match model_cfg.common.arch {
-            ModelArch::Qwen4Moe => {
-                let p = QwenImageProcessor::from_model_dir(&a.model, a.vision_max_patches)
-                    .unwrap_or_else(|e| {
-                        eprintln!("image processor: {e}");
-                        std::process::exit(1);
-                    });
-                let d = format!(
-                    "PNG/JPEG, {}..{} pixels, patch {}",
-                    p.cfg.min_pixels, p.cfg.max_pixels, p.cfg.patch_size
-                );
-                (ArchImageProcessor::Qwen4(p.cfg), d)
-            }
-            ModelArch::Inkling2Loop => {
-                let p = InklingImageProcessor::from_model_dir(&a.model, a.vision_max_patches)
-                    .unwrap_or_else(|e| {
-                        eprintln!("image processor: {e}");
-                        std::process::exit(1);
-                    });
-                let d = format!(
-                    "PNG/JPEG, patch {}x{} ({} merged)",
-                    p.cfg.native_patch_size,
-                    p.cfg.adapter_merge_size,
-                    p.cfg.patch_size()
-                );
-                (ArchImageProcessor::Inkling2(p.cfg), d)
-            }
-        };
+        let (proc, desc) =
+            ArchImageProcessor::from_model_dir(&model_cfg, &a.model, a.vision_max_patches)
+                .unwrap_or_else(|e| {
+                    eprintln!("image processor: {e}");
+                    std::process::exit(1);
+                });
         (Arc::new(proc), desc)
     } else {
         (Arc::new(NoImageProcessor), "none".to_string())
@@ -738,6 +724,7 @@ fn main() {
         (Arc::new(NoVideoProcessor), "none".to_string())
     };
     let mut api = Api::new(handle, tok, a.model_id.clone(), processor);
+    api.text_completions_only = text_completions_only;
     api.video = video;
     api.media = MediaPolicy {
         allow_remote: !a.no_remote_media,

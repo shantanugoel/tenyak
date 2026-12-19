@@ -21,6 +21,8 @@ use crate::state::{self, Qwen4StatePlan};
 use crate::vision::TowerConfig;
 use crate::workspace::Qwen4WorkspaceSizes;
 
+use crate::arch::nemochonk::StatePlan as NemoStatePlan;
+
 const STAGE_BYTES: u64 = 16 << 20;
 const DIRECT_ALIGN: u64 = 4096;
 const STAGE_BUF_BYTES: u64 = STAGE_BYTES + 2 * DIRECT_ALIGN;
@@ -47,6 +49,7 @@ fn align_up(v: u64, align: u64) -> Result<u64, String> {
 /// nothing backed maps to write rows below `end` (`#136` A4/A6, T10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvSlotModel {
+    NemoChonk(NemoStatePlan),
     Qwen { state: Qwen4StatePlan, mtp: bool },
     Inkling {
         state: Inkling2StatePlan,
@@ -59,6 +62,7 @@ impl KvSlotModel {
     /// when dense).
     pub fn bytes_at(&self, end: usize) -> u64 {
         match self {
+            KvSlotModel::NemoChonk(state) => state.bytes_at(end) as u64,
             KvSlotModel::Qwen { state, mtp } => {
                 let fresh = state.kv_fresh(end) as u64;
                 let share = if *mtp { fresh / state.n_full.max(1) as u64 } else { 0 };
@@ -75,6 +79,7 @@ impl KvSlotModel {
     /// The state plan's paged `max_len` (end clamped here by `kv_fresh`).
     pub fn max_len(&self) -> usize {
         match self {
+            KvSlotModel::NemoChonk(state) => state.max_len,
             KvSlotModel::Qwen { state, .. } => state.max_len,
             KvSlotModel::Inkling { state, .. } => state.max_len,
         }
@@ -184,6 +189,7 @@ pub fn build_layout(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     match inputs.arch {
         PlanArch::Qwen4Moe => build_qwen(inputs),
         PlanArch::Inkling2Loop => build_inkling(inputs),
+        PlanArch::NemoChonk => build_nemochonk(inputs),
     }
 }
 
@@ -1758,5 +1764,88 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         ram_store_max: ram_requested,
         prefix_info: inputs.prefix.clone(),
         warmable_for_coding: 0,
+    })
+}
+
+fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
+    let invalid = PlanError::Invalid;
+    let cfg = inputs.nemo.as_ref().ok_or_else(|| invalid("NemoChonk plan needs model geometry".into()))?;
+    if inputs.slots == 0 || !(1..=cfg.max_context).contains(&inputs.max_len) {
+        return Err(invalid(format!("NemoChonk needs a positive slot count and a context of 1..={} tokens", cfg.max_context)));
+    }
+    if !tenyak_model::ModelArch::NemoChonk.caps().supports_kv(inputs.kv_dtype) {
+        return Err(invalid(tenyak_model::ModelArch::NemoChonk.caps().kv_refusal(inputs.kv_dtype)));
+    }
+    let paged = inputs.kv_pool.is_some();
+    if paged && (!inputs.granularity.is_power_of_two() || inputs.granularity > 1 << 30) {
+        return Err(invalid("NemoChonk pooled KV requires a valid VMM granularity".into()));
+    }
+    if inputs.vision.is_some()
+        || inputs.prefix.as_ref().is_some_and(|p| p.disk_dir || p.store_ram_requested != 0)
+    {
+        return Err(invalid("NemoChonk does not support vision or prefix stores yet".into()));
+    }
+    let state = NemoStatePlan::with_granularity(
+        cfg,
+        inputs.slots,
+        inputs.max_len,
+        paged,
+        inputs.kv_dtype,
+        if paged { inputs.granularity as usize } else { 1 },
+    )
+    .map_err(invalid)?;
+    let kv_slot = paged.then_some(KvSlotModel::NemoChonk(state));
+    let kv_counted = inputs.kv_pool.unwrap_or(0).min(
+        checked_mul(state.bytes_at(inputs.max_len) as u64, inputs.slots as u64, "NemoChonk KV")
+            .map_err(invalid)?,
+    );
+    let mut ledger = Ledger::new();
+    let table = state.specs(cfg, inputs.slots, paged);
+    let mut base = ledger.add_table("nemochonk state", &table, Lifetime::Boot, RowKind::Required, false)
+        .map_err(invalid)?;
+    if paged {
+        base.push(ledger.add("nemochonk kv pool", "mapped_reachable", PlanBacking::Map,
+            kv_counted, 1, 0, Lifetime::Boot, RowKind::Required, false));
+    }
+    use crate::arch::nemochonk::runner::{capacity, workspace_tables};
+    for table in workspace_tables(cfg, capacity(inputs.max_tokens).max(1), inputs.max_len, inputs.logits_rows.max(1)) {
+        base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
+            .map_err(invalid)?);
+    }
+    for table in [
+        tenyak_cuda::Lt::specs(64).expect("Lt workspace"),
+        crate::runner::logits_stage_specs(inputs.logits_rows.max(crate::runner::EXTRA_LOGITS_ROWS) * cfg.vocab * 4),
+    ] {
+        base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false).map_err(invalid)?);
+    }
+    let state_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
+    base.push(ledger.add("model weights", "weights", PlanBacking::Device,
+        inputs.weights.warmable.saturating_sub(inputs.weights.resident), 1, 0,
+        Lifetime::Boot, RowKind::Required, false));
+    let base_bytes = ledger.totals(&base).map_err(invalid)?.bytes;
+    let (workers, foreground) = staging_rows(&mut ledger, inputs).map_err(invalid)?;
+    let steady = variant(&base, &[], &foreground);
+    let loading = variant(&steady, &[], &workers);
+    let phases = [
+        (PhaseKind::Boot, "load weights", &loading),
+        (PhaseKind::Warm, "loading", &loading),
+        (PhaseKind::Steady, "resident", &steady),
+        (PhaseKind::LongPrefill, "resident and state", &steady),
+    ].into_iter().map(|(kind, name, rows)| {
+        make_phase(kind, vec![make_substep(&ledger, name, rows.clone(), base_bytes)?])
+    }).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
+    let required_peak = phases.iter().map(|p| p.peak_bytes).max().unwrap();
+    Ok(LayoutFacts {
+        ledger,
+        phases,
+        layout_max_len: inputs.max_len,
+        base_bytes,
+        warm_claim_without_slab: checked_add(state_bytes, crate::memguard::MarginPolicy::DEFAULT.optional_floor, "NemoChonk warmer claim").map_err(invalid)?,
+        kv_counted,
+        kv_slot,
+        required_peak,
+        pack_base_bytes: base_bytes,
+        ram_base_bytes: base_bytes,
+        ..Default::default()
     })
 }

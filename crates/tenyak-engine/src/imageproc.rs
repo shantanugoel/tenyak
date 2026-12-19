@@ -99,6 +99,8 @@
 //! // grid == [1, h, w]; pixel_values.len() == h * w * 1536
 //! ```
 
+use std::path::Path;
+
 use crate::vision::Grid;
 
 // ---------------------------------------------------------------------------
@@ -154,7 +156,62 @@ impl Default for ImageProcConfig {
     }
 }
 
+pub(crate) fn json_triple(v: &serde_json::Value, k: &str) -> Option<[f32; 3]> {
+    let a = v.get(k)?.as_array()?;
+    if a.len() != 3 {
+        return None;
+    }
+    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32])
+}
+
 impl ImageProcConfig {
+    /// Read `<dir>/preprocessor_config.json` (the defaults when it is
+    /// missing) and cap `max_pixels` at `max_patches` patches.
+    pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        let path = dir.join("preprocessor_config.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let v: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
+            if let Some(x) = u("patch_size") {
+                cfg.patch_size = x as u32;
+            }
+            if let Some(x) = u("temporal_patch_size") {
+                cfg.temporal_patch_size = x as u32;
+            }
+            if let Some(x) = u("merge_size") {
+                cfg.merge_size = x as u32;
+            }
+            let size = v.get("size");
+            if let Some(x) = size.and_then(|s| s.get("shortest_edge")).and_then(|x| x.as_u64()).or(u("min_pixels")) {
+                cfg.min_pixels = x;
+            }
+            if let Some(x) = size.and_then(|s| s.get("longest_edge")).and_then(|x| x.as_u64()).or(u("max_pixels")) {
+                cfg.max_pixels = x;
+            }
+            if let Some(m) = json_triple(&v, "image_mean") {
+                cfg.image_mean = m;
+            }
+            if let Some(s) = json_triple(&v, "image_std") {
+                cfg.image_std = s;
+            }
+            if let Some(x) = v.get("rescale_factor").and_then(|x| x.as_f64()) {
+                cfg.rescale_factor = x;
+            }
+        }
+        let cap = max_patches as u64 * cfg.patch_size as u64 * cfg.patch_size as u64;
+        cfg.max_pixels = cfg.max_pixels.min(cap);
+        if cfg.max_pixels < cfg.min_pixels {
+            return Err(format!(
+                "the vision tower holds {max_patches} patches ({cap} pixels), fewer than the \
+                 processor's minimum of {} pixels; raise --vision-max-patches",
+                cfg.min_pixels
+            ));
+        }
+        Ok(cfg)
+    }
+
     /// `factor = patch_size * merge_size`, the divisibility `smart_resize`
     /// rounds each edge to.
     pub fn factor(&self) -> u32 {

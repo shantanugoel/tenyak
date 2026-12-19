@@ -181,6 +181,8 @@ def check_gate_report(root, gate_run):
         raise Refuse(f"{rel}: metrics is missing or not an object")
     catalog = gm.load_models(root)
     for pid, preset in catalog["presets"].items():
+        if "perf" not in catalog["models"][pid]["stages"]:
+            continue  # no published numbers yet for this checkpoint
         for key in gm.speed_keys(catalog, pid):
             if key not in metrics:
                 raise Refuse(f"{rel}: metrics is missing {key} (preset {pid})")
@@ -435,7 +437,8 @@ def build_report(root, args):
 
     # quality failures (matrix cells)
     preset_sections = {}
-    for pid in catalog["model_order"]:
+    perf_models = [mid for mid in catalog["model_order"] if "perf" in catalog["models"][mid]["stages"]]
+    for pid in perf_models:
         preset = catalog["presets"][pid]
         model = catalog["models"][pid]
         prefix = model["prefix"]
@@ -584,7 +587,7 @@ def build_report(root, args):
                     headline_drift.append(f"{hkey}: bench/headlines.toml has {hval!r}, run has {runval}")
 
     # failing checks: preset perf rows, quality evidence, other gate checks
-    metric_owner = {k: pid for pid in catalog["model_order"]
+    metric_owner = {k: pid for pid in perf_models
                     for k in gm.speed_keys(catalog, pid) + gm.boot_keys(catalog, pid)}
     for st, nm, ok, detail in checks:
         if ok:
@@ -632,6 +635,13 @@ def build_report(root, args):
     regressions.sort()
     policy_mismatches.sort()
     headline_drift.sort()
+    skipped = [
+        f"{mid} ({catalog['models'][mid]['label']})"
+        for mid in catalog["model_order"]
+        if "perf" not in catalog["models"][mid]["stages"]
+    ]
+    if skipped:
+        print("skipping models with no perf stage: " + ", ".join(skipped))
     verdict = "FAIL" if failures else "PASS"
     out = {
         "version": version,
@@ -667,7 +677,7 @@ def render_md(out, catalog, baseline_metrics, prev_baseline, nongate):
     else:
         lines.append("- all release criteria hold")
     lines.append("")
-    for pid in catalog["model_order"]:
+    for pid in out["presets"]:
         sec = out["presets"][pid]
         lines += [f"## Preset {pid} — {sec['label']}", "", "### Quality",
                   "| check | cell | detail |", "|---|---|---|"]
@@ -744,7 +754,7 @@ def render_table(out, catalog, baseline_metrics, prev_baseline):
     prev = out["prev"]
     lines = [f"## Measured GB10 performance ({prev or NO_PREV} → v{version})", "",
              f"| metric | {prev or NO_PREV} | v{version} | delta |", "|---|---:|---:|---:|"]
-    for pid in catalog["model_order"]:
+    for pid in out["presets"]:
         preset = catalog["presets"][pid]
         model = catalog["models"][pid]
         cur = out["presets"][pid]

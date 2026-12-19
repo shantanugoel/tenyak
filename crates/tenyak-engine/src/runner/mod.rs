@@ -21,7 +21,7 @@ use crate::prefixstore::Part;
 use crate::profile::{Profile, Stage};
 use crate::slots::{SlotState, SlotTable};
 use crate::spec::{ActiveDrafter, DrafterCaps};
-use crate::state::KvBank;
+use crate::kvpool::KvPages;
 use crate::vision::Grid;
 
 mod graph;
@@ -445,63 +445,57 @@ pub(crate) fn prompt_logits_specs(h: usize, vocab: usize) -> BufTable {
 pub enum ModelRunner {
     Qwen4(Box<Qwen4Runner>),
     Inkling2(Box<Inkling2Runner>),
+    Nemo(Box<crate::arch::nemochonk::runner::NemoRunner>),
 }
+
+/// Apply the same operation to each concrete runner. Keep model-specific
+/// bodies and refusals in explicit matches.
+macro_rules! delegate_runner {
+    ($runner:expr, $inner:ident => $body:expr) => {
+        match $runner {
+            $crate::runner::ModelRunner::Qwen4($inner) => $body,
+            $crate::runner::ModelRunner::Inkling2($inner) => $body,
+            $crate::runner::ModelRunner::Nemo($inner) => $body,
+        }
+    };
+}
+pub(crate) use delegate_runner;
 
 impl ModelRunner {
     pub fn arch(&self) -> ModelArch {
         match self {
             Self::Qwen4(_) => ModelArch::Qwen4Moe,
             Self::Inkling2(_) => ModelArch::Inkling2Loop,
+            Self::Nemo(_) => ModelArch::NemoChonk,
         }
     }
 
     pub fn slots(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.slots,
-            Self::Inkling2(i) => i.state.slots,
-        }
+        delegate_runner!(self, runner => runner.state.slots)
     }
 
     pub fn max_len(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.max_len,
-            Self::Inkling2(i) => i.state.max_len,
-        }
+        delegate_runner!(self, runner => runner.state.max_len)
     }
 
     pub fn max_tokens(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.ws.max_tokens,
-            Self::Inkling2(i) => i.ws.max_tokens,
-        }
+        delegate_runner!(self, runner => runner.ws.max_tokens)
     }
 
     pub fn logits_rows(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.ws.logits_rows,
-            Self::Inkling2(i) => i.ws.logits_rows,
-        }
+        delegate_runner!(self, runner => runner.ws.logits_rows)
     }
 
     pub fn seq_len(&self, slot: usize) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.seq_len[slot],
-            Self::Inkling2(i) => i.state.seq_len[slot],
-        }
+        delegate_runner!(self, runner => runner.state.seq_len[slot])
     }
 
     pub fn set_seq_len(&mut self, slot: usize, len: usize) {
-        match self {
-            Self::Qwen4(q) => q.state.seq_len[slot] = len,
-            Self::Inkling2(i) => i.state.seq_len[slot] = len,
-        }
+        delegate_runner!(self, runner => runner.state.seq_len[slot] = len)
     }
 
     pub(crate) fn seq_len_mut(&mut self) -> &mut Vec<usize> {
-        match self {
-            Self::Qwen4(q) => &mut q.state.seq_len,
-            Self::Inkling2(i) => &mut i.state.seq_len,
-        }
+        delegate_runner!(self, runner => &mut runner.state.seq_len)
     }
 
     /// The pool's and the slot table's per-slot vectors all cover every slot.  `tracked` is
@@ -523,6 +517,12 @@ impl ModelRunner {
                 }
                 Ok(())
             }
+            Self::Nemo(n) => {
+                if n.state.slots != tracked || n.state.seq_len.len() != tracked {
+                    return Err(format!("kvpool/slot-vectors: NemoChonk does not have {tracked} slots"));
+                }
+                Ok(())
+            }
             Self::Inkling2(i) => {
                 let slots = i.state.slots;
                 if tracked != slots || i.state.seq_len.len() != slots {
@@ -538,40 +538,29 @@ impl ModelRunner {
     }
 
     pub(crate) fn drafter(&self) -> &ActiveDrafter {
-        match self {
-            Self::Qwen4(q) => &q.drafter,
-            Self::Inkling2(i) => &i.drafter,
-        }
+        delegate_runner!(self, runner => &runner.drafter)
     }
 
     pub(crate) fn drafter_mut(&mut self) -> &mut ActiveDrafter {
-        match self {
-            Self::Qwen4(q) => &mut q.drafter,
-            Self::Inkling2(i) => &mut i.drafter,
-        }
+        delegate_runner!(self, runner => &mut runner.drafter)
     }
 
     /// The per-slot state owners a slot transition drives: the state pool, then the drafter.
     pub(crate) fn slot_parts_mut(&mut self) -> (&mut dyn SlotState, &mut dyn SlotState) {
-        match self {
-            Self::Qwen4(q) => (&mut q.state, &mut q.drafter),
-            Self::Inkling2(i) => (&mut i.state, &mut i.drafter),
-        }
+        delegate_runner!(self, runner => (&mut runner.state, &mut runner.drafter))
     }
 
     pub fn is_paged(&self) -> bool {
-        match self {
-            Self::Qwen4(q) => q.state.paged,
-            Self::Inkling2(i) => i.state.paged,
-        }
+        delegate_runner!(self, runner => runner.state.paged)
     }
 
-    pub(crate) fn kv_banks_with<R>(&self, f: impl FnOnce(&[&KvBank]) -> R) -> R {
+    pub(crate) fn kv_banks_with<R>(&self, f: impl FnOnce(&[&dyn KvPages]) -> R) -> R {
         match self {
             Self::Qwen4(q) => match q.drafter.kv_bank() {
                 Some(h) => f(&[&q.state.qsa, h]),
                 None => f(&[&q.state.qsa]),
             },
+            Self::Nemo(n) => f(&[&n.state]),
             Self::Inkling2(i) => match i.drafter.kv_bank() {
                 Some(fk) => f(&[&i.state.global_kv, fk]),
                 None => f(&[&i.state.global_kv]),
@@ -593,19 +582,18 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.state.kv_remap_for_test(qi, slot, row),
             Self::Inkling2(i) => i.state.global_kv.kv_remap_for_test(qi, slot, row),
+            Self::Nemo(n) => n.state.remap_for_test(qi, slot, row),
         }
     }
 
     pub fn state_device_bytes(&self) -> usize {
-        match self {
-            Self::Qwen4(q) => q.state.device_bytes(),
-            Self::Inkling2(i) => i.state.device_bytes(),
-        }
+        delegate_runner!(self, runner => runner.state.device_bytes())
     }
 
     pub fn ws_device_bytes(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.ws.device_bytes(),
+            Self::Nemo(n) => n.ws.device_bytes(),
             Self::Inkling2(i) => {
                 i.ws.device_bytes() + i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>().map_or(0, |d| d.ws_device_bytes())
             }
@@ -615,6 +603,7 @@ impl ModelRunner {
     pub fn per_slot_bytes(&self) -> (usize, usize) {
         match self {
             Self::Qwen4(q) => q.state.per_slot_bytes(),
+            Self::Nemo(n) => n.state.per_slot_bytes(),
             Self::Inkling2(i) => {
                 let (mut fixed, mut per_tok) = i.state.per_slot_bytes();
                 if let Some(ds) = i.drafter.get::<crate::arch::inkling2::dspark::DsparkDrafter>() {
@@ -628,24 +617,15 @@ impl ModelRunner {
     }
 
     pub fn step_cost(&self, rows: usize) -> f64 {
-        match self {
-            Self::Qwen4(q) => q.step_cost(rows),
-            Self::Inkling2(i) => i.step_cost(rows),
-        }
+        delegate_runner!(self, runner => runner.step_cost(rows))
     }
 
     pub fn draft_vocab_policy(&self) -> DraftVocabPolicy {
-        match self {
-            Self::Qwen4(q) => q.draft_vocab_policy(),
-            Self::Inkling2(i) => i.draft_vocab_policy(),
-        }
+        delegate_runner!(self, runner => runner.draft_vocab_policy())
     }
 
     pub fn drafter_caps(&self) -> DrafterCaps {
-        let logits_rows = match self {
-            Self::Qwen4(q) => q.ws.logits_rows,
-            Self::Inkling2(i) => i.ws.logits_rows,
-        };
+        let logits_rows = self.logits_rows();
         self.drafter().caps(logits_rows)
     }
 
@@ -661,6 +641,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.vision.is_some(),
             Self::Inkling2(i) => i.vision.is_some(),
+            Self::Nemo(_) => false,
         }
     }
 
@@ -670,13 +651,14 @@ impl ModelRunner {
                 q.image_token_id == Some(tok as u64) || q.video_token_id == Some(tok as u64)
             }
             Self::Inkling2(i) => i.image_token_id == Some(tok as u64),
+            Self::Nemo(_) => false,
         }
     }
 
     pub fn video_token_id(&self) -> Option<u64> {
         match self {
             Self::Qwen4(q) => q.video_token_id,
-            Self::Inkling2(_) => None,
+            Self::Inkling2(_) | Self::Nemo(_) => None,
         }
     }
 
@@ -684,6 +666,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.image_token_id,
             Self::Inkling2(i) => i.image_token_id,
+            Self::Nemo(_) => None,
         }
     }
 
@@ -691,20 +674,21 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.prefix_fingerprint(rt),
             Self::Inkling2(i) => i.prefix_fingerprint(rt),
+            Self::Nemo(n) => n.prefix_fingerprint(rt),
         }
     }
 
     pub fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
         match self {
             Self::Qwen4(q) => q.capture_point_meta(slot),
-            Self::Inkling2(_) => Vec::new(),
+            Self::Inkling2(_) | Self::Nemo(_) => Vec::new(),
         }
     }
 
     pub fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
         match self {
             Self::Qwen4(q) => q.restore_point_meta(slot, meta),
-            Self::Inkling2(_) => {}
+            Self::Inkling2(_) | Self::Nemo(_) => {}
         }
     }
 
@@ -720,6 +704,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.prefix_pieces(slot),
             Self::Inkling2(i) => i.prefix_pieces(slot),
+            Self::Nemo(_) => Vec::new(),
         }
     }
 
@@ -727,6 +712,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.prefix_kv_token_bytes(),
             Self::Inkling2(i) => i.prefix_kv_token_bytes(),
+            Self::Nemo(_) => 0,
         }
     }
 
@@ -740,6 +726,7 @@ impl ModelRunner {
         let mut v = match self {
             Self::Qwen4(q) => q.prefix_store_ranges(slot, r),
             Self::Inkling2(i) => i.prefix_store_ranges(slot, r),
+            Self::Nemo(_) => Vec::new(),
         };
         v.extend(aux_ranges(self.drafter(), slot, r, aux_rows));
         v
@@ -748,27 +735,28 @@ impl ModelRunner {
     pub fn has_mrope(&self, slot: usize) -> bool {
         match self {
             Self::Qwen4(q) => !q.mrope_spans[slot].is_empty(),
-            Self::Inkling2(_) => false,
+            Self::Inkling2(_) | Self::Nemo(_) => false,
         }
     }
 
     pub fn clear_mrope(&mut self, slot: usize) {
         match self {
             Self::Qwen4(q) => q.mrope_spans[slot].clear(),
-            Self::Inkling2(_) => {}
+            Self::Inkling2(_) | Self::Nemo(_) => {}
         }
     }
 
     pub fn retain_mrope(&mut self, slot: usize, pos: usize) {
         match self {
             Self::Qwen4(q) => q.mrope_spans[slot].retain(|sp| sp.end <= pos),
-            Self::Inkling2(_) => {}
+            Self::Inkling2(_) | Self::Nemo(_) => {}
         }
     }
 
     pub fn prefix_skip_recurrent_pieces(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.state.n_linear,
+            Self::Nemo(_) => 0,
             Self::Inkling2(i) => {
                 i.state.num_swa_visits * 4
                     + i.state.num_global_visits * 2
@@ -804,6 +792,7 @@ impl ModelRunner {
                 ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, idx_copy)));
                 ranges
             }
+            Self::Nemo(_) => Vec::new(),
             Self::Inkling2(i) => i
                 .state
                 .positional_ranges(src, r)
@@ -840,6 +829,7 @@ impl ModelRunner {
                 parts.extend(q.drafter.digest_parts(slot));
                 parts
             }
+            Self::Nemo(_) => Vec::new(),
             Self::Inkling2(i) => {
                 let mut parts = vec![("trunk kv", i.state.positional_ranges(slot, len))];
                 parts.extend(aux_digest_parts(&i.drafter, slot, len));

@@ -17,8 +17,8 @@
 # `context_policy` states per KV dtype what the preset's verified maximum keeps:
 # `coded` keeps the coded weights, `raw` trades them for context, `none` has none.
 version = 1
-model_order = ["qwen_bf16", "qwen_fp8", "inkling"]
-perf_order = ["qwen_bf16", "inkling", "qwen_fp8"]
+model_order = ["qwen_bf16", "qwen_fp8", "inkling", "nemochonk"]
+perf_order = ["qwen_bf16", "inkling", "qwen_fp8", "nemochonk"]
 
 # multibench prompt sets: name -> prompt files (the name is the stream count)
 [prompt_sets]
@@ -99,6 +99,11 @@ tokenizer = "tools/oracle/tiny-inkling2-tokenizer"
 "sanitize.memcheck_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); Inkling's stage tensors are compared one by one by forwardcheck tiny Inkling (94 checks)."
 "sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; Inkling's kernels are racechecked by racecheck forwardcheck tiny Inkling, inkattncheck and inkmoedcheck."
 
+# Generate with tools/oracle/nemochonk/tiny.py. Checkpoint and goldens live in refdata.
+[tiny.nemochonk]
+paths = { default = "refdata/nemochonk/tiny" }
+goldens = { fp32 = "refdata/nemochonk/tiny/goldens/fp32", served = "refdata/nemochonk/tiny/goldens/served" }
+
 # real-checkpoint oracle directories
 [oracles.qwen]
 forward = "refdata/oracle/real-bf16"
@@ -114,6 +119,9 @@ vision = "refdata/oracle/inkling2/real-mm-fp32-w4a4"
 imageproc = "refdata/imgproc-work/inkling2"
 forward_fp32 = "refdata/oracle/inkling2/real-fp32-w4a4"
 forward_bf16 = "refdata/oracle/inkling2/real-bf16-w4a4"
+
+[oracles.nemochonk]
+forward = "refdata/nemochonk/real"
 
 [models.qwen_bf16]
 label = "Qwen4 BF16"
@@ -182,6 +190,24 @@ kv_rows = ["nll", "kld", "tail", "spec"]
 # no persistent holder: Inkling never runs held
 holder = { gib = 0, tag = "", exact = false }
 
+[models.nemochonk]
+label = "NemoChonk Nano 95B A7B"
+path = "models/nemochonk-nano-95b-a7b"
+arch = "nemochonk"
+tiny = "nemochonk"
+oracles = "nemochonk"
+prefix = "nemochonk_"
+primary = false
+optional = false
+quantized = true
+stages = ["fast", "cpu"]
+sets = ["4x", "1x"]
+prompt_source = "ids"
+drafters = ["plain"]
+kv_dtypes = ["bf16", "fp8"]
+kv_rows = []
+holder = { gib = 0, tag = "", exact = false }
+
 [presets.qwen_bf16]
 model = "qwen_bf16"
 slots = 4
@@ -240,3 +266,19 @@ quality = ["exact.4x", "exact.1x", "real.forward", "real.prefix", "real.fork",
            "real.vision", "real.logprob", "real.rowinv", "real.detcheck",
            "real.structcheck", "real.graph", "kv.fp8.nll", "kv.fp8.kld", "kv.fp8.tail",
            "kv.fp8.spec", "moed.tail", "moed.kld", "real.gpu_oracles"]
+
+# No published maxima/floors yet: positive placeholders until the long-context
+# and perf measurements are published.  The stages above run no perf recipe.
+[presets.nemochonk]
+model = "nemochonk"
+slots = 4
+min_mem_available_gib = 8
+max_context_tokens = { bf16 = 1, fp8 = 1 }
+context_policy = { bf16 = "none", fp8 = "none" }
+decode = ["nemochonk_decode_8k_ms", "nemochonk_decode_64k_ms"]
+prefill = ["nemochonk_prefill_8k_tps", "nemochonk_prefill_64k_tps"]
+multibench = ["nemochonk_multi_4x_plain_tps", "nemochonk_multi_1x_plain_tps"]
+quality = ["fast.bufspec"]
+mixed = ["nemochonk_mixed_itl_p99_ms", "nemochonk_mixed_itl_mean_ms", "nemochonk_mixed_ttft_long_ms"]
+mixed_drafter = "plain"
+mixed_tol_pct = { itl_p99 = 50.0, itl_mean = 50.0, ttft_long = 50.0 }

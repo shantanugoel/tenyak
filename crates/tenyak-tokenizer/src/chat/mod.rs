@@ -1,4 +1,5 @@
-//! Chat encoding protocols for Qwen4 and Inkling-2-Mini.
+//! Chat encoding protocols for Qwen4 and Inkling-2-Mini (Mistral's template is
+//! not implemented yet and refuses to render).
 //!
 //! Each protocol renders a conversation into a list of [`Segment`]s; every
 //! segment carries an `allow_special` flag that decides whether control
@@ -29,7 +30,155 @@ pub(crate) const SUPPORTED_ROLES: [&str; 4] = ["system", "user", "assistant", "t
 pub enum ChatFormat {
     Qwen4,
     Inkling2,
+    Mistral,
 }
+
+/// Which grammar builder a format uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrammarDialect {
+    /// Tool calls are XML `<function=...>` blocks inside tool-call tags.
+    ToolCallXml,
+    /// Responses are message/content special-token blocks.
+    MessageBlocks,
+    /// No grammar builder for this format (yet).
+    Unsupported,
+}
+
+/// Which streaming state machine a format uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamProtocol {
+    /// Reasoning and tool-call delimiter tags inside a plain stream.
+    ThinkToolTags,
+    /// `message_model` / content-phase special-token messages.
+    MessagePhases,
+    /// No streaming parser for this format (yet).
+    Unsupported,
+}
+
+/// How an image placeholder expands into patch placeholders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImagePlaceholders {
+    /// Merged spatial patches (`placeholders_for` with the spatial merge).
+    SpatialMerge,
+    /// One placeholder per grid cell.
+    GridCells,
+}
+
+/// What starts a message in a rendered segment stream.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleStartMarkers {
+    /// A segment whose text starts with one of these is a message start.
+    pub prefixes: &'static [&'static str],
+    /// A segment whose text equals one of these is a message start.
+    pub exact: &'static [&'static str],
+}
+
+/// Every per-format difference used by the tokenizer, serving, grammars and
+/// streaming. Adding a format adds its row here and its chat module; feature
+/// sites read this table instead of matching [`ChatFormat`].
+#[derive(Clone, Copy, Debug)]
+pub struct ChatFormatCaps {
+    pub name: &'static str,
+    pub has_chat_template: bool,
+    /// The control tokens the encoder and the parser cannot work without.
+    /// Image and audio tokens are not among them: a text-only tokenizer lacks
+    /// them.
+    pub markers: &'static [&'static str],
+    pub end_of_turn_token: &'static str,
+    pub stop_token_names: &'static [&'static str],
+    pub reasoning_delimiters: (&'static str, &'static str),
+    pub opens_thinking_in_prompt: bool,
+    pub tool_delimiters: (&'static str, &'static str),
+    pub image_token_name: Option<&'static str>,
+    pub vision_end_token: Option<&'static str>,
+    pub role_start: RoleStartMarkers,
+    pub grammar: GrammarDialect,
+    /// Whether the grammar's tool-call rules use the tool delimiters' control
+    /// tokens (resolved by the caller into [`crate::ChatFormat`]-specific ids).
+    pub grammar_tool_tokens: bool,
+    pub stream: StreamProtocol,
+    pub image_placeholders: ImagePlaceholders,
+    /// Whether a plain text prompt (`/v1/completions`, `/tokenize`) gets a
+    /// leading BOS token unless `add_special_tokens` is false.
+    pub text_prompt_bos: bool,
+}
+
+static QWEN4_CAPS: ChatFormatCaps = ChatFormatCaps {
+    name: "qwen4",
+    has_chat_template: true,
+    markers: &[
+        crate::vocab::IM_START,
+        crate::vocab::IM_END,
+        crate::vocab::THINK_O,
+        crate::vocab::THINK_C,
+        crate::vocab::TOOL_CALL_O,
+        crate::vocab::TOOL_CALL_C,
+    ],
+    end_of_turn_token: crate::vocab::IM_END,
+    stop_token_names: &[crate::vocab::IM_END, "<|endoftext|>"],
+    reasoning_delimiters: (crate::vocab::THINK_O, crate::vocab::THINK_C),
+    opens_thinking_in_prompt: true,
+    tool_delimiters: (crate::vocab::TOOL_CALL_O, crate::vocab::TOOL_CALL_C),
+    image_token_name: None,
+    vision_end_token: Some(crate::vocab::VISION_END),
+    role_start: RoleStartMarkers { prefixes: &[crate::vocab::IM_START], exact: &[] },
+    grammar: GrammarDialect::ToolCallXml,
+    grammar_tool_tokens: true,
+    stream: StreamProtocol::ThinkToolTags,
+    image_placeholders: ImagePlaceholders::SpatialMerge,
+    text_prompt_bos: false,
+};
+
+static INKLING2_CAPS: ChatFormatCaps = ChatFormatCaps {
+    name: "inkling2",
+    has_chat_template: true,
+    markers: &[
+        crate::vocab::MESSAGE_SYSTEM,
+        crate::vocab::MESSAGE_USER,
+        crate::vocab::MESSAGE_MODEL,
+        crate::vocab::MESSAGE_TOOL,
+        crate::vocab::CONTENT_TEXT,
+        crate::vocab::CONTENT_THINKING,
+        crate::vocab::CONTENT_INVOKE_TOOL_JSON,
+        crate::vocab::END_MESSAGE,
+        crate::vocab::CONTENT_MODEL_END_SAMPLING,
+    ],
+    end_of_turn_token: crate::vocab::CONTENT_MODEL_END_SAMPLING,
+    stop_token_names: &[crate::vocab::CONTENT_MODEL_END_SAMPLING, "<|endoftext|>"],
+    reasoning_delimiters: (crate::vocab::CONTENT_THINKING, crate::vocab::END_MESSAGE),
+    opens_thinking_in_prompt: false,
+    tool_delimiters: (crate::vocab::CONTENT_INVOKE_TOOL_JSON, crate::vocab::END_MESSAGE),
+    image_token_name: Some(crate::vocab::INKLING_IMAGE_TOKEN),
+    vision_end_token: None,
+    role_start: RoleStartMarkers {
+        prefixes: &["<|message_"],
+        exact: &[crate::vocab::CONTENT_MODEL_END_SAMPLING],
+    },
+    grammar: GrammarDialect::MessageBlocks,
+    grammar_tool_tokens: false,
+    stream: StreamProtocol::MessagePhases,
+    image_placeholders: ImagePlaceholders::GridCells,
+    text_prompt_bos: false,
+};
+
+static MISTRAL_CAPS: ChatFormatCaps = ChatFormatCaps {
+    name: "mistral",
+    has_chat_template: false,
+    markers: &["<s>", "</s>", "[INST]", "[/INST]"],
+    end_of_turn_token: "</s>",
+    stop_token_names: &["</s>"],
+    reasoning_delimiters: ("[THINK]", "[/THINK]"),
+    opens_thinking_in_prompt: false,
+    tool_delimiters: ("[TOOL_CALLS]", "</s>"),
+    image_token_name: Some("[IMG]"),
+    vision_end_token: Some("[IMG_END]"),
+    role_start: RoleStartMarkers { prefixes: &["[INST]"], exact: &[] },
+    grammar: GrammarDialect::Unsupported,
+    grammar_tool_tokens: false,
+    stream: StreamProtocol::Unsupported,
+    image_placeholders: ImagePlaceholders::GridCells,
+    text_prompt_bos: true,
+};
 
 impl std::str::FromStr for ChatFormat {
     type Err = TokenizerError;
@@ -42,34 +191,30 @@ impl std::str::FromStr for ChatFormat {
 }
 
 impl ChatFormat {
-    pub const ALL: [ChatFormat; 2] = [ChatFormat::Qwen4, ChatFormat::Inkling2];
+    pub fn has_chat_template(self) -> bool {
+        self.caps().has_chat_template
+    }
+
+    pub const ALL: [ChatFormat; 3] = [ChatFormat::Qwen4, ChatFormat::Inkling2, ChatFormat::Mistral];
+
+    /// The one capability table: every per-format difference is a row here.
+    pub fn caps(self) -> &'static ChatFormatCaps {
+        match self {
+            ChatFormat::Qwen4 => &QWEN4_CAPS,
+            ChatFormat::Inkling2 => &INKLING2_CAPS,
+            ChatFormat::Mistral => &MISTRAL_CAPS,
+        }
+    }
 
     pub fn name(self) -> &'static str {
-        match self {
-            ChatFormat::Qwen4 => "qwen4",
-            ChatFormat::Inkling2 => "inkling2",
-        }
+        self.caps().name
     }
 
     /// The control tokens the encoder and the parser cannot work without.
     /// Image and audio tokens are not among them: a text-only tokenizer lacks
     /// them.
     pub fn markers(self) -> &'static [&'static str] {
-        use crate::vocab::*;
-        match self {
-            ChatFormat::Qwen4 => &[IM_START, IM_END, THINK_O, THINK_C, TOOL_CALL_O, TOOL_CALL_C],
-            ChatFormat::Inkling2 => &[
-                MESSAGE_SYSTEM,
-                MESSAGE_USER,
-                MESSAGE_MODEL,
-                MESSAGE_TOOL,
-                CONTENT_TEXT,
-                CONTENT_THINKING,
-                CONTENT_INVOKE_TOOL_JSON,
-                END_MESSAGE,
-                CONTENT_MODEL_END_SAMPLING,
-            ],
-        }
+        self.caps().markers
     }
 
     /// The format of the tokenizer in `dir`, whose vocabulary `has` the
@@ -118,70 +263,90 @@ impl ChatFormat {
         }
     }
 
+    /// `load_as`'s check: the requested format's markers, or a matching
+    /// `tenyak_chat_format` when the vocabulary holds no complete set.  The
+    /// vocabulary may also match other formats (they share every marker);
+    /// `format` decides.
+    pub(crate) fn detect_as(
+        dir: &Path,
+        format: Self,
+        has: impl Fn(&str) -> bool,
+        declared: Option<&str>,
+    ) -> Result<Self> {
+        let refuse = |why: String| Err(TokenizerError::ChatFormat(format!("{}: {why}", dir.display())));
+        if let Some(name) = declared {
+            let Ok(d) = name.parse::<Self>() else {
+                let known = Self::ALL.map(Self::name).join(", ");
+                return refuse(format!(
+                    "unknown chat format {name:?} in tenyak_chat_format (known: {known})"
+                ));
+            };
+            if d != format {
+                return refuse(format!(
+                    "tenyak_chat_format declares {name}, but {} was requested",
+                    format.name()
+                ));
+            }
+        }
+        let have_all = format.markers().iter().all(|m| has(m));
+        if have_all {
+            return Ok(format);
+        }
+        let any_complete = Self::ALL
+            .into_iter()
+            .any(|f| f.markers().iter().all(|m| has(m)));
+        if !any_complete && declared == Some(format.name()) {
+            return Ok(format);
+        }
+        let missing: Vec<&str> = format.markers().iter().copied().filter(|m| !has(m)).collect();
+        refuse(format!("{} lacks {}", format.name(), missing.join(", ")))
+    }
+
     /// End-of-turn special token name (`<|im_end|>` for Qwen4,
     /// `<|content_model_end_sampling|>` for Inkling2).
     pub fn end_of_turn_token(self) -> &'static str {
-        match self {
-            ChatFormat::Qwen4 => crate::vocab::IM_END,
-            ChatFormat::Inkling2 => crate::vocab::CONTENT_MODEL_END_SAMPLING,
-        }
+        self.caps().end_of_turn_token
     }
 
     /// Control token names that terminate generation for this format.
     pub fn stop_token_names(self) -> &'static [&'static str] {
-        match self {
-            ChatFormat::Qwen4 => &[crate::vocab::IM_END, "<|endoftext|>"],
-            ChatFormat::Inkling2 => &[
-                crate::vocab::CONTENT_MODEL_END_SAMPLING,
-                "<|endoftext|>",
-            ],
-        }
+        self.caps().stop_token_names
     }
 
     /// Reasoning delimiter token names `(open, close)`.
     pub fn reasoning_delimiters(self) -> (&'static str, &'static str) {
-        match self {
-            ChatFormat::Qwen4 => (crate::vocab::THINK_O, crate::vocab::THINK_C),
-            ChatFormat::Inkling2 => (crate::vocab::CONTENT_THINKING, crate::vocab::END_MESSAGE),
-        }
+        self.caps().reasoning_delimiters
     }
 
     /// Whether `apply_chat_template` opens the reasoning block inside the prompt
     /// when thinking is enabled (`true` for Qwen4, `false` for Inkling2).
     pub fn opens_thinking_in_prompt(self) -> bool {
-        match self {
-            ChatFormat::Qwen4 => true,
-            ChatFormat::Inkling2 => false,
-        }
+        self.caps().opens_thinking_in_prompt
     }
 
     /// Tool-call delimiter token names `(open, close)`.
     pub fn tool_delimiters(self) -> (&'static str, &'static str) {
-        match self {
-            ChatFormat::Qwen4 => (crate::vocab::TOOL_CALL_O, crate::vocab::TOOL_CALL_C),
-            ChatFormat::Inkling2 => (
-                crate::vocab::CONTENT_INVOKE_TOOL_JSON,
-                crate::vocab::END_MESSAGE,
-            ),
-        }
+        self.caps().tool_delimiters
     }
 
     /// Format-specific image placeholder special token name when `config.json`
     /// omits `image_token_id` (`<|unused_200054|>` for Inkling2).
     pub fn image_token_name(self) -> Option<&'static str> {
-        match self {
-            ChatFormat::Qwen4 => None,
-            ChatFormat::Inkling2 => Some(crate::vocab::INKLING_IMAGE_TOKEN),
-        }
+        self.caps().image_token_name
     }
 
     /// Video end marker token name, if this format uses one (`<|vision_end|>`
     /// for Qwen4).
     pub fn vision_end_token(self) -> Option<&'static str> {
-        match self {
-            ChatFormat::Qwen4 => Some(crate::vocab::VISION_END),
-            ChatFormat::Inkling2 => None,
-        }
+        self.caps().vision_end_token
+    }
+
+    /// Whether a rendered segment's text starts a message (for prefix-cache
+    /// boundaries).
+    pub fn is_role_start(self, text: &str) -> bool {
+        let markers = &self.caps().role_start;
+        markers.prefixes.iter().any(|p| text.starts_with(p))
+            || markers.exact.contains(&text)
     }
 }
 
@@ -394,6 +559,10 @@ impl ChatEncoder {
         match self.format {
             ChatFormat::Qwen4 => qwen4::encode(messages, opts),
             ChatFormat::Inkling2 => inkling2::encode(messages, opts),
+            ChatFormat::Mistral => chat_err(format!(
+                "the {} chat template is not implemented yet",
+                self.format.name()
+            )),
         }
     }
 
@@ -610,6 +779,10 @@ pub fn parse_assistant_response_ids_with_format(
     match format {
         ChatFormat::Qwen4 => qwen4::parse_response_ids(tok, ids),
         ChatFormat::Inkling2 => inkling2::parse_response_ids(tok, ids),
+        ChatFormat::Mistral => chat_err(format!(
+            "{} response parsing is not implemented yet",
+            format.name()
+        )),
     }
 }
 
@@ -812,11 +985,48 @@ mod tests {
     }
 
     #[test]
+    fn load_as_resolves_an_ambiguous_vocabulary_by_the_requested_format() {
+        let f = Fixture::new("load-as", "both");
+        assert!(
+            crate::Tokenizer::load(&f.0).is_err(),
+            "strict load must refuse an ambiguous directory"
+        );
+        for format in ChatFormat::ALL.into_iter().filter(|f| *f != ChatFormat::Mistral) {
+            let tok = crate::Tokenizer::load_as(&f.0, format)
+                .unwrap_or_else(|e| panic!("{}: {e}", format.name()));
+            assert_eq!(tok.chat_format(), format);
+        }
+        // A declaration names the format when the vocabulary holds no
+        // complete marker set, and contradicts a different request.
+        let d = Fixture::new("load-as-declared", "declared-qwen4");
+        let e = match crate::Tokenizer::load_as(&d.0, ChatFormat::Inkling2) {
+            Ok(_) => panic!("declared qwen4 cannot load as inkling2"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("declares qwen4") && e.contains("inkling2 was requested"), "{e}");
+        let tok = crate::Tokenizer::load_as(&d.0, ChatFormat::Qwen4).expect("declared qwen4");
+        assert_eq!(tok.chat_format(), ChatFormat::Qwen4);
+    }
+
+    #[test]
     fn chat_format_names_round_trip() {
         for f in ChatFormat::ALL {
             assert_eq!(f.name().parse::<ChatFormat>().unwrap(), f);
         }
         assert!("Qwen4".parse::<ChatFormat>().is_err());
+    }
+
+    #[test]
+    fn text_prompt_bos_is_mistral_only() {
+        assert!(!ChatFormat::Qwen4.caps().text_prompt_bos);
+        assert!(!ChatFormat::Inkling2.caps().text_prompt_bos);
+        assert!(ChatFormat::Mistral.caps().text_prompt_bos);
+        for case in ["qwen4", "inkling2"] {
+            let f = Fixture::new("prompt-bos", case);
+            let tok = crate::Tokenizer::load(&f.0).unwrap();
+            assert_eq!(tok.encode_prompt("hello", true), tok.encode_ordinary("hello"), "{case}");
+            assert_eq!(tok.encode_prompt("hello", false), tok.encode_ordinary("hello"), "{case}");
+        }
     }
 
     /// Every marker a format is detected by is one its template writes.
@@ -833,6 +1043,14 @@ mod tests {
         });
         let (messages, opts) = crate::chat_request_from_json(&request).unwrap();
         for format in ChatFormat::ALL {
+            if format == ChatFormat::Mistral {
+                let e = ChatEncoder::with_format(format)
+                    .encode(&messages, &opts)
+                    .expect_err("no mistral template yet")
+                    .to_string();
+                assert!(e.contains("mistral chat template is not implemented"), "{e}");
+                continue;
+            }
             let f = Fixture::new("markers", format.name());
             let tok = crate::Tokenizer::load(&f.0).unwrap();
             let ids = tok.apply_chat_template(&messages, &opts).unwrap();

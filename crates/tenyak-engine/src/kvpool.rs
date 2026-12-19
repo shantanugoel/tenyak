@@ -86,10 +86,29 @@ pub struct KvStats {
     pub released_bytes: u64,
 }
 
+/// Commit and trim the coupled positional banks of one model or drafter.
+pub(crate) trait KvPages {
+    fn kv_committed(&self, slot: usize) -> usize;
+    fn kv_need(&self, slot: usize, end: usize) -> usize;
+    fn kv_fresh(&self, end: usize) -> usize;
+    fn kv_rows(&self, slot: usize) -> usize;
+    fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String>;
+    fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String>;
+}
+
+impl KvPages for crate::state::KvBank {
+    fn kv_committed(&self, slot: usize) -> usize { self.kv_committed(slot) }
+    fn kv_need(&self, slot: usize, end: usize) -> usize { self.kv_need(slot, end) }
+    fn kv_fresh(&self, end: usize) -> usize { self.kv_fresh(end) }
+    fn kv_rows(&self, slot: usize) -> usize { self.kv_rows(slot) }
+    fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> { self.kv_commit(slot, end) }
+    fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> { self.kv_trim(slot, keep) }
+}
+
 /// Committed bytes over `slots` of a slice of KV banks: the sum each slot
 /// holds in every bank.  Pure; shared by `Engine::kv_used` and the Qwen
 /// packing recheck.
-pub(crate) fn bank_committed_slots(banks: &[&crate::state::KvBank], slots: usize) -> usize {
+pub(crate) fn bank_committed_slots<B: KvPages + ?Sized>(banks: &[&B], slots: usize) -> usize {
     (0..slots)
         .map(|s| banks.iter().map(|b| b.kv_committed(s)).sum::<usize>())
         .sum()
@@ -103,9 +122,9 @@ impl crate::runner::Runtime {
         tenyak_cuda::legacy_sync().map_err(|e| format!("kv release: sync: cuda {e}"))
     }
 
-    pub(crate) fn kv_ensure_banks(
+    pub(crate) fn kv_ensure_banks<B: KvPages + ?Sized>(
         &mut self,
-        banks: &[&crate::state::KvBank],
+        banks: &[&B],
         slots: usize,
         paged: bool,
         slot: usize,
@@ -142,7 +161,8 @@ impl crate::runner::Runtime {
         let t0 = std::time::Instant::now();
         let pool_owner = match self.common_cfg.arch {
             tenyak_model::ModelArch::Qwen4Moe => "qwen4 kv pool",
-            _ => "inkling2 kv pool",
+            tenyak_model::ModelArch::Inkling2Loop => "inkling2 kv pool",
+            tenyak_model::ModelArch::NemoChonk => "nemochonk kv pool",
         };
         let _scope = tenyak_cuda::memledger::scope(pool_owner);
         let mut added = 0usize;
@@ -159,9 +179,9 @@ impl crate::runner::Runtime {
         Ok(())
     }
 
-    pub(crate) fn kv_map_ahead_banks(
+    pub(crate) fn kv_map_ahead_banks<B: KvPages + ?Sized>(
         &mut self,
-        banks: &[&crate::state::KvBank],
+        banks: &[&B],
         slots: usize,
         max_len: usize,
         paged: bool,
@@ -271,7 +291,7 @@ impl Engine {
         Ok(())
     }
 
-    fn kv_banks_with<R>(&self, f: impl FnOnce(&[&crate::state::KvBank]) -> R) -> R {
+    fn kv_banks_with<R>(&self, f: impl FnOnce(&[&dyn KvPages]) -> R) -> R {
         self.runner.kv_banks_with(f)
     }
 

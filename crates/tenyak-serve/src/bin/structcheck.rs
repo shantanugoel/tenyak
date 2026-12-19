@@ -43,7 +43,7 @@ use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolDef, Too
 use tenyak_serve::sampler::SamplingParams;
 use tenyak_serve::stop::StopSpec;
 use tenyak_serve::worker::WorkerStats;
-use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, ReasoningEffort, Tokenizer};
+use tenyak_tokenizer::{ChatOptions, Message, ReasoningEffort, Tokenizer};
 
 const SLOTS: usize = 4;
 const MAX_LEN: usize = 4096;
@@ -226,15 +226,14 @@ fn main() {
     ];
 
     let grammars = Grammars::new(tok.clone(), vocab, im_end);
-    let tool_tokens = match fmt {
-        ChatFormat::Qwen4 => {
-            let (open_name, close_name) = fmt.tool_delimiters();
-            Some(ToolTokens {
-                open: tok.special_token_id(open_name).expect("tool open"),
-                close: tok.special_token_id(close_name).expect("tool close"),
-            })
-        }
-        ChatFormat::Inkling2 => None,
+    let tool_tokens = if fmt.caps().grammar_tool_tokens {
+        let (open_name, close_name) = fmt.tool_delimiters();
+        Some(ToolTokens {
+            open: tok.special_token_id(open_name).expect("tool open"),
+            close: tok.special_token_id(close_name).expect("tool close"),
+        })
+    } else {
+        None
     };
     let larks: Vec<String> = cases
         .iter()

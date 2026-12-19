@@ -1,0 +1,3430 @@
+{
+ "meta": {
+  "reference": "mistral-common==2.0.0rc1 Tekkenizer.from_file(tekken.json)",
+  "tekken_version": "v15",
+  "vocab_size": 262144,
+  "num_base_tokens": 261144,
+  "num_special_tokens": 1000,
+  "special_ids": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2,
+   "[INST]": 3,
+   "[THINK]": 34
+  },
+  "eos_id": 2,
+  "bos_id": 1,
+  "pad_id": 11
+ },
+ "texts": [
+  {
+   "category": "prompt",
+   "name": "bench/prompts/math.json.messages[0].role",
+   "text": "user",
+   "ids": [
+    2837
+   ]
+  },
+  {
+   "category": "prompt",
+   "name": "bench/prompts/math.json.messages[0].content",
+   "text": "A tank is filled by pipe A in 6 hours and by pipe B in 4 hours, and drained by pipe C in 8 hours. If all three are opened at 9:00 when the tank is one quarter full, at what time is the tank full? Show your reasoning step by step.",
+   "ids": [
+    1065,
+    36136,
+    1460,
+    32099,
+    1834,
+    41839,
+    1360,
+    1320,
+    1032,
+    1054,
+    11936,
+    1413,
+    1834,
+    41839,
+    1427,
+    1320,
+    1032,
+    1052,
+    11936,
+    1044,
+    1413,
+    19493,
+    4304,
+    1834,
+    41839,
+    1366,
+    1320,
+    1032,
+    1056,
+    11936,
+    1046,
+    3944,
+    2167,
+    6755,
+    1907,
+    27844,
+    1722,
+    1032,
+    1057,
+    1058,
+    1372,
+    3575,
+    1327,
+    36136,
+    1460,
+    2906,
+    33500,
+    8030,
+    1044,
+    1722,
+    4387,
+    3107,
+    1460,
+    1327,
+    36136,
+    8030,
+    1063,
+    12896,
+    2615,
+    54949,
+    9529,
+    1834,
+    9529,
+    1046
+   ]
+  },
+  {
+   "category": "prompt",
+   "name": "bench/prompts/code.json.messages[0].role",
+   "text": "user",
+   "ids": [
+    2837
+   ]
+  },
+  {
+   "category": "prompt",
+   "name": "bench/prompts/code.json.messages[0].content",
+   "text": "Write a Python module that reads a CSV file, infers the type of each column (int, float, date or string), and computes per-column summary statistics. Include docstrings, type hints and a few pytest tests.",
+   "ids": [
+    19089,
+    1263,
+    19553,
+    12443,
+    1721,
+    51720,
+    1263,
+    62756,
+    4035,
+    1044,
+    3834,
+    1447,
+    1327,
+    2918,
+    1398,
+    4091,
+    8195,
+    1338,
+    1615,
+    1044,
+    8459,
+    1044,
+    5516,
+    1717,
+    3358,
+    1878,
+    1413,
+    141800,
+    1684,
+    48602,
+    21029,
+    36325,
+    1046,
+    80727,
+    3544,
+    77951,
+    1044,
+    2918,
+    104925,
+    1413,
+    1263,
+    9702,
+    104186,
+    14999,
+    1046
+   ]
+  },
+  {
+   "category": "prompt",
+   "name": "bench/prompts/zh.json.messages[0].role",
+   "text": "user",
+   "ids": [
+    2837
+   ]
+  },
+  {
+   "category": "prompt",
+   "name": "bench/prompts/zh.json.messages[0].content",
+   "text": "请详细介绍一下量子计算的基本原理，包括量子比特、叠加、纠缠和量子门，并说明它与经典计算的主要区别。",
+   "ids": [
+    18865,
+    117882,
+    82070,
+    77278,
+    9256,
+    7453,
+    32696,
+    2601,
+    52584,
+    100438,
+    1756,
+    30792,
+    9256,
+    7453,
+    10870,
+    15162,
+    2506,
+    232058,
+    10472,
+    2506,
+    196828,
+    10494,
+    1160,
+    5935,
+    9256,
+    7453,
+    21197,
+    1756,
+    15003,
+    31929,
+    32682,
+    10919,
+    8840,
+    45571,
+    32696,
+    2601,
+    34719,
+    153560,
+    1362
+   ]
+  },
+  {
+   "category": "prose",
+   "name": "essay-excerpt",
+   "text": "March 2021  \n  \nI try to write using ordinary words and simple sentences.  \n  \nThat kind of writing is easier to read, and the easier something is to read,\nthe more deeply readers will engage with it. The less energy they expend on\nyour prose, the more they'll have left for your ideas.  \n  \nAnd the further they'll read. Most readers' energy tends to flag part way\nthrough an article or essay. If the friction of reading is low enough, more\nkeep going till the end.  \n  \nThere's an Italian dish called _saltimbocca_ , which means \"leap into the\nmouth.\" My goal when writing might be called _saltintesta_ : the ideas leap\ninto your head and you barely notice the words that got them there.  \n  \nIt's too much to hope that writing could ever be pure ideas. You might not\neven want it to be. But for most writers, most of the time, that's the goal to\naim for. The gap between most writing and pure idea",
+   "ids": [
+    62493,
+    1032,
+    1050,
+    3748,
+    154087,
+    1073,
+    3437,
+    1376,
+    9846,
+    3965,
+    47373,
+    12003,
+    1413,
+    9031,
+    58077,
+    1046,
+    154087,
+    18795,
+    7766,
+    1398,
+    17060,
+    1460,
+    30304,
+    1376,
+    5325,
+    1044,
+    1413,
+    1327,
+    30304,
+    8482,
+    1460,
+    1376,
+    5325,
+    1480,
+    4001,
+    2952,
+    39815,
+    44034,
+    2587,
+    40455,
+    1724,
+    1732,
+    1046,
+    1879,
+    8302,
+    11304,
+    3374,
+    46221,
+    1517,
+    1010,
+    58064,
+    70729,
+    1044,
+    1327,
+    2952,
+    3374,
+    9420,
+    2025,
+    6798,
+    1476,
+    2615,
+    16653,
+    1046,
+    154087,
+    6890,
+    1327,
+    10998,
+    3374,
+    9420,
+    5325,
+    1046,
+    11325,
+    44034,
+    1039,
+    11304,
+    91231,
+    1376,
+    13604,
+    2134,
+    5756,
+    1010,
+    64518,
+    1351,
+    12986,
+    1717,
+    33329,
+    1046,
+    3944,
+    1327,
+    86358,
+    1398,
+    15942,
+    1460,
+    8769,
+    14249,
+    1044,
+    2952,
+    1010,
+    41937,
+    10468,
+    16150,
+    1327,
+    3208,
+    1046,
+    154087,
+    14570,
+    2083,
+    1351,
+    44580,
+    62679,
+    9178,
+    3046,
+    40850,
+    2709,
+    1098,
+    189164,
+    1095,
+    2668,
+    2667,
+    7812,
+    1418,
+    1288,
+    1473,
+    3794,
+    1327,
+    1010,
+    156564,
+    5254,
+    7668,
+    10862,
+    3575,
+    17060,
+    6537,
+    1527,
+    9178,
+    3046,
+    167352,
+    1615,
+    6602,
+    1095,
+    1469,
+    1327,
+    16653,
+    117727,
+    1010,
+    15281,
+    2615,
+    7340,
+    1413,
+    2072,
+    112329,
+    23189,
+    1327,
+    12003,
+    1721,
+    9472,
+    4360,
+    3223,
+    1046,
+    154087,
+    8088,
+    2083,
+    9263,
+    6495,
+    1376,
+    22174,
+    1721,
+    17060,
+    5162,
+    17799,
+    1527,
+    20170,
+    16653,
+    1046,
+    5610,
+    6537,
+    1913,
+    1010,
+    38661,
+    5185,
+    1732,
+    1376,
+    1527,
+    1046,
+    3825,
+    1476,
+    4633,
+    67289,
+    1044,
+    4633,
+    1398,
+    1327,
+    3107,
+    1044,
+    1721,
+    2083,
+    1327,
+    10862,
+    1376,
+    1010,
+    195031,
+    1476,
+    1046,
+    1879,
+    16970,
+    4585,
+    4633,
+    17060,
+    1413,
+    20170,
+    13340
+   ]
+  },
+  {
+   "category": "prose",
+   "name": "longdoc-excerpt",
+   "text": "March 2021  \n  \nI try to write using ordinary words and simple sentences.  \n  \nThat kind of writing is easier to read, and the easier something is to read,\nthe more deeply readers will engage with it. The less energy they expend on\nyour prose, the more they'll have left for your ideas.  \n  \nAnd the further they'll read. Most readers' energy tends to flag part way\nthrough an article or essay. If the friction of reading is low enough, more\nkeep going till the end.  \n  \nThere's an Italian dish called _saltimbocca_ , which means \"leap into the\nmouth.\" My goal when writing might be called _saltintesta_ : the ideas leap\ninto your head and you barely notice the words that got them there.  \n  \nIt's too much to hope that writing could ever be pure ideas. You might not\neven want it to be. But for most writers, most of the time, that's the goal to\naim for. The gap between most writing and pure idea",
+   "ids": [
+    62493,
+    1032,
+    1050,
+    3748,
+    154087,
+    1073,
+    3437,
+    1376,
+    9846,
+    3965,
+    47373,
+    12003,
+    1413,
+    9031,
+    58077,
+    1046,
+    154087,
+    18795,
+    7766,
+    1398,
+    17060,
+    1460,
+    30304,
+    1376,
+    5325,
+    1044,
+    1413,
+    1327,
+    30304,
+    8482,
+    1460,
+    1376,
+    5325,
+    1480,
+    4001,
+    2952,
+    39815,
+    44034,
+    2587,
+    40455,
+    1724,
+    1732,
+    1046,
+    1879,
+    8302,
+    11304,
+    3374,
+    46221,
+    1517,
+    1010,
+    58064,
+    70729,
+    1044,
+    1327,
+    2952,
+    3374,
+    9420,
+    2025,
+    6798,
+    1476,
+    2615,
+    16653,
+    1046,
+    154087,
+    6890,
+    1327,
+    10998,
+    3374,
+    9420,
+    5325,
+    1046,
+    11325,
+    44034,
+    1039,
+    11304,
+    91231,
+    1376,
+    13604,
+    2134,
+    5756,
+    1010,
+    64518,
+    1351,
+    12986,
+    1717,
+    33329,
+    1046,
+    3944,
+    1327,
+    86358,
+    1398,
+    15942,
+    1460,
+    8769,
+    14249,
+    1044,
+    2952,
+    1010,
+    41937,
+    10468,
+    16150,
+    1327,
+    3208,
+    1046,
+    154087,
+    14570,
+    2083,
+    1351,
+    44580,
+    62679,
+    9178,
+    3046,
+    40850,
+    2709,
+    1098,
+    189164,
+    1095,
+    2668,
+    2667,
+    7812,
+    1418,
+    1288,
+    1473,
+    3794,
+    1327,
+    1010,
+    156564,
+    5254,
+    7668,
+    10862,
+    3575,
+    17060,
+    6537,
+    1527,
+    9178,
+    3046,
+    167352,
+    1615,
+    6602,
+    1095,
+    1469,
+    1327,
+    16653,
+    117727,
+    1010,
+    15281,
+    2615,
+    7340,
+    1413,
+    2072,
+    112329,
+    23189,
+    1327,
+    12003,
+    1721,
+    9472,
+    4360,
+    3223,
+    1046,
+    154087,
+    8088,
+    2083,
+    9263,
+    6495,
+    1376,
+    22174,
+    1721,
+    17060,
+    5162,
+    17799,
+    1527,
+    20170,
+    16653,
+    1046,
+    5610,
+    6537,
+    1913,
+    1010,
+    38661,
+    5185,
+    1732,
+    1376,
+    1527,
+    1046,
+    3825,
+    1476,
+    4633,
+    67289,
+    1044,
+    4633,
+    1398,
+    1327,
+    3107,
+    1044,
+    1721,
+    2083,
+    1327,
+    10862,
+    1376,
+    1010,
+    195031,
+    1476,
+    1046,
+    1879,
+    16970,
+    4585,
+    4633,
+    17060,
+    1413,
+    20170,
+    13340
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-en",
+   "text": "The quick brown fox jumps over the lazy dog. 0123456789 — can't won't it's.",
+   "ids": [
+    2599,
+    15327,
+    47938,
+    142486,
+    148678,
+    2584,
+    1327,
+    58479,
+    17234,
+    1046,
+    1032,
+    1048,
+    9768,
+    17635,
+    21385,
+    3206,
+    2093,
+    3218,
+    10696,
+    3218,
+    1732,
+    2083,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-fr",
+   "text": "Portez ce vieux whisky au juge blond qui fume, s'il vous plaît.",
+   "ids": [
+    1080,
+    5339,
+    1122,
+    3397,
+    84398,
+    216939,
+    1962,
+    74246,
+    110534,
+    2957,
+    1302,
+    4547,
+    1044,
+    1269,
+    9189,
+    5261,
+    198508,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-de",
+   "text": "Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich.",
+   "ids": [
+    75619,
+    145099,
+    16620,
+    1107,
+    212249,
+    1509,
+    6743,
+    153070,
+    11957,
+    5344,
+    2431,
+    35553,
+    67919,
+    1434,
+    1994,
+    1748,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-es",
+   "text": "El veloz murciélago hindú comía feliz cardillo y kiwi.",
+   "ids": [
+    5441,
+    59241,
+    1122,
+    21216,
+    1461,
+    1346,
+    142654,
+    57337,
+    2112,
+    1458,
+    2840,
+    61719,
+    8746,
+    15695,
+    1431,
+    6940,
+    19722,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-pt",
+   "text": "Luís argüia à Júlia que brações, fé, dor, etc. eram do Faria.",
+   "ids": [
+    34021,
+    5675,
+    4469,
+    1554,
+    1559,
+    1856,
+    86811,
+    9266,
+    1561,
+    12307,
+    2955,
+    1044,
+    17346,
+    1044,
+    21121,
+    1044,
+    6869,
+    1046,
+    33164,
+    1632,
+    226880,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-it",
+   "text": "Pranzo d'acqua fa volti sghembi; perché no?",
+   "ids": [
+    1080,
+    2450,
+    3329,
+    1261,
+    53183,
+    3624,
+    184738,
+    59096,
+    17066,
+    4357,
+    1059,
+    16004,
+    1770,
+    1063
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-nl",
+   "text": "Pa's wijze lynx bezag vroom het fikse aquaduct.",
+   "ids": [
+    13592,
+    2083,
+    36375,
+    1306,
+    2332,
+    1120,
+    11850,
+    1387,
+    1318,
+    7427,
+    2007,
+    30297,
+    1467,
+    1263,
+    4186,
+    2854,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-sv",
+   "text": "Flygande bäckasiner söka hwila på mjuka tuvor.",
+   "ids": [
+    1070,
+    43297,
+    3993,
+    72779,
+    1824,
+    1290,
+    8588,
+    14407,
+    3867,
+    53157,
+    8210,
+    8880,
+    52201,
+    29836,
+    4808,
+    17026,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-pl",
+   "text": "Zażółć gęślą jaźń, pchnąć w tę łódź jeża.",
+   "ids": [
+    70449,
+    7899,
+    68817,
+    8089,
+    1347,
+    7519,
+    10171,
+    154236,
+    6220,
+    51579,
+    18575,
+    1044,
+    1276,
+    3784,
+    7080,
+    8089,
+    1326,
+    1265,
+    7519,
+    119735,
+    10321,
+    51579,
+    2518,
+    93655,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-tr",
+   "text": "Pijamalı hasta yağız şoföre çabucak güvendi.",
+   "ids": [
+    1080,
+    1627,
+    1323,
+    19389,
+    11663,
+    3921,
+    154991,
+    4311,
+    2670,
+    213392,
+    3183,
+    1419,
+    3981,
+    1551,
+    202113,
+    20440,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-ru",
+   "text": "Съешь же ещё этих мягких французских булок, да выпей чаю.",
+   "ids": [
+    3352,
+    2747,
+    74597,
+    14139,
+    81004,
+    55418,
+    125388,
+    34765,
+    97243,
+    22286,
+    5701,
+    2988,
+    1044,
+    4533,
+    16754,
+    2855,
+    86962,
+    2143,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-uk",
+   "text": "Чуєш їх, доцю, га? Кумедна ж ти, прощайся без ґольфів!",
+   "ids": [
+    7828,
+    115880,
+    1593,
+    98607,
+    1044,
+    8358,
+    1906,
+    2143,
+    1044,
+    53187,
+    1063,
+    101941,
+    2256,
+    2915,
+    2002,
+    19853,
+    1044,
+    5078,
+    2760,
+    1842,
+    3456,
+    11048,
+    2079,
+    1145,
+    180608,
+    11008,
+    1033
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-el",
+   "text": "Ξεσκεπάζω την ψυχοφθόρα βδελυγμία.",
+   "ids": [
+    238273,
+    2943,
+    3187,
+    42885,
+    3320,
+    149028,
+    5650,
+    17738,
+    155414,
+    149342,
+    2526,
+    9209,
+    9328,
+    5281,
+    12565,
+    21566,
+    8626,
+    63143,
+    3856,
+    6969,
+    205266,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-he",
+   "text": "דג סקרן שט בים מאוכזב ולפתע מצא חברה.",
+   "ids": [
+    2812,
+    3902,
+    6976,
+    36603,
+    4402,
+    57256,
+    2365,
+    2492,
+    12653,
+    11300,
+    5443,
+    2317,
+    20449,
+    23094,
+    2612,
+    19225,
+    2170,
+    147804,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-ar",
+   "text": "نص حكيم له سر قاطع وذو شأن عظيم مكتوب على ثوب أخضر ومغلف بجلد أزرق.",
+   "ids": [
+    1332,
+    2085,
+    2377,
+    99198,
+    5141,
+    10833,
+    2081,
+    100615,
+    1541,
+    2529,
+    1350,
+    133099,
+    128104,
+    78397,
+    5561,
+    3686,
+    7574,
+    5561,
+    17322,
+    32060,
+    11665,
+    2469,
+    7895,
+    1512,
+    198052,
+    2080,
+    1791,
+    22644,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-fa",
+   "text": "نیم‌فاصله و حروف فارسی: سلام دنیا! ۱۲۳۴۵۶۷۸۹۰",
+   "ids": [
+    53250,
+    144772,
+    120008,
+    1541,
+    191474,
+    83010,
+    1058,
+    40784,
+    55183,
+    1033,
+    1032,
+    8031,
+    134394,
+    16674,
+    17132,
+    21813,
+    21539,
+    19873,
+    14881,
+    8985
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-hi",
+   "text": "मैं रोज़ सुबह केले खाता हूँ और छोटी नदी पर सैर करता हूँ।",
+   "ids": [
+    209066,
+    57051,
+    10409,
+    179984,
+    33427,
+    231574,
+    158970,
+    8848,
+    236114,
+    131338,
+    6694,
+    2151,
+    82169,
+    52386,
+    158970,
+    2230
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-bn",
+   "text": "আমি প্রতিদিন সকালে কলা খাই এবং ছোট নদীতে হাঁটি।",
+   "ids": [
+    123342,
+    221100,
+    208545,
+    243185,
+    192791,
+    14341,
+    119118,
+    107787,
+    82521,
+    140104,
+    11418,
+    2230
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-ta",
+   "text": "தமிழ் எழுத்துகள்: அ ஆ இ ஈ உ ஊ எ ஏ ஐ ஒ ஓ ஔ.",
+   "ids": [
+    240614,
+    221645,
+    37226,
+    1058,
+    4428,
+    9214,
+    5125,
+    74096,
+    8032,
+    50736,
+    6110,
+    22227,
+    70151,
+    13327,
+    48222,
+    1643,
+    1148,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-th",
+   "text": "สวัสดีครับ วันนี้อากาศดีมาก ฉันชอบกินข้าวผัดกับผลไม้",
+   "ids": [
+    254241,
+    114005,
+    247111,
+    82103,
+    5146,
+    7468,
+    37211,
+    27625,
+    133255,
+    114005,
+    177984,
+    244168,
+    21482,
+    24131,
+    71132,
+    251725,
+    21956,
+    246689,
+    44782,
+    50233,
+    134920,
+    148996,
+    239888,
+    7471
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-zh",
+   "text": "中文测试：春眠不觉晓，处处闻啼鸟。你好世界！数字1234567890",
+   "ids": [
+    137024,
+    119609,
+    1827,
+    30516,
+    117298,
+    210385,
+    194176,
+    1756,
+    15439,
+    15439,
+    40516,
+    6909,
+    1188,
+    135605,
+    1362,
+    93159,
+    41869,
+    2223,
+    105089,
+    1049,
+    16557,
+    28299,
+    22756
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-ja",
+   "text": "日本語のテストです。吾輩は猫である。名前はまだ無い。カタカナとひらがな１２３",
+   "ids": [
+    238579,
+    5760,
+    247718,
+    25895,
+    1362,
+    143766,
+    39241,
+    1169,
+    7223,
+    194720,
+    71558,
+    1362,
+    230132,
+    7223,
+    240775,
+    16512,
+    7107,
+    1362,
+    28240,
+    24149,
+    28240,
+    45739,
+    9017,
+    132753,
+    13443,
+    250220,
+    141015,
+    25786
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-ko",
+   "text": "한국어 테스트: 안녕하세요, 반갑습니다. 한글 자모와 숫자 1234567890",
+   "ids": [
+    140887,
+    6786,
+    117259,
+    1058,
+    21179,
+    223217,
+    1044,
+    23836,
+    184234,
+    10947,
+    1046,
+    10808,
+    47644,
+    10656,
+    25795,
+    12207,
+    223358,
+    1032,
+    1049,
+    16557,
+    28299,
+    22756
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-vi",
+   "text": "Tôi yêu tiếng Việt: Trăm năm trong cõi người ta, chữ tài chữ mệnh khéo là ghét nhau.",
+   "ids": [
+    188468,
+    59541,
+    60265,
+    48827,
+    1058,
+    3231,
+    18861,
+    25700,
+    13710,
+    1274,
+    136957,
+    14890,
+    4807,
+    1044,
+    153977,
+    51881,
+    153977,
+    1289,
+    54511,
+    6413,
+    24777,
+    7213,
+    55693,
+    3539,
+    64245,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-id",
+   "text": "Saya suka bahasa Indonesia dan makan nasi goreng setiap pagi.",
+   "ids": [
+    208598,
+    165287,
+    103807,
+    33327,
+    3388,
+    151746,
+    1309,
+    4661,
+    27336,
+    2122,
+    68531,
+    195118,
+    1046
+   ]
+  },
+  {
+   "category": "language",
+   "name": "lang-sw",
+   "text": "Habari za asubuhi, karibu katika mji wetu mzuri wa Kilimanjaro.",
+   "ids": [
+    89713,
+    2060,
+    7584,
+    1569,
+    85912,
+    4420,
+    1044,
+    7670,
+    49884,
+    32740,
+    1289,
+    5775,
+    15137,
+    1117,
+    181958,
+    9761,
+    7832,
+    38228,
+    1331,
+    23032,
+    9889,
+    1046
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-1",
+   "text": "1",
+   "ids": [
+    1049
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-2",
+   "text": "12",
+   "ids": [
+    1690
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-3",
+   "text": "123",
+   "ids": [
+    9768
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-4",
+   "text": "1234",
+   "ids": [
+    1049,
+    16557
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-5",
+   "text": "12345",
+   "ids": [
+    1690,
+    20500
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-6",
+   "text": "123456",
+   "ids": [
+    9768,
+    17635
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-7",
+   "text": "1234567",
+   "ids": [
+    1049,
+    16557,
+    28299
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-8",
+   "text": "12345678",
+   "ids": [
+    1690,
+    20500,
+    26331
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-9",
+   "text": "123456789",
+   "ids": [
+    9768,
+    17635,
+    21385
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-10",
+   "text": "1234567890",
+   "ids": [
+    1049,
+    16557,
+    28299,
+    22756
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-11",
+   "text": "12345678901",
+   "ids": [
+    1690,
+    20500,
+    26331,
+    22389
+   ]
+  },
+  {
+   "category": "digits",
+   "name": "digits-12",
+   "text": "123456789012",
+   "ids": [
+    9768,
+    17635,
+    21385,
+    4613
+   ]
+  },
+  {
+   "category": "code",
+   "name": "snippet-rust",
+   "text": "fn main() {\n\tlet mut xs = vec![1u32, 2, 3];\n    for (i, x) in xs.iter_mut().enumerate() {\n        *x = x.wrapping_add(i as u32); // comment\n    }\n    println!(\"{:?}\", xs);\n}\n",
+   "ids": [
+    22748,
+    4271,
+    1622,
+    1503,
+    1009,
+    2339,
+    9066,
+    43368,
+    1354,
+    17668,
+    17444,
+    1049,
+    1117,
+    2622,
+    1044,
+    1032,
+    1050,
+    1044,
+    1032,
+    1051,
+    4013,
+    1284,
+    1476,
+    1338,
+    1105,
+    1044,
+    1875,
+    1041,
+    1320,
+    43368,
+    75009,
+    56518,
+    3549,
+    121575,
+    1622,
+    1503,
+    1358,
+    1549,
+    1120,
+    1354,
+    1875,
+    4284,
+    171451,
+    11044,
+    5738,
+    1569,
+    1959,
+    2622,
+    3161,
+    1923,
+    9295,
+    1010,
+    1284,
+    1865,
+    1284,
+    45772,
+    50484,
+    123427,
+    208136,
+    43368,
+    1462,
+    1869
+   ]
+  },
+  {
+   "category": "code",
+   "name": "snippet-python",
+   "text": "def fib(n: int) -> list[int]:\n    a, b = 0, 1\n    out = []\n    for _ in range(n):\n\t\tout.append(a)\n        a, b = b, a + b\n    return out\n# unicode: café\n",
+   "ids": [
+    2884,
+    17973,
+    4444,
+    1058,
+    2105,
+    1041,
+    5130,
+    3381,
+    50618,
+    33237,
+    1284,
+    1263,
+    1044,
+    1308,
+    1354,
+    1032,
+    1048,
+    1044,
+    1032,
+    1049,
+    1010,
+    1284,
+    2375,
+    1354,
+    13760,
+    1284,
+    1476,
+    3046,
+    1320,
+    6210,
+    4444,
+    3620,
+    1009,
+    1009,
+    1808,
+    7337,
+    6644,
+    1472,
+    1358,
+    1263,
+    1044,
+    1308,
+    1354,
+    1308,
+    1044,
+    1263,
+    1677,
+    1308,
+    1010,
+    1284,
+    1919,
+    2375,
+    1010,
+    1035,
+    117850,
+    1058,
+    37862,
+    1010
+   ]
+  },
+  {
+   "category": "code",
+   "name": "snippet-c",
+   "text": "#include <stdint.h>\nstatic inline uint32_t mix(uint32_t x) {\n    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;\n    return x;\n}\n",
+   "ids": [
+    4728,
+    1453,
+    180673,
+    3776,
+    1505,
+    9480,
+    28186,
+    14220,
+    2622,
+    2277,
+    18893,
+    48324,
+    2622,
+    2277,
+    1875,
+    1041,
+    1503,
+    1284,
+    1875,
+    167198,
+    1875,
+    9851,
+    1032,
+    1941,
+    1059,
+    1875,
+    46703,
+    1032,
+    1048,
+    1120,
+    1055,
+    158105,
+    29334,
+    1720,
+    1059,
+    1875,
+    167198,
+    1875,
+    9851,
+    1032,
+    1821,
+    1357,
+    1284,
+    1919,
+    1875,
+    1357,
+    1869
+   ]
+  },
+  {
+   "category": "emoji",
+   "name": "emoji-0",
+   "text": "😀😃😄😁😆😅😂🤣",
+   "ids": [
+    86012,
+    1128,
+    86012,
+    1131,
+    86012,
+    1132,
+    86012,
+    1129,
+    86012,
+    1134,
+    86012,
+    1133,
+    86012,
+    1130,
+    9895,
+    1164,
+    1163
+   ]
+  },
+  {
+   "category": "emoji",
+   "name": "emoji-1",
+   "text": "👨‍👩‍👧‍👦 👩🏽‍💻 🏳️‍🌈 🇮🇳🇯🇵🇺🇸",
+   "ids": [
+    84930,
+    1168,
+    2898,
+    84930,
+    1169,
+    2898,
+    84930,
+    1167,
+    2898,
+    84930,
+    1166,
+    71301,
+    1169,
+    138216,
+    1189,
+    2898,
+    97693,
+    1187,
+    212293,
+    1179,
+    24062,
+    2898,
+    126957,
+    1136,
+    228449,
+    1174,
+    137245,
+    1179,
+    137245,
+    1175,
+    137245,
+    1181,
+    137245,
+    1186,
+    137245,
+    1184
+   ]
+  },
+  {
+   "category": "emoji",
+   "name": "emoji-2",
+   "text": "👍🏿👋🏻🙏🏽 ❤️‍🔥 ☀️🌙⭐",
+   "ids": [
+    84930,
+    1141,
+    138216,
+    1191,
+    84930,
+    1139,
+    138216,
+    1187,
+    9895,
+    1153,
+    1143,
+    138216,
+    1189,
+    199505,
+    2898,
+    105736,
+    1165,
+    21274,
+    1128,
+    24062,
+    126957,
+    1153,
+    68751
+   ]
+  },
+  {
+   "category": "emoji",
+   "name": "emoji-3",
+   "text": "🧑‍🚀🚀🌌 1️⃣2️⃣3️⃣ #️⃣*️⃣",
+   "ids": [
+    9895,
+    1167,
+    1145,
+    2898,
+    9895,
+    1154,
+    1128,
+    9895,
+    1154,
+    1128,
+    126957,
+    1140,
+    1032,
+    1049,
+    157900,
+    1050,
+    157900,
+    1051,
+    157900,
+    2391,
+    157900,
+    1042,
+    157900
+   ]
+  },
+  {
+   "category": "emoji",
+   "name": "emoji-4",
+   "text": "math: ∑∏∫√∞≈≠≤≥ ⊂⊃∈∉ ∀∃ ∅",
+   "ids": [
+    1646,
+    1058,
+    23501,
+    133467,
+    122110,
+    8359,
+    14920,
+    14574,
+    12784,
+    14800,
+    13440,
+    141091,
+    1130,
+    1226,
+    1138,
+    1131,
+    4445,
+    1136,
+    4445,
+    1137,
+    15280,
+    108588,
+    160293
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-0",
+   "text": "é",
+   "ids": [
+    1101,
+    6872
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-1",
+   "text": "à́̂̃",
+   "ids": [
+    1097,
+    34299,
+    6872,
+    149074,
+    88011
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-2",
+   "text": "ñ",
+   "ids": [
+    1110,
+    88011
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-3",
+   "text": "ö",
+   "ids": [
+    1111,
+    138784
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-4",
+   "text": "Z̵̶̷̸̈́",
+   "ids": [
+    1090,
+    1204,
+    1181,
+    1204,
+    1182,
+    1204,
+    1183,
+    1204,
+    1184,
+    1205,
+    1132
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-5",
+   "text": "कि क्ष",
+   "ids": [
+    59859,
+    21781
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-6",
+   "text": "ก้าย",
+   "ids": [
+    8063,
+    178611
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-7",
+   "text": "각",
+   "ids": [
+    1225,
+    1132,
+    1128,
+    1225,
+    1133,
+    1161,
+    1225,
+    1134,
+    1168
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-8",
+   "text": "x⃝⃞⃟⃠",
+   "ids": [
+    1120,
+    1226,
+    8738,
+    141822,
+    1158,
+    141822,
+    1159,
+    141822,
+    1160
+   ]
+  },
+  {
+   "category": "combining",
+   "name": "combining-9",
+   "text": "กำ่",
+   "ids": [
+    219737,
+    6043
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-0",
+   "text": "\n",
+   "ids": [
+    1010
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-1",
+   "text": "\r",
+   "ids": [
+    1013
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-2",
+   "text": "\r\n",
+   "ids": [
+    1013,
+    1010
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-3",
+   "text": "\n\r",
+   "ids": [
+    1010,
+    1013
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-4",
+   "text": "\t",
+   "ids": [
+    1009
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-5",
+   "text": "\t\t",
+   "ids": [
+    1439
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-6",
+   "text": "a\tb\nc\r\nd\re",
+   "ids": [
+    1097,
+    1009,
+    1098,
+    1010,
+    1099,
+    1013,
+    1010,
+    1100,
+    1013,
+    1101
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-7",
+   "text": "line1\nline2\n\nline3\r\nline4\rline5\tend",
+   "ids": [
+    2585,
+    1049,
+    1010,
+    2585,
+    1050,
+    1266,
+    2585,
+    1051,
+    1013,
+    1010,
+    2585,
+    1052,
+    1013,
+    2585,
+    1053,
+    1009,
+    1459
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-8",
+   "text": "  leading and trailing spaces  \t \n",
+   "ids": [
+    1032,
+    15784,
+    1413,
+    103715,
+    32052,
+    102367,
+    2722
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-9",
+   "text": "mixed \n\t \r\n \r tabs\tand\rcarriage\nreturns",
+   "ids": [
+    1109,
+    11946,
+    2722,
+    18936,
+    1013,
+    1010,
+    1032,
+    1013,
+    75225,
+    1009,
+    1445,
+    1013,
+    6180,
+    30193,
+    1010,
+    19576
+   ]
+  },
+  {
+   "category": "whitespace",
+   "name": "newlines-10",
+   "text": "blank:\n\n\n\nend",
+   "ids": [
+    22218,
+    43210,
+    1459
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "empty",
+   "text": "",
+   "ids": []
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-00",
+   "text": "\u0000",
+   "ids": [
+    1000
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-01",
+   "text": "\u0001",
+   "ids": [
+    1001
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-02",
+   "text": "\u0002",
+   "ids": [
+    1002
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-03",
+   "text": "\u0003",
+   "ids": [
+    1003
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-04",
+   "text": "\u0004",
+   "ids": [
+    1004
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-05",
+   "text": "\u0005",
+   "ids": [
+    1005
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-06",
+   "text": "\u0006",
+   "ids": [
+    1006
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-07",
+   "text": "\u0007",
+   "ids": [
+    1007
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-08",
+   "text": "\b",
+   "ids": [
+    1008
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-09",
+   "text": "\t",
+   "ids": [
+    1009
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-0a",
+   "text": "\n",
+   "ids": [
+    1010
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-0b",
+   "text": "\u000b",
+   "ids": [
+    1011
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-0c",
+   "text": "\f",
+   "ids": [
+    1012
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-0d",
+   "text": "\r",
+   "ids": [
+    1013
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-0e",
+   "text": "\u000e",
+   "ids": [
+    1014
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-0f",
+   "text": "\u000f",
+   "ids": [
+    1015
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-10",
+   "text": "\u0010",
+   "ids": [
+    1016
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-11",
+   "text": "\u0011",
+   "ids": [
+    1017
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-12",
+   "text": "\u0012",
+   "ids": [
+    1018
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-13",
+   "text": "\u0013",
+   "ids": [
+    1019
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-14",
+   "text": "\u0014",
+   "ids": [
+    1020
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-15",
+   "text": "\u0015",
+   "ids": [
+    1021
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-16",
+   "text": "\u0016",
+   "ids": [
+    1022
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-17",
+   "text": "\u0017",
+   "ids": [
+    1023
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-18",
+   "text": "\u0018",
+   "ids": [
+    1024
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-19",
+   "text": "\u0019",
+   "ids": [
+    1025
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-1a",
+   "text": "\u001a",
+   "ids": [
+    1026
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-1b",
+   "text": "\u001b",
+   "ids": [
+    1027
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-1c",
+   "text": "\u001c",
+   "ids": [
+    1028
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-1d",
+   "text": "\u001d",
+   "ids": [
+    1029
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-1e",
+   "text": "\u001e",
+   "ids": [
+    1030
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-1f",
+   "text": "\u001f",
+   "ids": [
+    1031
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-20",
+   "text": " ",
+   "ids": [
+    1032
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-21",
+   "text": "!",
+   "ids": [
+    1033
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-22",
+   "text": "\"",
+   "ids": [
+    1034
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-23",
+   "text": "#",
+   "ids": [
+    1035
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-24",
+   "text": "$",
+   "ids": [
+    1036
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-25",
+   "text": "%",
+   "ids": [
+    1037
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-26",
+   "text": "&",
+   "ids": [
+    1038
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-27",
+   "text": "'",
+   "ids": [
+    1039
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-28",
+   "text": "(",
+   "ids": [
+    1040
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-29",
+   "text": ")",
+   "ids": [
+    1041
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-2a",
+   "text": "*",
+   "ids": [
+    1042
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-2b",
+   "text": "+",
+   "ids": [
+    1043
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-2c",
+   "text": ",",
+   "ids": [
+    1044
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-2d",
+   "text": "-",
+   "ids": [
+    1045
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-2e",
+   "text": ".",
+   "ids": [
+    1046
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-2f",
+   "text": "/",
+   "ids": [
+    1047
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-30",
+   "text": "0",
+   "ids": [
+    1048
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-31",
+   "text": "1",
+   "ids": [
+    1049
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-32",
+   "text": "2",
+   "ids": [
+    1050
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-33",
+   "text": "3",
+   "ids": [
+    1051
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-34",
+   "text": "4",
+   "ids": [
+    1052
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-35",
+   "text": "5",
+   "ids": [
+    1053
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-36",
+   "text": "6",
+   "ids": [
+    1054
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-37",
+   "text": "7",
+   "ids": [
+    1055
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-38",
+   "text": "8",
+   "ids": [
+    1056
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-39",
+   "text": "9",
+   "ids": [
+    1057
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-3a",
+   "text": ":",
+   "ids": [
+    1058
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-3b",
+   "text": ";",
+   "ids": [
+    1059
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-3c",
+   "text": "<",
+   "ids": [
+    1060
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-3d",
+   "text": "=",
+   "ids": [
+    1061
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-3e",
+   "text": ">",
+   "ids": [
+    1062
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-3f",
+   "text": "?",
+   "ids": [
+    1063
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-40",
+   "text": "@",
+   "ids": [
+    1064
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-41",
+   "text": "A",
+   "ids": [
+    1065
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-42",
+   "text": "B",
+   "ids": [
+    1066
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-43",
+   "text": "C",
+   "ids": [
+    1067
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-44",
+   "text": "D",
+   "ids": [
+    1068
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-45",
+   "text": "E",
+   "ids": [
+    1069
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-46",
+   "text": "F",
+   "ids": [
+    1070
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-47",
+   "text": "G",
+   "ids": [
+    1071
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-48",
+   "text": "H",
+   "ids": [
+    1072
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-49",
+   "text": "I",
+   "ids": [
+    1073
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-4a",
+   "text": "J",
+   "ids": [
+    1074
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-4b",
+   "text": "K",
+   "ids": [
+    1075
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-4c",
+   "text": "L",
+   "ids": [
+    1076
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-4d",
+   "text": "M",
+   "ids": [
+    1077
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-4e",
+   "text": "N",
+   "ids": [
+    1078
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-4f",
+   "text": "O",
+   "ids": [
+    1079
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-50",
+   "text": "P",
+   "ids": [
+    1080
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-51",
+   "text": "Q",
+   "ids": [
+    1081
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-52",
+   "text": "R",
+   "ids": [
+    1082
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-53",
+   "text": "S",
+   "ids": [
+    1083
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-54",
+   "text": "T",
+   "ids": [
+    1084
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-55",
+   "text": "U",
+   "ids": [
+    1085
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-56",
+   "text": "V",
+   "ids": [
+    1086
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-57",
+   "text": "W",
+   "ids": [
+    1087
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-58",
+   "text": "X",
+   "ids": [
+    1088
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-59",
+   "text": "Y",
+   "ids": [
+    1089
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-5a",
+   "text": "Z",
+   "ids": [
+    1090
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-5b",
+   "text": "[",
+   "ids": [
+    1091
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-5c",
+   "text": "\\",
+   "ids": [
+    1092
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-5d",
+   "text": "]",
+   "ids": [
+    1093
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-5e",
+   "text": "^",
+   "ids": [
+    1094
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-5f",
+   "text": "_",
+   "ids": [
+    1095
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-60",
+   "text": "`",
+   "ids": [
+    1096
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-61",
+   "text": "a",
+   "ids": [
+    1097
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-62",
+   "text": "b",
+   "ids": [
+    1098
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-63",
+   "text": "c",
+   "ids": [
+    1099
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-64",
+   "text": "d",
+   "ids": [
+    1100
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-65",
+   "text": "e",
+   "ids": [
+    1101
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-66",
+   "text": "f",
+   "ids": [
+    1102
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-67",
+   "text": "g",
+   "ids": [
+    1103
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-68",
+   "text": "h",
+   "ids": [
+    1104
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-69",
+   "text": "i",
+   "ids": [
+    1105
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-6a",
+   "text": "j",
+   "ids": [
+    1106
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-6b",
+   "text": "k",
+   "ids": [
+    1107
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-6c",
+   "text": "l",
+   "ids": [
+    1108
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-6d",
+   "text": "m",
+   "ids": [
+    1109
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-6e",
+   "text": "n",
+   "ids": [
+    1110
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-6f",
+   "text": "o",
+   "ids": [
+    1111
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-70",
+   "text": "p",
+   "ids": [
+    1112
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-71",
+   "text": "q",
+   "ids": [
+    1113
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-72",
+   "text": "r",
+   "ids": [
+    1114
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-73",
+   "text": "s",
+   "ids": [
+    1115
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-74",
+   "text": "t",
+   "ids": [
+    1116
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-75",
+   "text": "u",
+   "ids": [
+    1117
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-76",
+   "text": "v",
+   "ids": [
+    1118
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-77",
+   "text": "w",
+   "ids": [
+    1119
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-78",
+   "text": "x",
+   "ids": [
+    1120
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-79",
+   "text": "y",
+   "ids": [
+    1121
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-7a",
+   "text": "z",
+   "ids": [
+    1122
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-7b",
+   "text": "{",
+   "ids": [
+    1123
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-7c",
+   "text": "|",
+   "ids": [
+    1124
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-7d",
+   "text": "}",
+   "ids": [
+    1125
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-7e",
+   "text": "~",
+   "ids": [
+    1126
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "ascii-7f",
+   "text": "",
+   "ids": [
+    1127
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "cp-80",
+   "text": "",
+   "ids": [
+    134574
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "cp-a0",
+   "text": " ",
+   "ids": [
+    11551
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "cp-e9",
+   "text": "é",
+   "ids": [
+    1346
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "cp-f1",
+   "text": "ñ",
+   "ids": [
+    2217
+   ]
+  },
+  {
+   "category": "bytes",
+   "name": "cp-ff",
+   "text": "ÿ",
+   "ids": [
+    3287
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-0",
+   "text": "<s>",
+   "ids": [
+    169258,
+    1062
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-1",
+   "text": "</s>",
+   "ids": [
+    1853,
+    1115,
+    1062
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-2",
+   "text": "[INST]",
+   "ids": [
+    1091,
+    213975,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-3",
+   "text": "[/INST]",
+   "ids": [
+    40002,
+    213975,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-4",
+   "text": "[THINK]",
+   "ids": [
+    1091,
+    10339,
+    46300,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-5",
+   "text": "[/THINK]",
+   "ids": [
+    40002,
+    10339,
+    46300,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-6",
+   "text": "[TOOL_CALLS]",
+   "ids": [
+    1091,
+    6360,
+    4450,
+    91696,
+    1083,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-7",
+   "text": "[SYSTEM_PROMPT]",
+   "ids": [
+    11024,
+    1089,
+    46818,
+    26639,
+    9357,
+    1084,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-8",
+   "text": "[/SYSTEM_PROMPT]",
+   "ids": [
+    40002,
+    210483,
+    26639,
+    9357,
+    1084,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-9",
+   "text": "<pad>",
+   "ids": [
+    19852,
+    1329,
+    1062
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-10",
+   "text": "<unk>",
+   "ids": [
+    1060,
+    8153,
+    1062
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-11",
+   "text": "[IMG]",
+   "ids": [
+    111942,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-12",
+   "text": "[IMG_END]",
+   "ids": [
+    111942,
+    58068,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-13",
+   "text": "[ARGS]",
+   "ids": [
+    1091,
+    2471,
+    19053,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-14",
+   "text": "[CALL_ID]",
+   "ids": [
+    14141,
+    14417,
+    13071,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-15",
+   "text": "<s>[INST] hi [/INST]</s>",
+   "ids": [
+    169258,
+    97437,
+    213975,
+    1093,
+    8892,
+    108237,
+    213975,
+    121084,
+    1115,
+    1062
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-16",
+   "text": "[INST] <s> [THINK] nested </s> [/INST]",
+   "ids": [
+    1091,
+    213975,
+    1093,
+    1453,
+    1115,
+    1062,
+    1638,
+    10339,
+    46300,
+    1093,
+    61984,
+    2129,
+    1115,
+    1062,
+    108237,
+    213975,
+    1093
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-17",
+   "text": "literal <SPECIAL_0> <SPECIAL_20> <SPECIAL_999> text",
+   "ids": [
+    117133,
+    1453,
+    8371,
+    63960,
+    1095,
+    1048,
+    1062,
+    1453,
+    8371,
+    63960,
+    1095,
+    1806,
+    1062,
+    1453,
+    8371,
+    63960,
+    1095,
+    6076,
+    1062,
+    3447
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-18",
+   "text": "a<s>b</s>c[INST]d[/INST]e[THINK]f[/THINK]g",
+   "ids": [
+    1097,
+    169258,
+    114083,
+    1853,
+    1115,
+    153402,
+    1091,
+    213975,
+    1093,
+    1100,
+    40002,
+    213975,
+    214640,
+    1091,
+    10339,
+    46300,
+    1093,
+    1102,
+    40002,
+    10339,
+    46300,
+    1093,
+    1103
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-19",
+   "text": "</s></s></s>",
+   "ids": [
+    1853,
+    1115,
+    4740,
+    1115,
+    4740,
+    1115,
+    1062
+   ]
+  },
+  {
+   "category": "special-literal",
+   "name": "special-20",
+   "text": "<SPECIAL_999>",
+   "ids": [
+    1060,
+    8371,
+    63960,
+    1095,
+    6076,
+    1062
+   ]
+  }
+ ]
+}

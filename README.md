@@ -12,6 +12,7 @@ to run models the way I want on my own machine.*
 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | BF16, no quantisation | text, images, video; built-in MTP head; optional [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter |
 | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | FP8 E4M3 routed experts and n-gram table, the rest BF16 | everything the BF16 model has, with 37.0 GiB resident instead of 67.7; the fastest Qwen4 option |
 | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 and MXFP8, as shipped (18.8 GiB) | text and images; looped-core hybrid trunk on native `sm_121a` block-scaled MMA kernels; built-in DSpark MTP drafter |
+| [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | MXFP4 experts, MXFP8 and BF16, as shipped (52.8 GiB) | preview: text completions (`/v1/completions`) with plain decoding; chat, images, prefix caching and its MTP drafter are not supported yet ([numbers](docs/bench/nemochonk-nano-95b-a7b.md)) |
 
 ## Performance
 

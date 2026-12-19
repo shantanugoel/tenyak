@@ -11,6 +11,8 @@ use serde::Deserialize;
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_tokenizer::{ChatFormat, Tokenizer, TokenizerError};
 
+use crate::layout::LayoutAdapter;
+
 fn d_theta() -> f64 {
     10_000_000.0
 }
@@ -539,6 +541,7 @@ impl Config {
 pub enum ModelArch {
     Qwen4Moe,
     Inkling2Loop,
+    NemoChonk,
 }
 
 /// A speculative drafter family a model can load.
@@ -555,19 +558,35 @@ pub enum DrafterKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelCaps {
     pub name: &'static str,
+    /// Stable, append-only architecture tag in the prefix-store fingerprint.
+    pub fingerprint_arch_id: u64,
+    pub(crate) store: StoreCaps,
     /// The `quant_method`s this architecture loads, besides unquantised weights.
     pub quant_methods: &'static [&'static str],
     /// The chat format a tokenizer for this architecture has.
     pub chat_format: ChatFormat,
     pub prompt_lookup: bool,
+    /// Whether the engine can fork a live sequence's state (`n > 1` choices
+    /// and prefix snapshots).
+    pub sequence_fork: bool,
     pub coded_weights: bool,
     pub qsa_indexer: bool,
     pub drafters: &'static [DrafterKind],
     pub vision: bool,
     pub video: bool,
     pub mrope: bool,
+    pub default_kv_dtype: KvDtype,
     pub kv_dtypes: &'static [KvDtype],
     pub uses_moed_threshold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreCaps {
+    pub host_stream_prefixes: &'static [&'static str],
+    pub sliceable_markers: &'static [&'static str],
+    pub layout: LayoutAdapter,
+    /// External drafter file and its tensor-name prefix, when loaded.
+    pub mtp_file: Option<(&'static str, &'static str)>,
 }
 
 const QWEN4_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp, DrafterKind::Dflash2];
@@ -582,6 +601,10 @@ impl ModelCaps {
 
     pub fn supports_kv(&self, dtype: KvDtype) -> bool {
         self.kv_dtypes.contains(&dtype)
+    }
+
+    pub fn supports_sequence_fork(&self) -> bool {
+        self.sequence_fork
     }
 
     /// The refusal text for a KV format the model does not support.
@@ -604,31 +627,72 @@ impl ModelArch {
         match self {
             ModelArch::Qwen4Moe => ModelCaps {
                 name: "Qwen4",
+                fingerprint_arch_id: 0,
+                store: StoreCaps {
+                    host_stream_prefixes: &["ngram_embedding"],
+                    sliceable_markers: &[".experts."],
+                    layout: LayoutAdapter::FusePerExpert,
+                    mtp_file: None,
+                },
                 quant_methods: &["fp8"],
                 chat_format: ChatFormat::Qwen4,
                 prompt_lookup: true,
+                sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: true,
                 drafters: QWEN4_DRAFTERS,
                 vision: true,
                 video: true,
                 mrope: true,
+                default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: QWEN4_KV,
                 uses_moed_threshold: false,
             },
             ModelArch::Inkling2Loop => ModelCaps {
                 name: "Inkling2",
+                fingerprint_arch_id: 1,
+                store: StoreCaps {
+                    host_stream_prefixes: &[],
+                    sliceable_markers: &[".experts."],
+                    layout: LayoutAdapter::FuseInklingAttn,
+                    mtp_file: Some(("mtp.safetensors", "mtp.")),
+                },
                 quant_methods: &["inkling2"],
                 chat_format: ChatFormat::Inkling2,
                 prompt_lookup: false,
+                sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: false,
                 drafters: INKLING2_DRAFTERS,
                 vision: true,
                 video: false,
                 mrope: false,
+                default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: true,
+            },
+            ModelArch::NemoChonk => ModelCaps {
+                name: "NemoChonk",
+                fingerprint_arch_id: 2,
+                store: StoreCaps {
+                    host_stream_prefixes: &[],
+                    sliceable_markers: &[],
+                    layout: LayoutAdapter::Identity,
+                    mtp_file: None,
+                },
+                quant_methods: &[],
+                chat_format: ChatFormat::Mistral,
+                prompt_lookup: false,
+                sequence_fork: false,
+                coded_weights: false,
+                qsa_indexer: false,
+                drafters: &[],
+                vision: false,
+                video: false,
+                mrope: false,
+                default_kv_dtype: KvDtype::Fp8,
+                kv_dtypes: INKLING2_KV,
+                uses_moed_threshold: false,
             },
         }
     }
@@ -1278,6 +1342,7 @@ pub enum QuantScheme {
     None,
     Fp8Block128,
     Inkling2Mixed(Inkling2QuantConfig),
+    NemoChonk,
 }
 
 #[derive(Debug, Clone)]
@@ -1297,6 +1362,7 @@ pub struct CommonTextConfig {
 pub enum ArchConfig {
     Qwen4Moe(Box<TextConfig>),
     Inkling2Loop(Box<Inkling2TextConfig>),
+    NemoChonk(Box<crate::nemochonk::NemoConfig>),
 }
 
 #[derive(Debug, Clone)]
@@ -1474,7 +1540,16 @@ impl ModelConfig {
     /// and flat text-only `config.json`, plus auto-loading `hf_quant_config.json`.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let p = dir.join("config.json");
-        let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let s = match std::fs::read_to_string(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join("params.json").is_file() => {
+                let path = dir.join("params.json");
+                let params = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let params = serde_json::from_str::<serde_json::Value>(&params)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                return crate::nemochonk::NemoConfig::from_params(&path, &params);
+            }
+            result => result.map_err(|e| format!("{}: {e}", p.display()))?,
+        };
         let root: serde_json::Value =
             serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
         let text_val = match root.get("text_config") {
@@ -1551,6 +1626,7 @@ impl ModelConfig {
                 };
                 (common, ArchConfig::Inkling2Loop(Box::new(tc)))
             }
+            ModelArch::NemoChonk => unreachable!("NemoChonk loads params.json"),
         };
 
         let vision = match root.get("vision_config") {
@@ -1559,6 +1635,7 @@ impl ModelConfig {
                     serde_json::from_value(v.clone())
                         .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
                 ),
+                ModelArch::NemoChonk => unreachable!("NemoChonk loads params.json"),
                 ModelArch::Inkling2Loop => VisionArchConfig::Inkling2(
                     serde_json::from_value(v.clone())
                         .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
@@ -1597,30 +1674,33 @@ impl ModelConfig {
         })
     }
 
-    /// The tokenizer in `dir` for this model, refused unless its chat format
-    /// is the architecture's.
+    /// The tokenizer in `dir` for this model, loaded as the architecture's
+    /// chat format (`ModelCaps::chat_format`) and refused unless the
+    /// vocabulary (or a matching declaration) supports it.
     pub fn load_tokenizer(&self, dir: &Path) -> Result<Tokenizer, String> {
-        let tok = Tokenizer::load(dir).map_err(|e| match e {
-            TokenizerError::ChatFormat(m) => m,
-            e => format!("{}: {e}", dir.display()),
-        })?;
         let caps = self.caps();
-        if tok.chat_format() != caps.chat_format {
-            return Err(format!(
-                "{}: the tokenizer's chat format is {}, but {} models use {}",
-                dir.display(),
-                tok.chat_format().name(),
-                caps.name,
-                caps.chat_format.name()
-            ));
-        }
-        Ok(tok)
+        Tokenizer::load_as(dir, caps.chat_format).map_err(|e| match e {
+            TokenizerError::ChatFormat(m) => {
+                let prefix = format!("{}: ", dir.display());
+                let detail = m.strip_prefix(&prefix).unwrap_or(&m);
+                format!(
+                    "{}: the tokenizer's chat format is not {}, but {} models use {}: {detail}",
+                    dir.display(),
+                    caps.chat_format.name(),
+                    caps.name,
+                    caps.chat_format.name()
+                )
+            }
+            e => format!("{}: {e}", dir.display()),
+        })
     }
 
     pub fn kv_bytes_per_token(&self) -> usize {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.kv_bytes_per_token(),
             ArchConfig::Inkling2Loop(tc) => tc.kv_bytes_per_token(),
+            ArchConfig::NemoChonk(tc) => tc.attention_layers().count() *
+                (crate::nemochonk::NemoConfig::kv_row_bytes(KvDtype::Fp8) + crate::nemochonk::NemoConfig::INDEX_ROW_BYTES),
         }
     }
 
@@ -1628,6 +1708,8 @@ impl ModelConfig {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.state_bytes_per_seq(),
             ArchConfig::Inkling2Loop(tc) => tc.state_bytes_per_seq(),
+            ArchConfig::NemoChonk(tc) => (tc.blocks.len() - tc.attention_layers().count()) *
+                (2 * crate::nemochonk::NemoConfig::GDP_STATE_BYTES + crate::nemochonk::NemoConfig::CONV_STATE_BYTES),
         }
     }
 
@@ -1642,14 +1724,14 @@ impl ModelConfig {
     pub fn as_qwen4(&self) -> Option<&TextConfig> {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => Some(tc),
-            ArchConfig::Inkling2Loop(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_inkling2(&self) -> Option<&Inkling2TextConfig> {
         match &self.arch {
-            ArchConfig::Qwen4Moe(_) => None,
             ArchConfig::Inkling2Loop(tc) => Some(tc),
+            _ => None,
         }
     }
 
@@ -1658,6 +1740,7 @@ impl ModelConfig {
             QuantScheme::None => "bf16",
             QuantScheme::Fp8Block128 => "fp8-e4m3-block128",
             QuantScheme::Inkling2Mixed(_) => "inkling2-nvfp4-mxfp8",
+            QuantScheme::NemoChonk => "nemochonk-mxfp4-mxfp8",
         }
     }
 }
@@ -2128,6 +2211,7 @@ mod tests {
         assert_eq!(c.quant_methods, &["fp8"]);
         assert_eq!(c.chat_format, ChatFormat::Qwen4);
         assert!(c.prompt_lookup);
+        assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(c.qsa_indexer);
         assert_eq!(c.drafters, &[DrafterKind::Mtp, DrafterKind::Dflash2]);
@@ -2149,6 +2233,7 @@ mod tests {
         assert_eq!(c.quant_methods, &["inkling2"]);
         assert_eq!(c.chat_format, ChatFormat::Inkling2);
         assert!(!c.prompt_lookup, "Inkling lookup measured NO-GO in #134");
+        assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(!c.qsa_indexer);
         assert_eq!(c.drafters, &[DrafterKind::Dspark]);
@@ -2169,6 +2254,7 @@ mod tests {
     fn capability_table_has_both_architecture_rows() {
         assert_qwen4_caps(ModelArch::Qwen4Moe.caps());
         assert_inkling2_caps(ModelArch::Inkling2Loop.caps());
+        assert!(!ModelArch::NemoChonk.caps().supports_sequence_fork());
         let refused = ModelArch::Inkling2Loop.caps().kv_refusal(KvDtype::Nvfp4);
         assert_eq!(refused, "Inkling2 supports bf16 and fp8 KV caches (got nvfp4)");
     }
@@ -2220,7 +2306,10 @@ mod tests {
         assert!(load("tiny-model-stacked", "tiny-qwen4-tokenizer").is_ok());
         assert!(load("tiny-inkling2", "tiny-inkling2-tokenizer").is_ok());
         let e = load("tiny-model-stacked", "tiny-inkling2-tokenizer").err().expect("refused");
-        assert!(e.contains("chat format is inkling2, but Qwen4 models use qwen4"), "{e}");
+        assert!(
+            e.contains("chat format is not qwen4, but Qwen4 models use qwen4") && e.contains("qwen4 lacks"),
+            "{e}"
+        );
     }
 
     #[test]

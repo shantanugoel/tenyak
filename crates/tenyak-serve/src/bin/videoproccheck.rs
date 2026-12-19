@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tenyak_engine::videoproc::{format_seconds, ProcessedVideo};
+use tenyak_model::ModelConfig;
 use tenyak_serve::video::{placeholder_ids, FfmpegVideoProcessor, VideoOptions, VideoProcessor};
-use tenyak_tokenizer::Tokenizer;
 
 const TOWER_PATCHES: usize = 4096; // the server's default
 
@@ -122,7 +122,7 @@ fn main() {
     let dir = Path::new(&args[2]);
     let proc = FfmpegVideoProcessor::from_model_dir(model, TOWER_PATCHES).expect("processor");
     proc.available().expect("ffmpeg");
-    let tok = Tokenizer::load(model).expect("tokenizer");
+    let tok = ModelConfig::from_dir(model).expect("model config").load_tokenizer(model).expect("tokenizer");
     let video_pad = tok.special_token_id("<|video_pad|>").expect("<|video_pad|>");
     let vision_end = tok.special_token_id("<|vision_end|>").expect("<|vision_end|>");
     let merge = proc.cfg.merge_size as usize;

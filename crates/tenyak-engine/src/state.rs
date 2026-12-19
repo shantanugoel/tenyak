@@ -1134,6 +1134,15 @@ impl Qwen4StatePool {
     /// Bytes of one token's row of the K (or V) cache in `kv_dtype` for any model arch.
     pub fn kv_row_bytes_for_model(cfg: &ModelConfig, kv_dtype: KvDtype) -> Result<usize, String> {
         match &cfg.arch {
+            ArchConfig::NemoChonk(_) => {
+                let caps = cfg.caps();
+                if !caps.supports_kv(kv_dtype) {
+                    return Err(caps.kv_refusal(kv_dtype));
+                }
+                let bytes = tenyak_model::nemochonk::NemoConfig::kv_row_bytes(kv_dtype);
+                // FP8 stores both K and V in one row; BF16 has two banks.
+                Ok(if kv_dtype == KvDtype::Bf16 { bytes / 2 } else { bytes })
+            }
             ArchConfig::Qwen4Moe(tc) => Self::kv_row_bytes(tc, kv_dtype),
             ArchConfig::Inkling2Loop(tc) => {
                 kv_row_bytes(tc.num_key_value_heads, tc.head_dim, kv_dtype)

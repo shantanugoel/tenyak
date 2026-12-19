@@ -462,8 +462,8 @@ class GateModelsTest(unittest.TestCase):
     # ---- the manifest ----------------------------------------------------
     def test_manifest_loads_and_projects(self):
         c = self.catalog()
-        self.assertEqual(c["model_order"], ["qwen_bf16", "qwen_fp8", "inkling"])
-        self.assertEqual(c["perf_order"], ["qwen_bf16", "inkling", "qwen_fp8"])
+        self.assertEqual(c["model_order"], ["qwen_bf16", "qwen_fp8", "inkling", "nemochonk"])
+        self.assertEqual(c["perf_order"], ["qwen_bf16", "inkling", "qwen_fp8", "nemochonk"])
         mod = gate_module()
         self.assertEqual((mod.MODEL, mod.FP8_MODEL, mod.INK_MODEL), ("models/qwen4-35b-a3b",
                                                                      "models/qwen4-35b-a3b-fp8",
@@ -475,7 +475,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(list(mod.INK_SETS), ["4x", "1x"])
         self.assertEqual(list(mod.DRAFTERS), ["plain", "mtp", "dflash"])
         self.assertEqual(list(mod.INK_DRAFTERS), ["plain", "dspark"])
-        self.assertEqual(list(mod.MODELS), ["", "fp8_", "inkling_"])
+        self.assertEqual(list(mod.MODELS), ["", "fp8_", "inkling_", "nemochonk_"])
         dflash = {"drafter": "dflash2", "drafter_dir": "models/dflash2"}
         self.assertEqual(mod.DFLASH_ENGINE, dflash)
         self.assertEqual(mod.DFLASH_MTP_ENGINE, {**dflash, "mtp_head": True})
@@ -502,7 +502,7 @@ class GateModelsTest(unittest.TestCase):
             if p.startswith("refdata/oracle/"):
                 self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
         # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 14, 4, 14, 11, 7, 10, 22, 10])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 16, 4, 16, 11, 7, 10, 22, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
@@ -515,7 +515,8 @@ class GateModelsTest(unittest.TestCase):
             "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", "tools/oracle/goldens/tiny-inkling2-bf16-w4a4",
             "tools/oracle/tiny-inkling2-tokenizer",
             "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode",
-            "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode"]))
+            "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode",
+            "refdata/nemochonk/tiny", "refdata/nemochonk/tiny/goldens/served"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
@@ -528,14 +529,14 @@ class GateModelsTest(unittest.TestCase):
         # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row;
         # #190 the tiny Inkling batchcheck row
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 84, 4, 7])
-        self.assertEqual(len(mod.MULTI_KEYS), 22)
+                         [11, 85, 4, 7])
+        self.assertEqual(len(mod.MULTI_KEYS), 24)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
         self.assertEqual(mod.MIXED["long_len"], 65536)
         self.assertEqual(sorted(mod.MIXED_KEYS), sorted(k for p in c["presets"].values() for k in p["mixed"]))
         self.assertEqual(mod.MIXED_TOL, gm.mixed_tol(c))
-        self.assertEqual(mod.MIXED_ENGINE, {"": dflash, "fp8_": dflash, "inkling_": {}})
+        self.assertEqual(mod.MIXED_ENGINE, {"": dflash, "fp8_": dflash, "inkling_": {}, "nemochonk_": {"spec_k": 0}})
 
     # ---- engine settings (#121) -------------------------------------------
     def gate_settings(self):
@@ -584,8 +585,8 @@ class GateModelsTest(unittest.TestCase):
         """The three daily presets and the six published maxima: deleting both sides
         of a pair, or lowering a floor, cannot pass unnoticed."""
         c = self.catalog()
-        self.assertEqual(sorted(c["models"]), ["inkling", "qwen_bf16", "qwen_fp8"])
-        self.assertEqual(sorted(c["presets"]), ["inkling", "qwen_bf16", "qwen_fp8"])
+        self.assertEqual(sorted(c["models"]), ["inkling", "nemochonk", "qwen_bf16", "qwen_fp8"])
+        self.assertEqual(sorted(c["presets"]), ["inkling", "nemochonk", "qwen_bf16", "qwen_fp8"])
         # D4: the user decided in #113 that Qwen BF16/fp8 uses 576k (589824) as
         # its recommended maximum; 640k stays published and may run raw.  #207
         # lowered Qwen FP8/bf16 from 704k to 640k, off the 8 GiB floor.
@@ -608,8 +609,9 @@ class GateModelsTest(unittest.TestCase):
         c = self.catalog()
         with open(os.path.join(REAL_ROOT, "bench/baseline.json")) as f:
             baseline = set(json.load(f)["metrics"])
-        speed = {k for mid in c["model_order"] for k in gm.speed_keys(c, mid)}
-        boot = {k for mid in c["model_order"] for k in gm.boot_keys(c, mid)}
+        perf_models = [mid for mid in c["model_order"] if "perf" in c["models"][mid]["stages"]]
+        speed = {k for mid in perf_models for k in gm.speed_keys(c, mid)}
+        boot = {k for mid in perf_models for k in gm.boot_keys(c, mid)}
         self.assertEqual((len(speed), len(boot)), (43, 9))
         self.assertEqual(speed | boot, baseline)
 
@@ -620,6 +622,9 @@ class GateModelsTest(unittest.TestCase):
         tol = gm.mixed_tol(c)
         with open(os.path.join(REAL_ROOT, "bench/baseline.json")) as f:
             metrics = json.load(f)["metrics"]
+        perf_prefixes = [c["models"][mid]["prefix"] for mid in c["model_order"]
+                         if "perf" in c["models"][mid]["stages"]]
+        tol = {k: v for k, v in tol.items() if any(k.startswith(p + "mixed_") for p in perf_prefixes)}
         self.assertEqual(len(tol), 9)
         for k, v in tol.items():
             self.assertIn(k, metrics, k)
@@ -796,7 +801,7 @@ class GateModelsTest(unittest.TestCase):
         raw["perf_order"].remove("inkling")
         c = gm._validate(raw)  # generic validation is happy: nothing refers to it any more
         self.assertNotIn("inkling", c["models"])
-        self.assertNotEqual(sorted(c["presets"]), ["inkling", "qwen_bf16", "qwen_fp8"])
+        self.assertEqual(sorted(c["presets"]), ["nemochonk", "qwen_bf16", "qwen_fp8"])
         mod = gate_module()
         with self.assertRaises(gm.ManifestError) as x:
             mod._project(c)
@@ -960,7 +965,7 @@ class GateModelsTest(unittest.TestCase):
         fwd = [("fast", n, True, "ok") for n in ("forwardcheck tiny", "forwardcheck tiny, coded",
                                                  "forwardcheck tiny per-expert")]
         cells, m = self.cells(fwd)
-        self.assertEqual(m["models"], ["qwen_bf16", "qwen_fp8", "inkling"])
+        self.assertEqual(m["models"], ["qwen_bf16", "qwen_fp8", "inkling", "nemochonk"])
         # a shared-by-arch row lights both Qwen checkpoints from one fixture run
         self.assertEqual(cells["fast.tiny_forward"]["cells"]["qwen_bf16"], gm.PASS)
         self.assertEqual(cells["fast.tiny_forward"]["cells"]["qwen_fp8"], gm.PASS)
@@ -1152,7 +1157,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(matrix["models"], c["model_order"])
         self.assertEqual({r["id"] for r in matrix["rows"]}, {r["id"] for r in gm.matrix_rows(c)})
         cells = {r["id"]: r["cells"] for r in matrix["rows"]}
-        self.assertEqual(cells["fast.tiny_forward"], {"qwen_bf16": "PASS", "qwen_fp8": "PASS", "inkling": "not run"})
+        self.assertEqual(cells["fast.tiny_forward"], {"qwen_bf16": "PASS", "qwen_fp8": "PASS", "inkling": "not run", "nemochonk": "not run"})
         self.assertEqual(cells["perf.decode_8k"]["qwen_bf16"], "PASS")
         self.assertNotIn("s3cret-value", json.dumps(data))
         # a run without a mixed measurement keeps today's key set and sections ...
@@ -1551,16 +1556,16 @@ class GateModelsTest(unittest.TestCase):
         discovered, gets its own metric prefix, keeps the prompt order and appears in
         the report's column order.  (Nothing here touches bench/models.toml.)"""
         c, mid = self.probe_catalog()
-        self.assertEqual(c["model_order"], ["qwen_bf16", "qwen_probe", "qwen_fp8", "inkling"])
+        self.assertEqual(c["model_order"], ["qwen_bf16", "qwen_probe", "qwen_fp8", "inkling", "nemochonk"])
         projected = gate_module()._project(c)
-        self.assertEqual(list(projected["MODELS"]), ["", "probe_", "fp8_", "inkling_"])
+        self.assertEqual(list(projected["MODELS"]), ["", "probe_", "fp8_", "inkling_", "nemochonk_"])
         self.assertIn("probe_multi_4x_plain_tps", projected["MULTI_KEYS"])
         self.assertEqual(projected["MULTI_KEYS"]["probe_multi_2x_mtp_tps"], ("probe_", "2x", "mtp"))
         self.assertEqual(list(projected["SETS"]), ["4x", "2x", "1x"])
         m = gm.coverage(c, [("fast", "forwardcheck tiny", True, "ok"),
                             ("fast", "forwardcheck tiny, coded", True, "ok"),
                             ("fast", "forwardcheck tiny per-expert", True, "ok")], [])
-        self.assertEqual(m["models"], ["qwen_bf16", "qwen_probe", "qwen_fp8", "inkling"])
+        self.assertEqual(m["models"], ["qwen_bf16", "qwen_probe", "qwen_fp8", "inkling", "nemochonk"])
         cells = {r["id"]: r["cells"] for r in m["rows"]}
         self.assertEqual(cells["fast.tiny_forward"]["qwen_probe"], "PASS")
         self.assertEqual(cells["exact.4x"]["qwen_probe"], "not run")  # it owns no exactness stage

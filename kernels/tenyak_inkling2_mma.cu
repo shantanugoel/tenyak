@@ -1138,7 +1138,7 @@ extern "C" int ty_inkling_moe_sort(const int *router_idx, int *dst2src, int *src
                                    int *tile_expert, int *tile_start, int *tile_count, int T,
                                    int E, int top_k, int BM, void *stream) {
     if (T <= 0) return 0;
-    if (E <= 0 || E > 1024 || top_k <= 0 || (BM != 16 && BM != 64)) return -1;
+    if (E <= 0 || E > 1024 || top_k <= 0 || (BM != 16 && BM != 64 && BM != 128)) return -1;
     const int P = T * top_k;
     const int max_tiles = (int)ty_inkling_moe_max_tiles(T, E, top_k, BM);
     int nth = 256;

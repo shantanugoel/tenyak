@@ -32,7 +32,6 @@
 //! cannot silently mis-splice an image.
 
 use std::fmt;
-use std::path::Path;
 
 use tenyak_engine::runner::ImageInput;
 use tenyak_engine::imageproc::{decode_image, process_rgb, ImageProcConfig};
@@ -121,14 +120,6 @@ where
     }
 }
 
-fn json_triple(v: &serde_json::Value, k: &str) -> Option<[f32; 3]> {
-    let a = v.get(k)?.as_array()?;
-    if a.len() != 3 {
-        return None;
-    }
-    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32])
-}
-
 /// The checkpoint's own processor: decode (PNG, or JPEG with its EXIF
 /// orientation applied, both bit-exact with PIL), `smart_resize`, bicubic resize,
 /// normalise and patchify, bit-exact with HF `Qwen2VLImageProcessorPil`
@@ -142,55 +133,6 @@ fn json_triple(v: &serde_json::Value, k: &str) -> Option<[f32; 3]> {
 #[derive(Debug, Clone, Copy)]
 pub struct QwenImageProcessor {
     pub cfg: ImageProcConfig,
-}
-
-impl QwenImageProcessor {
-    /// Read `<dir>/preprocessor_config.json` (the defaults when it is
-    /// missing) and cap `max_pixels` at `max_patches` patches.
-    pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
-        let mut cfg = ImageProcConfig::default();
-        let path = dir.join("preprocessor_config.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let v: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
-            if let Some(x) = u("patch_size") {
-                cfg.patch_size = x as u32;
-            }
-            if let Some(x) = u("temporal_patch_size") {
-                cfg.temporal_patch_size = x as u32;
-            }
-            if let Some(x) = u("merge_size") {
-                cfg.merge_size = x as u32;
-            }
-            let size = v.get("size");
-            if let Some(x) = size.and_then(|s| s.get("shortest_edge")).and_then(|x| x.as_u64()).or(u("min_pixels")) {
-                cfg.min_pixels = x;
-            }
-            if let Some(x) = size.and_then(|s| s.get("longest_edge")).and_then(|x| x.as_u64()).or(u("max_pixels")) {
-                cfg.max_pixels = x;
-            }
-            if let Some(m) = json_triple(&v, "image_mean") {
-                cfg.image_mean = m;
-            }
-            if let Some(s) = json_triple(&v, "image_std") {
-                cfg.image_std = s;
-            }
-            if let Some(x) = v.get("rescale_factor").and_then(|x| x.as_f64()) {
-                cfg.rescale_factor = x;
-            }
-        }
-        let cap = max_patches as u64 * cfg.patch_size as u64 * cfg.patch_size as u64;
-        cfg.max_pixels = cfg.max_pixels.min(cap);
-        if cfg.max_pixels < cfg.min_pixels {
-            return Err(format!(
-                "the vision tower holds {max_patches} patches ({cap} pixels), fewer than the \
-                 processor's minimum of {} pixels; raise --vision-max-patches",
-                cfg.min_pixels
-            ));
-        }
-        Ok(Self { cfg })
-    }
 }
 
 /// What the bytes are, from their signature (the media type a client sends
@@ -243,107 +185,6 @@ impl ImageProcessor for QwenImageProcessor {
 #[derive(Debug, Clone, Copy)]
 pub struct InklingImageProcessor {
     pub cfg: Inkling2ImageProcConfig,
-}
-
-impl InklingImageProcessor {
-    /// Read `<dir>/processor_config.json` / `<dir>/preprocessor_config.json`
-    /// (plus `config.json` `vision_config` defaults) into an
-    /// [`Inkling2ImageProcConfig`] and cap `max_tokens` at `max_patches`
-    /// native patches converted to merged adapter tokens.
-    pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
-        let mut cfg = Inkling2ImageProcConfig::default();
-        let cfg_path = dir.join("config.json");
-        if let Ok(text) = std::fs::read_to_string(&cfg_path) {
-            let root: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
-            if let Some(vis) = root.get("vision_config") {
-                if let Some(x) = vis.get("native_patch_size").and_then(|x| x.as_u64()) {
-                    cfg.native_patch_size = x as u32;
-                }
-                if let Some(x) = vis
-                    .get("adapter_merge_size")
-                    .or_else(|| vis.get("merge_size"))
-                    .and_then(|x| x.as_u64())
-                {
-                    cfg.adapter_merge_size = x as u32;
-                }
-            }
-        }
-        for file in ["preprocessor_config.json", "processor_config.json"] {
-            let path = dir.join(file);
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let root: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let v = root.get("image_processor").unwrap_or(&root);
-            let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
-            if let Some(x) = u("adapter_merge_size").or_else(|| u("merge_size")) {
-                cfg.adapter_merge_size = x as u32;
-            }
-            if let Some(x) = u("native_patch_size").or_else(|| u("patch_size")) {
-                cfg.native_patch_size = x as u32;
-            }
-            let size_h = v
-                .get("size")
-                .and_then(|s| s.get("height"))
-                .and_then(|x| x.as_u64());
-            let size_w = v
-                .get("size")
-                .and_then(|s| s.get("width"))
-                .and_then(|x| x.as_u64());
-            let size_patch = match (size_h, size_w) {
-                (Some(h), Some(w)) => {
-                    if h != w {
-                        return Err(format!(
-                            "{}: non-square size {h}x{w} is not supported",
-                            path.display()
-                        ));
-                    }
-                    Some(h)
-                }
-                (Some(h), None) => Some(h),
-                (None, Some(w)) => Some(w),
-                (None, None) => None,
-            };
-            if let Some(eff) = size_patch {
-                if eff == 0 {
-                    return Err(format!("{}: size must be > 0", path.display()));
-                }
-                let merge = cfg.adapter_merge_size.max(1) as u64;
-                if eff.is_multiple_of(merge) {
-                    cfg.native_patch_size = (eff / merge) as u32;
-                } else {
-                    cfg.native_patch_size = eff as u32;
-                    cfg.adapter_merge_size = 1;
-                }
-            }
-            if let Some(m) = json_triple(v, "image_mean") {
-                cfg.image_mean = m;
-            }
-            if let Some(s) = json_triple(v, "image_std") {
-                cfg.image_std = s;
-            }
-            if let Some(x) = v.get("rescale_factor").and_then(|x| x.as_f64()) {
-                cfg.rescale_factor = x;
-            }
-            if let Some(x) = v.get("pad_value").and_then(|x| x.as_f64()) {
-                cfg.pad_value = x as f32;
-            }
-        }
-        if max_patches > 0 {
-            let merge = cfg.adapter_merge_size.max(1) as usize;
-            let max_tokens = max_patches / (merge * merge);
-            if max_tokens == 0 {
-                return Err(format!(
-                    "the vision tower holds {max_patches} patches, fewer than one \
-                     {merge}x{merge} merged token; raise --vision-max-patches"
-                ));
-            }
-            cfg.max_tokens = Some(max_tokens);
-        }
-        Ok(Self { cfg })
-    }
 }
 
 impl ImageProcessor for InklingImageProcessor {
@@ -498,6 +339,7 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use super::*;
 
     #[test]
@@ -572,21 +414,23 @@ mod tests {
                "image_std": [0.25, 0.5, 0.5]}"#,
         )
         .unwrap();
-        let p = QwenImageProcessor::from_model_dir(&dir, 4096).unwrap();
-        assert_eq!(p.cfg.max_pixels, 4096 * 256);
-        assert_eq!(p.cfg.min_pixels, 65536);
-        assert_eq!(p.cfg.image_std, [0.25, 0.5, 0.5]);
+        let p = ImageProcConfig::from_model_dir(&dir, 4096).unwrap();
+        assert_eq!(p.max_pixels, 4096 * 256);
+        assert_eq!(p.min_pixels, 65536);
+        assert_eq!(p.image_std, [0.25, 0.5, 0.5]);
         // a tower smaller than the processor's minimum is a configuration error
-        assert!(QwenImageProcessor::from_model_dir(&dir, 100).is_err());
+        assert!(ImageProcConfig::from_model_dir(&dir, 100).is_err());
         std::fs::remove_dir_all(&dir).ok();
         // no config file: the defaults, capped
-        let p = QwenImageProcessor::from_model_dir(Path::new("/nonexistent"), 8192).unwrap();
-        assert_eq!(p.cfg.max_pixels, 8192 * 256);
+        let p = ImageProcConfig::from_model_dir(Path::new("/nonexistent"), 8192).unwrap();
+        assert_eq!(p.max_pixels, 8192 * 256);
     }
 
     #[test]
     fn the_qwen_processor_refuses_what_it_cannot_decode() {
-        let p = QwenImageProcessor::from_model_dir(Path::new("/nonexistent"), 4096).unwrap();
+        let p = QwenImageProcessor {
+            cfg: ImageProcConfig::from_model_dir(Path::new("/nonexistent"), 4096).unwrap(),
+        };
         let req = |b: &[u8]| ImageRequest { bytes: b.to_vec(), mime: None };
         assert!(matches!(p.process(&req(b"hello")), Err(ImageError::Unsupported(_))));
         assert!(matches!(p.process(&req(b"GIF89a....")), Err(ImageError::Unsupported(_))));
@@ -612,15 +456,15 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let p = InklingImageProcessor::from_model_dir(&dir, 4096).unwrap();
-        assert_eq!(p.cfg.patch_size(), 48);
-        assert_eq!(p.cfg.native_patch_size, 24);
-        assert_eq!(p.cfg.adapter_merge_size, 2);
-        assert_eq!(p.cfg.image_mean, [0.25, 0.5, 0.75]);
-        assert_eq!(p.cfg.image_std, [0.5, 0.25, 0.5]);
-        assert_eq!(p.cfg.rescale_factor, 0.005);
-        assert_eq!(p.cfg.max_tokens, Some(1024));
-        assert!(InklingImageProcessor::from_model_dir(&dir, 2).is_err());
+        let p = Inkling2ImageProcConfig::from_model_dir(&dir, 4096).unwrap();
+        assert_eq!(p.patch_size(), 48);
+        assert_eq!(p.native_patch_size, 24);
+        assert_eq!(p.adapter_merge_size, 2);
+        assert_eq!(p.image_mean, [0.25, 0.5, 0.75]);
+        assert_eq!(p.image_std, [0.5, 0.25, 0.5]);
+        assert_eq!(p.rescale_factor, 0.005);
+        assert_eq!(p.max_tokens, Some(1024));
+        assert!(Inkling2ImageProcConfig::from_model_dir(&dir, 2).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

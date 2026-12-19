@@ -14,6 +14,8 @@ use super::Runtime;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct GraphKey {
     pub t: usize,
+    /// NemoChonk indexer launch extent, bucketed by visible context.
+    pub context_bucket: usize,
     /// Number of sequence groups in the batch (Qwen4 `groups.len()`; Inkling2
     /// does not pass groups to `device_pass` and keys 0).
     pub ngroups: usize,
@@ -279,7 +281,7 @@ mod graph_stats_tests {
         rec: bool,
         mrope: bool,
     ) -> GraphKey {
-        GraphKey { t, ngroups, gdn_chunked, nrows, rec, mrope }
+        GraphKey { t, ngroups, gdn_chunked, nrows, rec, mrope, context_bucket: 0 }
     }
 
     #[test]

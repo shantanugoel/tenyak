@@ -3,4 +3,5 @@
 //! `arch/`.
 
 pub mod inkling2;
+pub mod nemochonk;
 pub mod qwen4;

@@ -20,7 +20,7 @@ use tenyak_tokenizer::vocab::{
     CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
     CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL, THINK_C, THINK_O, TOOL_CALL_O,
 };
-use tenyak_tokenizer::{ChatFormat, Tokenizer};
+use tenyak_tokenizer::{StreamProtocol, Tokenizer};
 
 use crate::grammar::{apply_mask, Constraint};
 use crate::logprobs::{row_logprobs, rows_logprobs_bf16, LogprobsMode, Scratch as LogprobScratch, TokenLogprob};
@@ -398,8 +398,8 @@ impl ChatStreamState {
         if !chat_stream {
             return ChatStreamState::Plain;
         }
-        match tok.chat_format() {
-            ChatFormat::Qwen4 => {
+        match tok.chat_format().caps().stream {
+            StreamProtocol::ThinkToolTags => {
                 let think_open = tok.special_token_id(THINK_O);
                 let think_close = tok.special_token_id(THINK_C);
                 let tool_call_open = if parse_tools {
@@ -418,7 +418,7 @@ impl ChatStreamState {
                     in_tool_call: false,
                 }
             }
-            ChatFormat::Inkling2 => {
+            StreamProtocol::MessagePhases => {
                 let sp = |name: &str| tok.special_token_id(name);
                 match (
                     sp(MESSAGE_MODEL),
@@ -451,6 +451,7 @@ impl ChatStreamState {
                     _ => ChatStreamState::Plain,
                 }
             }
+            StreamProtocol::Unsupported => ChatStreamState::Plain,
         }
     }
 
@@ -1062,6 +1063,7 @@ mod tests {
     use super::*;
     use crate::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolTokens};
     use crate::sampler::SamplingParams;
+    use tenyak_tokenizer::ChatFormat;
 
     fn drive(
         tok: Arc<Tokenizer>,

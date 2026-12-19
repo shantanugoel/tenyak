@@ -46,6 +46,94 @@ extern "C" {
 /* opaque cuBLASLt matmul handle (defined in tenyak_shim.cu, LtHandle in Rust) */
 typedef struct TyLt TyLt;
 
+/* ---- tenyak_nemochonk.cu ---- */
+int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const void *a_log,
+                       const void *dt_bias, const void *norm_weight, const int *slots,
+                       const int *positions, void *conv_state, float *state_in, float *state_out, void *qkv,
+                       void *recurrent, void *out, float *g_capture, float *beta_capture,
+                       int rows, void *stream);
+
+int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight, const void *a_log,
+                        const void *dt_bias, const void *norm_weight, void *conv_state,
+                        const float *state_in, float *state_out, void *expanded, float *state_work,
+                        void *workspace, size_t workspace_bytes, void *out, float *g_capture,
+                        float *beta_capture, int rows, void *stream);
+
+int ty_nemo_residual(void *streams, const void *write_logit, const void *retention_logit,
+                      const void *update, const void *extra, const void *read_logit,
+                      const void *weight, void *out, float *mix, const void *read2_logit,
+                      const void *weight2, void *out2, float *mix2, int rows, int h, void *stream);
+
+int ty_nemo_mxfp8_quant(const void *x, void *q, void *s, int rows, int k, void *stream);
+int ty_nemo_act_quant(const void *h, void *q, void *s, int rows, int cols, void *stream);
+int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const void *wq, const void *ws,
+                              void *out, int rows, int n, int k, void *stream);
+int ty_nemo_stacked_decode(const void *x, const void *w, float *router, void *latent, int rows,
+                           int experts, int latent_n, int hidden, void *stream);
+int ty_nemo_stacked_split(const float *tmp, float *router, void *latent, int rows, int experts,
+                          int latent_n, void *stream);
+int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair_token, int *list,
+                         int *used_count, int rows, int topk, int experts, void *stream);
+int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const void *table,
+                              const int *dst2src, const int *pair_token, const int *list,
+                              const int *used_count, void *out_q, void *out_s, float *raw,
+                              int n, int k, int max_used, void *stream);
+int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *table,
+                              const int *dst2src, const int *list, const int *used_count,
+                              float *out, int n, int k, int max_used, void *stream);
+int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *topk_w,
+                             const void *norm_w, float *latent_sum, void *normed, int rows,
+                             int topk, int latent, void *stream);
+
+/* ---- tenyak_nemochonk_sparse.cu ---- */
+int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const void *wq, const void *ws,
+                              void *out, int M, int N, int K, void *stream);
+int ty_nemo_bf16_linear_serial(const void *x, const void *w, void *out, int M, int N, int K,
+                              void *stream);
+int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void *out, int rows,
+                       int width, float eps, void *stream);
+int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const void *k_norm_w,
+                         const void *k_norm_b, void *q_fp8, void *scaled_w,
+                         void *index_rows, int rows, void *stream);
+int ty_nemo_sparse_cache_write(const void *k, const void *v, const void *index_rows, void *kv,
+                               void *k_bank, void *v_bank, void *indexer, const int *slots,
+                               const int *positions, int rows, int slot0, int pos0,
+                               long long kv_slot_bytes, long long index_slot_bytes, int fp8_kv,
+                               void *stream);
+int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w, const void *index_layer,
+                         long long index_slot_bytes, const int *slots, const int *positions,
+                         float *scores, int *tmax, int score_stride, int ntile_max,
+                         int rows, int topk, int max_vis, void *stream);
+int ty_nemo_select_rows(const float *scores, const int *tmax, const int *positions, int *out,
+                        int rows, int score_stride, int ntile_max, int topk, int idx_width,
+                        int tile, void *stream);
+
+/* ---- tenyak_nemochonk_mma.cu ---- */
+int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const void *table,
+                            const int *tile_expert, const int *tile_start,
+                            const int *tile_count, const int *pair_token, void *out_q,
+                            void *out_s, int N, int K, int max_tiles, void *stream);
+int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *table,
+                            const int *tile_expert, const int *tile_start,
+                            const int *tile_count, float *out, int N, int K, int max_tiles,
+                            void *stream);
+int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, const void *ws,
+                               void *out, int M, int N, int K, void *stream);
+
+/* ---- tenyak_nemochonk_sparse_mma.cu ---- */
+int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *index_layer,
+                          long long index_slot_bytes, int slot, int pos0, int nrows, int max_vis,
+                          int ntiles, int chunk_tiles, float *scores, int *tmax,
+                          int score_stride, int ntile_max, void *stream);
+int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
+                              const void *v_bank, long long kv_slot_bytes, int slot,
+                              const int *selected, int rows, int idx_width, int fp8_kv,
+                              void *out, void *stream);
+int ty_nemo_attention_decode(const void *q, const void *kv, const void *k_bank,
+                             const void *v_bank, long long kv_slot_bytes, const int *slots,
+                             const int *selected, int rows, int idx_width, int topk, int fp8_kv,
+                             void *partial, void *ml, void *out, void *stream);
+
 /* ---- tenyak_dflash.cu ---- */
 int ty_df_tap_copy(const void *src, void *dst, int rows, int h, int ntap, int tap, void *stream);
 int ty_df_qk_norm_rope(void *qkv, int rows, int ld, const void *qw, const void *kw, int pos0,

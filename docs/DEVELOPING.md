@@ -8,8 +8,8 @@ that have already cost hours, how to verify a change and how to measure one.
 
 A Rust + CUDA inference engine for the NVIDIA DGX Spark: one GB10 (sm_121,
 CUDA 13.0, aarch64, 20 cores, **121.6 GiB unified memory, no swap**). It
-hosts more than one model — Qwen4-35B-A3B (BF16 and FP8) and Inkling-2-Mini so
-far — and **adding a model or format must not cost an existing one a feature
+hosts more than one model — Qwen4-35B-A3B (BF16 and FP8), Inkling-2-Mini and
+NemoChonk-Nano-95B-A7B (text only so far) — and **adding a model or format must not cost an existing one a feature
 or any performance**: `tools/gate` holds every checkpoint present to its
 correctness, exactness and perf baseline.
 
@@ -634,6 +634,7 @@ growth from rel ~1e-5).
 | `tools/oracle/tiny-model*`, `tools/oracle/tiny-inkling2`, `tools/oracle/goldens/` | tiny test models and their HF goldens | yes |
 | `tools/oracle/requirements.lock` | the oracle venv's exact packages | yes |
 | `refdata/` | third-party prompts (`prompts/`), real-checkpoint goldens (`oracle/`, `mm/`), image corpora, tokenizer references, upstream modeling code, the oracle venv | no (~6 GB) |
+| `refdata/nemochonk/` | NemoChonk's tiny model (`tiny/`) and the values captured from Mistral's fork on the real weights (`real/`, `real2/`); made by [`tools/oracle/nemochonk`](../tools/oracle/nemochonk/README.md); the gate's `fast` stage needs `tiny/` | no |
 | `refdata/imgproc-work/inkling2/` | Inkling image-processor goldens the `--lib` test compares bit for bit (see below) | no (~7.4 MB) |
 | `tmp/` | scratch: logs, locks, gate runs, profiles | no |
 
@@ -780,7 +781,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `crates/tenyak-cuda` | CUDA bindings, cuBLASLt wrapper, kernel launchers |
 | `crates/tenyak-model` | config, the declared quantisation (checked against `ModelCaps`), safetensors index, layout adapters (per-expert → stacked), the weight store, n-gram hashing |
 | `crates/tenyak-engine` | forward pass, state pool, scheduler, speculative decoding (MTP, DFlash2, DSpark), prefix cache, vision, profiler, most check and bench binaries |
-| `crates/tenyak-engine/src/arch/` | model-specific code: `inkling2/` (runner with `run_visit`, vision tower, image processor, DSpark) and `qwen4/` (runner, MTP head, DFlash2); a new model's code goes in its own directory here. Each drafter implements `DrafterOps` beside its code. The shared runtime (`runner/`: `Runtime`, `ModelRunner`, and `graph.rs`, the CUDA-graph driver), scheduler, prefix cache and KV pool stay outside; Qwen4's `forward.rs`, `weights.rs`, `workspace.rs` and `state.rs` stay top-level; their Qwen4-only types carry the `Qwen4` prefix (`Qwen4Weights`, `Qwen4Workspace`, `Qwen4StatePool`), while unprefixed items there are shared |
+| `crates/tenyak-engine/src/arch/` | model-specific code: `inkling2/` (runner with `run_visit`, vision tower, image processor, DSpark), `nemochonk/` (linear attention, sparse attention, experts, head, state, runner) and `qwen4/` (runner, MTP head, DFlash2); a new model's code goes in its own directory here. Each drafter implements `DrafterOps` beside its code. The shared runtime (`runner/`: `Runtime`, `ModelRunner`, and `graph.rs`, the CUDA-graph driver), scheduler, prefix cache and KV pool stay outside; Qwen4's `forward.rs`, `weights.rs`, `workspace.rs` and `state.rs` stay top-level; their Qwen4-only types carry the `Qwen4` prefix (`Qwen4Weights`, `Qwen4Workspace`, `Qwen4StatePool`), while unprefixed items there are shared |
 | `crates/tenyak-tokenizer` | tiktoken BPE, special tokens, chat templates and their strict detection |
 | `crates/tenyak-knobs` | the `TENYAK_*` registry: the startup banner, `resolved()` for provenance, and the generator of `docs/CONFIG.md`'s knob region and `tools/knob-policy.json` (std only, no CUDA) |
 | `crates/tenyak-serve` | sampler, grammars, logprobs, the HTTP server ([README](../crates/tenyak-serve/README.md)) |

@@ -46,7 +46,7 @@ use crate::profile::{Profile, Stage};
 use crate::slots::{self, ResetScope, SlotCx, SlotOps, SlotTable};
 use crate::arch::{inkling2::runner::Inkling2Runner, qwen4::runner::Qwen4Runner};
 use crate::runner::{
-    GraphKey, GraphStats, MropeSpan, PassRun, Runtime,
+    delegate_runner, GraphKey, GraphStats, MropeSpan, PassRun, Runtime,
 };
 use crate::runner::{
     DraftVocabPolicy, Group, ImageInput, ModelRunner, SlotReset, EXTRA_LOGITS_ROWS,
@@ -110,7 +110,7 @@ impl Engine {
         let o = spec.opts();
         let (model_dir, max_tokens, slots, max_len, logits_rows) =
             (o.model_dir.as_path(), o.max_tokens, o.slots, o.max_len, o.logits_rows);
-        let (kv_cache, kv_dtype, include_mtp) = (o.kv_pool, o.kv_dtype, o.drafter.head);
+        let (kv_cache, kv_dtype, include_mtp) = (o.kv_pool, spec.kv_dtype(), o.drafter.head);
         let model_cfg = spec.model().clone();
         let common_cfg = model_cfg.common.clone();
         let warm = spec.warm();
@@ -177,6 +177,9 @@ impl Engine {
         crate::profile::load_mark("stream + cuBLASLt");
 
         let runner = match common_cfg.arch {
+            ModelArch::NemoChonk => ModelRunner::Nemo(Box::new(crate::arch::nemochonk::runner::NemoRunner::build(
+                &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype,
+            )?)),
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
                 &model_cfg,
                 &store,
@@ -438,49 +441,49 @@ impl Engine {
     pub fn as_qwen4(&self) -> &Qwen4Runner {
         match &self.runner {
             ModelRunner::Qwen4(q) => q,
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            _ => panic!("expected Qwen4 runner"),
         }
     }
 
     pub fn as_qwen4_mut(&mut self) -> &mut Qwen4Runner {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q,
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            _ => panic!("expected Qwen4 runner"),
         }
     }
 
     pub(crate) fn split_qwen4(&self) -> (&Runtime, &Qwen4Runner) {
         match &self.runner {
             ModelRunner::Qwen4(q) => (&self.rt, q),
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            _ => panic!("expected Qwen4 runner"),
         }
     }
 
     pub(crate) fn split_qwen4_mut(&mut self) -> (&mut Runtime, &mut Qwen4Runner) {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => (&mut self.rt, q),
-            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+            _ => panic!("expected Qwen4 runner"),
         }
     }
 
     pub fn as_inkling2(&self) -> &Inkling2Runner {
         match &self.runner {
             ModelRunner::Inkling2(i) => i,
-            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+            _ => panic!("expected Inkling2 runner"),
         }
     }
 
     pub fn as_inkling2_mut(&mut self) -> &mut Inkling2Runner {
         match &mut self.runner {
             ModelRunner::Inkling2(i) => i,
-            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+            _ => panic!("expected Inkling2 runner"),
         }
     }
 
     pub(crate) fn split_inkling2_mut(&mut self) -> (&mut Runtime, &mut Inkling2Runner) {
         match &mut self.runner {
             ModelRunner::Inkling2(i) => (&mut self.rt, i),
-            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+            _ => panic!("expected Inkling2 runner"),
         }
     }
 
@@ -489,6 +492,7 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
             ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
+            ModelRunner::Nemo(_) => Err("NemoChonk does not support vision yet".into()),
         }
     }
 
@@ -497,7 +501,7 @@ impl Engine {
     pub fn rope_row(&self, slot: usize, row: usize) -> i32 {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.rope_row(slot, row),
-            ModelRunner::Inkling2(_) => row as i32,
+            ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => row as i32,
         }
     }
 
@@ -516,7 +520,7 @@ impl Engine {
     pub fn vision(&self) -> Option<&VisionTower> {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.vision.as_ref(),
-            ModelRunner::Inkling2(_) => None,
+            ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => None,
         }
     }
 
@@ -524,7 +528,7 @@ impl Engine {
     pub fn vision_mut(&mut self) -> Option<&mut VisionTower> {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.vision.as_mut(),
-            ModelRunner::Inkling2(_) => None,
+            ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => None,
         }
     }
 
@@ -541,6 +545,7 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.inject_router_dir = dir,
             ModelRunner::Inkling2(i) => i.inject_router_dir = dir,
+            ModelRunner::Nemo(_) => assert!(dir.is_none(), "NemoChonk router injection is unavailable"),
         }
     }
 
@@ -659,7 +664,7 @@ impl Engine {
     pub fn prefetch_ngram(&self, slot: usize, tokens: &[u32]) {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.prefetch_ngram(&self.rt, slot, tokens),
-            ModelRunner::Inkling2(_) => {}
+            ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => {}
         }
     }
 
@@ -670,7 +675,7 @@ impl Engine {
     pub fn prefetch_ngram_ahead(&self, items: &[(usize, &[u32], &[u32])]) {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.prefetch_ngram_ahead(&self.rt, items),
-            ModelRunner::Inkling2(_) => {}
+            ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => {}
         }
     }
 
@@ -728,10 +733,10 @@ impl Engine {
         let t_call = std::time::Instant::now();
         let promote0 = self.rt.store.promote_ns();
         *self.rt.cursor.borrow_mut() = t_call;
-        let result = match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
-            ModelRunner::Inkling2(i) => i.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
-        };
+        let result = delegate_runner!(
+            &mut self.runner,
+            runner => runner.forward_impl_inner(&mut self.rt, tokens, slots, rows, images)
+        );
         self.rt.prof(
             Stage::WeightPromote,
             std::time::Duration::from_nanos(self.rt.store.promote_ns().saturating_sub(promote0)),
@@ -755,10 +760,7 @@ impl Engine {
 
     /// Logits of `rows` of the last forward call as bf16 bits `[rows.len(), vocab]`.
     pub fn logits_of_rows(&mut self, rows: &[usize], out: &mut Vec<u16>) -> Result<(), String> {
-        match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.logits_of_rows(&mut self.rt, rows, out),
-            ModelRunner::Inkling2(i) => i.logits_of_rows(&mut self.rt, rows, out),
-        }
+        delegate_runner!(&mut self.runner, runner => runner.logits_of_rows(&mut self.rt, rows, out))
     }
 
     /// Block until the lossless coded copy of the decode weights is packed (or coding is off for this
@@ -767,6 +769,7 @@ impl Engine {
         let plan = &mut self.rt.memory_plan;
         let store = &self.rt.store;
         match &mut self.runner {
+            ModelRunner::Nemo(_) => Ok(()),
             ModelRunner::Qwen4(q) => {
                 let slots = q.state.slots;
                 let mut ctx = crate::coded::LateCtx {
@@ -789,6 +792,7 @@ impl Engine {
         let coded = match &self.runner {
             ModelRunner::Qwen4(q) => &q.coded,
             ModelRunner::Inkling2(i) => &i.coded,
+            ModelRunner::Nemo(_) => return None,
         };
         coded.ready().then(|| (coded.len(), coded.ready_after_s.unwrap_or(0.0)))
     }
@@ -798,6 +802,7 @@ impl Engine {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.coded.phase(),
             ModelRunner::Inkling2(i) => i.coded.phase(),
+            ModelRunner::Nemo(_) => CodedPhase::Absent,
         }
     }
 
@@ -1235,6 +1240,7 @@ impl Qwen4Runner {
 
         // ---- device pass: eager, or captured once and replayed ----------
         let key = GraphKey {
+            context_bucket: 0,
             t,
             ngroups: groups.len(),
             gdn_chunked: gdn_chunked(&groups),
