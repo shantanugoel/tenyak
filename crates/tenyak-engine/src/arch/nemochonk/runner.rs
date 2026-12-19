@@ -524,7 +524,7 @@ impl NemoRunner {
                         input: banks[pos % 2],
                         output: banks[(pos + t) % 2],
                     };
-                    workspace.prefill_slot(
+                    workspace.prefill(
                         s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
                     )?;
                 } else {
@@ -533,7 +533,7 @@ impl NemoRunner {
                         input: self.state.gdp_input(bank, 0),
                         output: self.state.gdp_output(bank, 0),
                     };
-                    workspace.decode_slots(
+                    workspace.decode(
                         s, &weights, state, slots, positions, input, update, t, h, None,
                     )?;
                 }
@@ -575,7 +575,7 @@ impl NemoRunner {
     fn fill_expert_table(&self, rt: &Runtime, i: usize) -> Result<(), String> {
         if let Some(table) = &self.blocks[i].expert_table {
             let sub = self.cfg.blocks[i].sublayer;
-            MoeWorkspace::fill_table_into(&MoeWeights::resolve(&rt.store, sub, &self.cfg)?, table)?;
+            MoeWorkspace::fill_table(&MoeWeights::resolve(&rt.store, sub, &self.cfg)?, table)?;
         }
         Ok(())
     }
@@ -618,7 +618,7 @@ impl NemoRunner {
                     if batch.origin.is_some() {
                         moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;
                     } else {
-                        moe.routed_decode_table(s, &weights, table, shortcut, t)?;
+                        moe.routed_decode(s, &weights, table, shortcut, t)?;
                     }
                     if !self.capture_stream_tail {
                         rt.cap_f32(

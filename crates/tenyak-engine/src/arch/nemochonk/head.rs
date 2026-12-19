@@ -64,32 +64,6 @@ impl HeadWorkspace {
         })
     }
 
-    /// `out` receives `row_indices.len()` rows of `vocab` FP32 logits, in the
-    /// order requested. Rows not listed are never read or computed.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn logits(
-        &self,
-        stream: &Stream,
-        lt: &Lt,
-        weights: &HeadWeights<'_>,
-        hidden: *const c_void,
-        hidden_rows: usize,
-        row_indices: &[usize],
-        out: *mut f32,
-    ) -> Result<(), String> {
-        if row_indices.is_empty() {
-            return Ok(());
-        }
-        assert!(row_indices.len() <= self.max_rows);
-        assert_eq!(weights.hidden, self.hidden);
-        assert!(self.hidden.is_multiple_of(8));
-        for &r in row_indices {
-            assert!(r < hidden_rows);
-        }
-        self.stage_rows(row_indices)?;
-        self.project(stream, lt, weights, hidden, row_indices.len(), out)
-    }
-
     pub(crate) fn stage_rows(&self, rows: &[usize]) -> Result<(), String> {
         assert!(rows.len() <= self.max_rows);
         let idx: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
@@ -107,6 +81,10 @@ impl HeadWorkspace {
         count: usize,
         out: *mut f32,
     ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        assert_eq!(weights.hidden, self.hidden);
         nemochonk::gather_rows(
             stream,
             hidden,

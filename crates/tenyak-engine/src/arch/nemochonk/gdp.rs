@@ -97,31 +97,11 @@ impl GdpPrefillWorkspace {
     }
 }
 
-pub(crate) struct GdpState<'a> {
-    pub(crate) conv: &'a DeviceBuf,
-    pub(crate) input: &'a DeviceBuf,
-    pub(crate) output: &'a DeviceBuf,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct GdpBanks {
     pub(crate) conv: *mut c_void,
     pub(crate) input: *mut c_void,
     pub(crate) output: *mut c_void,
-}
-
-impl GdpState<'_> {
-    fn at(&self, slot: usize) -> GdpBanks {
-        let offset = |buf: &DeviceBuf, stride| {
-            assert!((slot + 1) * stride <= buf.bytes());
-            buf.as_ptr().wrapping_byte_add(slot * stride)
-        };
-        GdpBanks {
-            conv: offset(self.conv, C::CONV_STATE_BYTES),
-            input: offset(self.input, C::GDP_STATE_BYTES),
-            output: offset(self.output, C::GDP_STATE_BYTES),
-        }
-    }
 }
 
 pub(crate) struct GdpCapture<'a> {
@@ -178,33 +158,6 @@ impl GdpWorkspace {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode(
-        &self,
-        stream: &Stream,
-        weights: &GdpWeights<'_>,
-        state: GdpState<'_>,
-        slots: &DeviceBuf,
-        input: *const c_void,
-        output: *mut c_void,
-        rows: usize,
-        hidden: usize,
-        capture: Option<GdpCapture<'_>>,
-    ) -> Result<(), String> {
-        self.decode_slots(
-            stream,
-            weights,
-            state.at(0),
-            slots.as_ptr().cast(),
-            ptr::null(),
-            input,
-            output,
-            rows,
-            hidden,
-            capture,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decode_slots(
         &self,
         stream: &Stream,
         weights: &GdpWeights<'_>,
@@ -270,35 +223,6 @@ impl GdpWorkspace {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill(
-        &self,
-        stream: &Stream,
-        lt: &Lt,
-        weights: &GdpWeights<'_>,
-        workspace: &GdpPrefillWorkspace,
-        state: GdpState<'_>,
-        slot: usize,
-        input: *const c_void,
-        output: *mut c_void,
-        rows: usize,
-        hidden: usize,
-        capture: Option<GdpCapture<'_>>,
-    ) -> Result<(), String> {
-        self.prefill_slot(
-            stream,
-            lt,
-            weights,
-            workspace,
-            state.at(slot),
-            input,
-            output,
-            rows,
-            hidden,
-            capture,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prefill_slot(
         &self,
         stream: &Stream,
         lt: &Lt,

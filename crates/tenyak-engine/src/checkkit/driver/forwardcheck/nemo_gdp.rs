@@ -2,6 +2,7 @@
 
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::ptr;
 
 use tenyak_cuda::testutil::{download, to_bf16};
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Lt, Stream};
@@ -10,7 +11,7 @@ use tenyak_model::store::{StoreOptions, StorePolicy};
 use tenyak_model::{ModelConfig, ModelStore};
 
 use crate::arch::nemochonk::gdp::{
-    GdpCapture, GdpPrefillWorkspace, GdpState, GdpWeights, GdpWorkspace,
+    GdpCapture, GdpPrefillWorkspace, GdpBanks, GdpWeights, GdpWorkspace,
 };
 use crate::golden::Golden;
 
@@ -185,12 +186,13 @@ pub(in crate::checkkit::driver) fn run(
                     .decode(
                         &stream,
                         &weights,
-                        GdpState {
-                            conv: &conv,
-                            input: &state[0],
-                            output: &state[1],
+                        GdpBanks {
+                            conv: conv.as_ptr(),
+                            input: state[0].as_ptr(),
+                            output: state[1].as_ptr(),
                         },
-                        &slots,
+                        slots.as_ptr().cast(),
+                        ptr::null(),
                         input.as_ptr().wrapping_byte_add(row * hidden * 2),
                         output.as_ptr().wrapping_byte_add(row * hidden * 2),
                         1,
@@ -246,12 +248,11 @@ pub(in crate::checkkit::driver) fn run(
                         &lt,
                         &weights,
                         &prefill,
-                        GdpState {
-                            conv: &conv,
-                            input: &state[0],
-                            output: &state[1],
+                        GdpBanks {
+                            conv: conv.as_ptr(),
+                            input: state[0].as_ptr(),
+                            output: state[1].as_ptr(),
                         },
-                        0,
                         input.as_ptr().wrapping_byte_add(offset * hidden * 2),
                         output.as_ptr().wrapping_byte_add(offset * hidden * 2),
                         count,
@@ -305,12 +306,13 @@ pub(in crate::checkkit::driver) fn run(
             .decode(
                 &stream,
                 &weights,
-                GdpState {
-                    conv: &conv,
-                    input: &state[0],
-                    output: &state[1],
+                GdpBanks {
+                    conv: conv.as_ptr(),
+                    input: state[0].as_ptr(),
+                    output: state[1].as_ptr(),
                 },
-                &slots,
+                slots.as_ptr().cast(),
+                ptr::null(),
                 input.as_ptr(),
                 output.as_ptr(),
                 1,
@@ -331,12 +333,13 @@ pub(in crate::checkkit::driver) fn run(
             .decode(
                 &stream,
                 &weights,
-                GdpState {
-                    conv: &conv,
-                    input: &state[0],
-                    output: &state[1],
+                GdpBanks {
+                    conv: conv.as_ptr(),
+                    input: state[0].as_ptr(),
+                    output: state[1].as_ptr(),
                 },
-                &slots,
+                slots.as_ptr().cast(),
+                ptr::null(),
                 input.as_ptr(),
                 output.as_ptr(),
                 4,
@@ -377,12 +380,13 @@ pub(in crate::checkkit::driver) fn run(
             .decode(
                 &stream,
                 &weights,
-                GdpState {
-                    conv: &conv,
-                    input: &state[0],
-                    output: &state[1],
+                GdpBanks {
+                    conv: conv.as_ptr(),
+                    input: state[0].as_ptr(),
+                    output: state[1].as_ptr(),
                 },
-                &slots,
+                slots.as_ptr().cast(),
+                ptr::null(),
                 input.as_ptr(),
                 output.as_ptr(),
                 1,
@@ -451,12 +455,11 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
                 &lt,
                 &weights,
                 &prefill,
-                GdpState {
-                    conv: &conv,
-                    input: &state[0],
-                    output: &state[1],
+                GdpBanks {
+                    conv: conv.as_ptr(),
+                    input: state[0].as_ptr(),
+                    output: state[1].as_ptr(),
                 },
-                0,
                 input.as_ptr(),
                 output.as_ptr(),
                 rows,
@@ -477,12 +480,13 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
                 .decode(
                     &stream,
                     &weights,
-                    GdpState {
-                        conv: &conv,
-                        input: &state[0],
-                        output: &state[1],
+                    GdpBanks {
+                        conv: conv.as_ptr(),
+                        input: state[0].as_ptr(),
+                        output: state[1].as_ptr(),
                     },
-                    &slot,
+                    slot.as_ptr().cast(),
+                    ptr::null(),
                     input.as_ptr(),
                     output.as_ptr(),
                     1,

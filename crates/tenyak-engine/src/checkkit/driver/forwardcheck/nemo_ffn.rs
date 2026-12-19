@@ -79,6 +79,7 @@ struct TinyFixture {
     hidden: usize,
     ffn: FfnWorkspace,
     moe: MoeWorkspace,
+    expert_table: DeviceBuf,
     head: HeadWorkspace,
     input: DeviceBuf,
     output: DeviceBuf,
@@ -111,6 +112,7 @@ impl TinyFixture {
             hidden,
             ffn,
             moe,
+            expert_table: DeviceBuf::new(cfg.experts * 4 * size_of::<u64>()).unwrap(),
             head,
             input: DeviceBuf::new(rows * hidden * 2).unwrap(),
             output: DeviceBuf::new(rows * hidden * 2).unwrap(),
@@ -442,7 +444,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
 
                     // Experts, teacher-forced with the golden latent input and routes.
                     let golden_latent = f("routed_input");
-                    fx.moe.fill_table(&moe).unwrap();
+                    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
                     fx.upload(&fx.latent_input, &golden_latent);
                     fx.upload_i32(&fx.ids, &want_ids);
                     let want_w = f("topk_weights");
@@ -451,6 +453,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                         fx.moe.experts_decode(
                             &fx.stream,
                             &moe,
+                            &fx.expert_table,
                             fx.latent_input.as_ptr(),
                             fx.ids.as_ptr() as *const i32,
                             fx.wts.as_ptr() as *const f32,
@@ -463,6 +466,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                         fx.moe.experts_prefill(
                             &fx.stream,
                             &moe,
+                            &fx.expert_table,
                             fx.latent_input.as_ptr(),
                             fx.ids.as_ptr() as *const i32,
                             fx.wts.as_ptr() as *const f32,
@@ -525,14 +529,15 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
     let fin = forward.f32s("final_hidden").unwrap();
     fx.upload(&fx.input, &fin);
     let order: Vec<usize> = (0..rows).collect();
+    assert!(order.iter().all(|&r| r < rows));
+    fx.head.stage_rows(&order).unwrap();
     fx.head
-        .logits(
+        .project(
             &fx.stream,
             &fx.lt,
             &head,
             fx.input.as_ptr(),
-            rows,
-            &order,
+            order.len(),
             fx.logits.as_ptr() as *mut f32,
         )
         .unwrap();
@@ -545,14 +550,15 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
         let fin = f("final_hidden");
         fx.upload(&fx.input, &fin);
         let order = [0usize];
+        assert!(order.iter().all(|&r| r < 1));
+        fx.head.stage_rows(&order).unwrap();
         fx.head
-            .logits(
+            .project(
                 &fx.stream,
                 &fx.lt,
                 &head,
                 fx.input.as_ptr(),
-                1,
-                &order,
+                order.len(),
                 fx.logits.as_ptr() as *mut f32,
             )
             .unwrap();
@@ -789,11 +795,12 @@ fn ffn_negative_controls(
     fx.upload_i32(&fx.ids, &want_ids[..topk]);
     let want_w = f("topk_weights");
     fx.wts.copy_from_host(&want_w[..topk]).unwrap();
-    fx.moe.fill_table(&moe).unwrap();
+    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
     fx.moe
         .experts_decode(
             &fx.stream,
             &moe,
+            &fx.expert_table,
             fx.latent_input.as_ptr(),
             fx.ids.as_ptr() as *const i32,
             fx.wts.as_ptr() as *const f32,
@@ -819,14 +826,15 @@ fn ffn_negative_controls(
     let fin = forward.f32s("final_hidden").unwrap();
     fx.upload(&fx.input, &fin[hidden..2 * hidden]);
     let order = [0usize];
+    assert!(order.iter().all(|&r| r < 1));
+    fx.head.stage_rows(&order).unwrap();
     fx.head
-        .logits(
+        .project(
             &fx.stream,
             &fx.lt,
             &head,
             fx.input.as_ptr(),
-            1,
-            &order,
+            order.len(),
             fx.logits.as_ptr() as *mut f32,
         )
         .unwrap();
@@ -878,10 +886,11 @@ fn decode_row_invariance(
     let mut solo_vals: Vec<(Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> =
         Vec::new();
     let mut downs = Vec::new();
+    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
     for r in 0..4 {
         // Copy the target shortcut row into the reusable input buffer.
         fx.upload(&fx.input, &shortcut[r * hidden..(r + 1) * hidden]);
-        fx.moe.routed_decode(&fx.stream, &moe, fx.input.as_ptr(), 1).unwrap();
+        fx.moe.routed_decode(&fx.stream, &moe, &fx.expert_table, fx.input.as_ptr(), 1).unwrap();
         fx.stream.sync().unwrap();
         let router = fx.download_f32(&fx.moe.router_logits, experiments);
         let ids = fx.download_i32(&fx.moe.topk_ids, topk);
@@ -894,7 +903,7 @@ fn decode_row_invariance(
         downs.push(routed);
     }
     fx.upload(&fx.input, &shortcut[..4 * hidden]);
-    fx.moe.routed_decode(&fx.stream, &moe, fx.input.as_ptr(), 4).unwrap();
+    fx.moe.routed_decode(&fx.stream, &moe, &fx.expert_table, fx.input.as_ptr(), 4).unwrap();
     fx.stream.sync().unwrap();
     let router = fx.download_f32(&fx.moe.router_logits, 4 * experiments);
     let ids = fx.download_i32(&fx.moe.topk_ids, 4 * topk);
@@ -920,28 +929,30 @@ fn decode_row_invariance(
     let fin = forward.f32s("final_hidden").unwrap();
     fx.upload(&fx.input, &fin[..4 * hidden]);
     let one = [2usize];
+    assert!(one.iter().all(|&r| r < 4));
+    fx.head.stage_rows(&one).unwrap();
     fx.head
-        .logits(
+        .project(
             &fx.stream,
             &fx.lt,
             &head,
             fx.input.as_ptr(),
-            4,
-            &one,
+            one.len(),
             fx.logits.as_ptr() as *mut f32,
         )
         .unwrap();
     fx.stream.sync().unwrap();
     let solo_head = fx.download_f32(&fx.logits, cfg.vocab);
     let four = [0usize, 1, 2, 3];
+    assert!(four.iter().all(|&r| r < 4));
+    fx.head.stage_rows(&four).unwrap();
     fx.head
-        .logits(
+        .project(
             &fx.stream,
             &fx.lt,
             &head,
             fx.input.as_ptr(),
-            4,
-            &four,
+            four.len(),
             fx.logits.as_ptr() as *mut f32,
         )
         .unwrap();
@@ -990,7 +1001,7 @@ fn raw_w1_row_invariance(
         latent,
     )
     .unwrap();
-    fx.moe.fill_table(&moe).unwrap();
+    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
     let raw = DeviceBuf::new(rows_max * inter * 4).unwrap();
     let streams = [1usize, 2, 3, 16];
     let mut results: Vec<(usize, Vec<f32>)> = Vec::new();
@@ -1008,7 +1019,7 @@ fn raw_w1_row_invariance(
             &fx.stream,
             fx.moe.xq.as_ptr(),
             fx.moe.xs.as_ptr(),
-            fx.moe.table.as_ptr(),
+            fx.expert_table.as_ptr(),
             fx.moe.dst2src.as_ptr() as *const i32,
             fx.moe.pair_token.as_ptr() as *const i32,
             fx.moe.expert_list.as_ptr() as *const i32,
@@ -1391,12 +1402,13 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                         &format!("call{call}.block{block}.experts.in.0"),
                     );
                     fx.latent_input.copy_from_host(&latent_bits).unwrap();
-                    fx.moe.fill_table(&moe).unwrap();
+                    MoeWorkspace::fill_table(&moe, &fx.expert_table).unwrap();
                     if is_decode {
                         fx.moe
                             .experts_decode(
                                 &fx.stream,
                                 &moe,
+                                &fx.expert_table,
                                 fx.latent_input.as_ptr(),
                                 fx.moe.topk_ids.as_ptr() as *const i32,
                                 fx.moe.topk_weights.as_ptr() as *const f32,
@@ -1410,6 +1422,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                             .experts_prefill(
                                 &fx.stream,
                                 &moe,
+                                &fx.expert_table,
                                 fx.latent_input.as_ptr(),
                                 fx.moe.topk_ids.as_ptr() as *const i32,
                                 fx.moe.topk_weights.as_ptr() as *const f32,
@@ -1515,14 +1528,15 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
         assert_eq!(fin_bits.len(), cfg.hidden);
         fx.input.copy_from_host(&fin_bits).unwrap();
         let order = [0usize];
+        assert!(order.iter().all(|&r| r < 1));
+        fx.head.stage_rows(&order).unwrap();
         fx.head
-            .logits(
+            .project(
                 &fx.stream,
                 &fx.lt,
                 &head,
                 fx.input.as_ptr(),
-                1,
-                &order,
+                order.len(),
                 fx.logits.as_ptr() as *mut f32,
             )
             .unwrap();
