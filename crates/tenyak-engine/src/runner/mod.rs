@@ -674,7 +674,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.prefix_fingerprint(rt),
             Self::Inkling2(i) => i.prefix_fingerprint(rt),
-            Self::Nemo(_) => [0; 32],
+            Self::Nemo(n) => n.prefix_fingerprint(rt),
         }
     }
 

@@ -376,6 +376,57 @@ impl NemoRunner {
         }
     }
 
+    /// Checkpoint identity for benchmark provenance. NemoChonk has no prefix
+    /// store yet, so this hashes the checkpoint rather than a stored snapshot:
+    /// config fields, block pattern, shard manifest, KV geometry and the
+    /// (currently empty) drafter and aux-bank tags.
+    pub(crate) fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
+        let mut h = crate::fingerprint::base(rt.common_cfg.arch, &rt.model_cfg.quant, &rt.store.dir);
+        let c = &self.cfg;
+        for v in [
+            c.hidden,
+            c.dense,
+            c.vocab,
+            c.experts,
+            c.expert_topk,
+            c.expert_hidden,
+            c.expert_latent,
+            c.index_topk,
+            c.mtp_layers,
+            c.vision_layers,
+            c.max_context,
+        ] {
+            h.update_u64(v as u64);
+        }
+        h.update_u64(c.blocks.len() as u64);
+        for b in &c.blocks {
+            h.update_u64(b.sublayer as u64);
+            h.update_u64(match b.mixer {
+                NemoMixer::Gdp => 0,
+                NemoMixer::Sparse => 1,
+            });
+            let ffn = match b.ffn {
+                None => (0, 0),
+                Some(NemoFfn::Dense(l)) => (1, l as u64),
+                Some(NemoFfn::Moe) => (2, 0),
+            };
+            h.update_u64(ffn.0);
+            h.update_u64(ffn.1);
+        }
+        crate::fingerprint::shard_manifest(&mut h, &rt.store.shards);
+        crate::fingerprint::kv_geometry(
+            &mut h,
+            self.state.plan.dtype,
+            self.state.plan.kv_row,
+            0,
+            self.state.per_token_bytes(),
+            None,
+        );
+        h.update_u64(0); // no drafter in Batch 1
+        crate::fingerprint::aux_banks(&mut h, &[]);
+        h.finish()
+    }
+
     fn residual(
         &self,
         rt: &Runtime,
