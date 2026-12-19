@@ -779,7 +779,7 @@ fn attention_references(q: &[f32], cache: &[u8], selected: &[i32]) -> (Vec<f32>,
     }).collect();
     let mut math = Vec::new();
     let mut scaled_p = Vec::new();
-    for query in q.chunks_exact(256) {
+    for query in q.as_chunks::<256>().0 {
         let dots: Vec<f64> = keys.iter().map(|(k, _, _)| query.iter().zip(k).map(|(&a, b)| f64::from(a) * b).sum::<f64>() / 16.0).collect();
         let max = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let p: Vec<_> = dots.iter().map(|d| (d - max).exp()).collect();
