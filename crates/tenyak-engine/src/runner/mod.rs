@@ -21,7 +21,7 @@ use crate::prefixstore::Part;
 use crate::profile::{Profile, Stage};
 use crate::slots::{SlotState, SlotTable};
 use crate::spec::{ActiveDrafter, DrafterCaps};
-use crate::state::KvBank;
+use crate::kvpool::KvPages;
 use crate::vision::Grid;
 
 mod graph;
@@ -554,13 +554,13 @@ impl ModelRunner {
         delegate_runner!(self, runner => runner.state.paged)
     }
 
-    pub(crate) fn kv_banks_with<R>(&self, f: impl FnOnce(&[&KvBank]) -> R) -> R {
+    pub(crate) fn kv_banks_with<R>(&self, f: impl FnOnce(&[&dyn KvPages]) -> R) -> R {
         match self {
             Self::Qwen4(q) => match q.drafter.kv_bank() {
                 Some(h) => f(&[&q.state.qsa, h]),
                 None => f(&[&q.state.qsa]),
             },
-            Self::Nemo(_) => f(&[]),
+            Self::Nemo(n) => f(&[&n.state]),
             Self::Inkling2(i) => match i.drafter.kv_bank() {
                 Some(fk) => f(&[&i.state.global_kv, fk]),
                 None => f(&[&i.state.global_kv]),
@@ -582,7 +582,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.state.kv_remap_for_test(qi, slot, row),
             Self::Inkling2(i) => i.state.global_kv.kv_remap_for_test(qi, slot, row),
-            Self::Nemo(_) => Err("NemoChonk KV remap check is unavailable".into()),
+            Self::Nemo(n) => n.state.remap_for_test(qi, slot, row),
         }
     }
 

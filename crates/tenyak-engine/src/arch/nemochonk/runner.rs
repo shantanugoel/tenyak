@@ -676,6 +676,9 @@ impl NemoRunner {
             }
             positions.extend((start..start + g.len).map(|p| p as i32));
         }
+        for g in &groups {
+            rt.kv_ensure_banks(&[&self.state], self.state.slots, self.state.paged, g.slot, self.state.seq_len[g.slot] + g.len)?;
+        }
         rt.cap_slot = groups[0].slot;
         let max_vis = |pos: usize| {
             if pos <= self.cfg.index_topk {

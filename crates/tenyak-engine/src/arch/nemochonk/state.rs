@@ -394,6 +394,11 @@ impl StatePool {
         self.conv[gdp_index].at(0, slot)
     }
 
+    pub(crate) fn remap_for_test(&self, layer: usize, slot: usize, row: usize) -> Result<(), String> {
+        let bank = self.kv.as_ref().or(self.k.as_ref()).ok_or("missing NemoChonk KV bank")?;
+        bank.remap_for_test(layer, slot, row * self.plan.kv_row)
+    }
+
     pub(crate) fn per_slot_bytes(&self) -> (usize, usize) {
         let fixed = self.gdp_layers.len() * (2 * NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES);
         (fixed, self.per_token_bytes())
@@ -429,6 +434,15 @@ impl StatePool {
         v.push(("indexer", self.indexer.backing(), self.indexer.requested_bytes(), self.indexer.base()));
         v
     }
+}
+
+impl crate::kvpool::KvPages for StatePool {
+    fn kv_committed(&self, slot: usize) -> usize { self.committed(slot) }
+    fn kv_need(&self, slot: usize, end: usize) -> usize { self.need(slot, end) }
+    fn kv_fresh(&self, end: usize) -> usize { self.plan.bytes_at(end) }
+    fn kv_rows(&self, slot: usize) -> usize { self.rows(slot) }
+    fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> { self.commit(slot, end) }
+    fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> { self.trim(slot, keep) }
 }
 
 impl crate::slots::SlotState for StatePool {

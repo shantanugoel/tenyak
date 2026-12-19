@@ -454,7 +454,7 @@ fn main() {
     // before any thread exists, so that every thread inherits the mask and
     // the signals reach only the shutdown thread's sigwait
     let signal_set = signals::block_termination();
-    let a = parse();
+    let mut a = parse();
     // host-only mark: no CUDA call before masking, parsing and the memory plan
     tenyak_engine::memledger::mark_host("process_start");
     if let Some(rows) = a.kv_slot_floor {
@@ -508,6 +508,14 @@ fn main() {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
     });
+    let text_completions_only = model_cfg.common.arch == tenyak_model::ModelArch::NemoChonk;
+    if text_completions_only {
+        if a.prefix_cache_gb.is_some() || a.prefix_store_dir.is_some() {
+            eprintln!("NemoChonk prefix caching is unavailable in Batch 1");
+            std::process::exit(1);
+        }
+        a.prefix_cache = false;
+    }
     let drafter = tenyak_engine::drafter::resolve(
         &a.model,
         &model_cfg,
@@ -714,6 +722,7 @@ fn main() {
         (Arc::new(NoVideoProcessor), "none".to_string())
     };
     let mut api = Api::new(handle, tok, a.model_id.clone(), processor);
+    api.text_completions_only = text_completions_only;
     api.video = video;
     api.media = MediaPolicy {
         allow_remote: !a.no_remote_media,

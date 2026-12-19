@@ -113,9 +113,6 @@ impl Engine {
         let (kv_cache, kv_dtype, include_mtp) = (o.kv_pool, spec.kv_dtype(), o.drafter.head);
         let model_cfg = spec.model().clone();
         let common_cfg = model_cfg.common.clone();
-        if common_cfg.arch == ModelArch::NemoChonk && kv_cache.is_some() {
-            return Err("NemoChonk currently needs a dense KV cache".into());
-        }
         let warm = spec.warm();
 
         let policy = StorePolicy::from_config(&model_cfg, include_mtp);

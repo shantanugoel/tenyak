@@ -446,6 +446,16 @@ impl MemoryPlan {
         snapshot: &MemorySnapshot,
         policy: &MarginPolicy,
     ) -> Result<Self, PlanError> {
+        let nemo_policy;
+        let policy = if inputs.arch == PlanArch::NemoChonk {
+            nemo_policy = MarginPolicy {
+                startup_unmodeled: policy.startup_unmodeled.saturating_add(policy.optional_floor),
+                ..*policy
+            };
+            &nemo_policy
+        } else {
+            policy
+        };
         let mut layout = layout::build_layout(inputs)?;
         crate::memplan::plan::validate_phases(&layout.ledger, &layout.phases)
             .map_err(PlanError::Invalid)?;
@@ -1012,10 +1022,10 @@ impl MemoryPlan {
             let detail = plan.peak_summary();
             return Err(PlanError::DoesNotFit {
                 required_peak: plan.required_peak,
-                allowance: policy.startup_unmodeled,
+                allowance: plan.policy.startup_unmodeled,
                 available: avail,
                 deficit: plan.projections.required_deficit,
-                reason: format!("{reason}; {detail}; allowance={} bytes", policy.startup_unmodeled),
+                reason: format!("{reason}; {detail}; allowance={} bytes", plan.policy.startup_unmodeled),
             });
         }
         Ok(plan)

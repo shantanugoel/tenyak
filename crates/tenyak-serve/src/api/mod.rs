@@ -98,6 +98,7 @@ pub struct Api {
     pub worker: WorkerHandle,
     pub tok: Arc<Tokenizer>,
     pub model_id: String,
+    pub text_completions_only: bool,
     pub processor: Arc<dyn ImageProcessor>,
     pub video: Arc<dyn VideoProcessor>,
     /// Where media may be fetched from.
@@ -290,6 +291,7 @@ impl Api {
             worker,
             tok,
             model_id,
+            text_completions_only: false,
             processor,
             video: Arc::new(NoVideoProcessor),
             media: MediaPolicy::default(),
@@ -779,6 +781,11 @@ impl Handler for Api {
         let shape = |r: Response| if path.starts_with("/v1/messages") { anthropic::error_shape(r) } else { r };
         if !public && !self.authorised(req) {
             return conn.send(&shape(error(401, "authentication_error", "missing or wrong API key")));
+        }
+        if self.text_completions_only && req.method == "POST"
+            && matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses")
+        {
+            return conn.send(&shape(error(400, "invalid_request_error", "This model supports /v1/completions in Batch 1")));
         }
         let generate = req.method == "POST"
             && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses");
