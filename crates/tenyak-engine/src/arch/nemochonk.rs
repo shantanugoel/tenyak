@@ -3,7 +3,6 @@
 pub mod state;
 pub use state::{SparseLayerView, SparseStateView, StatePlan, StatePool};
 
-pub mod bench;
 pub(crate) mod ffn;
 pub(crate) mod gdp;
 pub(crate) mod head;

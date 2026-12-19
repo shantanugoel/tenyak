@@ -107,7 +107,9 @@ pub(in crate::checkkit::driver) fn run(
         let ffn_ok = super::nemo_ffn::run_real(cfg_nemo, &store, golden_dir);
         let sparse_ok = super::nemo_sparse::run_real(cfg_nemo, &store, golden_dir);
         real(cfg_nemo, &store, golden_dir);
-        if !(ffn_ok && sparse_ok) {
+        drop(store);
+        let trunk_ok = super::nemo_trunk::real(cfg_nemo, model_dir, golden_dir);
+        if !(ffn_ok && sparse_ok && trunk_ok) {
             std::process::exit(1);
         }
         return;
@@ -384,11 +386,13 @@ pub(in crate::checkkit::driver) fn run(
         println!("block {layer} reset history negative control mixer_out rel L2 {negative:.3e}");
     }
     ok &= tiny_ffn_ok && tiny_sparse_ok;
+    drop(store);
+    let trunk_ok = super::nemo_trunk::tiny(cfg_nemo, model_dir, golden_dir);
     println!(
         "NemoChonk GDP forwardcheck: {}",
         if ok { "PASS" } else { "FAIL" }
     );
-    if !ok {
+    if !ok || !trunk_ok {
         std::process::exit(1);
     }
 }

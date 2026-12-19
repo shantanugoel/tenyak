@@ -759,6 +759,46 @@ fn raw_bf16(golden: &Golden, name: &str) -> Vec<f32> {
     bf16_bits_to_f32(golden.raw(name).unwrap())
 }
 
+// With identical Q, K, V and selected positions, compare both CUDA paths to
+// a double-precision scalar softmax and to the fork's BF16 p*V-scale rule.
+fn attention_references(q: &[f32], cache: &[u8], selected: &[i32]) -> (Vec<f32>, Vec<f32>) {
+    use tenyak_cuda::f32_to_bf16;
+    fn e4m3(byte: u8) -> f64 {
+        let sign = if byte & 128 == 0 { 1.0 } else { -1.0 };
+        let exp = i32::from((byte >> 3) & 15);
+        let frac = f64::from(byte & 7) / 8.0;
+        if exp == 0 { sign * frac * 2f64.powi(-6) }
+        else { sign * (1.0 + frac) * 2f64.powi(exp - 7) }
+    }
+    let keys: Vec<_> = selected.iter().copied().filter(|&pos| pos >= 0).map(|pos| {
+        let row = &cache[pos as usize * 528..][..528];
+        let scale: Vec<_> = row[512..].as_chunks::<4>().0.iter().map(|p| f64::from(f32::from_le_bytes(*p))).collect();
+        let k: Vec<_> = row[..256].iter().enumerate().map(|(d, &b)| e4m3(b) * scale[d / 128]).collect();
+        let v: Vec<_> = row[256..512].iter().map(|&b| e4m3(b)).collect();
+        (k, v, [scale[2], scale[3]])
+    }).collect();
+    let mut math = Vec::new();
+    let mut scaled_p = Vec::new();
+    for query in q.chunks_exact(256) {
+        let dots: Vec<f64> = keys.iter().map(|(k, _, _)| query.iter().zip(k).map(|(&a, b)| f64::from(a) * b).sum::<f64>() / 16.0).collect();
+        let max = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let p: Vec<_> = dots.iter().map(|d| (d - max).exp()).collect();
+        let sum = p.iter().sum::<f64>();
+        for d in 0..256 {
+            let mut exact = 0.0;
+            let mut rounded = 0.0;
+            for (prob, (_, v, scales)) in p.iter().zip(&keys) {
+                let ps = prob * scales[d / 128];
+                exact += ps * v[d];
+                rounded += f64::from(bf16_to_f32(f32_to_bf16(ps as f32))) * v[d];
+            }
+            math.push((exact / sum) as f32);
+            scaled_p.push((rounded / sum) as f32);
+        }
+    }
+    (math, scaled_p)
+}
+
 fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> bool {
     let golden = Golden::open(&dir.join("text600.safetensors")).expect("text600 capture");
     let prompt: serde_json::Value =
@@ -863,6 +903,25 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
             let err = relative_l2(&got, &want);
             assert!(err.is_finite());
             dec = dec.max(err);
+            if block_index == 17 && (call == 1 || err >= dec) {
+                let decode_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
+                let q = tenyak_cuda::testutil::download(&ws.q, 4096);
+                let cache = device_bytes(state.kv, (pos + 1) * plan.kv_row);
+                let mut selected = vec![0; cfg.index_topk];
+                ws.selected.copy_to_host(&mut selected).unwrap();
+                let (exact, fork_rule) = attention_references(&q, &cache, &selected);
+                ws.finish_prefill(&stream, &lt, &w, state, 0, ws.selected.as_ptr().cast(), 1, output.as_ptr()).unwrap();
+                stream.sync().unwrap();
+                let prefill_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
+                let pre_mixer = tenyak_cuda::testutil::download(&output, hidden);
+                let paths = relative_l2(&decode_attn, &prefill_attn);
+                let dec_math = relative_l2(&decode_attn, &exact);
+                let pre_math = relative_l2(&prefill_attn, &exact);
+                let fork_math = relative_l2(&fork_rule, &exact);
+                let pre_ref = relative_l2(&pre_mixer, &want);
+                println!("text600 sparse block 17 call{call} identical Q/K/V: attention decode/prefill {paths:.3e}, relative to f64 decode {dec_math:.3e}, prefill {pre_math:.3e}, fork rounding {fork_math:.3e}; mixer vs fork decode {err:.3e}, prefill {pre_ref:.3e}");
+                ok &= paths <= 5e-3 && dec_math <= 5e-3 && pre_math <= 5e-3;
+            }
         }
         worst_dec = worst_dec.max(dec);
         println!(

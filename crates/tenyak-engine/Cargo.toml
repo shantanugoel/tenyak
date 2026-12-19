@@ -35,7 +35,3 @@ path = "src/bin/visioncheck.rs"
 
 [lints]
 workspace = true
-
-[[bin]]
-name = "nemobench"
-path = "src/bin/nemobench.rs"

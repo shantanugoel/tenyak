@@ -259,6 +259,7 @@ pub struct NemoRunner {
     embed: usize,
     readout: Read,
     expert_tables_ready: bool,
+    pub(crate) capture_stream_tail: bool,
     last_rows: usize,
     pub(crate) state: StatePool,
     pub(crate) ws: Workspace,
@@ -358,6 +359,7 @@ impl NemoRunner {
             ws,
             drafter: ActiveDrafter::default(),
             expert_tables_ready: false,
+            capture_stream_tail: false,
             last_rows: 0,
         })
     }
@@ -425,6 +427,15 @@ impl NemoRunner {
         }
     }
 
+    fn cap(&self, rt: &Runtime, name: &str, data: *mut c_void, n: usize) {
+        if !self.capture_stream_tail {
+            rt.cap(name, data, n);
+        } else if name.contains(".streams_after_") {
+            let width = self.cfg.hidden * C::STREAMS;
+            rt.cap(name, data.wrapping_byte_add((n - width) * 2), width);
+        }
+    }
+
     fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
         let s = &rt.stream;
         let h = self.cfg.hidden;
@@ -448,7 +459,7 @@ impl NemoRunner {
             "embedding",
             ops::gather_rows(s, rt.store.device_ptr(self.embed)?, ids, input, t, h),
         )?;
-        rt.cap("embedding", input, t * h);
+        self.cap(rt, "embedding", input, t * h);
         cuda(
             "embedding streams",
             ops::repeat_streams(s, input, self.ws.streams.as_ptr(), t, h, C::STREAMS),
@@ -457,9 +468,10 @@ impl NemoRunner {
         let (mut gdp_index, mut sparse_index) = (0, 0);
         for (i, (spec, block)) in self.cfg.blocks.iter().zip(&self.blocks).enumerate() {
             let sub = spec.sublayer;
-            rt.cap(&format!("block.{i}.entry.mixer_normed"), input, t * h);
+            self.cap(rt, &format!("block.{i}.entry.mixer_normed"), input, t * h);
             if block.shortcut.is_some() {
-                rt.cap(
+                self.cap(
+                    rt,
                     &format!("block.{i}.entry.shortcut_normed"),
                     self.ws.shortcut.as_ptr(),
                     t * h,
@@ -519,16 +531,17 @@ impl NemoRunner {
                     rt.gmark(Stage::QsaAttention);
                 }
             }
-            rt.cap(&format!("block.{i}.mixer_out"), update, t * h);
+            self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
             let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
             if let Some((ffn_read, ffn_write)) = &block.ffn {
                 self.residual(rt, t, mixer_write, ffn_read, None, input)?;
-                rt.cap(
+                self.cap(
+                    rt,
                     &format!("block.{i}.streams_after_mixer"),
                     self.ws.streams.as_ptr(),
                     t * C::STREAMS * h,
                 );
-                rt.cap(&format!("block.{i}.ffn_input"), input, t * h);
+                self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
                 let (prefix, extra) = match spec.ffn.expect("FFN connection") {
                     NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
                     NemoFfn::Moe => {
@@ -546,36 +559,40 @@ impl NemoRunner {
                                 t,
                             )?;
                         }
-                        rt.cap_f32(
-                            &format!("block.{i}.router_logits"),
-                            moe.router_logits.as_ptr(),
-                            t * self.cfg.experts,
-                        );
-                        rt.cap_i32(
-                            &format!("block.{i}.topk_ids"),
-                            moe.topk_ids.as_ptr(),
-                            t * self.cfg.expert_topk,
-                        );
-                        rt.cap_f32(
-                            &format!("block.{i}.topk_weights"),
-                            moe.topk_weights.as_ptr(),
-                            t * self.cfg.expert_topk,
-                        );
-                        rt.cap(
-                            &format!("block.{i}.routed_input"),
-                            moe.latent_in.as_ptr(),
-                            t * self.cfg.expert_latent,
-                        );
-                        rt.cap_f32(
-                            &format!("block.{i}.routed_weighted"),
-                            moe.latent_sum.as_ptr(),
-                            t * self.cfg.expert_latent,
-                        );
-                        rt.cap(
-                            &format!("block.{i}.routed_output"),
-                            moe.routed_out.as_ptr(),
-                            t * h,
-                        );
+                        if !self.capture_stream_tail {
+                            rt.cap_f32(
+                                &format!("block.{i}.router_logits"),
+                                moe.router_logits.as_ptr(),
+                                t * self.cfg.experts,
+                            );
+                            rt.cap_i32(
+                                &format!("block.{i}.topk_ids"),
+                                moe.topk_ids.as_ptr(),
+                                t * self.cfg.expert_topk,
+                            );
+                            rt.cap_f32(
+                                &format!("block.{i}.topk_weights"),
+                                moe.topk_weights.as_ptr(),
+                                t * self.cfg.expert_topk,
+                            );
+                            self.cap(
+                                rt,
+                                &format!("block.{i}.routed_input"),
+                                moe.latent_in.as_ptr(),
+                                t * self.cfg.expert_latent,
+                            );
+                            rt.cap_f32(
+                                &format!("block.{i}.routed_weighted"),
+                                moe.latent_sum.as_ptr(),
+                                t * self.cfg.expert_latent,
+                            );
+                            self.cap(
+                                rt,
+                                &format!("block.{i}.routed_output"),
+                                moe.routed_out.as_ptr(),
+                                t * h,
+                            );
+                        }
                         (
                             format!("layers.{sub}.shared_experts"),
                             moe.routed_out.as_ptr(),
@@ -595,23 +612,26 @@ impl NemoRunner {
                 } else {
                     "shared_output"
                 };
-                rt.cap(&format!("block.{i}.{capture}"), update, t * h);
+                self.cap(rt, &format!("block.{i}.{capture}"), update, t * h);
                 self.next_reads(rt, batch, i + 1, Some(ffn_write.launch(rt, update, extra)?))?;
-                rt.cap(
+                self.cap(
+                    rt,
                     &format!("block.{i}.streams_after_ffn"),
                     self.ws.streams.as_ptr(),
                     t * C::STREAMS * h,
                 );
             } else {
                 self.next_reads(rt, batch, i + 1, mixer_write)?;
-                rt.cap(
+                self.cap(
+                    rt,
                     &format!("block.{i}.streams_after_mixer"),
                     self.ws.streams.as_ptr(),
                     t * C::STREAMS * h,
                 );
             }
         }
-        rt.cap(
+        self.cap(
+            rt,
             "final_hidden",
             self.ws
                 .hidden
@@ -677,7 +697,13 @@ impl NemoRunner {
             positions.extend((start..start + g.len).map(|p| p as i32));
         }
         for g in &groups {
-            rt.kv_ensure_banks(&[&self.state], self.state.slots, self.state.paged, g.slot, self.state.seq_len[g.slot] + g.len)?;
+            rt.kv_ensure_banks(
+                &[&self.state],
+                self.state.slots,
+                self.state.paged,
+                g.slot,
+                self.state.seq_len[g.slot] + g.len,
+            )?;
         }
         rt.cap_slot = groups[0].slot;
         let max_vis = |pos: usize| {
