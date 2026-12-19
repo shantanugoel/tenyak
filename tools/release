@@ -635,6 +635,13 @@ def build_report(root, args):
     regressions.sort()
     policy_mismatches.sort()
     headline_drift.sort()
+    skipped = [
+        f"{mid} ({catalog['models'][mid]['label']})"
+        for mid in catalog["model_order"]
+        if "perf" not in catalog["models"][mid]["stages"]
+    ]
+    if skipped:
+        print("skipping models with no perf stage: " + ", ".join(skipped))
     verdict = "FAIL" if failures else "PASS"
     out = {
         "version": version,
