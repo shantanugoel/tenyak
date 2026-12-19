@@ -580,7 +580,7 @@ fn bf16_check(
     // E4M3 KV stores 4 significant bits (half-ulp 2^-4); a bf16 cache is the
     // unrounded projection, so the mixer difference is bounded by 2x that.
     let bf16_kv_bound = 1.0 / 16.0;
-    let ok = idx_bad == 0
+    let mut ok = idx_bad == 0
         && k_bad == 0
         && v_bad == 0
         && mix_err.is_finite()
@@ -589,6 +589,89 @@ fn bf16_check(
         "block {block_index} bf16 KV rows: indexer mismatch {idx_bad}, K bank mismatch {k_bad}, V bank mismatch {v_bad}, mixer_out rel L2 {mix_err:.3e} <= {bf16_kv_bound:.1e}: {}",
         if ok { "PASS" } else { "FAIL" }
     );
+    // A short-context decode selects fewer positions than the tile width, so
+    // the selection has -1 padding rows.  Poison the row just before the bank
+    // with NaN: a decode that read row -1 instead of zero-filling would put
+    // NaN into V for those masked positions and fail the bound below.
+    let short = (cfg.index_topk / 2).max(1);
+    let short_plan = StatePlan::with_granularity(
+        cfg,
+        1,
+        ws.max_len,
+        false,
+        tenyak_cuda::kernels::KvDtype::Bf16,
+        1,
+    )
+    .unwrap();
+    let short_pool = StatePool::build(cfg, &short_plan).unwrap();
+    let bytes = ws.max_len * 512 + 512;
+    let kbuf = DeviceBuf::new(bytes).unwrap();
+    let vbuf = DeviceBuf::new(bytes).unwrap();
+    let mut poison = vec![0u8; bytes];
+    for c in 0..256 {
+        poison[2 * c..2 * c + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+    }
+    kbuf.copy_from_host(&poison).unwrap();
+    vbuf.copy_from_host(&poison).unwrap();
+    let mut poison_state = short_pool.sparse_layer(0);
+    poison_state.k = unsafe { (kbuf.as_ptr() as *mut u8).add(512).cast() };
+    poison_state.v = unsafe { (vbuf.as_ptr() as *mut u8).add(512).cast() };
+    input.copy_from_host(&to_bf16(&x[..short * hidden])).unwrap();
+    ws.prefill(
+        &stream,
+        &lt,
+        weights,
+        poison_state,
+        0,
+        input.as_ptr(),
+        output.as_ptr(),
+        0,
+        short,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    input
+        .copy_from_host(&to_bf16(&x[short * hidden..(short + 1) * hidden]))
+        .unwrap();
+    let slots = DeviceBuf::new(4).unwrap();
+    let positions = DeviceBuf::new(4).unwrap();
+    slots.copy_from_host(&[0i32]).unwrap();
+    positions.copy_from_host(&[short as i32]).unwrap();
+    ws.decode(
+        &stream,
+        &lt,
+        weights,
+        poison_state,
+        input.as_ptr(),
+        output.as_ptr(),
+        1,
+        slots.as_ptr().cast(),
+        positions.as_ptr().cast(),
+        short + 1,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let got_sel = {
+        let mut v = vec![0i32; cfg.index_topk];
+        ws.selected.copy_to_host(&mut v).unwrap();
+        v
+    };
+    let want_sel = golden
+        .i32s(&format!("block.{block_index}.selected_positions"))
+        .unwrap();
+    let want_row = &want_sel[short * cfg.index_topk..(short + 1) * cfg.index_topk];
+    let sel_ok = got_sel == want_row;
+    let got_dec = tenyak_cuda::testutil::download(&output, hidden);
+    let want_dec = &want_mix[short * hidden..(short + 1) * hidden];
+    let dec_err = relative_l2(&got_dec, want_dec);
+    let dec_ok = got_dec.iter().all(|v| v.is_finite())
+        && dec_err.is_finite()
+        && dec_err <= bf16_kv_bound;
+    println!(
+        "block {block_index} bf16 KV short decode (pos {short}): selection exact {sel_ok}, mixer_out rel L2 {dec_err:.3e} <= {bf16_kv_bound:.1e}: {}",
+        if sel_ok && dec_ok { "PASS" } else { "FAIL" }
+    );
+    ok &= sel_ok && dec_ok;
     ok
 }
 

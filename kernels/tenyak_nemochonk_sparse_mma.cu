@@ -348,12 +348,17 @@ __device__ __forceinline__ void load_kv_tile_bf16(const AttnSmem &s, const bf16 
     const bf16 *kb = k_cache + ((size_t)slot * (size_t)slot_bytes) / 2;
     const bf16 *vb = v_cache + ((size_t)slot * (size_t)slot_bytes) / 2;
     // Each row is 256 bf16 = 512 B; copy in 16-byte chunks through 64 rows.
+    // A -1 selection row (padding past the valid positions) must be zeroed, not
+    // loaded: reading row -1 would walk before the slot's bank.
     for (int e = tid; e < TileKeys * 32; e += AttnNT) {
         const int row = e >> 5, ch = e & 31;
-        const int p = (row < nt) ? s.pos[row] : 0;
-        const bool ok = row < nt;
-        ty_cp_async_16(&s.k[(size_t)row * AttnKRow + ch * 8], kb + (size_t)p * AttnD + ch * 8, ok);
-        ty_cp_async_16(&s.v[(size_t)row * AttnKRow + ch * 8], vb + (size_t)p * AttnD + ch * 8, ok);
+        const int p = s.pos[row];
+        const bool ok = row < nt && p >= 0;
+        const int src_row = ok ? p : 0;
+        ty_cp_async_16(&s.k[(size_t)row * AttnKRow + ch * 8],
+                       kb + (size_t)src_row * AttnD + ch * 8, ok);
+        ty_cp_async_16(&s.v[(size_t)row * AttnKRow + ch * 8],
+                       vb + (size_t)src_row * AttnD + ch * 8, ok);
     }
     ty_cp_async_commit();
     ty_cp_async_wait<0>();
