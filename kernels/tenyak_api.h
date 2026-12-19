@@ -81,8 +81,8 @@ int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair_token, int
                          int *used_count, int rows, int topk, int experts, void *stream);
 int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const void *table,
                               const int *dst2src, const int *pair_token, const int *list,
-                              const int *used_count, void *out_q, void *out_s, int n, int k,
-                              int max_used, void *stream);
+                              const int *used_count, void *out_q, void *out_s, float *raw,
+                              int n, int k, int max_used, void *stream);
 int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *table,
                               const int *dst2src, const int *list, const int *used_count,
                               float *out, int n, int k, int max_used, void *stream);

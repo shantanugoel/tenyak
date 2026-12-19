@@ -565,6 +565,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
 
     // Decode row invariance: each row alone equals the same row in a batch of 4.
     let inv = decode_row_invariance(cfg, store, &forward, &mut fx);
+    let raw_w1 = raw_w1_row_invariance(cfg, store, &forward, &mut fx);
     let b0 = cfg
         .blocks
         .iter()
@@ -644,6 +645,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
     let ok = errs.ok
         && ids_all_equal
         && exact
+        && raw_w1
         && negative_ok
         && fx.fp8_checked > 0
         && fx.fp8_blocks > 0;
@@ -778,6 +780,101 @@ fn decode_row_invariance(
         "head row selection",
         &batch_head[2 * cfg.vocab..3 * cfg.vocab],
         &solo_head,
+    );
+    ok
+}
+
+/// Raw fp32 w1 sums for 1, 2, 3 and 16 rows sharing one expert must be
+/// bit-identical row by row: the grouped decode kernel may not change its
+/// arithmetic with the number of rows in the expert's group.
+fn raw_w1_row_invariance(
+    cfg: &C,
+    store: &ModelStore,
+    forward: &Golden,
+    fx: &mut TinyFixture,
+) -> bool {
+    let block = cfg
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.ffn == Some(NemoFfn::Moe))
+        .map(|(i, _)| i)
+        .unwrap();
+    let spec = &cfg.blocks[block];
+    let layer = spec.sublayer;
+    let moe = MoeWeights::resolve(store, layer, cfg).unwrap();
+    let latent = cfg.expert_latent;
+    let inter = cfg.expert_hidden;
+    let rows_max = 16usize;
+    let routed = forward
+        .f32s(&format!("block.{block}.routed_input"))
+        .unwrap();
+    fx.upload(&fx.latent_input, &routed[..rows_max * latent]);
+    nemochonk::mxfp8_quant(
+        &fx.stream,
+        fx.latent_input.as_ptr(),
+        fx.moe.xq.as_ptr(),
+        fx.moe.xs.as_ptr(),
+        rows_max,
+        latent,
+    )
+    .unwrap();
+    fx.moe.fill_table(&moe).unwrap();
+    let raw = DeviceBuf::new(rows_max * inter * 4).unwrap();
+    let streams = [1usize, 2, 3, 16];
+    let mut results: Vec<(usize, Vec<f32>)> = Vec::new();
+    for &cnt in &streams {
+        let idx: Vec<i32> = (0..cnt as i32).collect();
+        fx.moe.dst2src.copy_from_host(&idx[..cnt]).unwrap();
+        fx.moe.pair_token.copy_from_host(&idx[..cnt]).unwrap();
+        fx.moe
+            .expert_list
+            .copy_from_host(&[0i32, 0, cnt as i32])
+            .unwrap();
+        fx.moe.used_count.copy_from_host(&[1i32]).unwrap();
+        raw.zero().unwrap();
+        nemochonk::experts_decode_w1(
+            &fx.stream,
+            fx.moe.xq.as_ptr(),
+            fx.moe.xs.as_ptr(),
+            fx.moe.table.as_ptr(),
+            fx.moe.dst2src.as_ptr() as *const i32,
+            fx.moe.pair_token.as_ptr() as *const i32,
+            fx.moe.expert_list.as_ptr() as *const i32,
+            fx.moe.used_count.as_ptr() as *const i32,
+            fx.moe.mid_q.as_ptr(),
+            fx.moe.mid_s.as_ptr(),
+            raw.as_ptr() as *mut f32,
+            inter,
+            latent,
+            1,
+        )
+        .unwrap();
+        fx.stream.sync().unwrap();
+        let mut vals = vec![0f32; cnt * inter];
+        raw.copy_to_host(&mut vals[..cnt * inter]).unwrap();
+        results.push((cnt, vals));
+    }
+    let (_, base) = results.last().unwrap();
+    let finite = results
+        .iter()
+        .all(|(_, v)| v.iter().all(|x| x.is_finite()));
+    let nonzero = base.iter().any(|x| x.abs() > 0.0);
+    let mut diffs = 0usize;
+    for (cnt, vals) in &results {
+        for r in 0..*cnt {
+            let want = &base[r * inter..(r + 1) * inter];
+            let got = &vals[r * inter..(r + 1) * inter];
+            diffs += got
+                .iter()
+                .zip(want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+    }
+    let ok = finite && nonzero && diffs == 0;
+    println!(
+        "NemoChonk tiny expert decode raw w1 sums row-invariant for 1/2/3/16 rows: {ok} (finite {finite}, nonzero {nonzero}, differing bits {diffs})"
     );
     ok
 }

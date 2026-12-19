@@ -709,6 +709,10 @@ __global__ __launch_bounds__(256) void k_nemo_decode_group(
     }
 }
 
+// 32 E2M1 codes (16 packed bytes, even in the low nibble) expanded to floats,
+// and the 32-value dot product with E4M3 inputs.  dot32_mxfp4_fp8 (the one-row
+// path) adds in the same ascending order as dot32_values, so both paths give
+// the same fp32 sum for every row.
 __device__ __forceinline__ void unpack_mxfp4_32(const uint4 &wpack, float wf[32]) {
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
@@ -734,34 +738,13 @@ __device__ __forceinline__ float dot32_values(const uint4 &x0, const uint4 &x1,
     return s;
 }
 
-__device__ __forceinline__ void unpack_mxfp4_8(uint32_t wpack, float wf[8]) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t byte = (wpack >> (8u * (uint32_t)i)) & 0xffu;
-        wf[2 * i] = nemo::e2m1_value(byte & 0xfu);
-        wf[2 * i + 1] = nemo::e2m1_value(byte >> 4);
-    }
-}
-
-__device__ __forceinline__ float dot8_values(const uint2 &x, const float wf[8]) {
-    const uint2 xv = x;
-    const uint16_t *xp = reinterpret_cast<const uint16_t *>(&xv);
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 fx = nemo::fp8x2_to_f32(xp[i]);
-        s = fmaf(fx.x, wf[2 * i], s);
-        s = fmaf(fx.y, wf[2 * i + 1], s);
-    }
-    return s;
-}
-
+template <bool Raw>
 __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
     const ExpertPtrs *__restrict__ table, const int *__restrict__ dst2src,
     const int *__restrict__ pair_token, const int *__restrict__ list,
     const int *__restrict__ used_count, uint8_t *__restrict__ out_q,
-    uint8_t *__restrict__ out_s, int n, int k, int max_used) {
+    uint8_t *__restrict__ out_s, float *__restrict__ raw, int n, int k, int max_used) {
     const int j = blockIdx.y;
     if (j >= max_used || j >= used_count[0]) return;
     const int e = list[3 * j];
@@ -774,7 +757,6 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
     const int nwarps = blockDim.x >> 5;
     const int k32 = k >> 5;
     const int chunks = k32;
-    const int chunks8 = k >> 3;
 
     __shared__ float sY[64][nemo::MaxDecodeRows];
     __shared__ int s_pair[nemo::MaxDecodeRows];
@@ -853,39 +835,21 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
             float acc[nemo::MaxDecodeRows];
 #pragma unroll
             for (int p = 0; p < nemo::MaxDecodeRows; ++p) acc[p] = 0.f;
-            if (chunks >= 32) {
-                for (int c = lane; c < chunks; c += 32) {
-                    const uint4 wv = __ldcs(reinterpret_cast<const uint4 *>(wr + c * 16));
-                    float wf[32];
-                    unpack_mxfp4_32(wv, wf);
-                    const float wsv = sr[c];
-                    for (int p = 0; p < cnt; ++p) {
-                        const int xr = s_row[p];
-                        const uint4 x0 =
-                            *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32);
-                        const uint4 x1 =
-                            *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32 + 16);
-                        const float d = dot32_values(x0, x1, wf);
-                        const float sp =
-                            nemo::scale_product(xs[(size_t)xr * k32 + c], wsv);
-                        acc[p] = fmaf(d, sp, acc[p]);
-                    }
-                }
-            } else {
-                for (int c = lane; c < chunks8; c += 32) {
-                    const uint32_t wv = *reinterpret_cast<const uint32_t *>(wr + c * 4);
-                    float wf[8];
-                    unpack_mxfp4_8(wv, wf);
-                    const int blk = c >> 2;
-                    const float wsv = sr[blk];
-                    for (int p = 0; p < cnt; ++p) {
-                        const int xr = s_row[p];
-                        const uint2 xv =
-                            *reinterpret_cast<const uint2 *>(xq + (size_t)xr * k + c * 8);
-                        const float sp =
-                            nemo::scale_product(xs[(size_t)xr * k32 + blk], wsv);
-                        acc[p] = fmaf(dot8_values(xv, wf), sp, acc[p]);
-                    }
+            for (int c = lane; c < chunks; c += 32) {
+                const uint4 wv = __ldcs(reinterpret_cast<const uint4 *>(wr + c * 16));
+                float wf[32];
+                unpack_mxfp4_32(wv, wf);
+                const float wsv = sr[c];
+                for (int p = 0; p < cnt; ++p) {
+                    const int xr = s_row[p];
+                    const uint4 x0 =
+                        *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32);
+                    const uint4 x1 =
+                        *reinterpret_cast<const uint4 *>(xq + (size_t)xr * k + c * 32 + 16);
+                    const float d = dot32_values(x0, x1, wf);
+                    const float sp =
+                        nemo::scale_product(xs[(size_t)xr * k32 + c], wsv);
+                    acc[p] = fmaf(d, sp, acc[p]);
                 }
             }
             for (int p = 0; p < cnt; ++p) {
@@ -911,6 +875,11 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
         uint8_t e8;
         nemo::quantize_block32(vals, q32, e8);
         const int orig = s_pair[p];
+        if constexpr (Raw) {
+#pragma unroll
+            for (int i = 0; i < 32; ++i)
+                raw[(size_t)orig * n + col + i] = sY[sub * 32 + i][p];
+        }
         uint8_t *dst = out_q + (size_t)orig * n + col;
         *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(q32);
         *reinterpret_cast<uint4 *>(dst + 16) = *reinterpret_cast<const uint4 *>(q32 + 16);
@@ -1185,12 +1154,20 @@ extern "C" int ty_nemo_expert_list(const int *expert_count, const int *expert_of
 extern "C" int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const void *table,
                                          const int *dst2src, const int *pair_token,
                                          const int *list, const int *used_count, void *out_q,
-                                         void *out_s, int n, int k, int max_used, void *stream) {
+                                         void *out_s, float *raw, int n, int k, int max_used,
+                                         void *stream) {
     if (max_used <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (n % 32) != 0) return -1;
     const dim3 grid((n + 63) / 64, max_used);
-    k_nemo_experts_decode_w1<<<grid, 512, 0, (cudaStream_t)stream>>>(
-        (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src, pair_token,
-        list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, n, k, max_used);
+    if (raw)
+        k_nemo_experts_decode_w1<true><<<grid, 512, 0, (cudaStream_t)stream>>>(
+            (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src,
+            pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, raw, n, k,
+            max_used);
+    else
+        k_nemo_experts_decode_w1<false><<<grid, 512, 0, (cudaStream_t)stream>>>(
+            (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src,
+            pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, raw, n, k,
+            max_used);
     return (int)cudaGetLastError();
 }
 

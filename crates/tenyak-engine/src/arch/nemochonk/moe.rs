@@ -414,6 +414,7 @@ impl MoeWorkspace {
                 self.used_count.as_ptr() as *const i32,
                 self.mid_q.as_ptr(),
                 self.mid_s.as_ptr(),
+                ptr::null_mut(),
                 self.inter,
                 self.latent,
                 p,
