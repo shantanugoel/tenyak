@@ -124,6 +124,8 @@ class ReleaseTest(unittest.TestCase):
             hl = tomllib.load(f)
         dirs = {}
         for pid in self.catalog["model_order"]:
+            if "perf" not in self.catalog["models"][pid]["stages"]:
+                continue
             preset = self.catalog["presets"][pid]
             model = self.catalog["models"][pid]["path"]
             for kv, max_len in preset["max_context_tokens"].items():
