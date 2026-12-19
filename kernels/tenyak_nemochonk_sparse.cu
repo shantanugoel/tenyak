@@ -4,6 +4,7 @@
 #include "tenyak_api.h"
 #include "ty_common.cuh"
 #include "tenyak_nemochonk.cuh"
+#include "tenyak_qsa_common.cuh"
 #include <math_constants.h>
 
 namespace {
@@ -421,38 +422,6 @@ __global__ __launch_bounds__(128) void k_nemo_sparse_cache_write(
     }
 }
 
-__device__ __forceinline__ int nemo_block_sum(int v, int *sw, int nwarps, int tid, int lane,
-                                              int warp) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-    if (lane == 0) sw[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        int t = (lane < nwarps) ? sw[lane] : 0;
-        for (int off = 16; off > 0; off >>= 1) t += __shfl_xor_sync(0xffffffffu, t, off);
-        if (lane == 0) sw[0] = t;
-    }
-    __syncthreads();
-    const int total = sw[0];
-    __syncthreads();
-    return total;
-}
-
-__device__ __forceinline__ int nemo_block_max(int v, int *sw, int nwarps, int tid, int lane,
-                                              int warp) {
-    for (int off = 16; off > 0; off >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
-    if (lane == 0) sw[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        int t = (lane < nwarps) ? sw[lane] : INT_MIN;
-        for (int off = 16; off > 0; off >>= 1) t = max(t, __shfl_xor_sync(0xffffffffu, t, off));
-        if (lane == 0) sw[0] = t;
-    }
-    __syncthreads();
-    const int total = sw[0];
-    __syncthreads();
-    return total;
-}
-
 __device__ __forceinline__ int nemo_block_scan_fast(int v, int *sw, int tid, int nth, int &total) {
     const int lane = tid & 31, warp = tid >> 5;
     const int nw = nth >> 5;
@@ -625,8 +594,8 @@ __device__ __forceinline__ void sel_hist_pick(int *hist, int *sw, int tid, int n
         }
         pref += h;
     }
-    const int found = nemo_block_max(my_found, sw, nwarps, tid, lane, warp);
-    const int higher = nemo_block_sum(my_add, sw, nwarps, tid, lane, warp);
+    const int found = block_max_int(my_found, sw, nwarps, tid, lane, warp);
+    const int higher = block_sum_int(my_add, sw, nwarps, tid, lane, warp);
     __syncthreads();
     *found_out = found;
     *higher_out = higher;
