@@ -216,7 +216,7 @@ impl PlanInputs {
         match &self.drafter {
             DrafterInfo::CheckpointOwn => match self.arch {
                 PlanArch::Qwen4Moe => self.qwen.as_ref().is_some_and(|q| q.has_mtp),
-                PlanArch::NemoChonk => false,
+                PlanArch::NemoChonk => self.nemo.as_ref().is_some_and(|n| n.mtp_layers > 0),
                 PlanArch::Inkling2Loop => self.inkling.as_ref().is_some_and(|i| i.mtp.is_some() && i.has_fuse),
             },
             DrafterInfo::Dflash2(d) => match self.arch {

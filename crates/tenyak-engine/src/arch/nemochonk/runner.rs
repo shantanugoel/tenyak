@@ -12,7 +12,7 @@ use tenyak_model::{ModelConfig, ModelStore};
 
 use super::{
     ffn::{FfnWeights, FfnWorkspace},
-    gdp::{GdpBanks, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
+    gdp::{self, GdpBanks, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
     head::{HeadWeights, HeadWorkspace},
     moe::{MoeWeights, MoeWorkspace},
     sparse::{SparseWeights, SparseWorkspace},
@@ -117,6 +117,7 @@ pub(crate) struct Workspace {
     ffn: Option<FfnWorkspace>,
     moe: Option<MoeWorkspace>,
     head: HeadWorkspace,
+    record: Option<DeviceBuf>,
     bytes: usize,
 }
 
@@ -140,11 +141,32 @@ fn trunk_rows(cfg: &C, max_tokens: usize, logits_rows: usize) -> BufTable {
     )
 }
 
+pub(crate) fn record_rows() -> usize {
+    ROW_INVARIANT_MAX_T
+}
+
+fn record_bytes(cfg: &C) -> usize {
+    let layers = cfg
+        .blocks
+        .iter()
+        .filter(|b| b.mixer == NemoMixer::Gdp)
+        .count();
+    layers * record_rows() * gdp::PROJECTION * 2
+}
+
+fn record_table(cfg: &C) -> BufTable {
+    BufTable::from_rows(
+        "nemochonk verify record",
+        [BufRow::device("record", record_bytes(cfg).max(4))],
+    )
+}
+
 pub(crate) fn workspace_tables(
     cfg: &C,
     max_tokens: usize,
     max_len: usize,
     logits_rows: usize,
+    with_record: bool,
 ) -> Vec<BufTable> {
     let mut tables = vec![
         trunk_rows(cfg, max_tokens, logits_rows),
@@ -185,11 +207,20 @@ pub(crate) fn workspace_tables(
                 .map(|i| BufRow::device_at("table", i, cfg.experts * 4 * size_of::<u64>())),
         ));
     }
+    if with_record && record_bytes(cfg) > 0 {
+        tables.push(record_table(cfg));
+    }
     tables
 }
 
 impl Workspace {
-    fn new(cfg: &C, max_tokens: usize, max_len: usize, logits_rows: usize) -> Result<Self, String> {
+    fn new(
+        cfg: &C,
+        max_tokens: usize,
+        max_len: usize,
+        logits_rows: usize,
+        with_record: bool,
+    ) -> Result<Self, String> {
         let table = trunk_rows(cfg, max_tokens, logits_rows);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut alloc = |name| cur.alloc_device(name, None).map_err(|e| e.to_string());
@@ -246,7 +277,18 @@ impl Workspace {
                 .then(|| MoeWorkspace::new(cfg, max_tokens))
                 .transpose()?,
             head: HeadWorkspace::new(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden)?,
-            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows)
+            record: (with_record && record_bytes(cfg) > 0)
+                .then(|| {
+                    let table = record_table(cfg);
+                    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                    let buf = cur
+                        .alloc_device("record", None)
+                        .map_err(|e| e.to_string())?;
+                    cur.finish().map_err(|e| e.to_string())?;
+                    Ok::<_, String>(buf)
+                })
+                .transpose()?,
+            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows, with_record)
                 .iter()
                 .map(|t| {
                     t.total(BufBacking::Device)
@@ -303,6 +345,7 @@ impl NemoRunner {
         logits_rows: usize,
         paged: bool,
         kv_dtype: KvDtype,
+        include_mtp: bool,
     ) -> Result<Self, String> {
         let ArchConfig::NemoChonk(cfg) = &model.arch else {
             unreachable!()
@@ -312,7 +355,8 @@ impl NemoRunner {
         }
         let max_tokens = capacity(max_tokens);
         let state = StatePool::build(cfg, &StatePlan::new(cfg, slots, max_len, paged, kv_dtype)?)?;
-        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows)?;
+        let with_record = include_mtp && cfg.mtp_layers > 0;
+        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, with_record)?;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
             let l = block.sublayer;
@@ -470,6 +514,115 @@ impl NemoRunner {
         ]
     }
 
+    pub(crate) fn gdp_layer_count(&self) -> usize {
+        self.cfg
+            .blocks
+            .iter()
+            .filter(|b| b.mixer == NemoMixer::Gdp)
+            .count()
+    }
+
+    pub(crate) fn has_record(&self) -> bool {
+        self.ws.record.is_some()
+    }
+
+    fn record_projection(&self, rt: &Runtime, gdp_index: usize, rows: usize) -> Result<(), String> {
+        let record = self
+            .ws
+            .record
+            .as_ref()
+            .ok_or("NemoChonk verify record is not allocated")?;
+        let ws = &self.ws.gdp.as_ref().ok_or("no GDP workspace")?.0;
+        if rows > record_rows() {
+            return Err(format!(
+                "NemoChonk verify record holds {} rows, got {rows}",
+                record_rows()
+            ));
+        }
+        let bytes = rows * gdp::PROJECTION * 2;
+        let per_layer = record_rows() * gdp::PROJECTION * 2;
+        let dst = unsafe {
+            (record.as_ptr() as *mut u8).add(gdp_index * per_layer) as *mut c_void
+        };
+        crate::state::copy_device_to_device(&rt.stream, dst, ws.projection_ptr(), bytes)
+    }
+
+    /// Replay one GDP layer's conv and state kernels over accepted rows of its
+    /// recorded projection.
+    pub(crate) fn replay_gdp(
+        &self,
+        rt: &Runtime,
+        gdp_index: usize,
+        row_off: usize,
+        rows: usize,
+        slot: usize,
+        input_bank: usize,
+    ) -> Result<(), String> {
+        let record = self
+            .ws
+            .record
+            .as_ref()
+            .ok_or("NemoChonk verify record is not allocated")?;
+        let sublayer = self
+            .cfg
+            .blocks
+            .iter()
+            .filter(|b| b.mixer == NemoMixer::Gdp)
+            .nth(gdp_index)
+            .ok_or("NemoChonk GDP layer index out of range")?
+            .sublayer;
+        if rows > record_rows() || row_off + rows > record_rows() {
+            return Err(format!(
+                "NemoChonk replay rows {row_off}+{rows} outside record of {}",
+                record_rows()
+            ));
+        }
+        let slots = vec![slot as i32; rows];
+        let banks = vec![input_bank as i32; rows];
+        let groups = [0i32, rows as i32];
+        self.ws
+            .slots
+            .copy_from_host(&slots)
+            .map_err(|e| e.to_string())?;
+        self.ws
+            .banks
+            .copy_from_host(&banks)
+            .map_err(|e| e.to_string())?;
+        self.ws
+            .groups
+            .copy_from_host(&groups)
+            .map_err(|e| e.to_string())?;
+        let per_layer = record_rows() * gdp::PROJECTION * 2;
+        let proj = unsafe {
+            (record.as_ptr() as *const u8)
+                .add(gdp_index * per_layer + row_off * gdp::PROJECTION * 2)
+                .cast::<c_void>()
+        };
+        let weights = GdpWeights::resolve(&rt.store, sublayer)?;
+        let (workspace, _) = self.ws.gdp.as_ref().ok_or("no GDP workspace")?;
+        let state = GdpDecodeBanks {
+            conv: [
+                self.state.conv_base(gdp_index, 0),
+                self.state.conv_base(gdp_index, 1),
+            ],
+            state: [
+                self.state.gdp_base(gdp_index, 0),
+                self.state.gdp_base(gdp_index, 1),
+            ],
+        };
+        workspace.replay(
+            &rt.stream,
+            &weights,
+            state,
+            self.ws.slots.as_ptr().cast(),
+            self.ws.banks.as_ptr().cast(),
+            self.ws.groups.as_ptr().cast(),
+            1,
+            proj,
+            rows,
+        )
+    }
+
     fn residual(
         &self,
         rt: &Runtime,
@@ -597,6 +750,9 @@ impl NemoRunner {
                         h,
                         None,
                     )?;
+                    if rt.recording {
+                        self.record_projection(rt, bank, t)?;
+                    }
                 }
                 rt.gmark(Stage::DeltaNet);
             }

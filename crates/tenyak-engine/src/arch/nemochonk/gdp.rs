@@ -10,7 +10,7 @@ use tenyak_model::{nemochonk::NemoConfig as C, ModelStore};
 const GATE: usize = C::GDP_HEADS * C::GDP_V;
 const CHUNK_STEPS: usize = 32;
 pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
-const PROJECTION: usize = C::CONV_CHANNELS + GATE + C::GDP_HEADS * (1 + C::GDP_UPDATES);
+pub(crate) const PROJECTION: usize = C::CONV_CHANNELS + GATE + C::GDP_HEADS * (1 + C::GDP_UPDATES);
 
 pub(crate) struct GdpWeights<'a> {
     store: &'a ModelStore,
@@ -161,6 +161,53 @@ impl GdpWorkspace {
         };
         alloc.finish().map_err(|e| e.to_string())?;
         Ok(workspace)
+    }
+
+    pub(crate) fn projection_ptr(&self) -> *const c_void {
+        self.projection.as_ptr()
+    }
+
+    /// Replay the conv and state kernels over precomputed projection rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay(
+        &self,
+        stream: &Stream,
+        weights: &GdpWeights<'_>,
+        state: GdpDecodeBanks,
+        slots: *const i32,
+        banks: *const i32,
+        group_starts: *const i32,
+        ngroups: usize,
+        projection: *const c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
+        let w = |id| weights.store.device_ptr(id);
+        cuda(
+            "replay",
+            nemochonk::gdp_decode(
+                stream,
+                projection,
+                w(weights.conv)?,
+                w(weights.a_log)?,
+                w(weights.dt_bias)?,
+                w(weights.norm)?,
+                slots,
+                banks,
+                group_starts,
+                ngroups,
+                state.conv[0],
+                state.conv[1],
+                state.state[0],
+                state.state[1],
+                self.qkv.as_ptr(),
+                self.recurrent.as_ptr(),
+                self.normed.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                rows,
+            ),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

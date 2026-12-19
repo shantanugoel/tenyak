@@ -10,3 +10,4 @@ pub(crate) mod moe;
 pub(crate) mod sparse;
 
 pub(crate) mod runner;
+pub(crate) mod verify;

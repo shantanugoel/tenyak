@@ -1806,7 +1806,8 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             kv_counted, 1, 0, Lifetime::Boot, RowKind::Required, false));
     }
     use crate::arch::nemochonk::runner::{capacity, workspace_tables};
-    for table in workspace_tables(cfg, capacity(inputs.max_tokens).max(1), inputs.max_len, inputs.logits_rows.max(1)) {
+    let with_record = inputs.mtp_built();
+    for table in workspace_tables(cfg, capacity(inputs.max_tokens).max(1), inputs.max_len, inputs.logits_rows.max(1), with_record) {
         base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
             .map_err(invalid)?);
     }

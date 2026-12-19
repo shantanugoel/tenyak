@@ -169,7 +169,13 @@ pub fn collect_inputs(
     // Drafter resolution for the plan.  A DFlash2 checkpoint's header is read
     // (no payload); a missing weight file leaves no drafter footprint.
     let drafter = match arch {
-        PlanArch::NemoChonk => DrafterInfo::Off,
+        PlanArch::NemoChonk => {
+            if req.include_mtp && nemo.as_ref().is_some_and(|n| n.mtp_layers > 0) {
+                DrafterInfo::CheckpointOwn
+            } else {
+                DrafterInfo::Off
+            }
+        }
         PlanArch::Qwen4Moe => {
             let wants_dflash = matches!(req.drafter, Some(Kind::Dflash2(_))) || req.dflash_dir.is_some();
             if wants_dflash {

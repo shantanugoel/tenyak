@@ -690,7 +690,9 @@ impl Engine {
         pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
     ) -> Result<Vec<SpecStep>, String> {
         match &self.runner {
-            crate::runner::ModelRunner::Nemo(_) => Err("NemoChonk does not support draft verification yet".into()),
+            crate::runner::ModelRunner::Nemo(_) => {
+                self.spec_verify_with::<crate::arch::nemochonk::verify::NemoVerify>(seqs, draft_s, pick)
+            }
             crate::runner::ModelRunner::Qwen4(_) => {
                 self.spec_verify_with::<Qwen4Verify>(seqs, draft_s, pick)
             }

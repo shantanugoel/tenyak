@@ -178,7 +178,7 @@ impl Engine {
 
         let runner = match common_cfg.arch {
             ModelArch::NemoChonk => ModelRunner::Nemo(Box::new(crate::arch::nemochonk::runner::NemoRunner::build(
-                &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype,
+                &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype, include_mtp,
             )?)),
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
                 &model_cfg,
@@ -463,6 +463,20 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => (&mut self.rt, q),
             _ => panic!("expected Qwen4 runner"),
+        }
+    }
+
+    pub(crate) fn split_nemo(&self) -> (&Runtime, &crate::arch::nemochonk::runner::NemoRunner) {
+        match &self.runner {
+            ModelRunner::Nemo(n) => (&self.rt, n),
+            _ => panic!("expected NemoChonk runner"),
+        }
+    }
+
+    pub(crate) fn split_nemo_mut(&mut self) -> (&mut Runtime, &mut crate::arch::nemochonk::runner::NemoRunner) {
+        match &mut self.runner {
+            ModelRunner::Nemo(n) => (&mut self.rt, n),
+            _ => panic!("expected NemoChonk runner"),
         }
     }
 
