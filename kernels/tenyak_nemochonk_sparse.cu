@@ -137,12 +137,8 @@ __device__ __forceinline__ float e8m0_val(uint8_t e) {
     return __uint_as_float((uint32_t)e << 23);
 }
 
-// Serial-K FP8 linear for the indexer query projection: its bf16 output feeds
-// per-head FP8 rounding, where another accumulation order flips boundary codes
-// and moves the cut selection (4 of 6000 text6000 rows). Tiling 64 rows and 256
-// output channels per block keeps the exact ascending-K order while replaying
-// each weight tile 64 times fewer (the old kernel took 11.5 ms per decode step
-// and 199 ms per 8192-row prefill chunk).
+// The indexer query projection preserves ascending-K accumulation so BF16
+// rounding keeps the FP8 query codes and the selection cutoff stable.
 template <int MR, int NC, int Threads>
 __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
@@ -228,10 +224,8 @@ __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
     }
 }
 
-// Serial-K BF16 linear for the indexer [wk; weights_proj] projection: the
-// ascending K fma order keeps the bf16 rows byte-identical to the reference,
-// so the indexer rows and the cut selection keep their exact checks. MR=64
-// reuses each weight tile across 64 rows.
+// The indexer [wk; weights_proj] projection preserves ascending-K FMA order.
+// Prefill shares each weight tile across 16 rows.
 template <int MR, int NC, int Threads>
 __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out,

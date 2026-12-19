@@ -274,9 +274,8 @@ __global__ __launch_bounds__(ENT) void k_nemo_expert_mxfp4_gemm(
     }
 }
 
-// Dense FP8 prefill GEMM (NemoChonk FFN): BM=256 rows per block so each weight
-// column tile is loaded once for 4x the rows of the grouped BM=64 kernel; the
-// 37.7 MB dense weights then stop thrashing L2 on every 64-row tile.
+// Dense MXFP8 prefill GEMM. The 256-row tile amortizes each weight tile
+// across more rows than the grouped expert GEMM.
 constexpr int DBM = 256;
 constexpr int DBN = 64;
 constexpr int DBK = 128;
