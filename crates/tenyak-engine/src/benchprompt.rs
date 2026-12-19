@@ -298,5 +298,16 @@ mod tests {
         assert!(ids.len() > 1000);
         // saved ids with no source to re-tokenize are refused
         assert!(l.load(&p16).unwrap_err().contains("saved Qwen4 ids"));
+
+        // NemoChonk has its chat template now, so it re-tokenizes the source too.
+        let nemo = r.join("refdata/nemochonk/hf");
+        require(&nemo.join("params.json"));
+        require(&nemo.join("tekken.json"));
+        let l = PromptLoader::new(&nemo).unwrap();
+        assert_eq!(l.tokenizer().expect("mistral tokenizer loaded").chat_format(), ChatFormat::Mistral);
+        assert!(!l.takes_saved_ids());
+        let ids = l.load(&doc).unwrap();
+        assert_ne!(ids, read_ids(&doc).unwrap());
+        assert!(ids.len() > 1000);
     }
 }

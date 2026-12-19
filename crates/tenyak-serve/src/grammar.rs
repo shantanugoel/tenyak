@@ -476,12 +476,12 @@ fn build_lark_mistral(
                     .enumerate()
                     .find(|(_, t)| &t.name == name)
                     .expect("checked above");
-                mistral_tool_rules(&mut g, i, t, toks)?;
+                mistral_tool_rules(&mut g, i, t, toks, true)?;
                 alts.push(format!("call{i}"));
             }
             _ => {
                 for (i, t) in spec.tools.iter().enumerate() {
-                    mistral_tool_rules(&mut g, i, t, toks)?;
+                    mistral_tool_rules(&mut g, i, t, toks, forced || t.strict)?;
                     alts.push(format!("call{i}"));
                 }
             }
@@ -512,8 +512,9 @@ fn mistral_tool_rules(
     i: usize,
     t: &ToolDef,
     toks: ToolTokens,
+    constrained: bool,
 ) -> Result<(), String> {
-    let schema = if !t.strict {
+    let schema = if !constrained {
         json!({"type": "object"})
     } else {
         match &t.parameters {
@@ -1225,6 +1226,24 @@ mod tests {
             &tool_lark,
             "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"days\":-1}"
         ));
+
+        // A forced choice constrains even a tool that is not marked strict.
+        let loose = tool(
+            "search",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            false,
+        );
+        let forced_loose = Spec { tools: vec![loose], ..forced.clone() };
+        let loose_lark = build_lark(ChatFormat::Mistral, &forced_loose, toks, true)
+            .unwrap()
+            .unwrap();
+        assert!(accepts(&loose_lark, "[TOOL_CALLS]search[ARGS]{\"query\":\"x\"}"));
+        assert!(!accepts(&loose_lark, "[TOOL_CALLS]search[ARGS]{\"other\":1}"));
 
         let single = Spec { parallel: false, ..forced.clone() };
         let single_lark = build_lark(ChatFormat::Mistral, &single, toks, true)
