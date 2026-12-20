@@ -60,17 +60,26 @@ vocabulary was left in the fallback because scoring it costs about 2.2 ms
 against about 0.9 ms for the prefix (the offline screen and the 2- versus
 4-bit table are recorded in the draft notes). Norms match the reference's two-round
 bf16 semantics (including the unrounded FP32 sums for the fused
-post-attention and final norms). `--spec-k` sets a fixed depth for one stream
-(default 2); several streams use the scheduler's shared MTP cap (2 at ≤ 2
-streams, 1 above, `TENYAK_SPEC_MTP_K` overrides) with per-sequence adaptive
-planning. Step cost is the measured verify time for 1/2/4/8/16 rows at 8k
-(41.8/46.2/51.0/60.6/74.6 ms; `tmp/nemo-mtp/engine/verify-times-8k.log`).
+post-attention and final norms). By default one stream plans each step's depth
+with the shared confidence planner, using the 4-bit head confidence scaled by
+0.6 to match observed acceptance; `--spec-k` sets a fixed depth. Several
+streams use the same planner with the shared MTP cap (2 at ≤ 2 streams, 1
+above, `TENYAK_SPEC_MTP_K` overrides). Step cost is the measured verify time
+for 1/2/4/8/16 rows at 8k (36.3/40.8/45.7/56.2/72.8 ms;
+`tmp/nemo-decode3/stepcost/verify-times-8k-before.log`), and the MTP cache
+fill skips its unused query projections. Measured after the coded weights and
+decode changes: plain 1x8k 35.11 ms/token (before 36.49), 4x8k 82.8 tok/s
+aggregate (before 80.1), six prompts + agent-edit-rs at one stream all faster
+than fixed k=2 (43.16/43.11/53.52/50.36/35.31/47.75/51.47 tok/s for
+write/code/math/json/zh/agent-edit/agent-edit-rs before 39.82/40.19/49.28/45.88/32.96/45.35/48.17),
+2 streams 66.17 (before 62.64), 4 streams 89.39 (before 84.58), prefill 1x8k
+unchanged; logs `tmp/nemo-decode3/final/`.
 
 `multibench`, FP8 KV, held weights, decode 256, pass 2. Primary prompt sets:
 1x `write`; 2x `write,code`; 4x `analyze,zh,longdoc,write`. "fixed" holds the
 requested depth with `TENYAK_SPEC_CALIB=1e6`; "adaptive" is `--spec-k 3` with
-default calibration (the 1-stream path has no multi-stream planner and stays
-at depth 3). Outputs were token-identical to plain in every row
+default calibration (the 1-stream path had no planner before the change
+above). Outputs were token-identical to plain in every row
 (`tmp/nemo-draft2/mbB/`).
 
 | streams | plain | default (2 / 2 / 1) | fixed k=1 | fixed k=2 | fixed k=3 | adaptive cap 3 |
@@ -95,8 +104,8 @@ depth now costs about 2.15 ms instead of ~4.6 ms: ~1.1 ms reading the 0.23 GB
 
 Two other prompt sets (agent chat prompts at 1-3k context and `ctx8k-a..d` at
 7-8k, decode 128) confirmed no single best depth before the cheaper head; the
-defaults stay as above and `TENYAK_SPEC_MTP_K` and `--spec-k` remain the
-existing knobs. Prefill with the drafter on adds only the MTP KV fill: on the
+defaults are now the per-step planner above, and `TENYAK_SPEC_MTP_K` and
+`--spec-k` remain the existing knobs. Prefill with the drafter on adds only the MTP KV fill: on the
 7-8k set pass-2 prefill+first-token times were 2,400.9 vs 2,403.5 ms (1x),
 4,932.6 vs 4,915.1 ms (2x, +0.36%) and 9,815.3 vs 9,835.0 ms (4x).
 
