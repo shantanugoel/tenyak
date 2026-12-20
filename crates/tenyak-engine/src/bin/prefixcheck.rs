@@ -980,14 +980,18 @@ fn main() {
                 .split_whitespace()
                 .map(|t| {
                     let t: u32 = t.parse().unwrap();
-                    if (t as usize) < vocab {
+                    let special = |v: u32| {
+                        image_token == Some(v as u64)
+                            || video_token == Some(v as u64)
+                            || cfg.image_break_token_id == Some(v as u64)
+                            || cfg.image_end_token_id == Some(v as u64)
+                            || eos_tokens.contains(&v)
+                    };
+                    if (t as usize) < vocab && !special(t) {
                         t
                     } else {
                         let mut v = 8 + (t as usize) % (vocab - 9);
-                        while image_token == Some(v as u64)
-                            || video_token == Some(v as u64)
-                            || eos_tokens.contains(&(v as u32))
-                        {
+                        while special(v as u32) {
                             v = 8 + (v + 1 - 8) % (vocab - 9);
                         }
                         v as u32
@@ -1162,6 +1166,12 @@ fn main() {
                 let eff = v.native_patch_size * v.adapter_merge_size;
                 (g, n, n * eff * eff * v.num_channels)
             }
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => {
+                let g = [1u32, 8, 8];
+                let m = v.spatial_merge_size as u32;
+                let n = ((g[1] / m) * (g[2] / m)) as usize;
+                (g, n, (g[1] * g[2]) as usize * v.patch_elems())
+            }
             _ => {
                 let g = [1u32, 8, 8];
                 let n = (g[1] * g[2] / 4) as usize;
@@ -1181,7 +1191,22 @@ fn main() {
         let t = if tiny { text(7, 40) } else { text(7, 600) };
         let u = if tiny { text(8, 24) } else { text(8, 200) };
         let mut with_image = t.clone();
-        with_image.extend(std::iter::repeat_n(tok, n_img));
+        match &cfg.vision {
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => {
+                let m = v.spatial_merge_size as u32;
+                let rows = grid[1] / m;
+                let cols = grid[2] / m;
+                for row in 0..rows {
+                    with_image.extend(std::iter::repeat_n(tok, cols as usize));
+                    with_image.push(if row + 1 == rows {
+                        v.image_end_token_id as u32
+                    } else {
+                        v.image_break_token_id as u32
+                    });
+                }
+            }
+            _ => with_image.extend(std::iter::repeat_n(tok, n_img)),
+        }
         with_image.extend(&u);
         let r0 = ctx.run(&mut sc, "text before the image", &req(t.clone(), m));
         let ra = ctx.run(&mut sc, "image A", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)], points: Vec::new() });

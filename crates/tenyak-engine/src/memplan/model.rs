@@ -207,6 +207,7 @@ pub struct PlanInputs {
     pub qwen: Option<QwenInfo>,
     pub inkling: Option<InklingInfo>,
     pub nemo: Option<tenyak_model::nemochonk::NemoConfig>,
+    pub nemo_vision: Option<tenyak_model::NemoVisionConfig>,
     /// Assumptions printed with the report (e.g. cold CLI has no holder).
     pub assumptions: Vec<String>,
 }

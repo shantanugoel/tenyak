@@ -658,7 +658,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.vision.is_some(),
             Self::Inkling2(i) => i.vision.is_some(),
-            Self::Nemo(_) => false,
+            Self::Nemo(n) => n.vision.is_some(),
         }
     }
 
@@ -668,7 +668,7 @@ impl ModelRunner {
                 q.image_token_id == Some(tok as u64) || q.video_token_id == Some(tok as u64)
             }
             Self::Inkling2(i) => i.image_token_id == Some(tok as u64),
-            Self::Nemo(_) => false,
+            Self::Nemo(n) => n.image_token_id == Some(tok as u64),
         }
     }
 
@@ -683,7 +683,7 @@ impl ModelRunner {
         match self {
             Self::Qwen4(q) => q.image_token_id,
             Self::Inkling2(i) => i.image_token_id,
-            Self::Nemo(_) => None,
+            Self::Nemo(n) => n.image_token_id,
         }
     }
 

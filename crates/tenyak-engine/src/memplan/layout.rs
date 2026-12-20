@@ -1783,9 +1783,6 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     if paged && (!inputs.granularity.is_power_of_two() || inputs.granularity > 1 << 30) {
         return Err(invalid("NemoChonk pooled KV requires a valid VMM granularity".into()));
     }
-    if inputs.vision.is_some() {
-        return Err(invalid("NemoChonk does not support vision yet".into()));
-    }
     let mtp_built = inputs.mtp_built();
     let g = if paged { inputs.granularity as usize } else { 1 };
     let state = NemoStatePlan::with_granularity(
@@ -1851,6 +1848,52 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         crate::runner::logits_stage_specs(inputs.logits_rows.max(crate::runner::EXTRA_LOGITS_ROWS) * cfg.vocab * 4),
     ] {
         base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false).map_err(invalid)?);
+    }
+    // Vision tower workspace, lazy vision weights, and its output buffer.
+    if let Some(vinfo) = inputs.vision {
+        let vcfg = inputs
+            .nemo_vision
+            .as_ref()
+            .ok_or_else(|| invalid("vision requested but the checkpoint has no vision_config".into()))?;
+        let ws_rows = crate::arch::nemochonk::vision::vision_workspace_rows(vcfg, vinfo.max_patches);
+        let vwt = BufTable::from_rows("nemochonk vision workspace", ws_rows);
+        base.extend(
+            ledger
+                .add_table("nemochonk vision workspace", &vwt, Lifetime::Steady, RowKind::Required, false)
+                .map_err(invalid)?,
+        );
+        if !inputs.weights.imported {
+            let vw = vcfg.weight_bytes() as u64;
+            if vw > 0 {
+                base.push(ledger.add(
+                    "nemochonk vision weights",
+                    "vision_weights",
+                    PlanBacking::Device,
+                    vw,
+                    1,
+                    0,
+                    Lifetime::Steady,
+                    RowKind::Required,
+                    false,
+                ));
+            }
+        }
+        let out_bytes = (vinfo.max_patches.max(1).div_ceil(4) as u64)
+            .checked_mul(cfg.hidden as u64)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| invalid("NemoChonk vision_out bytes overflow".into()))?
+            .max(256);
+        base.push(ledger.add(
+            "nemochonk vision_out",
+            "vision_out",
+            PlanBacking::Device,
+            out_bytes,
+            1,
+            0,
+            Lifetime::Steady,
+            RowKind::Required,
+            false,
+        ));
     }
     // The same rows the runner's snapshot buffer and the prefix pool hold:
     // one live GDP bank plus conv history per GDP layer.

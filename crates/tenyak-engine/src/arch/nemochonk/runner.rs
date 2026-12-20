@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
 use tenyak_cuda::nemochonk::{self, ResidualRead, ResidualWrite};
@@ -17,6 +18,7 @@ use super::{
     head::{HeadWeights, HeadWorkspace},
     moe::{MoeWeights, MoeWorkspace},
     sparse::{SparseWeights, SparseWorkspace},
+    vision::NemoVisionTower,
     SparsePlan, StatePlan, StatePool,
 };
 use crate::coded::{coded_mode, CodedLabel, CodedMode, CodedSource, CodedState};
@@ -417,6 +419,21 @@ pub struct NemoRunner {
     pub(crate) ws: Workspace,
     pub(crate) drafter: ActiveDrafter,
     pub(crate) coded: CodedState,
+    pub(crate) vision: Option<NemoVisionTower>,
+    vision_config: Option<tenyak_model::NemoVisionConfig>,
+    pub(crate) image_token_id: Option<u64>,
+    vision_out: Option<DeviceBuf>,
+}
+
+fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
+    let table = BufTable::from_rows(
+        "nemochonk vision_out",
+        [BufRow::device("vision_out", bytes.max(256))],
+    );
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = crate::vision::alloc(&mut cur, "vision_out", "nemochonk vision_out")?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 #[derive(Clone, Copy)]
@@ -454,6 +471,12 @@ impl NemoRunner {
         let ArchConfig::NemoChonk(cfg) = &model.arch else {
             unreachable!()
         };
+        let vision_config = match &model.vision {
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => Some(v.clone()),
+            Some(_) => return Err("NemoChonk runner received a non-NemoChonk vision_config".into()),
+            None => None,
+        };
+        let image_token_id = model.image_token_id;
         if max_tokens == 0 || logits_rows == 0 {
             return Err("NemoChonk needs nonzero row budgets".into());
         }
@@ -600,7 +623,47 @@ impl NemoRunner {
             expert_tables_ready: false,
             capture_stream_tail: false,
             last_rows: 0,
+            vision: None,
+            vision_config,
+            image_token_id,
+            vision_out: None,
         })
+    }
+
+    pub(crate) fn enable_vision(
+        &mut self,
+        rt: &mut Runtime,
+        max_patches: usize,
+    ) -> Result<(), String> {
+        if max_patches == 0 {
+            return Err("enable_vision: max_patches must be > 0".into());
+        }
+        let vcfg = self
+            .vision_config
+            .clone()
+            .ok_or("the checkpoint has no NemoChonk vision_config")?;
+        if vcfg.text_hidden_size != self.cfg.hidden {
+            return Err(format!(
+                "vision text_hidden_size {} != text hidden_size {}",
+                vcfg.text_hidden_size, self.cfg.hidden
+            ));
+        }
+        let tower = NemoVisionTower::load_with_lt(
+            Arc::clone(&rt.store),
+            &vcfg,
+            max_patches,
+            rt.lt.clone(),
+        )?;
+        let out_bytes = max_patches
+            .div_ceil(vcfg.spatial_merge_size * vcfg.spatial_merge_size)
+            .max(1)
+            * self.cfg.hidden
+            * 2;
+        let vision_out = vision_out_row(out_bytes)?;
+        self.vision = Some(tower);
+        self.vision_out = Some(vision_out);
+        rt.drop_graphs();
+        Ok(())
     }
 
     /// Verify-forward cost in milliseconds at 8k context, measured on the real
@@ -1144,7 +1207,12 @@ impl NemoRunner {
         Ok(())
     }
 
-    fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
+    fn trunk(
+        &self,
+        rt: &Runtime,
+        batch: Batch,
+        splice: Option<(&[usize], *const c_void)>,
+    ) -> Result<(), String> {
         let s = &rt.stream;
         let h = self.cfg.hidden;
         let t = batch.rows;
@@ -1154,6 +1222,11 @@ impl NemoRunner {
             "embedding",
             ops::gather_rows(s, rt.store.device_ptr(self.embed)?, ids, input, t, h),
         )?;
+        if let Some((positions, embeds)) = splice {
+            unsafe {
+                crate::vision::splice_image_embeddings_device_ptr(s, embeds, positions, input, h)?;
+            }
+        }
         self.cap(rt, "embedding", input, t * h);
         cuda(
             "embedding streams",
@@ -1222,9 +1295,6 @@ impl NemoRunner {
         images: &[ImageInput],
     ) -> Result<Vec<f32>, String> {
         let t = tokens.len();
-        if !images.is_empty() {
-            return Err("NemoChonk does not support vision inputs yet".into());
-        }
         if t == 0 || t > self.ws.max_tokens {
             return Err(format!(
                 "{t} tokens outside NemoChonk workspace of 1..={}",
@@ -1236,6 +1306,84 @@ impl NemoRunner {
         }
         if tokens.iter().any(|&id| id as usize >= self.cfg.vocab) {
             return Err("NemoChonk token outside vocabulary".into());
+        }
+        let h_embed = self.cfg.hidden;
+        let mut img_positions: Vec<usize> = Vec::new();
+        let mut embeds_ptr: *const c_void = ptr::null();
+        if !images.is_empty() {
+            if self.vision.is_none() {
+                return Err(
+                    "forward called with images but enable_vision() was never called".into(),
+                );
+            }
+            let image_token_id = self
+                .image_token_id
+                .ok_or("the checkpoint has no image_token_id")? as u32;
+            img_positions = tokens
+                .iter()
+                .enumerate()
+                .filter(|&(_, &tok)| tok == image_token_id)
+                .map(|(i, _)| i)
+                .collect();
+            let mut total_img_tokens = 0usize;
+            let mut total_patches = 0usize;
+            for img in images {
+                let rows = img.grid[1] as usize;
+                let cols = img.grid[2] as usize;
+                if img.grid[0] != 1
+                    || rows == 0
+                    || cols == 0
+                    || !rows.is_multiple_of(2)
+                    || !cols.is_multiple_of(2)
+                {
+                    return Err(format!(
+                        "NemoChonk vision image grid {:?} is not a single-frame even patch grid",
+                        img.grid
+                    ));
+                }
+                total_patches = total_patches
+                    .checked_add(rows * cols)
+                    .ok_or("NemoChonk vision image patch count overflows")?;
+                total_img_tokens += (rows / 2) * (cols / 2);
+            }
+            if img_positions.len() != total_img_tokens {
+                return Err(format!(
+                    "the prompt carries {} image placeholder tokens but the images produce {total_img_tokens} merged tokens",
+                    img_positions.len()
+                ));
+            }
+            let need = total_img_tokens.max(1) * h_embed * 2;
+            if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
+                self.vision_out = Some(vision_out_row(need)?);
+            }
+            let (vision_slot, out_slot) = (&mut self.vision, &mut self.vision_out);
+            let vision = vision_slot.as_mut().expect("checked above");
+            let vision_out = out_slot.as_mut().expect("allocated above");
+            let written = if total_patches <= vision.max_patches() {
+                vision.encode_into(&rt.stream, images, vision_out)?
+            } else {
+                let mut cursor = 0usize;
+                for img in images {
+                    let dst = unsafe {
+                        (vision_out.as_ptr() as *mut u8).add(cursor * h_embed * 2)
+                    } as *mut c_void;
+                    let cap_tokens = total_img_tokens - cursor;
+                    let written = vision.encode_into_ptr(
+                        &rt.stream,
+                        std::slice::from_ref(img),
+                        dst,
+                        cap_tokens,
+                    )?;
+                    cursor += written;
+                }
+                cursor
+            };
+            if written != total_img_tokens {
+                return Err(format!(
+                    "vision produced {written} tokens for {total_img_tokens} image placeholders"
+                ));
+            }
+            embeds_ptr = vision_out.as_ptr() as *const c_void;
         }
         let groups = Engine::groups(t, slots)?;
         let mut positions = Vec::with_capacity(t);
@@ -1318,13 +1466,15 @@ impl NemoRunner {
                 mrope: false,
                 context_bucket: visible,
             };
+            let splice = (!img_positions.is_empty())
+                .then_some((img_positions.as_slice(), embeds_ptr));
             rt.graph_pass(
                 "NemoChonk",
                 key,
-                true,
+                images.is_empty(),
                 self.expert_tables_ready && self.coded.settled(),
                 |rt| {
-                self.trunk(rt, batch)?;
+                self.trunk(rt, batch, splice)?;
                 self.project(rt, rows.len(), true)?;
                 Ok(false)
             },
@@ -1342,9 +1492,26 @@ impl NemoRunner {
                 mrope: false,
                 context_bucket: 0,
             };
+            let img_positions_ref = &img_positions;
+            let embeds_base = embeds_ptr;
+            let hidden = self.cfg.hidden;
             rt.graph_pass("NemoChonk", key, false, false, |rt| {
                 for &Group { slot, start, len } in &groups {
                     let pos = positions[start] as usize;
+                    let before = img_positions_ref.partition_point(|&p| p < start);
+                    let local: Vec<usize> = img_positions_ref
+                        .iter()
+                        .filter(|&&p| p >= start && p < start + len)
+                        .map(|&p| p - start)
+                        .collect();
+                    let splice = if local.is_empty() {
+                        None
+                    } else {
+                        let emb = unsafe {
+                            crate::vision::at(embeds_base as *mut c_void, before * hidden * 2)
+                        } as *const c_void;
+                        Some((local.as_slice(), emb))
+                    };
                     self.trunk(
                         rt,
                         Batch {
@@ -1354,6 +1521,7 @@ impl NemoRunner {
                             max_vis: self.max_vis(pos + len),
                             ngroups: 1,
                         },
+                        splice,
                     )?;
                 }
                 self.project(rt, rows.len(), false)?;

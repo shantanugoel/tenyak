@@ -135,7 +135,7 @@ use fork::ForkGroup;
 use spec::{spec_multi_on, spec_multi_rows};
 #[cfg(test)]
 pub(crate) use spec::lookup_rows;
-use vision_plan::{adjust_for_runs, placeholder_runs};
+use vision_plan::{adjust_for_runs, placeholder_runs, MistralRows};
 
 pub(super) struct Live {
     pub(super) id: u64,
@@ -652,7 +652,31 @@ impl Scheduler {
             // A video arrives as one image per frame pair whose placeholder
             // rows carry `video_token_id`; both kinds are vision rows.
             let ids = [Some(image_token), self.engine.video_token_id()];
-            runs = placeholder_runs(&tokens, &images, &ids);
+            let mistral = self.engine.mistral_rows_layout().map(|(img, brk, end, merge)| {
+                debug_assert_eq!(img as u64, image_token);
+                MistralRows {
+                    image_token: img,
+                    break_token: brk,
+                    end_token: end,
+                    merge,
+                }
+            });
+            if let Some(layout) = mistral {
+                if layout.image_token as u64 != image_token {
+                    return Err(format!(
+                        "the request's image_token_id {image_token} does not match the model's {}",
+                        layout.image_token
+                    ));
+                }
+            }
+            runs = placeholder_runs(&tokens, &images, &ids, mistral);
+            if mistral.is_some() && runs.len() != images.len() {
+                return Err(format!(
+                    "the prompt's Mistral image rows do not match the {} image(s)' grids (found {} complete row spans)",
+                    images.len(),
+                    runs.len()
+                ));
+            }
             if runs.len() != images.len() {
                 return Err(format!(
                     "the prompt has {} runs of image/video placeholders but {} images were given",

@@ -721,13 +721,33 @@ pub fn splice_image_embeddings_device(
             embeds.bytes()
         ));
     }
+    if positions.iter().any(|&p| (p + 1) * hidden * 2 > dst.bytes()) {
+        let p = positions
+            .iter()
+            .find(|&&p| (p + 1) * hidden * 2 > dst.bytes())
+            .copied()
+            .unwrap();
+        return Err(format!("splice: position {p} is outside the embedding buffer"));
+    }
+    unsafe { splice_image_embeddings_device_ptr(stream, embeds.as_ptr(), positions, dst.as_ptr(), hidden) }
+}
+
+/// The same splice over raw device pointers: `embeds` is the first of
+/// `positions.len()` rows and `dst` is the `[seq, hidden]` bf16 matrix.
+///
+/// # Safety
+/// Both pointers must be valid for the given row counts for the stream's
+/// lifetime.
+pub(crate) unsafe fn splice_image_embeddings_device_ptr(
+    stream: &Stream,
+    embeds: *const c_void,
+    positions: &[usize],
+    dst: *mut c_void,
+    hidden: usize,
+) -> Result<(), String> {
     for (i, &p) in positions.iter().enumerate() {
-        let off = p * hidden * 2;
-        if off + hidden * 2 > dst.bytes() {
-            return Err(format!("splice: position {p} is outside the embedding buffer"));
-        }
-        let src = unsafe { at(embeds.as_ptr(), i * hidden * 2) };
-        let out = unsafe { at(dst.as_ptr(), off) };
+        let src = at(embeds as *mut c_void, i * hidden * 2);
+        let out = at(dst, p * hidden * 2);
         tenyak_cuda::memcpy_async(out, src, hidden * 2, MEMCPY_DEVICE_TO_DEVICE, stream)
             .map_err(|e| format!("splice row {i}: {e}"))?;
     }

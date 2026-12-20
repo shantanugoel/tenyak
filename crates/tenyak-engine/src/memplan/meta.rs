@@ -107,7 +107,7 @@ pub fn collect_inputs(
     store: &Arc<ModelStore>,
     req: &PlanRequest,
 ) -> Result<PlanInputs, String> {
-    let (arch, qwen, inkling, nemo) = match &model_cfg.arch {
+    let (arch, qwen, inkling, nemo, nemo_vision) = match &model_cfg.arch {
         ArchConfig::Qwen4Moe(tc) => {
             let cfg = (**tc).clone();
             // Match `Qwen4Weights::resolve`: the runtime builds the MTP head whenever
@@ -134,7 +134,7 @@ pub fn collect_inputs(
                 mrope_pool: req.mrope_pool,
                 has_mtp,
             };
-            (PlanArch::Qwen4Moe, Some(q), None, None)
+            (PlanArch::Qwen4Moe, Some(q), None, None, None)
         }
         ArchConfig::Inkling2Loop(tc) => {
             let cfg = (**tc).clone();
@@ -161,9 +161,16 @@ pub fn collect_inputs(
                 derived_layers,
                 dspark_derived,
             };
-            (PlanArch::Inkling2Loop, None, Some(i), None)
+            (PlanArch::Inkling2Loop, None, Some(i), None, None)
         }
-        ArchConfig::NemoChonk(tc) => (PlanArch::NemoChonk, None, None, Some((**tc).clone())),
+        ArchConfig::NemoChonk(tc) => {
+            let vision = match &model_cfg.vision {
+                Some(VisionArchConfig::Nemo(v)) => Some(v.clone()),
+                Some(_) => return Err("NemoChonk plan received a non-NemoChonk vision_config".into()),
+                None => None,
+            };
+            (PlanArch::NemoChonk, None, None, Some((**tc).clone()), vision)
+        }
     };
 
     // Drafter resolution for the plan.  A DFlash2 checkpoint's header is read
@@ -249,17 +256,12 @@ pub fn collect_inputs(
 
     let mut assumptions = req.assumptions.clone();
     if let Some(inv) = store.nemo_inventory() {
-        let mut note = format!(
-            "NemoChonk does not support packed vision ({} B) weights yet",
-            inv.vision_bytes
-        );
         if matches!(&drafter, DrafterInfo::Off) && inv.mtp_bytes > 0 {
-            note.push_str(&format!(
-                "; MTP weights ({} B) are loaded only when the MTP drafter is on",
+            assumptions.push(format!(
+                "NemoChonk MTP weights ({} B) are loaded only when the MTP drafter is on",
                 inv.mtp_bytes
             ));
         }
-        assumptions.push(note);
     }
     if let Some(p) = &req.weights_partial {
         assumptions.push(p.clone());
@@ -293,6 +295,7 @@ pub fn collect_inputs(
         qwen,
         inkling,
         nemo,
+        nemo_vision,
         assumptions,
     })
 }

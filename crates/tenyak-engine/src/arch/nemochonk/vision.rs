@@ -259,6 +259,12 @@ fn build_rope_tables(
 
 // ---------------------------------------------------------------- workspace
 
+/// The ordered vision-workspace rows for up to `max_patches` patches (pure
+/// metadata for the memory plan).
+pub(crate) fn vision_workspace_rows(cfg: &NemoVisionConfig, max_patches: usize) -> Vec<BufRow> {
+    NemoVisionWorkspace::specs(cfg, max_patches)
+}
+
 struct NemoVisionWorkspace {
     pixels: DeviceBuf,
     hidden: DeviceBuf,

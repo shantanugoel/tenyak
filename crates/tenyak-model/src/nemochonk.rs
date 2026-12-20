@@ -323,20 +323,25 @@ impl NemoConfig {
                     .into(),
             ));
         }
-        let (vision, image_token_id) = if p["vision_encoder"].is_null() {
-            (None, None)
-        } else {
-            let mut vc: crate::config::NemoVisionConfig =
-                serde_json::from_value(p["vision_encoder"].clone())
-                    .map_err(|e| fail(format!("vision_encoder: {e}")))?;
-            vc.text_hidden_size = cfg.hidden;
-            vc.validate().map_err(fail)?;
-            if vc.num_hidden_layers != cfg.vision_layers {
-                return Err(fail("NemoChonk vision_encoder layer count mismatch".into()));
-            }
-            let token = vc.image_token_id;
-            (Some(VisionArchConfig::Nemo(vc)), Some(token))
-        };
+        let (vision, image_token_id, image_break_token_id, image_end_token_id) =
+            if p["vision_encoder"].is_null() {
+                (None, None, None, None)
+            } else {
+                let mut vc: crate::config::NemoVisionConfig =
+                    serde_json::from_value(p["vision_encoder"].clone())
+                        .map_err(|e| fail(format!("vision_encoder: {e}")))?;
+                vc.text_hidden_size = cfg.hidden;
+                vc.validate().map_err(fail)?;
+                if vc.num_hidden_layers != cfg.vision_layers {
+                    return Err(fail("NemoChonk vision_encoder layer count mismatch".into()));
+                }
+                let ids = (
+                    Some(vc.image_token_id),
+                    Some(vc.image_break_token_id),
+                    Some(vc.image_end_token_id),
+                );
+                (Some(VisionArchConfig::Nemo(vc)), ids.0, ids.1, ids.2)
+            };
         Ok(ModelConfig {
             common: CommonTextConfig {
                 arch: ModelArch::NemoChonk,
@@ -354,6 +359,8 @@ impl NemoConfig {
             vision,
             mtp: None,
             image_token_id,
+            image_break_token_id,
+            image_end_token_id,
             video_token_id: None,
         })
     }

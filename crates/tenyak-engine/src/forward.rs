@@ -507,7 +507,21 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
             ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
-            ModelRunner::Nemo(_) => Err("NemoChonk does not support vision yet".into()),
+            ModelRunner::Nemo(n) => n.enable_vision(&mut self.rt, max_patches),
+        }
+    }
+
+    /// Mistral row-wise image placeholders `(image, break, end, merge)` for a
+    /// NemoChonk checkpoint, else `None` (Qwen4/Inkling contiguous runs).
+    pub(crate) fn mistral_rows_layout(&self) -> Option<(u32, u32, u32, usize)> {
+        match &self.rt.model_cfg.vision {
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => Some((
+                v.image_token_id as u32,
+                v.image_break_token_id as u32,
+                v.image_end_token_id as u32,
+                v.spatial_merge_size,
+            )),
+            _ => None,
         }
     }
 
@@ -544,6 +558,22 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.vision.as_mut(),
             ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => None,
+        }
+    }
+
+    /// NemoChonk's vision tower, if enabled.
+    pub fn nemo_vision(&self) -> Option<&crate::arch::nemochonk::vision::NemoVisionTower> {
+        match &self.runner {
+            ModelRunner::Nemo(n) => n.vision.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// NemoChonk's vision tower, mutable (verification).
+    pub fn nemo_vision_mut(&mut self) -> Option<&mut crate::arch::nemochonk::vision::NemoVisionTower> {
+        match &mut self.runner {
+            ModelRunner::Nemo(n) => n.vision.as_mut(),
+            _ => None,
         }
     }
 

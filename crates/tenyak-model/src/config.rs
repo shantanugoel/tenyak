@@ -1140,6 +1140,24 @@ impl NemoVisionConfig {
     pub fn max_grid_side(&self) -> usize {
         self.image_size / self.patch_size.max(1)
     }
+
+    /// Bytes of the 276 BF16 vision/projector tensors this config describes.
+    pub fn weight_bytes(&self) -> usize {
+        let h = self.hidden_size;
+        let inter = self.intermediate_size;
+        let p = self.patch_size;
+        let c = self.num_channels;
+        let m = self.spatial_merge_size;
+        let txt = self.text_hidden_size;
+        let per_layer = 4 * h * h + 3 * h * inter + 2 * h;
+        let global = h * c * p * p
+            + h
+            + h
+            + h * h * m * m
+            + txt * h
+            + txt * txt;
+        (self.num_hidden_layers * per_layer + global) * 2
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1520,6 +1538,8 @@ pub struct ModelConfig {
     pub mtp: Option<Inkling2MtpConfig>,
     pub quant: QuantScheme,
     pub image_token_id: Option<u64>,
+    pub image_break_token_id: Option<u64>,
+    pub image_end_token_id: Option<u64>,
     pub video_token_id: Option<u64>,
 }
 
@@ -1807,6 +1827,8 @@ impl ModelConfig {
             mtp,
             quant,
             image_token_id,
+            image_break_token_id: None,
+            image_end_token_id: None,
             video_token_id,
         })
     }
