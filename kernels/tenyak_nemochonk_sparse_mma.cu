@@ -14,29 +14,29 @@ constexpr int IdxHeads = 4;
 constexpr int IdxD = 128;
 constexpr int TileKeys = 64;
 
-// Prefill indexer scorer: a block owns 64 queries and a chunk of 64-key tiles.
+// Prefill indexer scorer: a block owns SBM queries and a chunk of 64-key tiles.
 // Q is (query, head) rows against key rows on MXFP8 tensor cores; q scale is
 // folded into scaled_w, the k row's scale exponent is the B block scale.
-constexpr int SBM = 64;
 constexpr int SBN = 64;
-constexpr int SROW = 144; // 128 bytes + 16 pad
-constexpr int SNWM = 4;
-constexpr int SNWN = 2;
 constexpr int SNT = 256;
-constexpr int SWM = SBM / SNWM; // 16 -> MI 1
-constexpr int SWN = SBN / SNWN; // 32 -> NI 4
-constexpr int SNI = SWN / 8;
+constexpr int SROW = 144; // 128 bytes + 16 pad
 
-__host__ __device__ __forceinline__ size_t score_prefill_smem() {
-    return (size_t)IdxHeads * SBM * SROW + (size_t)2 * SBN * SROW + (size_t)2 * SBN * 8 +
-           (size_t)8 * SBM * sizeof(float);
+__host__ __device__ __forceinline__ size_t score_prefill_smem(int sbm) {
+    return (size_t)IdxHeads * sbm * SROW + (size_t)2 * SBN * SROW + (size_t)2 * SBN * 8 +
+           (size_t)8 * sbm * sizeof(float);
 }
 
+template <int SBM>
 __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
     const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
     const uint8_t *__restrict__ index_base, float *__restrict__ scores,
     unsigned *__restrict__ tmax, int nrows, int pos0, int max_vis, int ntiles, int chunk_tiles,
     int score_stride, int ntile_max) {
+    constexpr int SNWM = SBM / 16;
+    constexpr int SNWN = SNT / 32 / SNWM;
+    constexpr int SWM = SBM / SNWM; // 16 -> MI 1
+    constexpr int SWN = SBN / SNWN;
+    constexpr int SNI = SWN / 8;
     const int chunk = blockIdx.y;
     const int tile_start = chunk * chunk_tiles;
     const int tile_end = min(ntiles, tile_start + chunk_tiles);
@@ -200,7 +200,7 @@ __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
             mhi = fmaxf(mhi, __shfl_xor_sync(0xffffffffu, mhi, 1));
             mhi = fmaxf(mhi, __shfl_xor_sync(0xffffffffu, mhi, 2));
             if (tig == 0) {
-                const int st = wn * 4 + ni;
+                const int st = wn * SNI + ni;
                 sMax[st * SBM + m_lo] = mlo;
                 sMax[st * SBM + m_hi] = mhi;
             }
@@ -434,7 +434,7 @@ __device__ __forceinline__ void attn_pv(AttnSmem &s, float (&o)[8][4]) {
 // same positions, so the block walks the union of their selections once in
 // position order, 32 keys at a time, loading each key row once; each warp owns
 // one token's 16 query heads and compacts that token's selected entries out of
-// the union tile before QK/PV.  qtc_union_pos builds each group's sorted union
+// the union tile before QK/PV.  k_nemo_union_pos builds each group's sorted union
 // from the sorted selections.
 constexpr int UR = 8;
 constexpr int UKT = 32;
@@ -750,31 +750,110 @@ __global__ __launch_bounds__(UThreads) void k_nemo_attn_union(
         }
     }
 }
+__device__ __forceinline__ void attn_store_prefill(const AttnSmem &s, float (&o)[8][4],
+                                                   bf16 *out, int row) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+    const float inv_lo = s.l[gid] > 0.f ? 1.f / s.l[gid] : 0.f;
+    const float inv_hi = s.l[gid + 8] > 0.f ? 1.f / s.l[gid + 8] : 0.f;
+    const int h_lo = gid, h_hi = gid + 8;
+    for (int t = 0; t < 8; ++t) {
+        const int dim = warp * 64 + t * 8 + 2 * tig;
+        *reinterpret_cast<__nv_bfloat162 *>(out + ((size_t)row * 16 + h_lo) * AttnD + dim) =
+            __floats2bfloat162_rn(o[t][0] * inv_lo, o[t][1] * inv_lo);
+        *reinterpret_cast<__nv_bfloat162 *>(out + ((size_t)row * 16 + h_hi) * AttnD + dim) =
+            __floats2bfloat162_rn(o[t][2] * inv_hi, o[t][3] * inv_hi);
+    }
+}
+__global__ __launch_bounds__(AttnNT) void k_nemo_attn_prefill_row(
+    const bf16 *__restrict__ q, const void *__restrict__ kv_cache,
+    const void *__restrict__ k_cache, const void *__restrict__ v_cache, long long slot_bytes,
+    const int *__restrict__ selected, bf16 *__restrict__ out, int rows, int idx_width, int fp8_kv,
+    int slot) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    extern __shared__ __align__(16) unsigned char raw[];
+    AttnSmem s = attn_smem(raw);
+    __shared__ int red[4];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const bf16 *qrow = q + (size_t)row * 16 * AttnD;
+    for (int e = tid; e < 16 * 32; e += AttnNT) {
+        const int h = e >> 5, ch = e & 31;
+        ty_cp_async_16(&s.q[(size_t)h * AttnQRow + ch * 8], qrow + (size_t)h * AttnD + ch * 8, true);
+    }
+    ty_cp_async_commit();
+    ty_cp_async_wait<0>();
+    if (tid < 16) {
+        s.m[tid] = -CUDART_INF_F;
+        s.l[tid] = 0.f;
+    }
+    int cnt = 0;
+    for (int e = tid; e < idx_width; e += AttnNT)
+        if (selected[(size_t)row * idx_width + e] >= 0) ++cnt;
+    for (int o = 16; o > 0; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+    if (lane == 0) red[warp] = cnt;
+    __syncthreads();
+    int nvalid = red[0] + red[1] + red[2] + red[3];
+    float o[8][4];
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+#pragma unroll
+        for (int d = 0; d < 4; ++d) o[t][d] = 0.f;
+    for (int t0 = 0; t0 < nvalid; t0 += TileKeys) {
+        if (tid < TileKeys) {
+            const int e = t0 + tid;
+            s.pos[tid] = e < nvalid ? selected[(size_t)row * idx_width + e] : -1;
+        }
+        __syncthreads();
+        const int nt = min(TileKeys, nvalid - t0);
+        if (fp8_kv)
+            load_kv_tile_fp8(s, (const uint8_t *)kv_cache, slot_bytes, slot, nt);
+        else
+            load_kv_tile_bf16(s, (const bf16 *)k_cache, (const bf16 *)v_cache, slot_bytes, slot, nt);
+        __syncthreads();
+        attn_qk(s);
+        attn_softmax_prefill(s);
+        attn_pv(s, o);
+    }
+    attn_store_prefill(s, o, out, row);
+}
+
 } // namespace
 
-extern "C" int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w,
-                                     const void *index_layer, long long index_slot_bytes, int slot,
-                                     int pos0, int nrows, int max_vis, int ntiles, int chunk_tiles,
-                                     float *scores, int *tmax, int score_stride, int ntile_max,
-                                     void *stream) {
-    if (nrows <= 0 || ntiles <= 0) return 0;
-    if (chunk_tiles <= 0) return -1;
+template <int SBM>
+static int launch_score_prefill(const uint8_t *q_fp8, const float *scaled_w,
+                                const uint8_t *index_base, float *scores, int *tmax, int nrows,
+                                int pos0, int max_vis, int ntiles, int score_stride,
+                                int ntile_max, void *stream) {
     const int qblocks = (nrows + SBM - 1) / SBM;
-    const int chunks = (ntiles + chunk_tiles - 1) / chunk_tiles;
-    const size_t smem = score_prefill_smem();
+    const int chunks = min((96 + qblocks - 1) / qblocks, ntiles);
+    const int chunk_tiles = (ntiles + chunks - 1) / chunks;
+    const size_t smem = score_prefill_smem(SBM);
     static bool attr = false;
     if (!attr) {
-        TY_CHECK(cudaFuncSetAttribute(k_nemo_score_prefill,
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_score_prefill<SBM>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
         attr = true;
     }
+    k_nemo_score_prefill<SBM><<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
+        q_fp8, scaled_w, index_base, scores, reinterpret_cast<unsigned *>(tmax), nrows, pos0,
+        max_vis, ntiles, chunk_tiles, score_stride, ntile_max);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w,
+                                     const void *index_layer, long long index_slot_bytes, int slot,
+                                     int pos0, int nrows, int max_vis, int ntiles,
+                                     float *scores, int *tmax, int score_stride, int ntile_max,
+                                     void *stream) {
+    if (nrows <= 0 || ntiles <= 0) return 0;
     const uint8_t *index_base =
         (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
-    k_nemo_score_prefill<<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
-        (const uint8_t *)q_fp8, scaled_w, index_base, scores,
-        reinterpret_cast<unsigned *>(tmax), nrows, pos0, max_vis, ntiles, chunk_tiles, score_stride,
-        ntile_max);
-    return (int)cudaGetLastError();
+    // Near 1M positions a score batch is under 32 rows: a 64-row query tile would be half empty.
+    const auto launch = nrows <= 32 ? launch_score_prefill<32> : launch_score_prefill<64>;
+    return launch((const uint8_t *)q_fp8, scaled_w, index_base, scores, tmax, nrows, pos0, max_vis,
+                  ntiles, score_stride, ntile_max, stream);
 }
 
 __global__ __launch_bounds__(AttnNT) void k_nemo_attn_decode_part(
@@ -885,12 +964,29 @@ extern "C" int ty_nemo_attention_prefill(const void *q, const void *kv, const vo
                                          int fp8_kv, void *union_ws, void *out, void *stream) {
     if (rows <= 0) return 0;
     if (idx_width <= 0 || union_ws == nullptr) return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+    // The tiny reference rounds P to BF16 against the row's maximum. With a single 64-key
+    // window the row kernel does the same, so its goldens match exactly; the union's running
+    // maximum is as accurate but rounds differently.
+    if (idx_width <= 64) {
+        const size_t row_smem = attn_smem_bytes();
+        static bool row_attr = false;
+        if (!row_attr) {
+            TY_CHECK(cudaFuncSetAttribute(k_nemo_attn_prefill_row,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          (int)row_smem));
+            row_attr = true;
+        }
+        k_nemo_attn_prefill_row<<<rows, AttnNT, row_smem, st>>>(
+            (const bf16 *)q, kv, k_bank, v_bank, kv_slot_bytes, selected, (bf16 *)out, rows,
+            idx_width, fp8_kv, slot);
+        return (int)cudaGetLastError();
+    }
     const int groups = (rows + UR - 1) / UR;
     const int stride = UR * idx_width;
     int *upos = (int *)union_ws;
     int *ucount = upos + (size_t)groups * stride;
     const size_t smem = union_smem_bytes();
-    cudaStream_t st = (cudaStream_t)stream;
     static bool attr = false;
     if (!attr) {
         TY_CHECK(cudaFuncSetAttribute(k_nemo_attn_union<true>,

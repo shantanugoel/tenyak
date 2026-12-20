@@ -148,8 +148,8 @@ int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, con
 /* ---- tenyak_nemochonk_sparse_mma.cu ---- */
 int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *index_layer,
                           long long index_slot_bytes, int slot, int pos0, int nrows, int max_vis,
-                          int ntiles, int chunk_tiles, float *scores, int *tmax,
-                          int score_stride, int ntile_max, void *stream);
+                          int ntiles, float *scores, int *tmax, int score_stride, int ntile_max,
+                          void *stream);
 int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                               const void *v_bank, long long kv_slot_bytes, int slot,
                               const int *selected, int rows, int idx_width, int fp8_kv,

@@ -404,9 +404,6 @@ impl SparseWorkspace {
             let max_vis = offset + b0 + n;
             let ntiles = max_vis.div_ceil(64).max(1);
             let ntile_max = self.ntile_max;
-            let qblocks = n.div_ceil(64);
-            let nchunks = (96usize.div_ceil(qblocks)).clamp(1, ntiles);
-            let chunk_tiles = ntiles.div_ceil(nchunks);
             let q = unsafe { (self.q_fp8.as_ptr() as *const u8).add(b0 * 512) };
             let sw = unsafe { (self.scaled_w.as_ptr() as *const f32).add(b0 * 4) };
             if max_vis > topk {
@@ -423,7 +420,6 @@ impl SparseWorkspace {
                         n,
                         max_vis,
                         ntiles,
-                        chunk_tiles,
                         self.scores.as_ptr().cast(),
                         self.tmax.as_ptr().cast(),
                         self.max_len,

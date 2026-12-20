@@ -108,6 +108,9 @@ def main() -> None:
     assert not (set(mtp) & set(vision)), "shards share tensors"
     pad_vocab_tensors(tensors, old_vocab, VOCAB_SIZE)
     params["vocab_size"] = VOCAB_SIZE
+    # Wider than one 64-key window, so the server checks run the real model's attention kernel.
+    for layers in (params, params["mtp"]):
+        layers["dsa"]["topk"] = 96
 
     out_dir.mkdir(parents=True, exist_ok=True)
     save_file({k: tensors[k].contiguous() for k in sorted(tensors)}, str(out_dir / SHARD))
