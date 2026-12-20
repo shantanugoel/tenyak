@@ -129,6 +129,31 @@ keep the head in step after every cache hit and fork.
 prompt took 579 s (1,811 tok/s), then 46.5 ms/token. The answer had all three
 numbers hidden in the prompt.
 
+## Image input
+
+The vision tower, row-wise Mistral placeholders, scheduler spans, memory plan,
+MTP drafter and server path are checked in the tiny-model gate rows and on the
+real weights (`visioncheck`, `visionfwd`, `prefixcheck`, `serve_e2e.py` with the
+drafter on and off: base64 one and several images, streaming, and an image then
+follow-up turn resuming from the prefix cache).  End-to-end reference on the
+deterministic `photo_640x480` case (640x480, grid 1x36x46, 1656 patches / 414
+merged tokens) with prompt "Describe this image." against vLLM main
+`nightly-9192bb291ca9f67c264152a46458a9dbf97daf48`, greedy, 128 generated
+tokens, two runs (kept in `refdata/nemochonk/real-image/`):
+
+| comparison | result |
+|---|---|
+| prompt token ids (Mistral v15 chat + image expansion) | 451 tokens, identical |
+| projected image embeddings, rel L2 vs fp32 | vLLM 0.1990, engine 0.1998; floor (served oracle vs fp32) 0.1893, 2x bound 0.3786; vLLM vs engine 0.1178 (cos 0.9930) |
+| logprobs on the reference's 128 greedy tokens | mean \|Δ logprob\| 0.0516, mean NLL 0.4902 (vLLM) vs 0.5133 (engine), shift -0.0232, top-1 agrees 120 of 128, engine rank 1 on 120 of 128, top-20 Jaccard 0.908 |
+| reference repeatability | runs differ from token 55 on; on their 55-token common prefix mean \|Δ logprob\| 0.0269 |
+
+The logprob difference is in the range of the text comparison (mean \|Δ logprob\|
+0.023-0.070 on vLLM's own greedy tokens over code/write/math/zh, and 0.093 on
+the 16k prompt NLL).  The vLLM run captures the reference's per-step top-20
+logprobs and projected embeddings; the engine side is teacher-forced on the
+reference tokens with the same processed image.
+
 ## Memory
 
 | | planned peak | measured |
@@ -162,7 +187,9 @@ by layer and by likelihood, not by token.
 | prefix cache, store, snapshots, forks (`prefixcheck`, `forkcheck` on the real weights) | pass, bit-identical to cold/split references |
 | tiny MTP goldens (`forwardcheck` on `tiny-mtp`: prefill/decode/partial, with deliberate fault) | pass; 48/48 draft tokens, 311/311 greedy tokens; KV, indexer, scores, top-k and scales bit-exact; the 4-bit head path runs its exact-rescored candidate scores against the golden BF16 logits (worst rel L2 4.36e-3, bound 4.9e-2); worst layer rel L2 3.49e-2 (`shared_output`, bound 4.3e-2); verify rows == 1-row decoding and accept-1 rollback == plain state, bit-identical (oracle verify target greedy 3/4; the tiny random model amplifies one bf16 embedding ulp to 0.08-0.23 rel L2 logits); `nemoheadcheck` CPU reference covers quantise/score/top-k/rescore with a deliberate fault |
 | MTP verify / scheduler / prefix / fork (`verifycheck`, `schedcheck`, `prefixcheck`, `forkcheck` tiny-mtp, both KV formats) | pass; speculative output token-identical to plain; every cache hit and fork keeps the MTP head in step |
-| `serve_e2e.py` real model, drafter on | pass (204 draft tokens, 128 accepted; JSON schema whitespace cases) |
+| `serve_e2e.py` real model, drafter on and off | pass (with the drafter: 204 draft tokens, 128 accepted; JSON schema whitespace cases; base64 one and several images, streaming parity, image follow-up prefix-cache hit on both) |
+| vision tower vs fp32 goldens (`visioncheck` on tiny and real, with deliberate faults) | pass; tiny 200 fields, real 1140 fields; worst photo_640x480 projected rel L2 0.1998 vs 2x bound 0.3786; faults caught |
+| image-end-to-end reference (vLLM main, `photo_640x480`, "Describe this image.") | prompt ids identical (451); projected embeddings within the step-2 bound and 0.1178 from each other; reference-token logprobs mean \|Δ\| 0.0516 vs text 0.023-0.070 |
 
 One known difference: we round the expert inputs to MXFP8, the precision the model
 was trained at, while the fork keeps them in BF16 on this GPU.
