@@ -491,7 +491,7 @@ fn engine_version_is_the_authority() {
     assert_eq!(lookup.expires, Expiry::Stable);
     assert_eq!((lookup.class, lookup.scope, lookup.owner), (Class::Config, Scope::Engine, Owner::EngineScheduler));
     assert!(!lookup.experimental && lookup.tracking.is_empty());
-    assert!(lookup.doc.contains("Opt-in") && lookup.doc.contains("NemoChonk MTP"), "{}", lookup.doc);
+    assert!(lookup.doc.contains("opt-in") && lookup.doc.contains("Not on Inkling"), "{}", lookup.doc);
     for k in KNOBS {
         assert_eq!(k.expires, Expiry::Stable, "{}", k.name);
     }
@@ -668,16 +668,15 @@ fn defaults_are_compared_by_the_read_rule() {
         let obs = classify(&pairs(&[(k, v)]));
         assert_eq!(names(&obs), [k], "{k}={v} should be an override");
     }
-    // a default-off switch read as `v != "0"`: `0` is the default, `1` an override
-    // that the banner and #93's provenance must both see
+    // the default depends on the model, so any value is an override that the banner
+    // and #93's provenance must both see
     let k = "TENYAK_LOOKUP";
-    let off = classify(&pairs(&[(k, "0")]));
-    assert!(off.overrides.is_empty() && off.resolved().is_empty(), "{k}=0 is the default, got {off:?}");
-    assert_eq!(off.banner(), "[knobs] (defaults)");
-    let on = classify(&pairs(&[(k, "1")]));
-    assert_eq!(names(&on), [k], "{k}=1 must be an override");
-    assert_eq!(on.banner(), format!("[knobs] {k}=1"));
-    assert_eq!(on.resolved(), vec![(k, "1".to_string())], "{k}=1 must reach provenance");
+    for v in ["0", "1"] {
+        let obs = classify(&pairs(&[(k, v)]));
+        assert_eq!(names(&obs), [k], "{k}={v} must be an override");
+        assert_eq!(obs.banner(), format!("[knobs] {k}={v}"));
+        assert_eq!(obs.resolved(), vec![(k, v.to_string())], "{k}={v} must reach provenance");
+    }
 }
 
 #[test]

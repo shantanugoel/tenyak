@@ -22,9 +22,6 @@ const STABLE: Expiry = Expiry::Stable;
 
 /// `var() != Ok("0")`: on unless the text is exactly `0`.
 const UNLESS_0: Rule = Rule::Ne(&["0"]);
-/// The same `v != "0"` read, for a switch that is **off** when unset
-/// (`map_or(false, ..)`): `0` is the default, anything else an override.
-const OFF_UNLESS_NONZERO: Rule = Rule::Default(&["0"]);
 /// `e[0] == '0'` in the kernels: off when the text starts with `0`, on (the
 /// default) otherwise.  A leading-zero spelling of the default number is off.
 const UNLESS_0_PREFIX: Rule = Rule::NePrefix(&["0"]);
@@ -126,8 +123,8 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_KVQ_FAULT", Integer, "0", Rule::Any, Build, Build, CudaBuild, STABLE,
         "compile-time fault injection for the KV quantiser's end-to-end quality gate: build with `-DTENYAK_KVQ_FAULT=n` (`1`, `2` and `3` each corrupt the scale or the split differently); it is not an environment variable",
         values = "0 (off), 1, 2, 3", source = Source::Define, affects_numerics = true),
-    knob!("TENYAK_LOOKUP", Switch, "off", OFF_UNLESS_NONZERO, Config, Engine, EngineScheduler, STABLE,
-        "prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes, from a match of 6 tokens, up to 15 tokens (7 with `--kv-cache-gb` unless the rows' KV pages are already there) that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Opt-in: +16% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat; Qwen4 MTP controls: agent4x +1.1%, agent1x −2.0% (see `docs/research/README.md`). NemoChonk MTP: +33% on a Rust edit, +2% on a Python edit, −3% to +1% elsewhere, four edit streams +3%. Not on Inkling",
+    knob!("TENYAK_LOOKUP", Switch, "on for NemoChonk, off for Qwen4", Rule::Any, Config, Engine, EngineScheduler, STABLE,
+        "prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes, from a match of 6 tokens, up to 15 tokens (7 with `--kv-cache-gb` unless the rows' KV pages are already there) that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Qwen4 (opt-in): +16% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat; MTP controls: agent4x +1.1%, agent1x −2.0% (see `docs/research/README.md`). NemoChonk: +33% on a Rust edit, +2% on a Python edit, −3% to +1% on other texts, four edit streams +3%. Not on Inkling",
         values = "0 (off) or anything else (on)"),
     knob!("TENYAK_LT_CACHE", Path, "automatic (`$XDG_CACHE_HOME/tenyak`, else `~/.cache/tenyak`)", Rule::Any, Numerics, Engine,
         CudaShim, STABLE,

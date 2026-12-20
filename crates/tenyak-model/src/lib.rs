@@ -13,7 +13,7 @@ pub mod weight;
 pub use config::{
     ArchConfig, CommonTextConfig, Config, DrafterKind, Inkling2LoopConfig, Inkling2MtpConfig,
     Inkling2QuantConfig, Inkling2TextConfig, Inkling2VisionConfig, ModelArch, ModelCaps, ModelConfig,
-    NemoVisionConfig, SamplingDefaults,
+    NemoVisionConfig, PromptLookup, SamplingDefaults,
     QuantConfig, QuantScheme, TextConfig, VisionArchConfig, VisionConfig, FP8_BLOCK,
 };
 pub use layout::LayoutAdapter;

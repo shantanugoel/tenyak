@@ -70,7 +70,7 @@ fn draft_vocab_for(policy: &crate::DraftVocabPolicy, hi_share: f32, multi: bool)
 ///
 /// The checks use the same capability as the scheduler.
 pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
-    arch.caps().prompt_lookup
+    arch.caps().prompt_lookup != tenyak_model::PromptLookup::Unsupported
 }
 
 /// Most rows a multi-sequence speculative verify uses (`TENYAK_SPEC_ROWS`
@@ -688,10 +688,10 @@ mod tests {
         assert!(lookup_supported(tenyak_model::ModelArch::Qwen4Moe));
         assert!(lookup_supported(tenyak_model::ModelArch::NemoChonk));
         assert!(!lookup_supported(tenyak_model::ModelArch::Inkling2Loop));
-        assert_eq!(
-            lookup_supported(tenyak_model::ModelArch::Qwen4Moe),
-            tenyak_model::ModelArch::Qwen4Moe.caps().prompt_lookup
-        );
+        assert!(!LookupCfg::resolve(tenyak_model::ModelArch::Qwen4Moe, None).on);
+        assert!(LookupCfg::resolve(tenyak_model::ModelArch::NemoChonk, None).on);
+        assert!(!LookupCfg::resolve(tenyak_model::ModelArch::NemoChonk, Some("0")).on);
+        assert!(LookupCfg::resolve(tenyak_model::ModelArch::Qwen4Moe, Some("1")).on);
     }
 
     #[test]
