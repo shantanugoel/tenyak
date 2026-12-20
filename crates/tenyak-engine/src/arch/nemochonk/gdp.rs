@@ -180,10 +180,6 @@ impl GdpWorkspace {
         self.projection.as_ptr()
     }
 
-    pub(crate) fn projection_bytes(&self) -> usize {
-        self.projection.bytes()
-    }
-
     /// Replay the conv and state kernels over precomputed projection rows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn replay(

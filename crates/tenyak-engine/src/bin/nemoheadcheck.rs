@@ -372,9 +372,9 @@ fn check_expert_prefill(stream: &Stream) -> bool {
         }
     }
     let rel = if n2 > 0.0 { (e2 / n2).sqrt() } else { e2.sqrt() };
-    let w1_ok = rel <= 2e-2;
+    let w1_ok = rel <= 1e-3;
     println!(
-        "nemoheadcheck expert w1 (e2m1 expanded to e4m3 vs CPU ref): q bytes {qbad}/{} scales {sbad}/{} rel L2 {rel:.3e} <= 2e-2: {}",
+        "nemoheadcheck expert w1 (e2m1 expanded to e4m3 vs CPU ref): q bytes {qbad}/{} scales {sbad}/{} rel L2 {rel:.3e} <= 1e-3: {}",
         pairs * N1,
         pairs * (N1 / 32),
         if w1_ok { "PASS" } else { "FAIL" }

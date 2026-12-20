@@ -33,7 +33,7 @@ struct Args {
     kv_cache_gb: Option<f64>,
     kv_slot_floor: Option<usize>,
     kv_dtype: Option<tenyak_engine::KvDtype>,
-    row_budget: Option<usize>,
+    row_budget: usize,
     prefill_chunk: usize,
     model_id: String,
     /// `None`: on when the checkpoint has a vision tower.
@@ -93,8 +93,7 @@ fn usage() -> ! {
   --listen ADDR             default 127.0.0.1:8080
   --model-id NAME           the id /v1/models reports (default: the directory name)
   --slots N                 concurrent sequences (default 4)
-  --row-budget N            rows one scheduler step may feed (default 16384;
-                            32768 for NemoChonk)
+  --row-budget N            rows one scheduler step may feed (default 16384)
   --prefill-chunk N         prompt tokens per sequence per step while other
                             sequences are decoding (default 1024); with none
                             decoding a prompt gets the whole row budget
@@ -253,7 +252,7 @@ fn parse() -> Args {
         kv_cache_gb: None,
         kv_slot_floor: None,
         kv_dtype: None,
-        row_budget: None,
+        row_budget: 16384,
         prefill_chunk: 1024,
         model_id: String::new(),
         vision: None,
@@ -330,7 +329,7 @@ fn parse() -> Args {
                     std::process::exit(2);
                 }))
             }
-            "--row-budget" => a.row_budget = Some(value(&mut i).parse().expect("row-budget")),
+            "--row-budget" => a.row_budget = value(&mut i).parse().expect("row-budget"),
             "--prefill-chunk" => a.prefill_chunk = value(&mut i).parse().expect("prefill-chunk"),
             "--vision" => a.vision = Some(true),
             "--no-vision" => a.vision = Some(false),
@@ -553,13 +552,7 @@ fn main() {
         prune: a.prefix_store_prune,
         ..PrefixConfig::default()
     });
-    let default_row_budget = if matches!(&model_cfg.arch, tenyak_model::ArchConfig::NemoChonk(_)) {
-        32768
-    } else {
-        16384
-    };
-    let row_budget = a.row_budget.unwrap_or(default_row_budget);
-    let spec = EngineOptions::serving(&a.model, a.slots, a.max_len, row_budget)
+    let spec = EngineOptions::serving(&a.model, a.slots, a.max_len, a.row_budget)
         .kv_dtype_override(a.kv_dtype)
         .kv_pool(a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes))
         .drafter(drafter.into())

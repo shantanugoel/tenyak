@@ -8,21 +8,21 @@
 #include <stdint.h>
 
 namespace {
-// Grouped MXFP4 expert prefill on sm_121a tensor cores.  The packed E2M1
-// weight nibbles are operand A of a block-scaled e4m3.e4m3 MMA; they are
-// expanded to their exact E4M3 codes through a 512-byte shared lookup table
-// once per K32 block and reused across the token-row tiles of the block.  The
-// tile is transposed (M = weight rows, N = routed token rows), the activation
-// is the MXFP8 operand B, and the K order and instruction are the same as the
-// previous kernel, so outputs stay bit-identical.
+// Grouped MXFP4 expert prefill; one block takes one expert's routed rows and
+// one tile of its weight rows.  The tile is transposed: weights are operand A
+// (M), the MXFP8 activations operand B (N), so each weight fragment is expanded
+// from E2M1 to its exact E4M3 codes once (512-byte shared table) and reused
+// across all token-row tiles.  The native e2m1.e4m3 MMA is ~4% faster but does
+// not round identically to decode's e4m3.e4m3.
 __device__ __forceinline__ uint32_t expand16_e2m1(uint16_t x, const uint16_t *lut) {
     const uint32_t lo = lut[x & 0xffu];
     const uint32_t hi = lut[x >> 8];
     return lo | (hi << 16);
 }
 
-template <int WM, int RN, int BK, int STAGES, int THREADS, bool IsW1>
+template <int WM, int RN, int STAGES, int THREADS>
 struct ExpertCfg {
+    static constexpr int BK = 128;
     static constexpr int NW = THREADS / 32;
     static_assert(WM == NW * 16, "one 16-row weight tile per warp");
     static constexpr int NTILES = RN / 8;
@@ -38,13 +38,15 @@ struct ExpertCfg {
     static constexpr size_t smem_bytes = stage_bytes > epi_bytes ? stage_bytes : epi_bytes;
 };
 
-template <int WM, int RN, int BK, int STAGES, int THREADS, bool IsW1>
+template <int WM, int RN, int STAGES, int THREADS, bool IsW1>
 __global__ __launch_bounds__(THREADS) void k_nemo_expert_mxfp4_gemm(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
     const nemo::ExpertPtrs *__restrict__ table, const int *__restrict__ expert_offset,
     const int *__restrict__ expert_count, const int *__restrict__ pair_token,
     void *__restrict__ out1, void *__restrict__ out2, int N, int K) {
-    using Cfg = ExpertCfg<WM, RN, BK, STAGES, THREADS, IsW1>;
+    using Cfg = ExpertCfg<WM, RN, STAGES, THREADS>;
+    constexpr int BK = Cfg::BK;
+    static_assert(STAGES > 2);
     extern __shared__ __align__(16) unsigned char smem[];
     uint8_t *sW = smem;
     uint8_t *sWs = sW + (size_t)STAGES * WM * Cfg::WSTRIDE;
@@ -113,28 +115,14 @@ __global__ __launch_bounds__(THREADS) void k_nemo_expert_mxfp4_gemm(
             for (int r = tid; r < RN; r += THREADS) {
                 const int ridx = sRowIdx[r];
                 const bool ok = ridx >= 0;
-                if constexpr (BK == 128) {
-                    ty_cp_async_4(&As[(size_t)r * Cfg::SLDS],
-                                  xs + (size_t)(ok ? ridx : 0) * K32 + ks0, ok);
-                } else {
-                    const uint16_t v =
-                        ok ? *reinterpret_cast<const uint16_t *>(xs + (size_t)ridx * K32 + ks0)
-                           : (uint16_t)0;
-                    *reinterpret_cast<uint16_t *>(&As[(size_t)r * Cfg::SLDS]) = v;
-                }
+                ty_cp_async_4(&As[(size_t)r * Cfg::SLDS],
+                              xs + (size_t)(ok ? ridx : 0) * K32 + ks0, ok);
             }
             for (int r = tid; r < WM; r += THREADS) {
                 const int g = n0 + r;
                 const bool ok = g < N;
-                if constexpr (BK == 128) {
-                    ty_cp_async_4(&Wsb[(size_t)r * Cfg::SLDS],
-                                  ws + (size_t)(ok ? g : 0) * K32 + ks0, ok);
-                } else {
-                    const uint16_t v =
-                        ok ? *reinterpret_cast<const uint16_t *>(ws + (size_t)g * K32 + ks0)
-                           : (uint16_t)0;
-                    *reinterpret_cast<uint16_t *>(&Wsb[(size_t)r * Cfg::SLDS]) = v;
-                }
+                ty_cp_async_4(&Wsb[(size_t)r * Cfg::SLDS],
+                              ws + (size_t)(ok ? g : 0) * K32 + ks0, ok);
             }
         };
 
@@ -150,12 +138,8 @@ __global__ __launch_bounds__(THREADS) void k_nemo_expert_mxfp4_gemm(
             ty_cp_async_commit();
         }
         for (int kt = 0; kt < niter; ++kt) {
-            if constexpr (STAGES > 2) {
-                if (kt + STAGES - 2 < niter) ty_cp_async_wait<STAGES - 2>();
-                else ty_cp_async_wait<0>();
-            } else {
-                ty_cp_async_wait<0>();
-            }
+            if (kt + STAGES - 2 < niter) ty_cp_async_wait<STAGES - 2>();
+            else ty_cp_async_wait<0>();
             __syncthreads();
             const int buf = kt % STAGES;
             const uint8_t *Wb = sW + (size_t)buf * WM * Cfg::WSTRIDE;
@@ -197,15 +181,10 @@ __global__ __launch_bounds__(THREADS) void k_nemo_expert_mxfp4_gemm(
                     nemo::mma_m16n8k32_mxfp8<BID>(acc[ni], af, bf, sfa, sfb[ni]);
                 }
             };
-            if constexpr (BK == 128) {
-                run_ks(0, std::integral_constant<int, 0>{});
-                run_ks(32, std::integral_constant<int, 1>{});
-                run_ks(64, std::integral_constant<int, 2>{});
-                run_ks(96, std::integral_constant<int, 3>{});
-            } else {
-                run_ks(0, std::integral_constant<int, 0>{});
-                run_ks(32, std::integral_constant<int, 1>{});
-            }
+            run_ks(0, std::integral_constant<int, 0>{});
+            run_ks(32, std::integral_constant<int, 1>{});
+            run_ks(64, std::integral_constant<int, 2>{});
+            run_ks(96, std::integral_constant<int, 3>{});
             const int nxt = kt + STAGES - 1;
             if (nxt < niter) {
                 load_stage(nxt, nxt % STAGES);
@@ -443,27 +422,22 @@ __global__ __launch_bounds__(NWM * NWN * 32) void k_nemo_fp8_prefill_gemm(
 }
 } // namespace
 
-#define NEMO_EXPERT_WM 128
-#define NEMO_EXPERT_RN 128
-#define NEMO_EXPERT_BK 128
-#define NEMO_EXPERT_ST 3
-#define NEMO_EXPERT_TH 256
-
-template <int WM, int RN, int BK, int ST, int TH, bool IsW1>
+template <bool IsW1>
 static int launch_expert(const uint8_t *xq, const uint8_t *xs, const nemo::ExpertPtrs *table,
                          const int *expert_offset, const int *expert_count,
                          const int *pair_token, void *out1, void *out2, int N, int K,
                          int experts, void *stream) {
-    using Cfg = ExpertCfg<WM, RN, BK, ST, TH, IsW1>;
+    constexpr int WM = 128, RN = 128, ST = 3, TH = 256;
+    using Cfg = ExpertCfg<WM, RN, ST, TH>;
     static bool attr = false;
     if (!attr) {
-        TY_CHECK(cudaFuncSetAttribute(k_nemo_expert_mxfp4_gemm<WM, RN, BK, ST, TH, IsW1>,
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_expert_mxfp4_gemm<WM, RN, ST, TH, IsW1>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
                                       (int)Cfg::smem_bytes));
         attr = true;
     }
     const dim3 g((N + WM - 1) / WM, experts);
-    k_nemo_expert_mxfp4_gemm<WM, RN, BK, ST, TH, IsW1><<<g, TH, Cfg::smem_bytes,
+    k_nemo_expert_mxfp4_gemm<WM, RN, ST, TH, IsW1><<<g, TH, Cfg::smem_bytes,
                                                             (cudaStream_t)stream>>>(
         xq, xs, table, expert_offset, expert_count, pair_token, out1, out2, N, K);
     return (int)cudaGetLastError();
@@ -475,8 +449,7 @@ extern "C" int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const voi
                                        int K, int experts, void *stream) {
     if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 32) != 0) return -1;
     if ((((uintptr_t)xq | (uintptr_t)table) & 15) != 0) return -1;
-    return launch_expert<NEMO_EXPERT_WM, NEMO_EXPERT_RN, NEMO_EXPERT_BK, NEMO_EXPERT_ST,
-                         NEMO_EXPERT_TH, true>(
+    return launch_expert<true>(
         (const uint8_t *)xq, (const uint8_t *)xs, (const nemo::ExpertPtrs *)table, expert_offset,
         expert_count, pair_token, out_q, out_s, N, K, experts, stream);
 }
@@ -486,8 +459,7 @@ extern "C" int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, con
                                        int N, int K, int experts, void *stream) {
     if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 32) != 0) return -1;
     if (((((uintptr_t)mid_q) | ((uintptr_t)table)) & 15) != 0) return -1;
-    return launch_expert<NEMO_EXPERT_WM, NEMO_EXPERT_RN, NEMO_EXPERT_BK, NEMO_EXPERT_ST,
-                         NEMO_EXPERT_TH, false>(
+    return launch_expert<false>(
         (const uint8_t *)mid_q, (const uint8_t *)mid_s, (const nemo::ExpertPtrs *)table,
         expert_offset, expert_count, nullptr, out, nullptr, N, K, experts, stream);
 }

@@ -347,6 +347,18 @@ impl MoeWorkspace {
         rows: usize,
     ) -> Result<(), String> {
         let bias = Self::w(store, weights.bias)? as *const f32;
+        self.topk(stream, router_logits, bias, ids, wts, rows)
+    }
+
+    fn topk(
+        &self,
+        stream: &Stream,
+        router_logits: *const f32,
+        bias: *const f32,
+        ids: *mut i32,
+        wts: *mut f32,
+        rows: usize,
+    ) -> Result<(), String> {
         Self::cuda(
             "route",
             inkling2::router_topk(
@@ -461,6 +473,41 @@ impl MoeWorkspace {
         )
     }
 
+    fn sort_prefill(&self, stream: &Stream, ids: *const i32, rows: usize) -> Result<(), String> {
+        let max_tiles = inkling2_mma::moe_max_tiles(rows, self.experts, self.topk, PREFILL_BM);
+        assert!(max_tiles <= self.tile_expert.bytes() / 4);
+        unsafe {
+            inkling2_mma::moe_sort(
+                stream,
+                ids,
+                self.dst2src.as_ptr() as *mut i32,
+                self.src2dst.as_ptr() as *mut i32,
+                self.pair_token.as_ptr() as *mut i32,
+                self.expert_count.as_ptr() as *mut i32,
+                self.expert_offset.as_ptr() as *mut i32,
+                self.tile_expert.as_ptr() as *mut i32,
+                self.tile_start.as_ptr() as *mut i32,
+                self.tile_count.as_ptr() as *mut i32,
+                rows,
+                self.experts,
+                self.topk,
+                PREFILL_BM,
+            )
+            .map_err(|e| format!("NemoChonk MoE prefill sort: CUDA error {e}"))
+        }
+    }
+
+    /// Route and sort one row of zero logits, to load both modules.
+    pub(crate) fn warmup(&self, stream: &Stream) -> Result<(), String> {
+        let logits = self.router_logits.as_ptr() as *const f32;
+        self.router_logits
+            .copy_from_host(&vec![0f32; self.experts])
+            .map_err(|e| format!("NemoChonk warm-up: CUDA error {e}"))?;
+        let ids = self.topk_ids.as_ptr() as *mut i32;
+        self.topk(stream, logits, logits, ids, self.topk_weights.as_ptr() as *mut f32, 1)?;
+        self.sort_prefill(stream, ids, 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn experts_prefill(
         &self,
@@ -487,27 +534,7 @@ impl MoeWorkspace {
                 self.latent,
             ),
         )?;
-        let max_tiles = inkling2_mma::moe_max_tiles(rows, self.experts, self.topk, PREFILL_BM);
-        assert!(max_tiles <= self.tile_expert.bytes() / 4);
-        unsafe {
-            inkling2_mma::moe_sort(
-                stream,
-                ids,
-                self.dst2src.as_ptr() as *mut i32,
-                self.src2dst.as_ptr() as *mut i32,
-                self.pair_token.as_ptr() as *mut i32,
-                self.expert_count.as_ptr() as *mut i32,
-                self.expert_offset.as_ptr() as *mut i32,
-                self.tile_expert.as_ptr() as *mut i32,
-                self.tile_start.as_ptr() as *mut i32,
-                self.tile_count.as_ptr() as *mut i32,
-                rows,
-                self.experts,
-                self.topk,
-                PREFILL_BM,
-            )
-            .map_err(|e| format!("NemoChonk MoE prefill sort: CUDA error {e}"))?;
-        }
+        self.sort_prefill(stream, ids, rows)?;
         Self::cuda(
             "expert prefill w1",
             nemochonk::expert_w1_mxfp4(

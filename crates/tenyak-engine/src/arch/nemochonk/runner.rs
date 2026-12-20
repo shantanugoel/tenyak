@@ -349,148 +349,58 @@ impl Workspace {
         self.bytes
     }
 
-    /// Load the cuBLASLt engines and the CUDA modules whose first use is the
-    /// first prefill, so a request does not pay for lazy loading.  The dummy
-    /// launches use existing workspace buffers, whose contents are overwritten
-    /// before any real call.
-    fn warmup(&self, cfg: &C, stream: &tenyak_cuda::Stream, lt: &tenyak_cuda::Lt) {
-        use tenyak_cuda::{inkling2, inkling2_mma};
-        let cap = self.max_tokens;
-        // Tiny check models do not pay a measurable load cost worth warming.
-        if cap < 512 {
-            return;
+    /// Load the cuBLASLt kernels and CUDA modules the first prefill would
+    /// otherwise load lazily (~0.2 s).  The operands are workspace buffers no
+    /// request has used yet, and nothing reads the results.
+    fn warmup(
+        &self,
+        cfg: &C,
+        stream: &tenyak_cuda::Stream,
+        lt: &tenyak_cuda::Lt,
+    ) -> Result<(), String> {
+        let (Some((gdp, prefill)), Some(moe)) = (&self.gdp, &self.moe) else {
+            return Ok(());
+        };
+        let (rows, h) = (self.max_tokens, cfg.hidden);
+        let gdp_out = C::GDP_HEADS * C::GDP_V;
+        let stacked = moe.experts + moe.latent;
+        // The GDP prefill buffer stands in for every weight.  Tiny check models
+        // are narrower than these operands and need no warm-up.
+        let weight = prefill.expanded_ptr();
+        let widest = gdp::PROJECTION.max(gdp_out).max(stacked) * h * 2;
+        if gdp_out.max(moe.latent) > h || prefill.expanded_bytes() < widest {
+            return Ok(());
         }
-        let h = cfg.hidden;
-        let gdp = self.gdp.as_ref();
-        let moe = self.moe.as_ref();
-        if let (Some((gw, pre)), Some(moe)) = (gdp, moe) {
-            let wb = pre.expanded_bytes();
-            let w = pre.expanded_ptr();
-            // GDP input projection: (rows, PROJECTION, hidden) bf16.
-            let n = gdp::PROJECTION;
-            if self.input.bytes() >= cap * h * 2
-                && wb >= n * h * 2
-                && gw.projection_bytes() >= cap * n * 2
-            {
-                let _ = lt.gemm_bf16_raw(
-                    stream,
-                    self.input.as_ptr(),
-                    w,
-                    gw.projection_mut(),
-                    cap,
-                    n,
-                    h,
-                );
-            }
-            // GDP output projection: (rows, hidden, 1536) bf16.
-            let k = C::GDP_HEADS * C::GDP_V;
-            if self.shortcut.bytes() >= cap * k * 2
-                && wb >= h * k * 2
-                && self.input.bytes() >= cap * h * 2
-            {
-                let _ = lt.gemm_bf16_raw(
-                    stream,
-                    self.shortcut.as_ptr(),
-                    w,
-                    self.input.as_ptr(),
-                    cap,
-                    h,
-                    k,
-                );
-            }
-            // MoE expert-up projection: (rows, hidden, latent) bf16.
-            let k = moe.latent;
-            if self.shortcut.bytes() >= cap * k * 2
-                && wb >= h * k * 2
-                && self.update.bytes() >= cap * h * 2
-            {
-                let _ = lt.gemm_bf16_raw(
-                    stream,
-                    self.shortcut.as_ptr(),
-                    w,
-                    self.update.as_ptr(),
-                    cap,
-                    h,
-                    k,
-                );
-            }
-            // Router and latent projection: (rows, experts + latent, hidden) f32.
-            let n = moe.experts + moe.latent;
-            if self.shortcut.bytes() >= cap * h * 2
-                && wb >= n * h * 2
-                && moe.stacked_tmp.bytes() >= cap * n * 4
-            {
-                let _ = lt.gemm_bf16_f32(
-                    stream,
-                    self.shortcut.as_ptr(),
-                    w,
-                    moe.stacked_tmp.as_ptr() as *mut f32,
-                    cap,
-                    n,
-                    h,
-                );
-            }
-            // Router top-k and the prefill MoE sort.
-            if moe.router_logits.bytes() >= cfg.experts * 4
-                && moe.stacked_tmp.bytes() >= cfg.experts * 4
-                && moe.topk_ids.bytes() >= cfg.expert_topk * 4
-                && moe.topk_weights.bytes() >= cfg.expert_topk * 4
-            {
-                let zeros = vec![0f32; cfg.experts];
-                if moe.router_logits.copy_from_host(&zeros).is_ok() {
-                    let _ = inkling2::router_topk(
-                        stream,
-                        moe.router_logits.as_ptr() as *const f32,
-                        moe.router_logits.as_ptr() as *const f32,
-                        moe.topk_weights.as_ptr() as *mut f32,
-                        moe.topk_ids.as_ptr() as *mut i32,
-                        1,
-                        cfg.experts,
-                        cfg.expert_topk,
-                        3.16,
-                    );
-                    let _ = unsafe {
-                        inkling2_mma::moe_sort(
-                            stream,
-                            moe.topk_ids.as_ptr() as *const i32,
-                            moe.dst2src.as_ptr() as *mut i32,
-                            moe.src2dst.as_ptr() as *mut i32,
-                            moe.pair_token.as_ptr() as *mut i32,
-                            moe.expert_count.as_ptr() as *mut i32,
-                            moe.expert_offset.as_ptr() as *mut i32,
-                            moe.tile_expert.as_ptr() as *mut i32,
-                            moe.tile_start.as_ptr() as *mut i32,
-                            moe.tile_count.as_ptr() as *mut i32,
-                            1,
-                            cfg.experts,
-                            cfg.expert_topk,
-                            128,
-                        )
-                    };
-                }
-            }
+        let at = |e| format!("NemoChonk warm-up: CUDA error {e}");
+        let (a, update) = (self.shortcut.as_ptr(), self.update.as_ptr());
+        for (out, n, k) in [
+            (gdp.projection_mut(), gdp::PROJECTION, h),
+            (update, h, gdp_out),
+            (update, h, moe.latent),
+        ] {
+            lt.gemm_bf16_raw(stream, a, weight, out, rows, n, k)
+                .map_err(at)?;
         }
-        // Residual/norm module: one row over the trunk buffers.
-        if self.shortcut.bytes() >= h * 2
-            && self.input.bytes() >= h * 2
-            && self.streams.bytes() >= C::STREAMS * h * 2
-        {
-            let _ = nemochonk::residual(
-                stream,
-                self.streams.as_ptr(),
-                None,
-                ResidualRead {
-                    logit: self.shortcut.as_ptr() as *const c_void,
-                    weight: self.shortcut.as_ptr() as *const c_void,
-                    output: self.input.as_ptr(),
-                    mix_capture: ptr::null_mut(),
-                },
-                None,
-                1,
-                h,
-            );
-        }
-        let _ = stream.sync();
+        let router = moe.stacked_tmp.as_ptr() as *mut f32;
+        lt.gemm_bf16_f32(stream, a, weight, router, rows, stacked, h)
+            .map_err(at)?;
+        moe.warmup(stream)?;
+        nemochonk::residual(
+            stream,
+            self.streams.as_ptr(),
+            None,
+            ResidualRead {
+                logit: a as *const c_void,
+                weight: a as *const c_void,
+                output: self.input.as_ptr(),
+                mix_capture: ptr::null_mut(),
+            },
+            None,
+            1,
+            h,
+        )
+        .map_err(at)?;
+        stream.sync().map_err(at)
     }
 }
 
@@ -577,7 +487,7 @@ impl NemoRunner {
             None
         };
         let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built)?;
-        ws.warmup(cfg, stream, lt);
+        ws.warmup(cfg, stream, lt)?;
         let mut coded = plan_coded(store, cfg, coded_mode());
         if !plan.effective().dense_coded {
             coded.disable_silent();
