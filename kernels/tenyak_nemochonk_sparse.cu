@@ -127,11 +127,6 @@ __global__ void k_nemo_layer_norm(const bf16 *__restrict__ x, const bf16 *__rest
     }
 }
 
-__device__ __forceinline__ float e4m3_one(uint8_t c) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3);
-    return __half2float(*reinterpret_cast<const __half *>(&h));
-}
-
 __device__ __forceinline__ float e8m0_val(uint8_t e) {
     if (e == 0) return ldexpf(1.f, -127);
     return __uint_as_float((uint32_t)e << 23);
@@ -148,7 +143,7 @@ __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
     constexpr int SChunks = BK / 32;
     static_assert(MR == 1 || BK == 64);
     // Pad each decode weight row by 16 bytes so the compute threads read
-    // distinct shared-memory banks across NC; prefill keeps the old layout.
+    // distinct shared-memory banks across NC; prefill uses the compact layout.
     constexpr int SWQ = BK + (MR == 1 ? 16 : 0);
     constexpr int SWS = SChunks + (MR == 1 ? 1 : 0);
     __shared__ __align__(16) uint8_t swq[NC][SWQ];

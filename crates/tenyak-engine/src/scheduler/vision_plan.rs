@@ -20,7 +20,7 @@ pub(super) struct MistralRows {
 /// mis-splice.
 ///
 /// With `mistral = None` (Qwen4/Inkling) a span is one contiguous run of one
-/// placeholder id, exactly as before.  With `Some` (NemoChonk) one image is one
+/// placeholder id.  With `Some` (NemoChonk) one image is one
 /// span of `rows * (cols + 1)` tokens matching the `[IMG] ... [IMG_BREAK] ...
 /// [IMG_END]` layout from the image's grid, so the scheduler never splits it.
 pub(super) fn placeholder_runs(

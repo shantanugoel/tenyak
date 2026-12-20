@@ -350,7 +350,7 @@ pub(crate) fn adapt(
     }
     // Keep the vision/projector tensors in the store (unabsorbed) so the
     // vision tower can load them lazily; the fused trunk tensors drop their
-    // source rows as before.
+    // source rows.
     let absorbed: Vec<bool> = layout.used.clone();
     let (output, conversions) = (layout.output, layout.conversions);
     replace_with_fused(

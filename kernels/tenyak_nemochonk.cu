@@ -1789,7 +1789,7 @@ void k_nemo_head_topk_final(const float *__restrict__ part_v, const int *__restr
                 bi = oi;
             }
         }
-        // Each lane now has the same winner; find which lane/chunk owns it.
+        // Each lane has the same winner; find which lane/chunk owns it.
         int owner = -1;
         if (bi >= 0) {
             if (i0 == bi) owner = lane;
