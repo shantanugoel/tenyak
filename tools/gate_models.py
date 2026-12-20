@@ -34,7 +34,7 @@ except ModuleNotFoundError:  # Python < 3.11
 MANIFEST = "bench/models.toml"
 VERSION = 1
 # the gate's stages, in run order (tools/gate asserts it has exactly these)
-STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf")
+STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "nemochonk", "perf")
 KV_DTYPES = ("bf16", "fp8", "nvfp4")
 # what a drafter or a gate row may ask of the engine (#121), in command-line order; checkkit
 # parses these flags in every bench and check
@@ -62,12 +62,16 @@ PERF_FAIL = ("FAIL", "REGRESSION", "IMPROVED (A/B)")
 _TOP = {"version", "model_order", "perf_order", "prompt_sets", "ab_prompt_sets", "fixtures", "drafters", "tiny",
         "oracles", "models", "presets", "mixed"}
 _MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
-               "stages", "exact_stage", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows",
+               "stages", "exact_stage", "sets", "prompt_source", "prompt_files", "mixed_agents",
+               "drafters", "kv_dtypes", "kv_rows",
                "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
 _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
                    "stages", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows", "holder")
 _PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "context_policy",
-                "decode", "prefill", "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
+                "decode", "prefill", "ctxbench_extra", "multibench", "quality", "mixed", "mixed_drafter",
+                "mixed_tol_pct"}
+_PRESET_REQUIRED = _PRESET_KEYS - {"ctxbench_extra"}
+_CTXBENCH_EXTRA_KEYS = {"name", "slots", "len", "chunk"}
 CONTEXT_POLICIES = ("coded", "raw", "none")
 _DRAFTER_KEYS = {"path", "engine", "with_head", "fp8_drafter"}
 _TINY_KEYS = {"paths", "goldens", "tokenizer", "not_applicable"}
@@ -436,6 +440,25 @@ def _model(mid, m, catalog):
     if counts != sorted(counts, reverse=True):
         _err(f"{key}.sets", f"must run from the most streams to the fewest, not {sets}")
     out["sets"] = sets
+    if "prompt_files" in m:
+        pf = _table(m["prompt_files"], f"{key}.prompt_files")
+        out["prompt_files"] = {}
+        for sname, files in pf.items():
+            fk = f"{key}.prompt_files.{sname}"
+            if sname not in sets:
+                _err(fk, f"is not one of this model's sets {sets}")
+            files = _strlist(files, fk)
+            want = int(SET_RE.match(sname).group(1))
+            if len(files) != want:
+                _err(fk, f"is named for {want} streams but lists {len(files)} prompt files")
+            for i, p in enumerate(files):
+                _relpath(p, f"{fk}[{i}]")
+            out["prompt_files"][sname] = files
+    if "mixed_agents" in m:
+        agents = _strlist(m["mixed_agents"], f"{key}.mixed_agents")
+        for i, p in enumerate(agents):
+            _relpath(p, f"{key}.mixed_agents[{i}]")
+        out["mixed_agents"] = agents
     drafters = _strlist(m["drafters"], f"{key}.drafters")
     if drafters[0] != "plain":
         _err(f"{key}.drafters", f"must start with plain (the reference every drafter is compared with), not {drafters}")
@@ -552,7 +575,7 @@ def _preset(pid, p, catalog, ids):
     key = f"presets.{pid}"
     _table(p, key)
     _known(p, key, _PRESET_KEYS)
-    for f in _PRESET_KEYS:
+    for f in _PRESET_REQUIRED:
         if f not in p:
             _err(f"{key}.{f}", "is required")
     mid = _str(p["model"], f"{key}.model")
@@ -596,6 +619,41 @@ def _preset(pid, p, catalog, ids):
         if got != want:
             _err(f"{key}.{field}", f"must be exactly {want}, not {got}")
         out[field] = got
+    extra = []
+    if "ctxbench_extra" in p:
+        raw_extra = p["ctxbench_extra"]
+        if not isinstance(raw_extra, list):
+            _err(f"{key}.ctxbench_extra", "must be an array of tables")
+        names = set()
+        for i, spec in enumerate(raw_extra):
+            ek = f"{key}.ctxbench_extra[{i}]"
+            _table(spec, ek)
+            _known(spec, ek, _CTXBENCH_EXTRA_KEYS)
+            for f in _CTXBENCH_EXTRA_KEYS:
+                if f not in spec:
+                    _err(f"{ek}.{f}", "is required")
+            name = _str(spec["name"], f"{ek}.name")
+            if not re.match(r"^[a-z0-9]+$", name):
+                _err(f"{ek}.name", f"must be lower-case letters and digits, not {name!r}")
+            if name in names:
+                _err(f"{ek}.name", f"repeats {name!r}")
+            names.add(name)
+            entry = {"name": name, "slots": _int(spec["slots"], f"{ek}.slots"),
+                     "len": _int(spec["len"], f"{ek}.len"), "chunk": _int(spec["chunk"], f"{ek}.chunk")}
+            for f in ("slots", "len", "chunk"):
+                if entry[f] <= 0:
+                    _err(f"{ek}.{f}", f"must be positive, not {entry[f]}")
+            entry["decode"] = f"{pre}decode_{name}_ms"
+            entry["prefill"] = f"{pre}prefill_{name}_tps"
+            extra.append(entry)
+        got = [e["decode"] for e in extra] + [e["prefill"] for e in extra]
+        have = set(out["decode"] + out["prefill"] + out["multibench"])
+        for k in got:
+            if k in have:
+                _err(f"{key}.ctxbench_extra", f"metric {k!r} collides with another speed metric")
+        out["ctxbench_extra"] = extra
+    else:
+        out["ctxbench_extra"] = []
     quality = _strlist(p["quality"], f"{key}.quality")
     for q in quality:
         if q not in ids:
@@ -639,9 +697,10 @@ def _preset(pid, p, catalog, ids):
 
 # ---- derived keys --------------------------------------------------------
 def speed_keys(catalog, mid):
-    """The preset's declared speed metrics for `mid` (decode, prefill, multibench, mixed load)."""
+    """The preset's declared speed metrics for `mid` (decode, prefill, ctxbench extras, multibench, mixed load)."""
     p = catalog["presets"][mid]
-    return list(p["decode"]) + list(p["prefill"]) + list(p["multibench"]) + list(p["mixed"])
+    extra = [k for e in p.get("ctxbench_extra", []) for k in (e["decode"], e["prefill"])]
+    return list(p["decode"]) + list(p["prefill"]) + extra + list(p["multibench"]) + list(p["mixed"])
 
 
 def mixed_suffix(catalog, key):
@@ -682,9 +741,12 @@ def required_paths(catalog):
     for mid in catalog["model_order"]:
         m = catalog["models"][mid]
         out.append(m["path"])
+        for files in m.get("prompt_files", {}).values():
+            out += files
         if m["prompt_source"] == "json":  # re-tokenized from the saved .json source
             for s in m["sets"]:
-                out += [p.removesuffix(".ids") + ".json" for p in catalog["prompt_sets"][s]]
+                files = m.get("prompt_files", {}).get(s, catalog["prompt_sets"][s])
+                out += [p.removesuffix(".ids") + ".json" for p in files]
     for d in catalog["drafters"].values():
         if "path" in d:
             out.append(d["path"])
@@ -694,9 +756,12 @@ def required_paths(catalog):
         out += files + [p.removesuffix(".ids") + ".json" for p in files]
     mx = catalog.get("mixed")
     if mx:
-        out += list(mx["agents"]) + [mx["long"]]
-        if any(m["prompt_source"] == "json" for m in catalog["models"].values()):  # re-tokenized from the .json
-            out += [p.removesuffix(".ids") + ".json" for p in mx["agents"] if p.endswith(".ids")]
+        out.append(mx["long"])
+        for m in catalog["models"].values():
+            agents = m.get("mixed_agents", mx["agents"])
+            out += agents
+            if m["prompt_source"] == "json":  # re-tokenized from the .json
+                out += [p.removesuffix(".ids") + ".json" for p in agents if p.endswith(".ids")]
     out += list(catalog["fixtures"].values())
     for t in catalog["tiny"].values():
         out += list(t["paths"].values()) + list(t["goldens"].values())
@@ -1032,15 +1097,30 @@ def matrix_rows(catalog):
         "real.rowinv": ["rowinv Inkling T=8", "rowinv Inkling T=16"],
         "real.detcheck": ["detcheck Inkling T=1", "detcheck Inkling T=20", "detcheck Inkling T=400"],
     }
+    NEMO_REAL_ROWS = {
+        "real.forward": ["forwardcheck NemoChonk"],
+        "real.prefix": ["prefixcheck NemoChonk"],
+        "real.fork": ["forkcheck NemoChonk"],
+        "real.spec_sched": ["schedcheck spec NemoChonk"],
+        "real.vision": ["visioncheck NemoChonk", "visionfwd NemoChonk"],
+        "real.rowinv": ["rowinv NemoChonk T=16"],
+        "real.detcheck": ["detcheck NemoChonk T=1", "detcheck NemoChonk T=20", "detcheck NemoChonk T=400"],
+    }
     for rid, (label, names) in real.items():
         ev = {"qwen_bf16": [_c("correct", n) for n in names]}
         if rid == "real.structcheck":
             ev["inkling"] = [_c("inkling", "structcheck DSpark")]
         elif rid in INK_REAL_ROWS:
             ev["inkling"] = [_c("inkling", n) for n in INK_REAL_ROWS[rid]]
+        if rid in NEMO_REAL_ROWS:
+            ev["nemochonk"] = [_c("nemochonk", n) for n in NEMO_REAL_ROWS[rid]]
         if rid == "real.graph":
             ev["inkling"] = [_c("inkling", "graphcheck Inkling")]
         add(rid, label, scoped(key="model", ev=ev))
+    add("real.nll", "real · NLL vs saved reference",
+        scoped(key="model", ev={"nemochonk": [_c("nemochonk", "NLL vs saved reference")]}))
+    add("real.serve_e2e", "real · serve_e2e (images)",
+        scoped(key="model", ev={"nemochonk": [_c("nemochonk", "serve_e2e NemoChonk")]}))
     # an oracle cargo target is its own row: it does not stand in for visioncheck
     add("real.gpu_oracles", "real · GPU oracle tests (cargo)",
         scoped(key="model", ev={"inkling": [_c("inkling", "inkling GPU tests (real checkpoint)")]}))
@@ -1111,6 +1191,19 @@ def matrix_rows(catalog):
                              ("perf.boot_cold_resident", "perf · cold start, fully resident", "cold_resident_s"),
                              ("perf.boot_warm_first", "perf · warm start (holder)", "warm_first_s")):
         add(rid, label, {mid: {"evidence": [_m(models[mid]["prefix"] + name)], "na": None} for mid in order})
+    presets_now = catalog.get("presets", {})
+    extra_names = sorted({e["name"] for p in presets_now.values() for e in p.get("ctxbench_extra", [])})
+    for name in extra_names:
+        for kind, suffix, label in (("decode", "ms", f"perf · decode {name}"),
+                                    ("prefill", "tps", f"perf · prefill {name}")):
+            cells = {}
+            for mid in order:
+                p = presets_now.get(mid)
+                if p and any(e["name"] == name for e in p.get("ctxbench_extra", [])):
+                    cells[mid] = {"evidence": [_m(f"{models[mid]['prefix']}{kind}_{name}_{suffix}")], "na": None}
+                else:
+                    cells[mid] = {"evidence": [], "na": f"no {name} ctxbench row in this preset"}
+            add(f"perf.{kind}_{name}", label, cells)
     for s in sets:
         cells = {}
         for mid in order:

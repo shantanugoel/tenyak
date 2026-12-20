@@ -13,10 +13,12 @@
 //!   (`tenyak-tokenize encode`) -- unless the file is nothing but integers
 //!   (`prompt-16k.txt`), which is saved ids like `X.ids`;
 //! * `X.ids`: the ids as saved when the model's tokenizer is Qwen4's (so every
-//!   Qwen4 number and saved reference stays bit-identical) or the checkpoint
-//!   has none (the tiny test models); for any other tokenizer, the sibling
-//!   `X.json` or `X.txt` tokenized instead, and an error when there is none.
-//!   Ids outside the vocabulary are an error, not a panic in a kernel.
+//!   Qwen4 number and saved reference stays bit-identical), when the checkpoint
+//!   has none (the tiny test models), or when a Mistral checkpoint has no
+//!   sibling `X.json` / `X.txt` source (the saved NemoChonk prompt sets); for
+//!   any other tokenizer, the sibling `X.json` or `X.txt` tokenized instead, and
+//!   an error when there is none.  Ids outside the vocabulary are an error, not
+//!   a panic in a kernel.
 //!
 //! Tokenizing `longdoc.json`, `essay.txt` and every `bench/prompts/*.json`
 //! with Qwen4's tokenizer reproduces the saved `.ids` exactly.
@@ -96,6 +98,8 @@ impl PromptLoader {
                 self.chat(&json)?
             } else if txt.is_file() && txt != path && !is_id_list(&txt)? {
                 self.text(&txt)?
+            } else if self.tok.as_ref().is_some_and(|t| t.chat_format() == ChatFormat::Mistral) {
+                read_ids(path)?
             } else {
                 return Err(format!(
                     "{}: saved Qwen4 ids, and no {} or {} source to tokenize for this model",
@@ -309,5 +313,8 @@ mod tests {
         let ids = l.load(&doc).unwrap();
         assert_ne!(ids, read_ids(&doc).unwrap());
         assert!(ids.len() > 1000);
+        // a saved Mistral id file with no sibling source is fed as it is
+        let nemo_prompt = require(&r.join("refdata/nemochonk/prompts/write.ids"));
+        assert_eq!(l.load(&nemo_prompt).unwrap(), read_ids(&nemo_prompt).unwrap());
     }
 }

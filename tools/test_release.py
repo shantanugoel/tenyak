@@ -97,7 +97,8 @@ class ReleaseTest(unittest.TestCase):
             "queue_max_ms": 0.0,
             "min_avail_gib": 29.35,
         }
-        return {"": copy.deepcopy(one), "fp8_": copy.deepcopy(one), "inkling_": copy.deepcopy(one)}
+        return {"": copy.deepcopy(one), "fp8_": copy.deepcopy(one), "inkling_": copy.deepcopy(one),
+                "nemochonk_": copy.deepcopy(one)}
 
     def make_report(self):
         with open(os.path.join(REAL_ROOT, "bench/baseline.json")) as f:
@@ -113,7 +114,7 @@ class ReleaseTest(unittest.TestCase):
             "metrics": metrics,
             "steps": [],
             "stage_wall": {"unit": 1.0, "fast+cpu": 2.0, "sanitize": 3.0, "correct": 4.0,
-                           "exact": 5.0, "fp8": 6.0, "inkling": 7.0, "perf": 8.0},
+                           "exact": 5.0, "fp8": 6.0, "inkling": 7.0, "nemochonk": 7.5, "perf": 8.0},
             "model_check_matrix": matrix,
             "env": {"nondefault": False, "accepted": {}, "internal": {}},
             "mixed": self.make_mixed(),
@@ -132,7 +133,8 @@ class ReleaseTest(unittest.TestCase):
                 d = f"maxctx-{pid}-{kv}"
                 os.makedirs(os.path.join(root, "runs", d), exist_ok=True)
                 coding = "dense+hc" if pid == "qwen_fp8" else "dense"
-                min_gib = float(hl["nongate"][f"headroom_{pid}_{kv}"]["value"])
+                head = hl["nongate"].get(f"headroom_{pid}_{kv}")
+                min_gib = float(head["value"]) if head else 8.0
                 s = {
                     "model": model, "kv_cache_dtype": kv, "max_len": max_len, "mode": "long", "slots": 4,
                     "build_commit": head, "min_gib": min_gib, "recommended": True,

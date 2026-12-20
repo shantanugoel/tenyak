@@ -65,7 +65,7 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~11 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck (29 rows, seven of them tiny Inkling's: forwardcheck, schedcheck, forkcheck, inkdecodecheck, logprobcheck, batchcheck and the pooled prefixcheck under fp8 KV); racecheck
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck, plus tiny Inkling's and tiny NemoChonk's rows (forwardcheck / coded forwardcheck, schedcheck, forkcheck, batchcheck, pooled prefixcheck under fp8 KV, visioncheck and visionfwd); racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
            mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck (14 rows, two of them tiny Inkling's forwardcheck and inkdecodecheck); those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
@@ -102,13 +102,22 @@ Stages
            n-gram rows), NLL / argmax against bf16 next to bf16's own chunk-size
            noise floor, multibench speculation == plain and plain == its saved
            reference (bench/ref/fp8_multi-*)
-  perf     8k / 64k prefill and decode, multibench throughput (from `exact`),
-           cold start and warm (holder) start, mixed-load latency (three decoding
-           agents beside a 64k uncached prompt: overlap ITL p99 / mean and the long
-           prompt's TTFT, #105), against bench/baseline.json;
-           with the fp8 stage also fp8_* (8k / 64k, multibench, mixed load, cold and
-           warm start), with the inkling stage also inkling_* (8k / 64k, multibench,
+  perf     8k / 64k prefill and decode, multibench throughput (from `exact`,
+           `fp8`, `inkling` and `nemochonk`), cold start and warm (holder) start,
+           mixed-load latency (three decoding agents beside a 64k uncached prompt:
+           overlap ITL p99 / mean and the long prompt's TTFT, #105), against
+           bench/baseline.json; with the fp8 stage also fp8_* (8k / 64k, multibench,
+           mixed load, cold and warm start), with the inkling stage also inkling_*
+           (8k / 64k, multibench, mixed load, cold and warm start), and with the
+           nemochonk stage also nemochonk_* (8k / 64k / 4x8k, multibench 4x / 1x,
            mixed load, cold and warm start).
+  nemochonk NemoChonk-Nano-95B-A7B: multibench 4x / 1x, plain and MTP, plain ==
+           its saved reference (bench/ref/nemochonk_multi-*); the real-checkpoint
+           correctness rows (forwardcheck against refdata/nemochonk/real, NLL on
+           16,384 tokens against the saved fork reference next to its two-run A/A
+           floor, fp8 vs bf16 KV NLL next to bf16's chunk-size floor, prefixcheck,
+           forkcheck, schedcheck --spec-only, rowinv T=16, detcheck T=1/20/400,
+           visioncheck / visionfwd with their faults, serve_e2e with images)
   inkling  Inkling-2-Mini (models/inkling-2-mini; part of the default run when it
            is present): its store test (cargo test -p tenyak-model --test inkling2_store),
            multibench 1 and 4 streams, DSpark output == plain and
@@ -199,7 +208,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 T = "./target/release"
 BASELINE = "bench/baseline.json"
 GATE_REF = "bench/ref"
-STAGES = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf"]
+STAGES = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "nemochonk", "perf"]
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
 CPU_ONLY_STAGES = {"unit", "cpu"}
 # every CPU-only cargo row: the GPU hidden (a test that reaches for it fails here instead of
@@ -780,7 +789,7 @@ def _project(c):
     need(tuple(STAGES) == gate_models.STAGES, "stages",
          f"the gate runs {STAGES} but the manifest knows {list(gate_models.STAGES)}")
     models, order, presets = c["models"], c["model_order"], c["presets"]
-    for mid in ("qwen_bf16", "qwen_fp8", "inkling"):
+    for mid in ("qwen_bf16", "qwen_fp8", "inkling", "nemochonk"):
         need(mid in models, f"models.{mid}", "the gate's recipe for this checkpoint needs its table")
         need(mid in presets, f"presets.{mid}", "the gate needs this preset's published floors")
     primary = next(mid for mid in order if models[mid]["primary"])
@@ -793,7 +802,7 @@ def _project(c):
     for stage in STAGES:
         if not [mid for mid in order if stage in models[mid]["stages"]]:
             need(False, "models", f"no model declares the {stage!r} stage")
-    for stage in ("correct", "exact", "fp8", "inkling"):
+    for stage in ("correct", "exact", "fp8", "inkling", "nemochonk"):
         owner(stage)
     for stage in ("cpu", "perf"):
         need(stage in models[primary]["stages"], f"models.{primary}.stages",
@@ -836,9 +845,11 @@ def _project(c):
          "the gate's tiny NemoChonk serve smoke needs it")
     oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
     oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc", "forward_fp32", "forward_bf16"))
+    on = entry("oracles", "nemochonk", ("forward", "vision", "nll_ids", "nll_ref", "nll_ref_b", "longdoc_ids"))
 
     def sets_of(mid):
-        return {s: list(c["prompt_sets"][s]) for s in models[mid]["sets"]}
+        return {s: list(models[mid].get("prompt_files", {}).get(s, c["prompt_sets"][s]))
+                for s in models[mid]["sets"]}
 
     def drafters_of(mid):
         return {d: dict(c["drafters"][d]["engine"]) for d in models[mid]["drafters"]}
@@ -853,7 +864,7 @@ def _project(c):
     # tolerances and the drafter the server's `--drafter auto` would run for the checkpoint
     need("mixed" in c, "mixed", "the gate's mixed-load row needs it")
     mixed = c["mixed"]
-    mixed_keys, mixed_engine = {}, {}
+    mixed_keys, mixed_engine, mixed_agents = {}, {}, {}
     for mid in order:
         for f in ("mixed", "mixed_drafter", "mixed_tol_pct"):
             need(f in presets[mid], f"presets.{mid}.{f}", "the gate's mixed-load row needs it")
@@ -861,9 +872,16 @@ def _project(c):
         for k in presets[mid]["mixed"]:
             mixed_keys[k] = pre
         mixed_engine[pre] = dict(c["drafters"][presets[mid]["mixed_drafter"]]["engine"])
+        mixed_agents[pre] = list(models[mid].get("mixed_agents", mixed["agents"]))
     mixed_tol = gate_models.mixed_tol(c)
     fp8_mid, ink_mid = owner("fp8"), owner("inkling")
     nemo_mid = next(mid for mid in order if models[mid]["arch"] == "nemochonk")
+    need(owner("nemochonk") == nemo_mid, "models.nemochonk.stages",
+         "the nemochonk stage must belong to the NemoChonk checkpoint")
+    need("perf" in models[nemo_mid]["stages"], "models.nemochonk.stages",
+         "the NemoChonk checkpoint needs the perf stage")
+    need("4x" in models[nemo_mid]["sets"], "models.nemochonk.sets",
+         "the NemoChonk KV rows run a 4-stream multibench")
     # the two prompt sets the recipes index directly
     need("2x" in models[primary]["sets"], f"models.{primary}.sets",
          "the gate's KV rows run a 2-stream multibench of the primary checkpoint")
@@ -889,6 +907,7 @@ def _project(c):
         "MIXED_KEYS": mixed_keys,
         "MIXED_TOL": mixed_tol,
         "MIXED_ENGINE": mixed_engine,
+        "MIXED_AGENTS": mixed_agents,
         "PREFIXES": prefixes,
         "DFLASH_ENGINE": dict(dflash["engine"]),
         "DFLASH_MTP_ENGINE": {**dflash["engine"], **dflash["with_head"]},
@@ -906,6 +925,7 @@ def _project(c):
         "TINY_NEMO": tn,
         "GOLD": oi["imageproc"],
         "TINY_QWEN": tq, "TINY_INKLING_TABLE": ti, "ORACLES_QWEN": oq, "ORACLES_INKLING": oi,
+        "ORACLES_NEMO": on,
         "FIXTURES": fixtures,
     }
 
@@ -937,6 +957,7 @@ MIXED = _P["MIXED"]
 MIXED_KEYS = _P["MIXED_KEYS"]
 MIXED_TOL = _P["MIXED_TOL"]
 MIXED_ENGINE = _P["MIXED_ENGINE"]
+MIXED_AGENTS = _P["MIXED_AGENTS"]
 # every non-empty metric prefix, longest first (write_baseline's kind)
 PREFIXES = _P["PREFIXES"]
 # `--drafter dflash2` plans no MTP head (it is dead weight under the drafter).  Two
@@ -976,7 +997,7 @@ ANY = "any"  # a step that neither needs nor forbids a holder: leave things as t
 EXACT_HELD = _P["EXACT_HELD"]
 # stage boundaries a holder survives
 KEEP_HOLDER = {("correct", "exact"), ("correct", "fp8"), ("exact", "fp8")}
-REAL_STAGES = {"correct", "exact", "fp8", "inkling", "perf"}
+REAL_STAGES = {"correct", "exact", "fp8", "inkling", "nemochonk", "perf"}
 TINY_MODELS = _P["TINY_MODELS"]
 TINY_INKLING = _P["TINY_INKLING"]
 
@@ -1342,6 +1363,151 @@ NEMO_DETAIL = {"sched": r"^(scheduler: .*)$", "sched_inv": r"^(invariants: seed 
                "vision": r"^(checked \d+ fields in \d+ case\(s\) against the fp32 goldens; 0 failed)$",
                "visionfwd": r"^(image rows matching the tower's output bit for bit: \d+ of \d+.*)$"}
 
+# ---- NemoChonk's real-checkpoint rows --------------------------------------
+NEMO_REAL_FORWARD_PATTERN = need_lines_no(
+    r"^NemoChonk FFN/router/experts/head real refdata/nemochonk/real: PASS$",
+    r"^NemoChonk FFN/router/experts/head real refdata/nemochonk/real2: PASS$",
+    r"^NemoChonk sparse text600 refdata/nemochonk/real: PASS \(worst mixer_out rel L2 prefill [0-9.eE+-]+ <= 1\.0e-2, decode [0-9.eE+-]+ <= 2\.0e-2\)$",
+    r"^NemoChonk sparse text600 refdata/nemochonk/real2: PASS \(worst mixer_out rel L2 prefill [0-9.eE+-]+ <= 1\.0e-2, decode [0-9.eE+-]+ <= 2\.0e-2\)$",
+    r"^NemoChonk GDP text600 forwardcheck: PASS \(worst mixer_out rel L2 prefill [0-9.eE+-]+ <= 1\.0e-2, decode [0-9.eE+-]+ <= 1\.2e-2\)$",
+    r"^NemoChonk text600 ratio bound: max A/B [0-9.eE+-]+, 2x [0-9.eE+-]+, all finite true: PASS$",
+    end=r"^NemoChonk text6000 ratio bound: max A/B [0-9.eE+-]+, 2x [0-9.eE+-]+, all finite true: PASS$",
+    forbid=(r"^.*FAIL",))
+NEMO_REAL_PREFIX_LINES = (
+    r"^cancelled mid-prefill after [1-9]\d* of \d+ tokens \(resumed at \d+\): slot holds [1-9]\d* tokens, equal to the fed prompt prefix$",
+    r"^first prompt: prompt \d+ tokens, miss$",
+    r"^same prompt again: prompt \d+ tokens, resumed at \d+ \(prompt tail\), 24 logits rows bit-identical to the cold run split there$",
+    r"^next turn: prompt \d+ tokens, resumed at \d+ \(live end\), 24 logits rows bit-identical to the cold run split there$",
+    r"^diverges mid-reply: prompt \d+ tokens, resumed at \d+ \(prompt end\), 24 logits rows bit-identical to the cold run split there$",
+    r"^same prompt after a cancel: prompt \d+ tokens, resumed at \d+ \(live end\), 24 logits rows bit-identical to the cold run split there$",
+    r"^control: next turn against a cold run in its natural chunks: 24 of 24 rows differ$",
+    r"^same prompt twice: 24 rows identical to the first run$",
+    *[rf"^NEGATIVE CONTROL {c}: {L}\(ok\)$" for c in (
+        r"SkipRestore", r"SkipRecurrent", r"WrongSnapshot", r"SkipKvRows", r"SkipIndexerKeys",
+        r"SkipRecurrent \(reply\)", r"WrongSnapshot \(reply\)",
+        r"SkipStoreState \(store\)", r"SkipKvRows \(store\)", r"SkipIndexerKeys \(store\)",
+        r"SkipAuxRows \(store\)")],
+    r"^conversation A, turn 2: slot 0 \(turn 1 used 0\), resumed at \d+ \(live end\), bit-identical to the cold run$",
+    r"^conversation B, turn 2: slot 1 \(turn 1 used 1\), resumed at \d+ \(live end\), bit-identical to the cold run$",
+    r"^image A: common prefix \d+ of \d+, resumed at \d+ \(first placeholder at \d+\), bit-identical to the cold run$",
+    r"^image B, same text: common prefix \d+ of \d+, resumed at \d+ \(first placeholder at \d+\), bit-identical to the cold run$",
+    r"^image with MTP k=3: output identical to plain decoding \(\d+ speculative steps, draft tokens accepted \d+ of \d+, logits rows identical\)$",
+    r"^conversation 2, same system prompt: resumed at \d+ \(message boundary\), copied from slot 0 into slot 1, MTP k=1, head in step: true, 24 logits rows bit-identical to the cold run split there, state at the end identical \(every part\)$",
+    r"^4 conversations at once, #1: slot 0, cached 0 \(reported 0\)$",
+    r"^4 conversations at once, #2: slot 1, cached \d+ \(reported \d+\), copied from busy slot 0$",
+    r"^4 conversations at once, #3: slot 2, cached \d+ \(reported \d+\), copied from busy slot 0$",
+    r"^4 conversations at once, #4: slot 3, cached \d+ \(reported \d+\), copied from busy slot 0$",
+    r"^4 conversations at once: 4 of 4 report the expected cached prefix, 3 waited for the first one's prefill$",
+    r"^control: the same 4 without message boundaries: cached \[0, 0, 0, 0\] \(ok\)$",
+    r"^plain: B copied \d+ tokens from busy slot 2 \(A decoding, \d+ of \d+ tokens out\) vs from idle slot 0: A's \d+ rows identical, B's identical$",
+    r"^plain reply snapshots: B resumed at Q\+\d+ \(reply\), copied from busy slot 0 \(A decoding, \d+ tokens out\); A holds replies at \[[0-9, ]+\], [1-9]\d* snapshots taken; \d+ logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^plain reply snapshots, after A was stopped: next turn \(A's reply cut at Q\+\d+\) resumed at Q\+\d+ \(reply, copied from slot 0 into slot 2\), 24 logits rows bit-identical to the cold run$",
+    r"^plain reply snapshots: A \(\d+ rows\) identical to A alone with reply snapshots off$",
+    r"^NEGATIVE CONTROL SkipRecurrent \(reply\): B differs from its cold reference: yes \(ok\)$",
+    r"^NEGATIVE CONTROL WrongSnapshot \(reply\): B differs from its cold reference: yes \(ok\)$",
+    r"^MTP k=1: B copied \d+ tokens from busy slot 2 \(A decoding, \d+ of \d+ tokens out\) vs from idle slot 0: A's \d+ rows identical, B's identical$",
+    r"^MTP k=1 reply snapshots: B resumed at Q\+\d+ \(reply\), copied from busy slot 0 \(A decoding, \d+ tokens out\); A holds replies at \[[0-9, ]+\], [1-9]\d* snapshots taken; \d+ logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^MTP k=3 reply snapshots: B resumed at Q\+\d+ \(reply\), copied from busy slot 0 \(A decoding, \d+ tokens out\); A holds replies at \[[0-9, ]+\], [1-9]\d* snapshots taken; \d+ logits rows bit-identical to the cold run split alike$",
+    r"^pool pressure: tiny model only \(host-side policy\)$",
+    r"^store, conversation 0 turn 2: slot 0, resumed at \d+ of \d+ \(live end, from the store, MTP k=1, head in step: true\), 24 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^store, conversation 5 turn 2: slot 1, resumed at \d+ of \d+ \(live end, from the store, MTP k=1, head in step: true\), 24 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^store, conversation 0 turn 3: slot 0, resumed at \d+ of \d+ \(prompt end, from the store, MTP k=1, head in step: true\), 24 logits rows bit-identical to the cold run split alike, state at the end identical \(every part\)$",
+    r"^store: 10 of 10 later turns resumed from the store \(\d+ checked against cold runs\); \d+ saves, \d+ points, \d+ superseded, \d+ evicted, \d+ entries holding [0-9.]+ of [0-9.]+ MiB at the end$",
+    r"^store at \d+ MiB: 10 of 10 later turns resumed from the store; \d+ evicted, \d+ superseded, \d+ skipped, [0-9.]+ MiB held at the end$",
+    r"^disk tier \(two-tier\): 8 disk hits \(8/8 bit-identical rows\+state\), \d+ L1 evictions, \d+ disk writes, mincore \d+/\d+ pages cached$",
+    r"^disk tier \(0-RAM \+ restart\): saved 1 entries, recovered 1, restored \d+ tokens \(from_disk=true\), bit-identical=true, mincore 0 pages$",
+    r"^MTP k=1: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
+    r"^MTP k=1: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
+    r"^MTP k=3: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
+    r"^MTP k=3: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
+    r"^MTP k=1 sampled: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
+    r"^MTP k=1 sampled: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
+    r"^8 hits checked against cold references$",
+    r"^no store: the slot's \d+ tokens past the boundary are discarded \(\d+ discards, \d+ tokens lost in all\); the holder's next turn resumes at \d+$",
+    r"^with a store: nothing discarded \(0 discards\), and the holder's next turn resumes from the store at \d+$",
+)
+NEMO_REAL_PREFIX_PATTERN = need_lines_no(
+    *NEMO_REAL_PREFIX_LINES,
+    end=r"^prefixcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_REAL_FORK_PATTERN = need_lines_no(
+    r"^n=4: prompt \d+ tokens in calls ending at \[[0-9, ]+\]; 3 choices forked at once from slot 0; \d+ rows fed = prompt \d+ \+ \d+ decode rows$",
+    r"^n=4: at the fork every copy's state is the first choice's \(KV rows, pooled keys, head rows, running state\)$",
+    *[rf"^n=4 choice {i} \(seed\+{i}\): 24 tokens, 24 logits rows bit-identical to its own request split alike$" for i in range(4)],
+    r"^n=4 again with the same seed: identical choices$",
+    r"^greedy n=2: two identical choices, equal to the greedy reference$",
+    r"^n=6 on 4 slots, prefix cache on: choices \[4, 5\] waited for a slot .*; 6 of 6 bit-identical to their references$",
+    r"^n=6 on 4 slots, prefix cache off: choices \[4, 5\] waited for a slot .*; 6 of 6 bit-identical to their references$",
+    r"^n=6, waiting choices copy their rows .*prefix cache on: choices bit-identical to the in-place run's$",
+    r"^n=6, waiting choices copy their rows .*prefix cache off: choices bit-identical to the in-place run's$",
+    r"^n=6 with choice 5 cancelled while waiting: it never ran: true; choices 0\.\.5 unchanged: true; 4 forks$",
+    r"^n=3 with max_new_tokens 0: every choice ended without a token after \d+ rows: true$",
+    r"^NEGATIVE CONTROL fork without the running state: 3 of 3 copies differ from their references, state differs in ",
+    r"^NEGATIVE CONTROL waiting choice started without the saved state: 2 of 2 differ, the others unchanged: true \(ok\)$",
+    r"^MTP k=1: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain \(\d+ \+ \d+ speculative steps\)$",
+    r"^MTP k=3: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain \(\d+ \+ \d+ speculative steps\)$",
+    end=r"^forkcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_REAL_SPEC_PATTERN = need_lines_no(
+    r"^speculative \(mtp\): k=3, greedy and sampled, identical to plain decoding \([1-9]\d* steps, \d+ drafts accepted\)$",
+    r"^multi-sequence speculative \(mtp\): 3 and 2 requests, greedy and sampled, identical to plain decoding \([1-9]\d* steps, \d+ drafts accepted\)$",
+    r"^prompt lookup \(mtp, 1 sequence, greedy\): identical to plain decoding \([1-9]\d* lookup drafts, [1-9]\d* tokens, [1-9]\d* accepted, up to [1-9]\d* rows\)$",
+    r"^prompt lookup \(mtp, 1 sequence, sampled\): identical to plain decoding \([1-9]\d* lookup drafts, [1-9]\d* tokens, [1-9]\d* accepted, up to [1-9]\d* rows\)$",
+    r"^prompt lookup \(mtp, 2 sequences, greedy\): identical to plain decoding \([1-9]\d* lookup drafts, [1-9]\d* tokens, [1-9]\d* accepted, up to [1-9]\d* rows\)$",
+    r"^prompt lookup \(mtp, 2 sequences, sampled\): identical to plain decoding \([1-9]\d* lookup drafts, [1-9]\d* tokens, [1-9]\d* accepted, up to [1-9]\d* rows\)$",
+    r"^prompt lookup \(mtp\): the head's rewind ran [1-9]\d* times$",
+    r"^speculation alongside a prefill \(mtp\): greedy and sampled, identical to plain decoding with the interleave on and off \([1-9]\d* speculative steps taken while the long prompt prefilled; [1-9]\d* decode-only steps interleaved against \d+ without; \d+ mixed\)$",
+    end=r"^schedcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_REAL_VISIONCHECK_PATTERN = need_lines_no(
+    r"^nemochonk vision tower: 30 layers, hidden 2048, heads 16, head_dim 128, patch 14, merge 2, cases \[",
+    r"^checked 1140 fields in 4 case\(s\) against the fp32 goldens; 0 failed$",
+    r"^device output \(encode_into / encode_into_ptr\) on \w+: identical to encode\(\)$",
+    r"^  patch-major merge \([^)]+\): rejected \(ok\), worst ",
+    r"^  swapped h/w RoPE \([^)]+\): rejected \(ok\), worst ",
+    r"^  cross-image attention: no multi-image case selected, skipped$",
+    end=r"^visioncheck \(nemochonk\): PASS$",
+    forbid=(r"^.*FAIL",))
+NEMO_REAL_VISIONFWD_PATTERN = need_lines_no(
+    r"^nemochonk visionfwd: case photo_640x480, 1 image\(s\), 437 tokens \(414 \[IMG\]\), hidden 3072$",
+    r"^rows changed: 414 expected; 0 placeholders left untouched, 0 text rows modified$",
+    r"^image rows matching the tower's output bit for bit: 414 of 414 \(worst abs diff 0\.000e0\)$",
+    r"^placeholder-count mismatch rejected: ",
+    r"^forward with images and no tower rejected: ",
+    r"^max image: grid \[1, 110, 110\], 12100 patches, 3085 prompt tokens, 3025 \[IMG\] tokens: forward ok$",
+    end=r"^PASS$",
+    forbid=(r"^FAIL",))
+NEMO_REAL_SERVE_PATTERN = need_lines_no(
+    r"^ok   nemo image chat, base64 one image: answered, prompt tokens match /tokenize \(image rows expanded\): 200/200 prompt [1-9]\d* vs tokenize [1-9]\d* answer [1-9]\d* chars finish length$",
+    r"^ok   nemo image chat streaming equals non-streaming \(content, reasoning, finish_reason\): 200/200 content \d+ vs \d+; reasoning [1-9]\d* vs [1-9]\d*; finish \['length'\]$",
+    r"^ok   nemo image chat, several images: answered, prompt tokens match /tokenize \(both images expanded\): 200/200 prompt [1-9]\d* vs tokenize [1-9]\d* \(one image [1-9]\d*\) answer [1-9]\d* chars$",
+    r"^ok   nemo several-images chat streaming equals non-streaming: 200/200 content \d+ vs \d+; reasoning [1-9]\d* vs [1-9]\d*; finish \['length'\]$",
+    r"^ok   nemo image follow-up turn: prefix-cache hit at the boundary before the image span, answered: 200/200 prompt [1-9]\d* \(tokenize [1-9]\d*\), follow-up [1-9]\d* cached [1-9]\d* answer [1-9]\d* chars$",
+    end=r"^serve_e2e: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_REAL_DETAIL = {
+    "forwardcheck": r"^(NemoChonk text6000 ratio bound: .*)$",
+    "prefixcheck": NEMO_DETAIL["prefix"],
+    "forkcheck": NEMO_DETAIL["fork"],
+    "schedcheck": r"^(speculative \(mtp\): .*)$",
+    "visioncheck": NEMO_DETAIL["vision"],
+    "visionfwd": NEMO_DETAIL["visionfwd"],
+    "serve_e2e": r"^(serve_e2e: PASS)$",
+    "rowinv": INK_DETAIL["rowinv"],
+    "detcheck": INK_DETAIL["detcheck"],
+}
+NEMO_REAL = {
+    "forwardcheck": NEMO_REAL_FORWARD_PATTERN,
+    "prefixcheck": NEMO_REAL_PREFIX_PATTERN,
+    "forkcheck": NEMO_REAL_FORK_PATTERN,
+    "schedcheck": NEMO_REAL_SPEC_PATTERN,
+    "visioncheck": NEMO_REAL_VISIONCHECK_PATTERN,
+    "visionfwd": NEMO_REAL_VISIONFWD_PATTERN,
+    "serve_e2e": NEMO_REAL_SERVE_PATTERN,
+    "rowinv": lambda t: INK_REAL["rowinv"](t),
+    "detcheck": INK_REAL["detcheck"],
+}
+
 # ---- required files, and the test that fails without each ------------------
 # `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
 # `--lib`; the two optional checkpoints' weights and FP8 config have a standalone target each,
@@ -1373,6 +1539,7 @@ FILE_TEST = {
            for n in ("write", "code", "zh") for e in (".ids", ".json")},
         "refdata/nemochonk/hf/tekken.json": "mistral_chat_matches_reference_and_rejects_offset_999",
         "refdata/nemochonk/hf/params.json": "nemo_chonk_sampling_defaults_follow_the_model_card",
+        "refdata/nemochonk/prompts/write.ids": "saved_ids_and_retokenized_sources",
         FIX["test_image"]: "enum_dispatch_and_real_test_assets",
         "refdata/jpeg/orient6.jpg": "enum_dispatch_and_real_test_assets",
         **{f"refdata/jpeg/{n}": "matches_hf_oracle_goldens_bit_exact"
@@ -1410,9 +1577,10 @@ NEEDS = {
                 _P["ORACLES_QWEN"]["vision_fp32"], _P["ORACLES_QWEN"]["image"], _P["ORACLES_QWEN"]["video"],
                 FIX["test_image"]],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
-    "perf": [MODEL, "tools/coldcache", DFLASH, MIXED["long"]] + list(MIXED["agents"])
-            + sorted({p.removesuffix(".ids") + ".json" for p in MIXED["agents"]
-                      if p.endswith(".ids") and any(m["prompt_source"] == "json" for m in CATALOG["models"].values())}),
+    "perf": [MODEL, "tools/coldcache", DFLASH, MIXED["long"]]
+            + sorted({p for a in _P["MIXED_AGENTS"].values() for p in a})
+            + sorted({p.removesuffix(".ids") + ".json" for mid, m in CATALOG["models"].items() if m["prompt_source"] == "json"
+                      for p in _P["MIXED_AGENTS"][m["prefix"]] if p.endswith(".ids")}),
     "fp8": [FP8_MODEL, MODEL, DFLASH, FIX["essay_ids"]] + sorted({p for s in SETS.values() for p in s})
            + sorted(FILE_TEST["fp8"]),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
@@ -1422,6 +1590,10 @@ NEEDS = {
                 FIX["longdoc_ids"], FIX["prompt_16k"]]
     + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s})
     + sorted(FILE_TEST["inkling"]),
+    "nemochonk": [NEMO_MODEL, _P["ORACLES_NEMO"]["forward"], _P["ORACLES_NEMO"]["vision"],
+                  _P["ORACLES_NEMO"]["nll_ids"], _P["ORACLES_NEMO"]["nll_ref"], _P["ORACLES_NEMO"]["nll_ref_b"],
+                  FIX["test_image"]]
+                 + sorted({p for s in MODELS["nemochonk_"][1].values() for p in s}),
 }
 NEEDS["sanitize"] = NEEDS["fast"]
 # decodecheck exits non-zero by design: these DeltaNet tensors are its known failures (docs/DEVELOPING.md,
@@ -1515,9 +1687,11 @@ SANITIZE_MEMCHECK += ["forwardcheck tiny Inkling", "schedcheck tiny Inkling", "f
     + [f"prefixcheck tiny Inkling pooled, {dt} KV" for dt in INK_KV_DTYPES]
 # tiny NemoChonk's rows: the same core set at its default (fp8) KV format, less
 # kvpoolcheck (its own 172 s, as for the other families)
-SANITIZE_MEMCHECK += ["forwardcheck tiny NemoChonk", "schedcheck tiny NemoChonk, fp8 KV",
-                      "forkcheck tiny NemoChonk, fp8 KV", "batchcheck tiny NemoChonk, fp8 KV",
-                      "prefixcheck tiny NemoChonk pooled, fp8 KV"]
+SANITIZE_MEMCHECK += ["forwardcheck tiny NemoChonk", "forwardcheck tiny NemoChonk, coded",
+                      "schedcheck tiny NemoChonk, fp8 KV", "forkcheck tiny NemoChonk, fp8 KV",
+                      "batchcheck tiny NemoChonk, fp8 KV", "prefixcheck tiny NemoChonk pooled, fp8 KV",
+                      "prefixcheck tiny NemoChonk vision, fp8 KV", "visioncheck tiny NemoChonk",
+                      "visionfwd tiny NemoChonk"]
 # shared-memory hazards: the kernels with cp.async pipelines and block reductions
 SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
                       "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small",
@@ -3002,7 +3176,9 @@ class Gate:
                    f"argmax agree {qa:.1%} (floor {fa:.1%}), mean NLL shift {q[2]:+.4f} (floor {floor[2]:+.4f}), "
                    f"mean |dNLL| {q[3]:.3f} (floor {floor[3]:.3f})")
 
-    def kv_dtypes(self):
+    def kv_dtypes(self, stage="correct", model=MODEL, prefix="", ids=None, n=6144, chunk=2048,
+                  floor_chunk=1024, decode=256, spec_set="2x", dtypes=None, hold=MODEL, base_kv=None,
+                  floor_decode=0):
         """--kv-cache-dtype fp8 / nvfp4 on the real checkpoint: NLL against bf16 KV next to
         bf16's chunk-size floor (essay, 6144 positions, the last 256 decoded one by one), and
         speculation (MTP, DFlash2) == plain under each format (multibench, 2 streams).
@@ -3011,31 +3187,51 @@ class Gate:
         (76.8% / +0.100); a 1.1x scale, clipping at half the range and nvfp4 without
         block scales do not (90.0%, 92.3%, 90.5%) -- kvqcheck's bit-exact reference
         is what catches those."""
-        ref = os.path.join(self.dir, "nll-kv-bf16-2048.txt")
-        tail = ["--decode", "256"]
-        rc0, _ = self.nll(MODEL, 2048, "kv bf16 2048", ["--save", ref] + tail, hold=MODEL)
-        rc1, floor = self.nll(MODEL, 1024, "kv bf16 1024 (floor)", ["--cmp", ref] + tail, hold=MODEL)
-        for dt in KV_DTYPES:
+        ids = FIX["essay_ids"] if ids is None else ids
+        dtypes = KV_DTYPES if dtypes is None else dtypes
+        _, sets, drafters = MODELS[prefix]
+        files = sets[spec_set]
+        label = f"{prefix.rstrip('_')} " if prefix else ""
+        ref = os.path.join(self.dir, f"{prefix}nll-kv-bf16-{chunk}.txt")
+        tail = ["--decode", str(decode)] if decode else []
+        base_args = gate_models.engine_args(base_kv) if base_kv else []
+        rc0, _ = self.nll(model, chunk, f"{label}kv bf16 {chunk}", ["--save", ref] + tail + base_args,
+                          ids=ids, n=n, hold=hold)
+        if floor_decode:
+            # The model's prefill chunks are bit-identical, so its measured noise floor is
+            # the known-harmless decode-vs-prefill path change (last floor_decode tokens
+            # one by one); use that tail's agreement and shift as the floor.
+            rc1, _, floor = self.nll(model, chunk, f"{label}kv bf16 {floor_decode} decode tail (floor)",
+                                     ["--cmp", ref, "--decode", str(floor_decode)] + base_args,
+                                     ids=ids, n=n, hold=hold, return_tail=True)
+        else:
+            rc1, floor = self.nll(model, floor_chunk, f"{label}kv bf16 {floor_chunk} (floor)",
+                                  ["--cmp", ref] + tail + base_args, ids=ids, n=n, hold=hold)
+        for dt in dtypes:
             kv = {"kv_dtype": dt}
-            rc2, q = self.nll(MODEL, 2048, f"kv {dt} 2048", ["--cmp", ref] + tail + gate_models.engine_args(kv), hold=MODEL)
+            rc2, q = self.nll(model, chunk, f"{label}kv {dt} {chunk}",
+                              ["--cmp", ref] + tail + gate_models.engine_args(kv),
+                              ids=ids, n=n, hold=hold)
             if rc0 or rc1 or rc2 or not floor or not q:
-                self.check("correct", f"{dt} KV: NLL vs bf16 KV", False, f"rc={rc0}/{rc1}/{rc2}")
+                self.check(stage, f"{dt} KV: NLL vs bf16 KV", False, f"rc={rc0}/{rc1}/{rc2}")
             else:
-                self.nll_bound("correct", f"{dt} KV: NLL vs bf16 KV", floor, q)
-            plain_dir = os.path.join(self.dir, f"kv-{dt}-2x-plain")
-            for name, engine in DRAFTERS.items():
+                self.nll_bound(stage, f"{dt} KV: NLL vs bf16 KV", floor, q)
+            plain_dir = os.path.join(self.dir, f"{prefix}kv-{dt}-{spec_set}-plain")
+            for name, engine in drafters.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
                 # one pass: exactness is judged on pass 1 and the tok/s is not used
-                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**engine, **kv}, extra, hold=MODEL, repeat=1)
+                rc, out, _ = self.multibench(f"{label}kv {dt} {spec_set}-{name}", files,
+                                             {**engine, **kv}, extra, model=model, hold=hold, repeat=1)
                 if name == "plain":
                     if rc != 0:
-                        self.check("correct", f"{dt} KV: multibench 2x plain", False, fail_detail(rc, out)[:110])
+                        self.check(stage, f"{dt} KV: multibench {spec_set} plain", False,
+                                   fail_detail(rc, out)[:110])
                         break
                     continue
-                n = len(SETS["2x"])
-                same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
-                self.check("correct", f"{dt} KV: {name} 2x == plain", rc == 0 and same,
-                           spec_detail(rc, out, n, same))
+                nn = len(files)
+                same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == nn and "DIFFERS" not in out
+                self.check(stage, f"{dt} KV: {name} {spec_set} == plain", rc == 0 and same,
+                           spec_detail(rc, out, nn, same))
 
     def multibench(self, key, files, engine, extra, model=MODEL, bin_dir=T, hold="default", repeat=None):
         """(rc, output, tok/s of the last pass: pass 2 of the default --repeat 2, or
@@ -3244,12 +3440,17 @@ class Gate:
                        f"p99 {kq[2]:.4e} (floor {kfloor[2]:.4e}), captured mass {kq[3]:.6f}")
 
     # ---- fp8 ------------------------------------------------------------
-    def nll(self, model, chunk, tag, extra, env=None, hold="default"):
-        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", FIX["essay_ids"],
-                                               "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
+    def nll(self, model, chunk, tag, extra, env=None, hold="default", ids=None, n=6144, return_tail=False):
+        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", ids or FIX["essay_ids"],
+                                               "--n", str(n), "--chunk", str(chunk)] + extra, env=env, real=True,
                            hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
-        return rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+        main = (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+        if not return_tail:
+            return rc, main
+        t = re.search(r"decoded tail: argmax agree (\d+)/(\d+), mean dNLL ([-+0-9.e]+), mean \|dNLL\| ([0-9.e+-]+)", out)
+        tail = (int(t.group(1)), int(t.group(2)), float(t.group(3)), float(t.group(4))) if t else None
+        return rc, main, tail
 
     def nll_kld(self, model, chunk, tag, extra, env=None, hold="default"):
         """One nllcheck run read both ways: (rc, nll()'s tuple, (mean KLD, p99, captured mass)).
@@ -3277,6 +3478,84 @@ class Gate:
         return (rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None,
                 (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None,
                 (int(t.group(1)), int(t.group(2)), float(t.group(3)), float(t.group(4))) if t else None)
+
+    def nemo_nll_reference(self):
+        """NemoChonk's 16,384-token NLL against the saved Mistral fork runs.  The fork is not
+        repeatable token-for-token on this machine, so the reference is its per-token NLL and
+        its own two-run A/A spread is the noise floor: mean NLL shift <= max(2x the floor's
+        shift, 0.01), mean |dNLL| <= 2x the floor's mean |dNLL|."""
+        o = _P["ORACLES_NEMO"]
+        saved = os.path.join(self.dir, "nemo-nll-16384.txt")
+        rc, out = self.run("nllcheck NemoChonk 16384 vs saved reference",
+                           [f"{T}/nllcheck", NEMO_MODEL, "--ids", o["nll_ids"], "--n", "16384",
+                            "--chunk", "8192", "--save", saved], real=True, hold=None)
+        name = "NLL vs saved reference"
+        if rc != 0 or re.search(r"^16384 positions, chunk 8192, kv \w+: mean NLL ", out, re.M) is None:
+            self.check("nemochonk", name, False, fail_detail(rc, out)[:110])
+            return
+        try:
+            eng = [float(line.split()[1]) for line in open(saved) if line.strip()]
+            ref0 = [float(x) for x in json.load(open(o["nll_ref"]))]
+            ref1 = [float(x) for x in json.load(open(o["nll_ref_b"]))]
+        except (OSError, ValueError, IndexError) as x:
+            self.check("nemochonk", name, False, f"cannot read NLL reference: {x}")
+            return
+        if len(eng) != 16384 or len(ref0) != 16384 or len(ref1) != 16384:
+            self.check("nemochonk", name, False,
+                       f"positions {len(eng)} / {len(ref0)} / {len(ref1)}, expected 16384")
+            return
+        m_eng = sum(eng) / len(eng)
+        m0, m1 = sum(ref0) / len(ref0), sum(ref1) / len(ref1)
+        shift = m_eng - m0
+        mad = sum(abs(a - b) for a, b in zip(eng, ref0)) / len(eng)
+        fshift = abs(m0 - m1)
+        fmad = sum(abs(a - b) for a, b in zip(ref0, ref1)) / len(ref0)
+        shift_bound = max(2 * fshift, 0.01)
+        mad_bound = 2 * fmad
+        ok = abs(shift) <= shift_bound and mad <= mad_bound
+        self.check("nemochonk", name, ok,
+                   f"mean NLL {m_eng:.6f} vs saved {m0:.6f} ({shift:+.4f}, bound {shift_bound:.4f}); "
+                   f"mean |dNLL| {mad:.4f} (floor {fmad:.4f}, bound {mad_bound:.4f}; "
+                   f"fork shift {fshift:.6f})")
+
+    def stage_nemochonk(self):
+        M = NEMO_MODEL
+        O = _P["ORACLES_NEMO"]
+
+        def check(name, cmd, pattern, **kw):
+            self.expect("nemochonk", name, cmd, pattern, real=True, hold=None, **kw)
+
+        self.stage_exact("nemochonk", M, "nemochonk_", hold=None)
+        check("forwardcheck NemoChonk", [f"{T}/forwardcheck", M, O["forward"]],
+              NEMO_REAL["forwardcheck"], detail_re=NEMO_REAL_DETAIL["forwardcheck"])
+        self.nemo_nll_reference()
+        self.kv_dtypes(stage="nemochonk", model=M, prefix="nemochonk_", ids=O["nll_ids"], n=16384,
+                       chunk=8192, decode=0, spec_set="4x",
+                       dtypes=[dt for dt in CATALOG["models"]["nemochonk"]["kv_dtypes"] if dt != "bf16"],
+                       hold=None, base_kv={"kv_dtype": "bf16"}, floor_decode=512)
+        check("prefixcheck NemoChonk", [f"{T}/prefixcheck", M],
+              NEMO_REAL["prefixcheck"], detail_re=NEMO_REAL_DETAIL["prefixcheck"])
+        check("forkcheck NemoChonk", [f"{T}/forkcheck", M],
+              NEMO_REAL["forkcheck"], detail_re=NEMO_REAL_DETAIL["forkcheck"])
+        check("schedcheck spec NemoChonk", [f"{T}/schedcheck", M, "--spec-only"],
+              NEMO_REAL["schedcheck"], detail_re=NEMO_REAL_DETAIL["schedcheck"])
+        check("rowinv NemoChonk T=16", [f"{T}/rowinv", M, "--prompt", O["longdoc_ids"],
+                                        "--t", "16", "--control"],
+              NEMO_REAL["rowinv"](16), detail_re=NEMO_REAL_DETAIL["rowinv"])
+        for t in (1, 20, 400):
+            cmd = [f"{T}/detcheck", M, "--t", str(t), "--runs", "2", "--control"]
+            if t == 400:
+                cmd.append("--nocap")
+            check(f"detcheck NemoChonk T={t}", cmd, NEMO_REAL["detcheck"],
+                  detail_re=NEMO_REAL_DETAIL["detcheck"])
+        check("visioncheck NemoChonk", [f"{T}/visioncheck", M, O["vision"], "--neg-control"],
+              NEMO_REAL["visioncheck"], detail_re=NEMO_REAL_DETAIL["visioncheck"])
+        check("visionfwd NemoChonk", [f"{T}/visionfwd", M, O["vision"], "--case", "photo_640x480",
+                                      "--max-image"],
+              NEMO_REAL["visionfwd"], detail_re=NEMO_REAL_DETAIL["visionfwd"])
+        check("serve_e2e NemoChonk", ["python3", "tools/serve_e2e.py", "--model", M,
+                                      "--server", f"{T}/tenyak-serve"],
+              NEMO_REAL["serve_e2e"], detail_re=NEMO_REAL_DETAIL["serve_e2e"])
 
     def stage_fp8(self):
         # the FP8 config (CPU only, and it leaves a surviving BF16 holder alone)
@@ -3314,9 +3593,11 @@ class Gate:
         self.stage_exact("fp8", FP8_MODEL, "fp8_", hold=held)
 
     # ---- perf -----------------------------------------------------------
-    def ctxbench(self, bin_dir, length, chunk, tag, model=MODEL):
-        rc, out = self.run(f"ctxbench {tag}", [f"{bin_dir}/ctxbench", model, "--len", str(length), "--chunk", str(chunk),
-                                               "--decode", "256", "--repeat", "2", "--wait-resident"]
+    def ctxbench(self, bin_dir, length, chunk, tag, model=MODEL, slots=1):
+        slots_args = ["--slots", str(slots)] if slots != 1 else []
+        rc, out = self.run(f"ctxbench {tag}", [f"{bin_dir}/ctxbench", model, *slots_args, "--len", str(length),
+                                               "--chunk", str(chunk), "--decode", "256", "--repeat", "2",
+                                               "--wait-resident"]
                            + gate_models.engine_args(PLAIN_ENGINE), real=True)
         if rc != 0 or "=== pass 2 ===" not in out:  # a failed run (a steady-state failure exits 2), never pass 1's numbers
             return None, None
@@ -3388,7 +3669,7 @@ class Gate:
         mx = MIXED
         rc, out = self.run(f"mixed {label}{tag}",
                            [f"{bin_dir}/multibench", m["path"], "--mixed",
-                            "--prompts", ",".join(mx["agents"]), "--long", mx["long"],
+                            "--prompts", ",".join(MIXED_AGENTS[pre]), "--long", mx["long"],
                             "--long-len", str(mx["long_len"]), "--long-after", str(mx["long_after"]),
                             "--long-decode", str(mx["long_decode"]), "--decode", str(mx["decode"]),
                             "--budget", str(mx["row_budget"]), "--prefill-chunk", str(mx["prefill_chunk"]),
@@ -3451,6 +3732,11 @@ class Gate:
             if want(f"{pre}prefill_64k_tps", f"{pre}decode_64k_ms"):
                 got[f"{pre}prefill_64k_tps"], got[f"{pre}decode_64k_ms"] = self.ctxbench(
                     bin_dir, 65536, 16384, f"{label}64k {tag}", model=path)
+            for e in CATALOG["presets"][mid].get("ctxbench_extra", []):
+                dk, pk = e["decode"], e["prefill"]
+                if want(pk, dk):
+                    got[pk], got[dk] = self.ctxbench(
+                        bin_dir, e["len"], e["chunk"], f"{label}{e['name']} {tag}", model=path, slots=e["slots"])
             # the mixed-load row runs here, after ctxbench has warmed the page cache and
             # before boot() evicts it with tools/coldcache (#105)
             mixed_keys = CATALOG["presets"][mid]["mixed"]

@@ -310,9 +310,23 @@ fn run_nemo(args: &[String], model_dir: &Path, golden_dir: &Path, mcfg: &ModelCo
         images.len(),
         tokens_len = t
     );
+    // Two forwards of the same t tokens run on one engine (with and without images),
+    // and the slot keeps its length between them; with --max-image the same engine also
+    // runs the largest image, so size its rows, context and vision workspace for both.
+    let max_img_rows = 110 / vcfg.spatial_merge_size;
+    let max_img_cols = 110 / vcfg.spatial_merge_size;
+    let max_img_tokens = 3 + max_img_rows * (max_img_cols + 1) + 2;
+    let max_tokens = if max_image { t.max(16).max(max_img_tokens) } else { t.max(16) };
+    let max_len = if max_image { (2 * t).max(max_img_tokens + 16) } else { (2 * t).max(64) };
     let mut engine =
-        checkkit::build(checkkit::options(model_dir, t.max(16), 1, t.max(64), 1)).expect("engine");
-    engine.enable_vision(images.iter().map(|i| i.grid[1] as usize * i.grid[2] as usize).sum::<usize>().max(1200)).expect("enable_vision");
+        checkkit::build(checkkit::options(model_dir, max_tokens, 1, max_len, 1)).expect("engine");
+    let vis_patches = images
+        .iter()
+        .map(|i| i.grid[1] as usize * i.grid[2] as usize)
+        .sum::<usize>()
+        .max(1200)
+        .max(if max_image { 110 * 110 } else { 0 });
+    engine.enable_vision(vis_patches).expect("enable_vision");
     engine.set_capture(true);
     engine
         .forward_with_images(0, &tokens, &images)
@@ -386,8 +400,12 @@ fn run_nemo(args: &[String], model_dir: &Path, golden_dir: &Path, mcfg: &ModelCo
         }
         Err(e) => println!("placeholder-count mismatch rejected: {e}"),
     }
+    // The real checkpoint fits one engine at a time: release the vision-enabled engine
+    // and the standalone tower before building the bare engine that also runs max-image.
+    drop(tower);
+    drop(engine);
     let mut bare =
-        checkkit::build(checkkit::options(model_dir, t.max(16), 1, t.max(64), 1)).expect("engine");
+        checkkit::build(checkkit::options(model_dir, max_tokens, 1, max_len, 1)).expect("engine");
     match bare.forward_with_images(0, &tokens, &images) {
         Ok(_) => {
             println!("forward with images and no tower: ACCEPTED (BAD)");
@@ -410,9 +428,8 @@ fn run_nemo(args: &[String], model_dir: &Path, golden_dir: &Path, mcfg: &ModelCo
         let big = vec![ImageInput { pixel_values: pv, grid }];
         let (btokens, bpos) = build_tokens(&big);
         let bt = btokens.len();
-        let mut e = checkkit::build(checkkit::options(model_dir, bt, 1, bt + 16, 1)).expect("engine");
-        e.enable_vision(110 * 110).expect("enable_vision max image");
-        e.forward_with_images(0, &btokens, &big)
+        bare.enable_vision(110 * 110).expect("enable_vision max image");
+        bare.forward_with_images(0, &btokens, &big)
             .unwrap_or_else(|err| panic!("max image forward failed: {err}"));
         println!(
             "max image: grid {grid:?}, {} patches, {bt} prompt tokens, {} [IMG] tokens: forward ok",

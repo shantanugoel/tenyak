@@ -138,6 +138,11 @@ forward_bf16 = "refdata/oracle/inkling2/real-bf16-w4a4"
 
 [oracles.nemochonk]
 forward = "refdata/nemochonk/real"
+vision = "refdata/nemochonk/real-vision"
+nll_ids = "refdata/nemochonk/nll/ids.txt"
+nll_ref = "refdata/nemochonk/nll/fork_run0.json"
+nll_ref_b = "refdata/nemochonk/nll/fork_run1.json"
+longdoc_ids = "refdata/nemochonk/prompts/longdoc.ids"
 
 [models.qwen_bf16]
 label = "Qwen4 BF16"
@@ -216,12 +221,17 @@ prefix = "nemochonk_"
 primary = false
 optional = false
 quantized = true
-stages = ["fast", "cpu"]
+stages = ["unit", "fast", "cpu", "sanitize", "nemochonk", "perf"]
+exact_stage = "nemochonk"
 sets = ["4x", "1x"]
-prompt_source = "json"
-drafters = ["plain"]
+prompt_source = "ids"
+prompt_files = { 4x = ["refdata/nemochonk/prompts/analyze.ids", "refdata/nemochonk/prompts/zh.ids", "refdata/nemochonk/prompts/longdoc.ids", "refdata/nemochonk/prompts/write.ids"], 1x = ["refdata/nemochonk/prompts/write.ids"] }
+mixed_agents = ["refdata/nemochonk/prompts/agent-edit-rs.ids", "refdata/nemochonk/prompts/agent-write.ids", "refdata/nemochonk/prompts/agent-diff.ids"]
+drafters = ["plain", "mtp"]
 kv_dtypes = ["bf16", "fp8"]
-kv_rows = []
+kv_stage = "nemochonk"
+kv_spec_set = "4x"
+kv_rows = ["nll", "spec"]
 holder = { gib = 0, tag = "", exact = false }
 
 [presets.qwen_bf16]
@@ -293,8 +303,12 @@ max_context_tokens = { bf16 = 1, fp8 = 1 }
 context_policy = { bf16 = "none", fp8 = "none" }
 decode = ["nemochonk_decode_8k_ms", "nemochonk_decode_64k_ms"]
 prefill = ["nemochonk_prefill_8k_tps", "nemochonk_prefill_64k_tps"]
-multibench = ["nemochonk_multi_4x_plain_tps", "nemochonk_multi_1x_plain_tps"]
-quality = ["fast.bufspec"]
+ctxbench_extra = [{ name = "4x8k", slots = 4, len = 8192, chunk = 8192 }]
+multibench = ["nemochonk_multi_4x_plain_tps", "nemochonk_multi_4x_mtp_tps",
+              "nemochonk_multi_1x_plain_tps", "nemochonk_multi_1x_mtp_tps"]
 mixed = ["nemochonk_mixed_itl_p99_ms", "nemochonk_mixed_itl_mean_ms", "nemochonk_mixed_ttft_long_ms"]
-mixed_drafter = "plain"
-mixed_tol_pct = { itl_p99 = 50.0, itl_mean = 50.0, ttft_long = 50.0 }
+mixed_drafter = "mtp"
+mixed_tol_pct = { itl_p99 = 3.0, itl_mean = 3.0, ttft_long = 3.0 }
+quality = ["exact.4x", "exact.1x", "real.forward", "real.nll", "real.prefix", "real.fork",
+           "real.spec_sched", "real.rowinv", "real.detcheck", "real.vision", "real.serve_e2e",
+           "kv.fp8.nll", "kv.fp8.spec", "fast.bufspec"]
