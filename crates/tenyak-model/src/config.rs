@@ -700,7 +700,7 @@ impl ModelArch {
                 store: StoreCaps {
                     host_stream_prefixes: &[],
                     sliceable_markers: &[],
-                    layout: LayoutAdapter::Identity,
+                    layout: LayoutAdapter::NemoChonk,
                     mtp_file: None,
                 },
                 quant_methods: &[],
