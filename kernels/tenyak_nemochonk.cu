@@ -280,6 +280,9 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
                              ResidualRead second, int h) {
     constexpr int Warps = ResidualThreads / 32;
     __shared__ float sums[2][Warps];
+    extern __shared__ __align__(16) unsigned char dyn[];
+    bf16 *sa = (bf16 *)dyn;
+    bf16 *sb = sa + h;
     const size_t row = (size_t)blockIdx.x * h;
     bf16 *x = streams + row * Streams;
     const int tid = threadIdx.x;
@@ -307,13 +310,13 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
         const float av = residual_mix(x + i, a, h);
         if (first.mix) first.mix[row + i] = av;
         const bf16 ar = ty_to_b(av);
-        first.out[row + i] = ar;
+        sa[i] = ar;
         sum_a = fmaf(ty_to_f(ar), ty_to_f(ar), sum_a);
         if constexpr (Read2) {
             const float bv = residual_mix(x + i, b, h);
             if (second.mix) second.mix[row + i] = bv;
             const bf16 br = ty_to_b(bv);
-            second.out[row + i] = br;
+            sb[i] = br;
             sum_b = fmaf(ty_to_f(br), ty_to_f(br), sum_b);
         }
     }
@@ -335,9 +338,9 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
     const float ra = rsqrtf(sum_a / h + 1e-5f);
     const float rb = Read2 ? rsqrtf(sum_b / h + 1e-5f) : 0.f;
     for (int i = tid; i < h; i += ResidualThreads) {
-        first.out[row + i] = ty_to_b(ty_to_f(first.out[row + i]) * ra * ty_to_f(first.weight[i]));
+        first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
         if constexpr (Read2) {
-            second.out[row + i] = ty_to_b(ty_to_f(second.out[row + i]) * rb * ty_to_f(second.weight[i]));
+            second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
         }
     }
 }
@@ -425,16 +428,17 @@ extern "C" int ty_nemo_residual(void *streams, const void *write_logit, const vo
     const ResidualRead first = {(const bf16 *)read_logit, (const bf16 *)weight, (bf16 *)out, mix};
     const ResidualRead second = {(const bf16 *)read2_logit, (const bf16 *)weight2, (bf16 *)out2, mix2};
     const auto s = (cudaStream_t)stream;
-    auto launch = [&](auto kernel) {
-        kernel<<<rows, ResidualThreads, 0, s>>>((bf16 *)streams, (const bf16 *)write_logit,
+    auto launch = [&](auto kernel, size_t smem) {
+        kernel<<<rows, ResidualThreads, smem, s>>>((bf16 *)streams, (const bf16 *)write_logit,
             (const bf16 *)retention_logit, (const bf16 *)update, (const bf16 *)extra, first, second, h);
     };
+    const size_t smem1 = (size_t)h * sizeof(bf16);
     if (update) {
-        if (out2) launch(nemo_residual<true, true>);
-        else launch(nemo_residual<true, false>);
+        if (out2) launch(nemo_residual<true, true>, 2 * smem1);
+        else launch(nemo_residual<true, false>, smem1);
     } else {
-        if (out2) launch(nemo_residual<false, true>);
-        else launch(nemo_residual<false, false>);
+        if (out2) launch(nemo_residual<false, true>, 2 * smem1);
+        else launch(nemo_residual<false, false>, smem1);
     }
     return (int)cudaGetLastError();
 }
