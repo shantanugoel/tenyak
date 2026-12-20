@@ -619,9 +619,12 @@ fn mistral_chat_matches_reference_and_rejects_offset_999() {
         let name = case["name"].as_str().unwrap();
         let ids = ids_of(&case["ids"]);
         response_ids += ids.len();
-        let parsed = tok
-            .parse_assistant_response_ids(&ids)
-            .unwrap_or_else(|e| panic!("parse {name}: {e}"));
+        let parsed = tok.parse_assistant_response_ids(&ids);
+        if case["parse_error"] == true {
+            assert!(parsed.is_err(), "{name} must not parse");
+            continue;
+        }
+        let parsed = parsed.unwrap_or_else(|e| panic!("parse {name}: {e}"));
         assert_eq!(
             parsed.reasoning_content,
             case["reasoning_content"].as_str().map(str::to_string),
@@ -647,11 +650,15 @@ fn mistral_chat_matches_reference_and_rejects_offset_999() {
                 "tool arguments of {name}"
             );
         }
-        // Cut-off output at every token position: no error, no panic; the
-        // complete response parses to the expected result checked above.
+        // Cut-off output at every token position: an error (the server then keeps
+        // the raw text) exactly when the last tool call is incomplete.
+        let call = tok.special_token_id("[TOOL_CALLS]").unwrap();
         for k in 0..=ids.len() {
-            tok.parse_assistant_response_ids(&ids[..k])
-                .unwrap_or_else(|e| panic!("parse prefix {k} of {name}: {e}"));
+            let opened = ids[..k].iter().filter(|&&t| t == call).count();
+            match tok.parse_assistant_response_ids(&ids[..k]) {
+                Ok(p) => assert_eq!(p.tool_calls.len(), opened, "prefix {k} of {name} lost a call"),
+                Err(e) => assert!(opened > 0, "parse prefix {k} of {name}: {e}"),
+            }
         }
     }
 

@@ -1629,6 +1629,7 @@
     1418,
     3818
    ],
+   "parse_error": true,
    "reasoning_content": null,
    "content": null,
    "tool_calls": []

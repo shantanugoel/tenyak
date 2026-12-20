@@ -584,7 +584,10 @@ class GateModelsTest(unittest.TestCase):
             if p.startswith("refdata/oracle/"):
                 self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
         # the preflight's fixtures and the builders' item counts are pinned
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [33, 20, 5, 20, 11, 7, 10, 22, 11, 13])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [33, 20, 4, 20, 11, 7, 10, 22, 11, 13])
+        # a required stage must not need an optional checkpoint
+        for s in set(mod.STAGES) - set(mod.OPTIONAL):
+            self.assertFalse(set(mod.NEEDS[s]) & set(mod.OPTIONAL.values()), s)
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
@@ -682,7 +685,8 @@ class GateModelsTest(unittest.TestCase):
         # lowered Qwen FP8/bf16 from 704k to 640k, off the 8 GiB floor.
         # #132 measured 4 x 1M Inkling with FP8 KV at 11.13 GiB minimum, so the
         # recommended fp8 maximum is the model maximum.
-        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 1048576)}
+        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 1048576),
+                     "nemochonk": (786432, 1048576)}
         for mid, (bf16, fp8) in published.items():
             p = c["presets"][mid]
             self.assertEqual(p["model"], mid)

@@ -60,16 +60,16 @@ impl Api {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let prompts: Vec<Vec<u32>> = prompt_pairs.iter().map(|(t, _)| t.clone()).collect();
-        let strip_bos: Vec<bool> = prompt_pairs
-            .iter()
+        let (prompts, strip_bos): (Vec<Vec<u32>>, Vec<bool>) = prompt_pairs
+            .into_iter()
             .map(|(t, text)| {
-                *text
+                let strip = text
                     && add_special_tokens
                     && self.tok.chat_format().caps().text_prompt_bos
-                    && self.tok.bos_id().is_some_and(|bos| t.first() == Some(&bos))
+                    && self.tok.bos_id().is_some_and(|bos| t.first() == Some(&bos));
+                (t, strip)
             })
-            .collect();
+            .unzip();
         let stream = parsed.stream.unwrap_or(false);
         if stream && prompts.len() > 1 {
             return conn.send(&error(400, "invalid_request_error", "a streamed completion takes one prompt"));

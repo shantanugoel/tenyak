@@ -4,7 +4,7 @@
 |---|---|
 | [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md) | Qwen4-35B-A3B, BF16 and FP8: decode, speculation, prefill, long context, prefix cache, pooled KV, KV quantisation, boot, vision |
 | [`inkling-2-mini.md`](inkling-2-mini.md) | Inkling-2-Mini (NVFP4/MXFP8): decode, DSpark MTP, prefill, next-turn TTFT, memory, boot |
-| [`nemochonk-nano-95b-a7b.md`](nemochonk-nano-95b-a7b.md) | NemoChonk-Nano-95B-A7B (MXFP4/MXFP8/BF16): correctness, plain decode, prefill, 1M context, prefix cache/forks, memory |
+| [`nemochonk-nano-95b-a7b.md`](nemochonk-nano-95b-a7b.md) | NemoChonk-Nano-95B-A7B (MXFP4/MXFP8/BF16): prefill, decode, speculation, next-turn latency, 1M context, images, correctness |
 
 ## Headline: a daily multi-agent coding server
 

@@ -700,10 +700,8 @@ impl NemoRunner {
         }
     }
 
-    /// Checkpoint identity for benchmark provenance. NemoChonk has no prefix
-    /// store yet, so this hashes the checkpoint rather than a stored snapshot:
-    /// config fields, block pattern, shard manifest, KV geometry and the
-    /// (currently empty) drafter and aux-bank tags.
+    /// What a stored prefix depends on: config fields, block pattern, shard
+    /// manifest, KV geometry, the drafter and its aux bank.
     pub(crate) fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
         let mut h = crate::fingerprint::base(rt.common_cfg.arch, &rt.model_cfg.quant, &rt.store.dir);
         let c = &self.cfg;
@@ -1486,7 +1484,7 @@ impl NemoRunner {
                 ngroups: groups.len(),
                 gdn_chunked: false,
                 nrows: rows.len(),
-                rec: false,
+                rec: rt.recording,
                 mrope: false,
                 context_bucket: visible,
             };
@@ -1512,7 +1510,7 @@ impl NemoRunner {
                 ngroups: groups.len(),
                 gdn_chunked: false,
                 nrows: rows.len(),
-                rec: false,
+                rec: rt.recording,
                 mrope: false,
                 context_bucket: 0,
             };

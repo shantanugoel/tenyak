@@ -25,7 +25,6 @@ use crate::imageproc::{
     alpha_over_white, decode_png_raw, png_exif_orientation, resize_area_rgb_f32, round_half_even,
     DecodedPng, RgbImage, CHANNELS,
 };
-use crate::runner::ImageInput;
 use crate::vision::Grid;
 
 /// Patch size from `params.json` `vision_encoder.patch_size`.
@@ -186,24 +185,6 @@ impl NemoChonkImageProcConfig {
     }
 }
 
-/// A processed image: the patch tensor, patch grid and 2-D patch positions.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessedImage {
-    /// Row-major patches in raster `(row, col)` order, each flattened as
-    /// `(channel, patch_h, patch_w)`.
-    pub pixel_values: Vec<f32>,
-    /// Patch grid `[1, rows, cols]`.
-    pub grid: Grid,
-    /// `(row, col)` position of every patch, in the same raster order.
-    pub position_ids: Vec<[u32; 2]>,
-}
-
-impl ProcessedImage {
-    pub fn into_image_input(self) -> ImageInput {
-        ImageInput { pixel_values: self.pixel_values, grid: self.grid }
-    }
-}
-
 /// `_patch_grid_positions` for one image: raster `(row, col)` pairs.
 pub fn patch_positions(grid: Grid) -> Vec<[u32; 2]> {
     let mut out = Vec::with_capacity((grid[1] as usize).saturating_mul(grid[2] as usize));
@@ -213,39 +194,6 @@ pub fn patch_positions(grid: Grid) -> Vec<[u32; 2]> {
         }
     }
     out
-}
-
-/// NemoChonk image processor.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct NemoChonkImageProcessor {
-    pub config: NemoChonkImageProcConfig,
-}
-
-impl NemoChonkImageProcessor {
-    pub fn new(config: NemoChonkImageProcConfig) -> Self {
-        Self { config }
-    }
-
-    /// Decode PNG/JPEG bytes and process to `(pixel_values, grid)`.
-    pub fn process_image(&self, bytes: &[u8]) -> Result<(Vec<f32>, Grid), String> {
-        process_image_with(bytes, &self.config)
-    }
-
-    /// Process an already-decoded RGB image.
-    pub fn process_rgb(&self, rgb: &RgbImage) -> Result<(Vec<f32>, Grid), String> {
-        process_rgb(rgb, &self.config)
-    }
-
-    /// Decode and process into the structured result with position ids.
-    pub fn process(&self, bytes: &[u8]) -> Result<ProcessedImage, String> {
-        let (pixel_values, grid) = self.process_image(bytes)?;
-        Ok(ProcessedImage { pixel_values, grid, position_ids: patch_positions(grid) })
-    }
-
-    /// Decode and process directly into the engine's [`ImageInput`].
-    pub fn process_to_input(&self, bytes: &[u8]) -> Result<ImageInput, String> {
-        Ok(self.process(bytes)?.into_image_input())
-    }
 }
 
 /// Decode PNG/JPEG using the shared decoder, with Mistral's alpha rule.

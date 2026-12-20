@@ -659,7 +659,8 @@ def fixture_responses(tk):
         response_case(
             "truncated_tool_call",
             '[TOOL_CALLS]get_weather[ARGS]{"city": "Par',
-            {"reasoning_content": None, "content": None, "tool_calls": []},
+            # the server keeps the raw text of a call it cannot parse
+            {"parse_error": True, "reasoning_content": None, "content": None, "tool_calls": []},
             tk,
             markers,
         ),

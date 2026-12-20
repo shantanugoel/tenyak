@@ -9,6 +9,7 @@ columns = [
   { id = "qwen_fp8", label = "Qwen4-35B-A3B FP8" },
   { id = "qwen_bf16", label = "Qwen4-35B-A3B BF16" },
   { id = "inkling", label = "Inkling-2-Mini" },
+  { id = "nemochonk", label = "NemoChonk-Nano-95B-A7B" },
 ]
 
 [rows.max_context_bf16]
@@ -21,6 +22,8 @@ nongate = "max_context_qwen_fp8_bf16"
 nongate = "max_context_qwen_bf16_bf16"
 [rows.max_context_bf16.cells.inkling]
 nongate = "max_context_inkling_bf16"
+[rows.max_context_bf16.cells.nemochonk]
+nongate = "max_context_nemochonk_bf16"
 
 [rows.max_context_fp8]
 label = "max context per slot, 4 slots, fp8 KV"
@@ -32,6 +35,8 @@ nongate = "max_context_qwen_fp8_fp8"
 nongate = "max_context_qwen_bf16_fp8"
 [rows.max_context_fp8.cells.inkling]
 nongate = "max_context_inkling_fp8"
+[rows.max_context_fp8.cells.nemochonk]
+nongate = "max_context_nemochonk_fp8"
 
 [rows.headroom]
 label = "memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV"
@@ -43,6 +48,8 @@ nongates = ["headroom_qwen_fp8_bf16", "headroom_qwen_fp8_fp8"]
 nongates = ["headroom_qwen_bf16_bf16", "headroom_qwen_bf16_fp8"]
 [rows.headroom.cells.inkling]
 nongates = ["headroom_inkling_bf16", "headroom_inkling_fp8"]
+[rows.headroom.cells.nemochonk]
+nongates = ["headroom_nemochonk_bf16", "headroom_nemochonk_fp8"]
 
 [rows.cold_boot]
 label = "cold boot, every weight on the device"
@@ -54,6 +61,8 @@ metric = "fp8_cold_resident_s"
 metric = "cold_resident_s"
 [rows.cold_boot.cells.inkling]
 metric = "inkling_cold_resident_s"
+[rows.cold_boot.cells.nemochonk]
+metric = "nemochonk_cold_resident_s"
 
 [rows.decode_1x]
 label = "1-stream decode, best drafter"
@@ -69,6 +78,9 @@ metric = "multi_1x_dflash_tps"
 set = "1x"
 [rows.decode_1x.cells.inkling]
 nongate = "inkling_chat_1x_dspark_tps"
+[rows.decode_1x.cells.nemochonk]
+metric = "nemochonk_multi_1x_mtp_tps"
+set = "1x"
 
 [rows.decode_4x]
 label = "4-stream decode, total"
@@ -84,6 +96,9 @@ metric = "multi_4x_dflash_tps"
 set = "4x"
 [rows.decode_4x.cells.inkling]
 nongate = "inkling_chat_4x_dspark_tps"
+[rows.decode_4x.cells.nemochonk]
+metric = "nemochonk_multi_4x_mtp_tps"
+set = "4x"
 
 [rows.prefill]
 label = "prefill, 8k / 64k"
@@ -95,6 +110,8 @@ metrics = ["fp8_prefill_8k_tps", "fp8_prefill_64k_tps"]
 metrics = ["prefill_8k_tps", "prefill_64k_tps"]
 [rows.prefill.cells.inkling]
 metrics = ["inkling_prefill_8k_tps", "inkling_prefill_64k_tps"]
+[rows.prefill.cells.nemochonk]
+metrics = ["nemochonk_prefill_8k_tps", "nemochonk_prefill_64k_tps"]
 
 [rows.ttft]
 label = "next-turn TTFT, cached, about 64k history"
@@ -110,6 +127,9 @@ cold = "qwen_ttft_bf16_cold"
 [rows.ttft.cells.inkling]
 nongate = "inkling_ttft_cached"
 cold = "inkling_ttft_cold"
+[rows.ttft.cells.nemochonk]
+nongate = "nemochonk_ttft_cached"
+cold = "nemochonk_ttft_cold"
 
 # ---- non-gate values, each from one unique source line --------------------
 [nongate.max_context_qwen_fp8_bf16]
@@ -233,3 +253,39 @@ display = "132.9"
 source = { path = "docs/bench/inkling-2-mini.md", anchor = "| 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |" }
 measured = "v0.8.1"
 prompt_set = "32-token chat"
+
+[nongate.max_context_nemochonk_bf16]
+value = "768k"
+display = "768k"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| bf16 | 768k (786,432) | 115.17 | **15.90** / settle | dense | 554,128 / 385 |" }
+measured = "a25146e5"
+
+[nongate.max_context_nemochonk_fp8]
+value = "1M"
+display = "1M"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| fp8 (default) | 1M (model max) | 116.48 | **23.28** / long | dense | 728,083 / 542 |" }
+measured = "a25146e5"
+
+[nongate.headroom_nemochonk_bf16]
+value = "15.90"
+display = "15.9"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| bf16 | 768k (786,432) | 115.17 | **15.90** / settle | dense | 554,128 / 385 |" }
+measured = "a25146e5"
+
+[nongate.headroom_nemochonk_fp8]
+value = "23.28"
+display = "23.3"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| fp8 (default) | 1M (model max) | 116.48 | **23.28** / long | dense | 728,083 / 542 |" }
+measured = "a25146e5"
+
+[nongate.nemochonk_ttft_cached]
+value = "0.31"
+display = "0.31"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |" }
+measured = "a25146e5"
+
+[nongate.nemochonk_ttft_cold]
+value = "17.70"
+display = "17.7"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |" }
+measured = "a25146e5"

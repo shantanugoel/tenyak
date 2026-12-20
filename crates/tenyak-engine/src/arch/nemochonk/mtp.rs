@@ -1178,7 +1178,7 @@ impl Engine {
                     "NemoChonk MTP: {k} draft rows exceed the {HEAD_ROWS}-row head scratch"
                 ));
             }
-            let (rt, n, mtp) = self.split_nemo_mtp()?;
+            let (_, n, mtp) = self.split_nemo_mtp()?;
             let len = n.state.seq_len[slot];
             if len == 0 {
                 return Err(format!("slot {slot}: cannot draft before the trunk has run"));
@@ -1193,7 +1193,6 @@ impl Engine {
             let pos: Vec<i32> = (0..k).map(|d| (len - 1 + d) as i32).collect();
             mtp.positions.copy_from_host(&pos).map_err(|e| e.to_string())?;
             mtp.slots.copy_from_host(&[slot as i32]).map_err(|e| e.to_string())?;
-            let _ = rt;
             Some((slot, anchor, len))
         } else {
             None

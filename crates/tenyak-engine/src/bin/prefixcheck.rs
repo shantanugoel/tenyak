@@ -470,13 +470,6 @@ fn shallow_resume(ctx: &mut Ctx, sh: &Shared, store_bytes: usize, new_msg: &[u32
     (adm_y, stats, adm_x2, adm_y2)
 }
 
-/// More conversations than slots, with the prefix store: `n` conversations
-/// take a first turn each (the engine has 4 slots, so the earliest ones are
-/// stored when later ones take their slots), then `second` of them a second
-/// turn (their prompt, reply and a new message), then `third` of them a
-/// third turn that diverges in the middle of the second reply.  Returns
-/// every step, and each step's slot state at its end.
-#[allow(clippy::too_many_arguments)]
 /// A tiny model's store budget covers `n` conversations, each holding its
 /// live end and up to the default checkpoints, in whole arena blocks, plus a
 /// block of rows each.  A snapshot that does not divide the arena block (a
@@ -490,6 +483,13 @@ fn tiny_store_budget(ctx: &Ctx, n: usize) -> usize {
     (96usize << 20).max(n * (pts * snap_blocks + block))
 }
 
+/// More conversations than slots, with the prefix store: `n` conversations
+/// take a first turn each (the engine has 4 slots, so the earliest ones are
+/// stored when later ones take their slots), then `second` of them a second
+/// turn (their prompt, reply and a new message), then `third` of them a
+/// third turn that diverges in the middle of the second reply.  Returns
+/// every step, and each step's slot state at its end.
+#[allow(clippy::too_many_arguments)]
 fn store_scenario(
     ctx: &mut Ctx,
     convs: &[Vec<u32>],
@@ -1667,9 +1667,8 @@ fn main() {
             let snap = ctx.eng.as_ref().unwrap().prefix_snapshot_bytes();
             let snap_round = snap.div_ceil(tenyak_engine::prefixstore::BLOCK).max(1)
                 * tenyak_engine::prefixstore::BLOCK;
-            // The L1 arena holds about eight snapshots (512 MiB for the primary
-            // model's 61.6 MiB snapshot); a larger snapshot gets a proportional
-            // L1 so eight conversations still overflow it and reach the disk.
+            // The L1 arena holds about eight snapshots, at most 512 MiB, so eight
+            // conversations overflow it and reach the disk.
             let small_l1 = if tiny { 16 << 20 } else { snap_round.saturating_mul(8).min(512 << 20) };
             let disk_budget: u64 = if tiny { 128 << 20 } else { 8u64 << 30 };
             let dcfg = PrefixConfig {

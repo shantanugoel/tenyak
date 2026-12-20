@@ -193,7 +193,12 @@ impl Api {
             let m = Message::from_value(m).map_err(|e| error(400, "invalid_request_error", &format!("bad message: {e}")))?;
             messages.push(m);
         }
-        let (images, videos) = self.load_media(parsed)?;
+        let order = self
+            .tok
+            .chat_format()
+            .message_order(&messages)
+            .map_err(|e| error(400, "invalid_request_error", &format!("bad message: {e}")))?;
+        let (images, videos) = self.load_media(parsed, &order)?;
 
         let mut opts = ChatOptions::new();
         opts.tools = if parsed.tool_choice_is_none() { None } else { parsed.tools.clone() };
@@ -221,13 +226,13 @@ impl Api {
     }
 
     /// Fetch and process every image and video of the conversation, in the
-    /// order they appear (each kind separately: the chat template emits one
-    /// placeholder per part, in that order).
-    fn load_media(&self, parsed: &ChatRequest) -> Result<(Vec<ImageInput>, Vec<ProcessedVideo>), Response> {
+    /// order the chat template writes their messages (each kind separately: it
+    /// emits one placeholder per part, in that order).
+    fn load_media(&self, parsed: &ChatRequest, order: &[usize]) -> Result<(Vec<ImageInput>, Vec<ProcessedVideo>), Response> {
         let mut images = Vec::new();
         let mut videos = Vec::new();
         let req_opts = parsed.video_options().map_err(|e| error(400, "invalid_request_error", &e))?;
-        for m in &parsed.messages {
+        for m in order.iter().map(|&i| &parsed.messages[i]) {
             let Some(Value::Array(parts)) = m.get("content") else {
                 continue;
             };
@@ -1527,6 +1532,14 @@ mod tests {
         assert_eq!(reasoning2, "plan");
         assert_eq!(content2, "");
         assert_eq!(calls2.len(), 1);
+
+        // A cut-off or malformed call is not dropped: the reply keeps its raw text.
+        for tail in ["[ARGS]{\"city\":\"Par", "[ARGS][1]", ""] {
+            let raw = format!("[TOOL_CALLS]get_weather{tail}");
+            let ids = tok.encode(&format!("[TOOL_CALLS]add[ARGS]{{\"a\":1}}{raw}"));
+            let (content, _, calls) = api.parse_chat(ids, raw.clone(), String::new(), None, &req);
+            assert_eq!((content, calls.len()), (raw, 0));
+        }
     }
 
     #[test]

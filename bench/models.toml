@@ -299,8 +299,8 @@ quality = ["exact.4x", "exact.1x", "real.forward", "real.prefix", "real.fork",
 model = "nemochonk"
 slots = 4
 min_mem_available_gib = 8
-max_context_tokens = { bf16 = 1, fp8 = 1 }
-context_policy = { bf16 = "none", fp8 = "none" }
+max_context_tokens = { bf16 = 786432, fp8 = 1048576 }
+context_policy = { bf16 = "coded", fp8 = "coded" }
 decode = ["nemochonk_decode_8k_ms", "nemochonk_decode_64k_ms"]
 prefill = ["nemochonk_prefill_8k_tps", "nemochonk_prefill_64k_tps"]
 ctxbench_extra = [{ name = "4x8k", slots = 4, len = 8192, chunk = 8192 }]

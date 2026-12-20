@@ -60,7 +60,7 @@ Stages
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
            responses accepted, corrupted ones rejected where they go wrong; Qwen4,
-           and Inkling when it is present); the README headline table against
+           Inkling and NemoChonk when present); the README headline table against
            bench/baseline.json and bench/headlines.toml (tools/readme-numbers --check)
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~20 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
@@ -1573,7 +1573,7 @@ NEEDS = {
              TINY_NEMO_TABLE["paths"]["default"], TINY_NEMO_TABLE["goldens"]["served"],
              TINY_NEMO_TABLE["paths"]["vision"], TINY_NEMO_TABLE["paths"]["vision_tower"],
              TINY_NEMO_TABLE["goldens"]["vision"], TINY_NEMO_TABLE["goldens"]["vision_fp32"]],
-    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL, NEMO_MODEL],
+    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
                 _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
                 _P["ORACLES_QWEN"]["vision_fp32"], _P["ORACLES_QWEN"]["image"], _P["ORACLES_QWEN"]["video"],
@@ -2904,11 +2904,11 @@ class Gate:
               detail_re=r"videoproccheck: \d+ cases.*")
         check("grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
               detail_re=r"^(all cases: .*?);")
-        if os.path.isdir(os.path.join(ROOT, INK_MODEL)):  # CPU only; the one run of Inkling's grammar cases
-            check("grammarcheck inkling", [f"{T}/grammarcheck", INK_MODEL], r"grammarcheck: PASS",
-                  detail_re=r"^(all cases: .*?);")
-        check("grammarcheck nemochonk", [f"{T}/grammarcheck", NEMO_MODEL], r"grammarcheck: PASS",
-              detail_re=r"^(all cases: .*?);")
+        # CPU only; the one run of the optional checkpoints' grammar cases
+        for name, model in (("inkling", INK_MODEL), ("nemochonk", NEMO_MODEL)):
+            if os.path.isdir(os.path.join(ROOT, model)):
+                check(f"grammarcheck {name}", [f"{T}/grammarcheck", model], r"grammarcheck: PASS",
+                      detail_re=r"^(all cases: .*?);")
         check("README headline", ["python3", "tools/readme-numbers", "--check"],
               r"^readme-numbers: README headline matches$",
               detail_re=r"^(readme-numbers: README headline matches)$")

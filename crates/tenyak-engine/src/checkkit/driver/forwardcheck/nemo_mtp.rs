@@ -1030,35 +1030,28 @@ pub(super) fn run(cfg: &C, model_dir: &Path, golden_dir: &Path) -> bool {
         engine
             .nemo_mtp_debug_full(&tokens, &positions, &vec![fslot; rows], bad_hd.as_ptr(), true)
             .expect("fault prefill");
-        let mut fcaps =
-            extract(&mut engine, rows, &positions, vocab, rows).expect("extract fault");
-        add_inputs(&mut fcaps, &tokens, &positions, &bad_hidden);
-        let mut fault_worst = (0f64, String::new());
+        let fcaps = extract(&mut engine, rows, &positions, vocab, rows).expect("extract fault");
         let mut fault_obs = Obs::new();
         QUIET.store(true, Ordering::Relaxed);
-        let fault_match = compare(
+        compare(
             "fault-input",
             &mtp_g,
             "prefill.",
             &fcaps,
             &bounds,
             default_bound,
-            &mut fault_worst,
+            &mut (0f64, String::new()),
             &mut fault_obs,
         );
         QUIET.store(false, Ordering::Relaxed);
-        // We expect the real comparison to reject: run a check that prints
-        // how far it moved, and assert it is caught below.
-        if fault_match {
-            println!("FAIL deliberate fault was not caught");
-            ok = false;
+        // judged on a value the drafter computed, not on the input itself
+        let moved = fault_obs.get("norm_h_hidden").map_or(0.0, |v| v.0);
+        let bound = bounds.get("norm_h_hidden").copied().unwrap_or(default_bound);
+        if moved > bound {
+            println!("NemoChonk MTP deliberate fault caught: wrong hidden input moves norm_h to rel L2 {moved:.3e} (bound {bound:.1e})");
         } else {
-            println!(
-                "NemoChonk MTP deliberate fault caught: wrong hidden input moves norm_h to rel L2 {:.3e}",
-                fault_obs
-                    .get("norm_h_hidden")
-                    .map_or(0.0, |v| v.0)
-            );
+            println!("FAIL deliberate fault was not caught: norm_h moved {moved:.3e}, bound {bound:.1e}");
+            ok = false;
         }
         engine.free_sequence(fslot);
     }

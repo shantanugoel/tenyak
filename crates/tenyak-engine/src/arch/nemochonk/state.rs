@@ -230,7 +230,7 @@ impl StatePlan {
         self.gdp_layers * (NemoConfig::GDP_STATE_BYTES + NemoConfig::CONV_STATE_BYTES)
     }
 
-    pub fn specs(&self, cfg: &NemoConfig, _slots: usize, _paged: bool) -> BufTable {
+    pub fn specs(&self, cfg: &NemoConfig) -> BufTable {
         let mut table = BufTable::new("nemochonk state");
         self.sparse.push_rows(&mut table);
         for (layer, block) in cfg.blocks.iter().enumerate() {
@@ -545,7 +545,7 @@ pub struct StatePool {
 impl StatePool {
     /// Build the pool a plan describes. `cfg` supplies the GDP layer positions.
     pub fn build(cfg: &NemoConfig, plan: &StatePlan) -> Result<Self, String> {
-        let table = plan.specs(cfg, plan.slots, plan.sparse.paged);
+        let table = plan.specs(cfg);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let sparse = SparseBank::from_cursor(&mut cur, plan.sparse)?;
         let mut gdp_layers = Vec::new();
@@ -853,7 +853,7 @@ mod tests {
         let dense = StatePlan::with_granularity(&c, 2, 4096, false, KvDtype::Fp8, 1).unwrap();
         assert_eq!(dense.bytes_at(4096), 0);
 
-        let table = fp8.specs(&c, 4, true);
+        let table = fp8.specs(&c);
         table.validate().unwrap();
         let rows = table.rows();
         let names: Vec<&str> = rows.iter().map(|r| r.spec.name).collect();
@@ -868,7 +868,7 @@ mod tests {
         assert_eq!(rows[0].spec.bytes, 2 * 4 * fp8.sparse.kv_per);
         assert_eq!(rows[3].backing, BufBacking::Device);
 
-        let dense_table = dense.specs(&c, 2, false);
+        let dense_table = dense.specs(&c);
         dense_table.validate().unwrap();
         assert_eq!(dense_table.total(BufBacking::Reserve).unwrap(), 0);
         let e = StatePlan::with_granularity(&c, 1, 4096, true, KvDtype::Fp8, 0).unwrap_err();

@@ -6,7 +6,6 @@
 //! settings live on the first user message, and the model settings JSON is
 //! written with CPython's `json.dumps` formatting.
 
-use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
@@ -276,9 +275,37 @@ fn put_image_first(content: &mut AggContent) {
     }
 }
 
-fn normalize_messages(messages: &[Message]) -> Result<Vec<NMsg>> {
-    let mut out = Vec::new();
+/// The order the messages are written in: a run of tool results follows the order of
+/// the calls it answers (unknown ids last, ties in request order), the rest keeps its place.
+pub(crate) fn message_order(messages: &[Message]) -> Result<Vec<usize>> {
+    let mut out: Vec<usize> = Vec::with_capacity(messages.len());
     let mut latest_ids: Vec<String> = Vec::new();
+    for run in messages.chunk_by(|a, b| a.role == b.role) {
+        let start = out.len();
+        out.extend(start..start + run.len());
+        match run[0].role.as_str() {
+            "assistant" => {
+                latest_ids.clear();
+                for tc in run.iter().flat_map(|m| m.tool_calls.iter().flatten()) {
+                    latest_ids.push(normalize_tool_call(tc)?.id_key());
+                }
+            }
+            "tool" => {
+                out[start..].sort_by_key(|&i| {
+                    let key = tool_result_key(&messages[i]);
+                    latest_ids.iter().rposition(|id| *id == key).unwrap_or(usize::MAX)
+                });
+                latest_ids.clear();
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_messages(messages: &[Message]) -> Result<Vec<NMsg>> {
+    let order = message_order(messages)?;
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < messages.len() {
         let role = messages[i].role.as_str();
@@ -333,29 +360,15 @@ fn normalize_messages(messages: &[Message]) -> Result<Vec<NMsg>> {
                         "Assistant message must have either content or tool_calls, but not none.",
                     );
                 }
-                latest_ids = tool_calls.iter().map(NormToolCall::id_key).collect();
                 out.push(NMsg::Assistant { content, tool_calls });
             }
             "tool" => {
-                let mut order: HashMap<&str, usize> = HashMap::new();
-                for (idx, id) in latest_ids.iter().enumerate() {
-                    order.insert(id.as_str(), idx);
-                }
-                let mut items: Vec<(usize, NMsg)> = Vec::with_capacity(group.len());
-                for m in group {
-                    let chunks = convert_content(m.content.as_ref(), "tool")?;
-                    let key = tool_result_key(m);
-                    let pos = order.get(key.as_str()).copied().unwrap_or(usize::MAX);
+                for &k in &order[i..j] {
+                    let chunks = convert_content(messages[k].content.as_ref(), "tool")?;
                     let mut content = aggregate_content(&[chunks]);
                     put_image_first(&mut content);
-                    items.push((pos, NMsg::Tool { content }));
+                    out.push(NMsg::Tool { content });
                 }
-                // Stable sort by the tool-call index only; original order breaks ties.
-                items.sort_by_key(|(pos, _)| *pos);
-                for (_, m) in items {
-                    out.push(m);
-                }
-                latest_ids.clear();
             }
             other => {
                 return chat_err(format!("unsupported message role: {other:?}"));
@@ -540,7 +553,7 @@ fn parse_tool_calls(
     tool_calls: u32,
     args: u32,
     call_id_tok: Option<u32>,
-) -> Vec<ParsedToolCall> {
+) -> Result<Vec<ParsedToolCall>> {
     let mut calls = Vec::new();
     let mut pos = 0usize;
     while pos < tail.len() {
@@ -576,25 +589,28 @@ fn parse_tool_calls(
                 parsed = Some((whole[..pos].to_string(), None, whole[pos..].to_string()));
             }
         }
-        if let Some((name, id, args_text)) = parsed {
-            let mut stream = serde_json::Deserializer::from_str(args_text.trim()).into_iter::<Value>();
-            if let Some(Ok(Value::Object(map))) = stream.next() {
-                calls.push(ParsedToolCall {
-                    id: id.filter(|s| !s.is_empty()),
-                    name,
-                    arguments: map,
-                    raw_arguments: Vec::new(),
-                });
-            }
-        }
+        let Some((name, id, args_text)) = parsed else {
+            return chat_err("a tool call without arguments");
+        };
+        let mut stream = serde_json::Deserializer::from_str(args_text.trim()).into_iter::<Value>();
+        let Some(Ok(Value::Object(arguments))) = stream.next() else {
+            return chat_err(format!("the arguments of tool call {name:?} are not a JSON object"));
+        };
+        calls.push(ParsedToolCall {
+            id: id.filter(|s| !s.is_empty()),
+            name,
+            arguments,
+            raw_arguments: Vec::new(),
+        });
         pos = end;
     }
-    calls
+    Ok(calls)
 }
 
 /// Decode Mistral v13+/v15 generated output: `[THINK]...[/THINK]` reasoning,
 /// plain content, and one or more `[TOOL_CALLS]name[CALL_ID]id[ARGS]{json}`
-/// calls.
+/// calls.  A call that is cut off or malformed is an error: the caller then keeps
+/// the raw text.
 pub(crate) fn parse_response_ids(tok: &CoreBpe, ids: &[u32]) -> Result<ParsedResponse> {
     let think_o = require_special(tok, MISTRAL_THINK_O)?;
     let think_c = require_special(tok, MISTRAL_THINK_C)?;
@@ -643,7 +659,7 @@ pub(crate) fn parse_response_ids(tok: &CoreBpe, ids: &[u32]) -> Result<ParsedRes
     }
 
     let tool_calls = match first_tool {
-        Some(i) => parse_tool_calls(tok, &ids[i..], tool_calls, args, call_id_tok),
+        Some(i) => parse_tool_calls(tok, &ids[i..], tool_calls, args, call_id_tok)?,
         None => Vec::new(),
     };
 
@@ -686,6 +702,27 @@ mod tests {
         }))
         .unwrap();
         assert!(encode(&[bad], &ChatOptions::new()).is_err());
+    }
+
+    #[test]
+    fn tool_results_are_written_in_call_order() {
+        let msgs: Vec<Message> = [
+            serde_json::json!({"role": "user", "content": "go"}),
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}),
+            serde_json::json!({"role": "tool", "tool_call_id": "x", "content": "other"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "b", "content": "second"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "a", "content": "first"}),
+        ]
+        .iter()
+        .map(|m| Message::from_value(m).unwrap())
+        .collect();
+        assert_eq!(message_order(&msgs).unwrap(), [0, 1, 4, 3, 2]);
+        let rendered: String =
+            encode(&msgs, &ChatOptions::new()).unwrap().iter().map(|s| s.text.as_str()).collect();
+        let at = |t: &str| rendered.find(t).unwrap();
+        assert!(at("first") < at("second") && at("second") < at("other"), "{rendered}");
     }
 
     #[test]

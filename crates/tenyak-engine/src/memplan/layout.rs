@@ -1817,7 +1817,7 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             .map_err(invalid)?,
     );
     let mut ledger = Ledger::new();
-    let table = state.specs(cfg, inputs.slots, paged);
+    let table = state.specs(cfg);
     let mut base = ledger.add_table("nemochonk state", &table, Lifetime::Boot, RowKind::Required, false)
         .map_err(invalid)?;
     if paged {

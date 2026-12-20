@@ -298,6 +298,15 @@ impl ChatFormat {
         }
     }
 
+    /// The order the template writes `messages` in, as indices (media parts are
+    /// matched to their placeholders by position).
+    pub fn message_order(self, messages: &[Message]) -> Result<Vec<usize>> {
+        match self {
+            ChatFormat::Mistral => mistral::message_order(messages),
+            ChatFormat::Qwen4 | ChatFormat::Inkling2 => Ok((0..messages.len()).collect()),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         self.caps().name
     }
