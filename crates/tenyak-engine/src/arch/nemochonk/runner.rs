@@ -1294,7 +1294,6 @@ impl NemoRunner {
             &rt.store,
             &self.head,
             decode.then(|| self.coded.get(self.head.weight)).flatten(),
-            decode,
             self.ws.hidden.as_ptr(),
             rows,
             self.ws.logits.as_ptr().cast(),

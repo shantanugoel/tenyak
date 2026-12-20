@@ -75,7 +75,6 @@ impl HeadWorkspace {
         store: &ModelStore,
         weights: &HeadWeights,
         coded: Option<&CodedMat>,
-        decode: bool,
         hidden: *const c_void,
         count: usize,
         out: *mut f32,
@@ -97,22 +96,20 @@ impl HeadWorkspace {
             .device_ptr(weights.weight)
             .map_err(|e| format!("NemoChonk head weight: {e}"))?;
         if count <= crate::ROW_INVARIANT_MAX_T {
-            if decode {
-                if let Some(cm) = coded {
-                    let ran = inkling2::lm_head_f32_coded(
-                        stream,
-                        self.gathered.as_ptr(),
-                        cm,
-                        out,
-                        count,
-                        weights.vocab,
-                        self.hidden,
-                        0.0,
-                    )
-                    .map_err(|e| format!("NemoChonk coded head: CUDA error {e}"))?;
-                    if ran {
-                        return Ok(());
-                    }
+            if let Some(cm) = coded {
+                let ran = inkling2::lm_head_f32_coded(
+                    stream,
+                    self.gathered.as_ptr(),
+                    cm,
+                    out,
+                    count,
+                    weights.vocab,
+                    self.hidden,
+                    0.0,
+                )
+                .map_err(|e| format!("NemoChonk coded head: CUDA error {e}"))?;
+                if ran {
+                    return Ok(());
                 }
             }
             inkling2::lm_head_f32_softcap(
