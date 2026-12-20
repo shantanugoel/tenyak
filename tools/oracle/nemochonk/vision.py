@@ -62,7 +62,8 @@ TINY_CHANNELS = 3
 TINY_IMAGE_SIZE = 1540
 TINY_TEXT_HIDDEN = 128
 
-REAL_DEFAULT_IMAGES = ("small_5x3", "odd_37x23", "very_wide_120x1")
+PHOTO_CASE = "photo_640x480"
+REAL_DEFAULT_IMAGES = ("small_5x3", "odd_37x23", "very_wide_120x1", PHOTO_CASE)
 
 
 def _load_tiny():
@@ -827,6 +828,60 @@ def _load_real_fixture_cases(
     return cases, fixture
 
 
+def _synthetic_photo_case(
+    patch: int, merge: int, max_image_size: int, width: int, height: int
+) -> dict[str, Any]:
+    """A deterministic 640x480 synthetic photo, already run through the
+    reference's size rule and normalisation (no OpenCV dependency).
+
+    The normalized pixel rows are generated at the resized (cell-rounded)
+    resolution with the same CLIP mean/std as preprocessing, then packed in
+    raster patch order exactly like `pack_image_patches`.
+    """
+    cell = patch * merge
+    ratio = max(height / max_image_size, width / max_image_size)
+    if ratio > 1.0:
+        # Python's round-half-even, as in `_image_to_num_tokens`.
+        w = max(round(width / ratio), 1)
+        h = max(round(height / ratio), 1)
+    else:
+        w, h = width, height
+    wt = (w - 1) // cell + 1
+    ht = (h - 1) // cell + 1
+    rw, rh = wt * cell, ht * cell
+    yy, xx = np.mgrid[0:rh, 0:rw].astype(np.float32)
+    x = xx / max(rw - 1, 1)
+    y = yy / max(rh - 1, 1)
+    tau = 2.0 * math.pi
+    r = 125.0 + 65.0 * np.sin(tau * (1.3 * x + 0.2 * y)) + 35.0 * np.cos(tau * (0.7 * x - 1.1 * y))
+    g = 105.0 + 55.0 * np.cos(tau * (0.9 * x - 0.6 * y)) + 30.0 * np.sin(tau * (1.7 * y + 0.1))
+    b = 90.0 + 60.0 * np.sin(tau * (0.4 * x + 1.5 * y + 0.3)) - 25.0 * np.cos(tau * 2.1 * x)
+    bx = (np.arange(rw) // max(1, rw // 7)) % 2 == 0
+    by = (np.arange(rh) // max(1, rh // 5)) % 2 == 0
+    r = r + 18.0 * bx[None, :] - 10.0 * by[:, None]
+    g = g - 16.0 * by[:, None] + 12.0 * bx[None, :]
+    b = b + 10.0 * bx[None, :]
+    rgb = np.clip(np.rint(np.stack([r, g, b], axis=-1)), 0, 255).astype(np.float32)
+    mean = np.asarray([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+    std = np.asarray([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+    chw = ((rgb / 255.0 - mean) / std).transpose(2, 0, 1).astype(np.float32)
+    patches, grids = pack_image_patches([torch.from_numpy(chw)], patch)
+    (rows, cols) = grids[0]
+    assert (rows, cols) == (ht * merge, wt * merge)
+    return {
+        "name": PHOTO_CASE,
+        "kind": "deterministic_synthetic_photo",
+        "png": None,
+        "pv_png": None,
+        "width": width,
+        "height": height,
+        "mode": "RGB",
+        "grid": [1, rows, cols],
+        "grids_t_r_c": [[rows, cols]],
+        "patches": patches.contiguous(),
+    }
+
+
 def write_real(
     model_dir: Path,
     fixtures_dir: Path,
@@ -849,29 +904,35 @@ def write_real(
             f"MemAvailable {avail_after:.1f} GiB dropped below 60 GiB after loading vision weights"
         )
 
+    fixture_names = [n for n in image_names if n != PHOTO_CASE]
     cases, fixture = _load_real_fixture_cases(
-        fixtures_dir, image_names, cfg["patch"], cfg["channels"]
+        fixtures_dir, fixture_names, cfg["patch"], cfg["channels"]
     )
+    if PHOTO_CASE in image_names:
+        cases.append(_synthetic_photo_case(cfg["patch"], cfg["merge"], cfg["max_image_size"], 640, 480))
+        order = {n: i for i, n in enumerate(image_names)}
+        cases.sort(key=lambda c: order[c["name"]])
     manifest_cases = []
     for c in cases:
         rows, cols = c["grids_t_r_c"][0]
-        manifest_cases.append(
-            {
-                "name": c["name"],
-                "kind": "preprocessing_fixture_pv",
-                "source_png": c["png"],
-                "pv_png": c["pv_png"],
-                "width_height": [c["width"], c["height"]],
-                "mode": c["mode"],
-                "grid_t_r_c": c["grid"],
-                "patches_per_image": [rows * cols],
-                "merged_per_image": [
-                    (rows // cfg["merge"]) * (cols // cfg["merge"])
-                ],
-                "total_patches": rows * cols,
-                "total_merged": (rows // cfg["merge"]) * (cols // cfg["merge"]),
-            }
-        )
+        entry = {
+            "name": c["name"],
+            "kind": c.get("kind", "preprocessing_fixture_pv"),
+            "width_height": [c["width"], c["height"]],
+            "mode": c["mode"],
+            "grid_t_r_c": c["grid"],
+            "patches_per_image": [rows * cols],
+            "merged_per_image": [
+                (rows // cfg["merge"]) * (cols // cfg["merge"])
+            ],
+            "total_patches": rows * cols,
+            "total_merged": (rows // cfg["merge"]) * (cols // cfg["merge"]),
+        }
+        if c.get("png") is not None:
+            entry["source_png"] = c["png"]
+        if c.get("pv_png") is not None:
+            entry["pv_png"] = c["pv_png"]
+        manifest_cases.append(entry)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     gold_dir = out_dir / "goldens"
@@ -963,8 +1024,8 @@ def write_real(
         "cases": manifest_cases,
         "notes": [
             "Only the 276 vision/projector tensors are read from the consolidated shard; the text/MTP tensors are never loaded.",
-            "Served RMSNorm uses the native ir.ops.rms_norm two-step expression; the fork's eager CUDA vllm_c kernel uses a one-round expression (<=1 BF16 ulp). See tmp/nemo-vision/SPEC-vision.md.",
-            "Case inputs are the exact packed normalized pixel_values of the committed preprocessing fixtures (read from the pv PNGs), so they can be replayed by imgproccheck/visionfwd.",
+            "Served RMSNorm uses the native ir.ops.rms_norm two-step expression; the fork's eager CUDA vllm_c kernel uses a one-round expression (<=1 BF16 ulp). See refdata/nemochonk/SPEC-vision.md.",
+            "Cases small_5x3, odd_37x23 and very_wide_120x1 use the exact packed normalized pixel_values of the committed preprocessing fixtures (read from the pv PNGs); photo_640x480 is a deterministic synthetic 640x480 RGB photo normalized and packed the same way.",
             "All floating goldens are stored as float32; served-mode BF16 values are lossless.",
         ],
     }

@@ -100,7 +100,8 @@ expansion.
 and structure) with `fp32`/`served` goldens to
 `refdata/nemochonk/tiny-vision`, and runs the published 276 vision/projector
 tensors (loaded from shard 3 only) on three committed preprocessing-fixture
-images into `refdata/nemochonk/real-vision`:
+images plus a deterministic synthetic 640x480 photo (`photo_640x480`, 46x36
+patches / 414 merged tokens) into `refdata/nemochonk/real-vision`:
 
 ```bash
 tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision.py \
@@ -108,7 +109,7 @@ tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision.py \
 tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision.py --real \
     --model models/nemochonk-nano-95b-a7b \
     --fixtures crates/tenyak-engine/tests/fixtures/nemochonk_imgproc \
-    --images small_5x3,odd_37x23,very_wide_120x1 \
+    --images small_5x3,odd_37x23,very_wide_120x1,photo_640x480 \
     --out refdata/nemochonk/real-vision
 ```
 
