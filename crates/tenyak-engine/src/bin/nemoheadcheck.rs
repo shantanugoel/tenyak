@@ -619,8 +619,8 @@ fn check_dense_prefill(stream: &Stream) -> bool {
 /// small shapes, with a deliberate selection fault.
 fn check_sparse_attention(stream: &Stream) -> bool {
     const ROWS: usize = 10;
-    const IDXW: usize = 64;
-    const CTX: usize = 160;
+    const IDXW: usize = 96;
+    const CTX: usize = 200;
     const D: usize = 256;
     const HEADS: usize = 16;
     const BOUND: f64 = 1.0 / 128.0;
