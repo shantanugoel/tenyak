@@ -5,7 +5,8 @@
 use std::ffi::c_void;
 
 use tenyak_cuda::nemochonk::{
-    expert_w1_mxfp4, expert_w2_mxfp4, head_quantize, head_rescore, head_score, head_topk,
+    expert_w1_mxfp4, expert_w2_mxfp4, fp8_prefill_gemm, head_quantize, head_rescore, head_score,
+    head_topk,
 };
 use tenyak_cuda::nvfp4::{e2m1_value, e4m3_to_f32, f32_to_e4m3};
 use tenyak_cuda::testutil::to_bf16;
@@ -512,6 +513,108 @@ fn check_expert_prefill(stream: &Stream) -> bool {
     w1_ok && w2_ok && caught1 && caught2
 }
 
+fn check_dense_prefill(stream: &Stream) -> bool {
+    const M: usize = 5;
+    const K: usize = 128;
+    const K32: usize = K / 32;
+    let mut ok = true;
+    for &(n, fault_row) in &[(192usize, 64usize), (8192usize, 8191usize)] {
+        let xq_host: Vec<u8> = (0..M * K).map(|i| exact_e4m3(i + 17)).collect();
+        let xs_host: Vec<u8> = (0..M * K32)
+            .map(|i| [126u8, 127, 125][i % 3])
+            .collect();
+        let wq_host: Vec<u8> = (0..n * K).map(|i| exact_e4m3(i * 3 + 5)).collect();
+        let ws_host: Vec<u8> = (0..n * K32)
+            .map(|i| [127u8, 126, 128][i % 3])
+            .collect();
+        let xq = DeviceBuf::new(xq_host.len()).unwrap();
+        xq.copy_from_host(&xq_host).unwrap();
+        let xs = DeviceBuf::new(xs_host.len()).unwrap();
+        xs.copy_from_host(&xs_host).unwrap();
+        let wq = DeviceBuf::new(wq_host.len()).unwrap();
+        wq.copy_from_host(&wq_host).unwrap();
+        let ws = DeviceBuf::new(ws_host.len()).unwrap();
+        ws.copy_from_host(&ws_host).unwrap();
+        let out = DeviceBuf::new(M * n * 2).unwrap();
+        fp8_prefill_gemm(
+            stream,
+            xq.as_ptr(),
+            xs.as_ptr(),
+            wq.as_ptr(),
+            ws.as_ptr(),
+            out.as_ptr(),
+            M,
+            n,
+            K,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let mut got = vec![0u16; M * n];
+        out.copy_to_host(&mut got).unwrap();
+
+        // CPU reference: 32-wide block sums in K order, scaled per block.
+        let mut want = vec![0f32; M * n];
+        for r in 0..M {
+            for c in 0..n {
+                let mut acc = 0f32;
+                for kb in 0..K32 {
+                    let mut sum = 0f32;
+                    for x in 0..32 {
+                        let k = kb * 32 + x;
+                        let a = e4m3_to_f32(xq_host[r * K + k]);
+                        let w = e4m3_to_f32(wq_host[c * K + k]);
+                        sum += a * w;
+                    }
+                    let sx = scale_e8m0(xs_host[r * K32 + kb]);
+                    let sw = scale_e8m0(ws_host[c * K32 + kb]);
+                    acc += sum * (sx * sw);
+                }
+                want[r * n + c] = acc;
+            }
+        }
+        let got_f: Vec<f32> = got.iter().map(|&b| bf16_to_f32(b)).collect();
+        let rel = rel_l2(&got_f, &want);
+        let branch = if n >= 8192 { "tall" } else { "wide" };
+        let passed = rel.is_finite() && rel <= 1e-2;
+        println!(
+            "nemoheadcheck dense prefill {branch} tile (M={M} N={n} K={K} vs CPU ref): rel L2 {rel:.3e} <= 1e-2: {}",
+            if passed { "PASS" } else { "FAIL" }
+        );
+        ok &= passed;
+
+        let mut ws_bad = ws_host.clone();
+        ws_bad[fault_row * K32 + 1] = 120;
+        let ws_fault = DeviceBuf::new(ws_bad.len()).unwrap();
+        ws_fault.copy_from_host(&ws_bad).unwrap();
+        let out_fault = DeviceBuf::new(M * n * 2).unwrap();
+        fp8_prefill_gemm(
+            stream,
+            xq.as_ptr(),
+            xs.as_ptr(),
+            wq.as_ptr(),
+            ws_fault.as_ptr(),
+            out_fault.as_ptr(),
+            M,
+            n,
+            K,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let mut got_fault = vec![0u16; M * n];
+        out_fault.copy_to_host(&mut got_fault).unwrap();
+        let base_f: Vec<f32> = got.iter().map(|&b| bf16_to_f32(b)).collect();
+        let fault_f: Vec<f32> = got_fault.iter().map(|&b| bf16_to_f32(b)).collect();
+        let delta = rel_l2(&fault_f, &base_f);
+        let caught = delta.is_finite() && delta > 1e-3;
+        println!(
+            "nemoheadcheck dense prefill {branch} deliberate fault (changed weight scale byte): rel L2 {delta:.3e} > 1e-3: {}",
+            if caught { "DETECTED" } else { "MISSED" }
+        );
+        ok &= caught;
+    }
+    ok
+}
+
 fn main() {
     knobs::scan();
     let stream = Stream::new().unwrap();
@@ -969,6 +1072,8 @@ fn main() {
 
     // New MXFP4 prefill expert kernel (packed e2m1 expanded to e4m3) against a CPU reference.
     ok &= check_expert_prefill(&stream);
+    // Dense MXFP8 prefill GEMM tiles against a CPU reference, both dispatch branches.
+    ok &= check_dense_prefill(&stream);
 
     println!("nemoheadcheck: {}", if ok { "PASS" } else { "FAIL" });
     if !ok {

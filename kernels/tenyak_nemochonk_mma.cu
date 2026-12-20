@@ -279,30 +279,24 @@ __global__ __launch_bounds__(THREADS) void k_nemo_expert_mxfp4_gemm(
     }
 }
 
-// Dense MXFP8 prefill GEMM. The 256-row tile amortizes each weight tile
-// across more rows than the grouped expert GEMM.
-constexpr int DBM = 256;
-constexpr int DBN = 64;
-constexpr int DBK = 128;
-constexpr int DNWM = 4;
-constexpr int DNWN = 2;
-constexpr int DNT = DNWM * DNWN * 32;
-constexpr int DWM = DBM / DNWM;
-constexpr int DWN = DBN / DNWN;
-constexpr int DMI = DWM / 16;
-constexpr int DNI = DWN / 8;
-constexpr int DPAD = 16;
-constexpr int DROW = DBK + DPAD;
-
-__host__ __device__ __forceinline__ size_t dense_prefill_smem() {
-    return (size_t)2 * DBM * DROW + (size_t)2 * DBN * DROW + (size_t)2 * DBM * 8 +
-           (size_t)2 * DBN * 8;
-}
-
-__global__ __launch_bounds__(DNT) void k_nemo_fp8_prefill_gemm(
+// Dense MXFP8 prefill GEMM.  The square 128x128 tile wins on most shapes;
+// a tall 256x64 tile can halve the repeated weight streams when N is large.
+template <int BM, int BN, int NWM, int NWN>
+__global__ __launch_bounds__(NWM * NWN * 32) void k_nemo_fp8_prefill_gemm(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
     const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws, bf16 *__restrict__ out,
     int M, int N, int K) {
+    constexpr int DBM = BM;
+    constexpr int DBN = BN;
+    constexpr int DBK = 128;
+    constexpr int DNWM = NWM;
+    constexpr int DNWN = NWN;
+    constexpr int DNT = DNWM * DNWN * 32;
+    constexpr int DWM = DBM / DNWM;
+    constexpr int DWN = DBN / DNWN;
+    constexpr int DMI = DWM / 16;
+    constexpr int DNI = DWN / 8;
+    constexpr int DROW = DBK + 16;
     extern __shared__ __align__(16) unsigned char smem[];
     uint8_t *sA = smem;
     uint8_t *sB = sA + (size_t)2 * DBM * DROW;
@@ -498,22 +492,36 @@ extern "C" int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, con
         expert_offset, expert_count, nullptr, out, nullptr, N, K, experts, stream);
 }
 
+template <int BM, int BN, int NWM, int NWN>
+static int launch_dense(const uint8_t *xq, const uint8_t *xs, const uint8_t *wq,
+                        const uint8_t *ws, bf16 *out, int M, int N, int K, void *stream) {
+    constexpr int DROW = 128 + 16;
+    constexpr size_t smem = (size_t)2 * BM * DROW + (size_t)2 * BN * DROW +
+                            (size_t)2 * BM * 8 + (size_t)2 * BN * 8;
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_fp8_prefill_gemm<BM, BN, NWM, NWN>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        attr = true;
+    }
+    const dim3 grid((unsigned)((N + BN - 1) / BN), (unsigned)((M + BM - 1) / BM));
+    k_nemo_fp8_prefill_gemm<BM, BN, NWM, NWN><<<grid, NWM * NWN * 32, smem,
+                                               (cudaStream_t)stream>>>(xq, xs, wq, ws, out, M, N,
+                                                                       K);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq,
                                         const void *ws, void *out, int M, int N, int K,
                                         void *stream) {
     if (M <= 0) return 0;
     if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 64) != 0) return -1;
     if ((((uintptr_t)xq | (uintptr_t)wq) & 15) != 0) return -1;
-    const size_t smem = dense_prefill_smem();
-    static bool attr = false;
-    if (!attr) {
-        TY_CHECK(cudaFuncSetAttribute(k_nemo_fp8_prefill_gemm,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-        attr = true;
-    }
-    const dim3 grid((unsigned)((N + DBN - 1) / DBN), (unsigned)((M + DBM - 1) / DBM));
-    k_nemo_fp8_prefill_gemm<<<grid, DNT, smem, (cudaStream_t)stream>>>(
-        (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq, (const uint8_t *)ws,
-        (bf16 *)out, M, N, K);
-    return (int)cudaGetLastError();
+    if (N >= 8192)
+        return launch_dense<256, 64, 4, 2>((const uint8_t *)xq, (const uint8_t *)xs,
+                                           (const uint8_t *)wq, (const uint8_t *)ws, (bf16 *)out,
+                                           M, N, K, stream);
+    return launch_dense<128, 128, 4, 4>((const uint8_t *)xq, (const uint8_t *)xs,
+                                        (const uint8_t *)wq, (const uint8_t *)ws, (bf16 *)out,
+                                        M, N, K, stream);
 }
