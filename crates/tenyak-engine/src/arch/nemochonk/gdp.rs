@@ -57,6 +57,14 @@ pub(crate) struct GdpPrefillWorkspace {
 }
 
 impl GdpPrefillWorkspace {
+    pub(crate) fn expanded_ptr(&self) -> *mut c_void {
+        self.expanded.as_ptr()
+    }
+
+    pub(crate) fn expanded_bytes(&self) -> usize {
+        self.expanded.bytes()
+    }
+
     pub(crate) fn specs(capacity: usize) -> BufTable {
         let steps = capacity * C::GDP_UPDATES;
         let h = C::GDP_HEADS;
@@ -166,6 +174,14 @@ impl GdpWorkspace {
 
     pub(crate) fn projection_ptr(&self) -> *const c_void {
         self.projection.as_ptr()
+    }
+
+    pub(crate) fn projection_mut(&self) -> *mut c_void {
+        self.projection.as_ptr()
+    }
+
+    pub(crate) fn projection_bytes(&self) -> usize {
+        self.projection.bytes()
     }
 
     /// Replay the conv and state kernels over precomputed projection rows.
