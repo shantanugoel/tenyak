@@ -378,6 +378,9 @@ pub struct Scheduler {
     dry_run: bool,
     /// Draft length of a speculative step (0 = off).  See [`Scheduler::step`].
     pub(super) spec_k: usize,
+    /// The single-stream drafter plans its own depth per step (NemoChonk MTP
+    /// until an explicit draft length is set).
+    pub(super) spec_planned: bool,
     /// Speculative steps run and drafts accepted, for reporting.
     pub(super) spec_steps: u64,
     pub(super) spec_accepted: u64,
@@ -477,6 +480,7 @@ impl Scheduler {
             next_id: 0,
             dry_run: false,
             spec_k: 0,
+            spec_planned: false,
             spec_steps: 0,
             spec_accepted: 0,
             pending_sync: Vec::new(),
@@ -499,7 +503,10 @@ impl Scheduler {
         })
         .and_then(|mut sc| {
             let k = sc.engine.spec_k();
+            let planned = sc.engine.spec_k_explicit().is_none()
+                && sc.engine.drafter_caps().planned_single;
             sc.try_set_speculative(k)?;
+            sc.spec_planned = planned;
             Ok(sc)
         })
     }

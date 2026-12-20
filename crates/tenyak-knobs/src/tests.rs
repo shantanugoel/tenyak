@@ -491,7 +491,7 @@ fn engine_version_is_the_authority() {
     assert_eq!(lookup.expires, Expiry::Stable);
     assert_eq!((lookup.class, lookup.scope, lookup.owner), (Class::Config, Scope::Engine, Owner::EngineScheduler));
     assert!(!lookup.experimental && lookup.tracking.is_empty());
-    assert!(lookup.doc.contains("Opt-in") && lookup.doc.contains("Qwen4 only"), "{}", lookup.doc);
+    assert!(lookup.doc.contains("Opt-in") && lookup.doc.contains("NemoChonk MTP"), "{}", lookup.doc);
     for k in KNOBS {
         assert_eq!(k.expires, Expiry::Stable, "{}", k.name);
     }

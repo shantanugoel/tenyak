@@ -749,7 +749,6 @@ pub fn stacked_decode(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn router_topk(
     stream: &Stream,
     logits: *const f32,

@@ -230,6 +230,7 @@ impl Scheduler {
         let caps = self.engine.drafter_caps();
         let explicit = self.engine.spec_k_explicit().is_some();
         self.spec_k = draft_len(k, caps.max_k, caps.needs_post_sync, explicit, self.engine.logits_rows());
+        self.spec_planned = false;
         Ok(())
     }
 
@@ -306,8 +307,7 @@ impl Scheduler {
     pub(super) fn spec_step(&mut self, i: usize, report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos();
         let caps = self.engine.drafter_caps();
-        let explicit = self.engine.spec_k_explicit().is_some();
-        let adaptive = !explicit && caps.planned_single;
+        let adaptive = self.spec_planned;
         let left = {
             let seq = &self.live[i];
             seq.max_new_tokens - seq.generated.len()
