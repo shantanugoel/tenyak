@@ -1175,7 +1175,7 @@ extern "C" int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const v
             (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
             (const uint8_t *)ws, (bf16 *)out, M, N, K);
     } else {
-        k_nemo_fp8_linear_serial<64, 256, 256, 64><<<dim3((M + 63) / 64, (N + 255) / 256), 256, 0, s>>>(
+        k_nemo_fp8_linear_serial<16, 256, 256, 64><<<dim3((M + 15) / 16, (N + 255) / 256), 256, 0, s>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
             (const uint8_t *)ws, (bf16 *)out, M, N, K);
     }

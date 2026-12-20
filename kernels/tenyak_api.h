@@ -229,6 +229,15 @@ int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw, const 
                  const void *b, const float *A_log, const float *dt_bias, const int *slot,
                  float *state, void *out, void *workspace, size_t workspace_bytes, int T, int Hk,
                  int Hv, int Dk, int Dv, int chunk_size, void *stream);
+/* NemoChonk's three-update expansion: only expanded rows with row % q_period == q_phase
+ * carry a nonzero query (and only rows with row % out_period == out_phase have their
+ * output read).  Other q rows are zero-filled in shared memory and other output rows are
+ * not stored.  A period <= 0 disables the pattern. */
+TY_CUDA_ONLY int ty_gdn_chunk_pat(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
+                     const void *b, const float *A_log, const float *dt_bias, const int *slot,
+                     float *state, void *out, void *workspace, size_t workspace_bytes, int T,
+                     int Hk, int Hv, int Dk, int Dv, int chunk_size, int q_period, int q_phase,
+                     int out_period, int out_phase, void *stream);
 /* Checked dispatcher behind ty_gdn_chunk: `inv` and `chunk2` are 0/1, -1 = the production default
  * (both on).  Invalid options return -4 before any launch.  `ran` (optional, host stack) receives
  * TY_GDN_RAN_* after a successful launch only: INV = the prepass inverse, CHUNK = the plain

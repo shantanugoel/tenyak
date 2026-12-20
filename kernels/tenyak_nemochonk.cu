@@ -196,8 +196,9 @@ __global__ void gdp_expand_qkv(const bf16 *projection, const bf16 *conv_weight,
                            conv_input(projection, history, row, c));
     const size_t offset = (size_t)row * Updates;
     if (c < Q) {
-        q[offset * Q + c] = ty_to_b(0.f);
-        q[(offset + 1) * Q + c] = ty_to_b(0.f);
+        // Only the last update's query row is nonzero; the two unused rows
+        // are zero-filled in shared memory by ty_gdn_chunk_pat, so no zero
+        // stores are needed here.
         q[(offset + 2) * Q + c] = x;
     } else if (c < Q + K) {
         const int j = c - Q;
@@ -430,9 +431,9 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
         state_in, state_work);
     TY_CHECK(cudaGetLastError());
     constexpr int Chunk = 32;
-    const int rc = ty_gdn_chunk(q, k, v, a, b, a_log_f32, dt_bias_f32, slot, state_work, rec,
-                                workspace, workspace_bytes, (int)steps, Heads, Heads, Dk, Dv,
-                                Chunk, stream);
+    const int rc = ty_gdn_chunk_pat(q, k, v, a, b, a_log_f32, dt_bias_f32, slot, state_work,
+                                    rec, workspace, workspace_bytes, (int)steps, Heads, Heads, Dk,
+                                    Dv, Chunk, Updates, Updates - 1, Updates, Updates - 1, stream);
     if (rc != 0) return rc;
     gdp_gate_norm<<<dim3(Heads, rows), 32, 0, s>>>(
         (const bf16 *)projection, rec, (const bf16 *)norm_weight, (bf16 *)out, Updates);
@@ -538,12 +539,29 @@ __global__ __launch_bounds__(256) void k_nemo_linear_decode(
         const uint4 wv = *reinterpret_cast<const uint4 *>(wr + c16);
         const int blk = c16 >> 5;
         const uint8_t wsv = sr[blk];
+        // Decode the weight chunk once and reuse it for every row; the per-row
+        // product order is unchanged (dot16_fp8's ascending fmaf chain).
+        const uint16_t *wp = reinterpret_cast<const uint16_t *>(&wv);
+        float wf[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 fw = nemo::fp8x2_to_f32(wp[i]);
+            wf[2 * i] = fw.x;
+            wf[2 * i + 1] = fw.y;
+        }
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const uint4 xv =
                 *reinterpret_cast<const uint4 *>(xq + (size_t)m * k + c16);
             const uint8_t xsv = xs[(size_t)m * k32 + blk];
-            const float d = nemo::dot16_fp8(xv, wv);
+            const uint16_t *xp = reinterpret_cast<const uint16_t *>(&xv);
+            float d = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float2 fx = nemo::fp8x2_to_f32(xp[i]);
+                d = fmaf(fx.x, wf[2 * i], d);
+                d = fmaf(fx.y, wf[2 * i + 1], d);
+            }
             const float sp = nemo::scale_product(xsv, wsv);
             acc[m] = fmaf(d, sp, acc[m]);
         }
@@ -738,8 +756,8 @@ __device__ __forceinline__ float dot32_values(const uint4 &x0, const uint4 &x1,
     return s;
 }
 
-template <bool Raw>
-__global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
+template <bool Raw, int RPB>
+__global__ __launch_bounds__(RPB * 8) void k_nemo_experts_decode_w1(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
     const ExpertPtrs *__restrict__ table, const int *__restrict__ dst2src,
     const int *__restrict__ pair_token, const int *__restrict__ list,
@@ -751,14 +769,14 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
     const int start = list[3 * j + 1];
     const int cnt = list[3 * j + 2];
     if (cnt <= 0 || cnt > nemo::MaxDecodeRows) return;
-    const int n0 = blockIdx.x * 64;
+    const int n0 = blockIdx.x * RPB;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
     const int k32 = k >> 5;
     const int chunks = k32;
 
-    __shared__ float sY[64][nemo::MaxDecodeRows];
+    __shared__ float sY[RPB][nemo::MaxDecodeRows];
     __shared__ int s_pair[nemo::MaxDecodeRows];
     __shared__ int s_row[nemo::MaxDecodeRows];
     if (threadIdx.x < cnt) {
@@ -786,7 +804,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
         for (int s = 0; s < 4; ++s) {
             const int r = rbase + s * nwarps;
             const int row = n0 + r;
-            if (r < 64 && row < n) {
+            if (r < RPB && row < n) {
                 rvalid |= (uint8_t)(1u << s);
                 wrp[s] = wq + (size_t)row * (k >> 1);
                 srp[s] = ws + (size_t)row * k32;
@@ -826,7 +844,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
             }
         }
     } else {
-    for (int r = warp; r < 64; r += nwarps) {
+    for (int r = warp; r < RPB; r += nwarps) {
         const int row = n0 + r;
         if (row >= n) continue;
         const uint8_t *wr = wq + (size_t)row * (k >> 1);
@@ -861,7 +879,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
     }
     __syncthreads();
 
-    constexpr int Sub = 64 / 32;
+    constexpr int Sub = RPB / 32;
     for (int task = threadIdx.x; task < cnt * Sub; task += blockDim.x) {
         const int p = task / Sub;
         const int sub = task % Sub;
@@ -887,7 +905,8 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w1(
     }
 }
 
-__global__ __launch_bounds__(512) void k_nemo_experts_decode_w2(
+template <int RPB>
+__global__ __launch_bounds__(RPB * 8) void k_nemo_experts_decode_w2(
     const uint8_t *__restrict__ mid_q, const uint8_t *__restrict__ mid_s,
     const ExpertPtrs *__restrict__ table, const int *__restrict__ dst2src,
     const int *__restrict__ list, const int *__restrict__ used_count, float *__restrict__ out,
@@ -898,7 +917,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w2(
     const int start = list[3 * j + 1];
     const int cnt = list[3 * j + 2];
     if (cnt <= 0 || cnt > nemo::MaxDecodeRows) return;
-    const int n0 = blockIdx.x * 64;
+    const int n0 = blockIdx.x * RPB;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
@@ -923,7 +942,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w2(
         for (int s = 0; s < 4; ++s) {
             const int r = rbase + s * nwarps;
             const int row = n0 + r;
-            if (r < 64 && row < n) {
+            if (r < RPB && row < n) {
                 rvalid |= (uint8_t)(1u << s);
                 wrp[s] = wq + (size_t)row * (k >> 1);
                 srp[s] = ws + (size_t)row * k32;
@@ -963,7 +982,7 @@ __global__ __launch_bounds__(512) void k_nemo_experts_decode_w2(
             }
         }
     } else {
-    for (int r = warp; r < 64; r += nwarps) {
+    for (int r = warp; r < RPB; r += nwarps) {
         const int row = n0 + r;
         if (row >= n) continue;
         const uint8_t *wr = wq + (size_t)row * (k >> 1);
@@ -1302,14 +1321,15 @@ extern "C" int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const v
                                          void *out_s, float *raw, int n, int k, int max_used,
                                          void *stream) {
     if (max_used <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (n % 32) != 0) return -1;
-    const dim3 grid((n + 63) / 64, max_used);
+    constexpr int RPB = 32;
+    const dim3 grid((n + RPB - 1) / RPB, max_used);
     if (raw)
-        k_nemo_experts_decode_w1<true><<<grid, 512, 0, (cudaStream_t)stream>>>(
+        k_nemo_experts_decode_w1<true, RPB><<<grid, RPB * 8, 0, (cudaStream_t)stream>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src,
             pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, raw, n, k,
             max_used);
     else
-        k_nemo_experts_decode_w1<false><<<grid, 512, 0, (cudaStream_t)stream>>>(
+        k_nemo_experts_decode_w1<false, RPB><<<grid, RPB * 8, 0, (cudaStream_t)stream>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src,
             pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, raw, n, k,
             max_used);
@@ -1321,8 +1341,9 @@ extern "C" int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, c
                                          const int *used_count, float *out, int n, int k,
                                          int max_used, void *stream) {
     if (max_used <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (n % 32) != 0) return -1;
-    const dim3 grid((n + 63) / 64, max_used);
-    k_nemo_experts_decode_w2<<<grid, 512, 0, (cudaStream_t)stream>>>(
+    constexpr int RPB = 32;
+    const dim3 grid((n + RPB - 1) / RPB, max_used);
+    k_nemo_experts_decode_w2<RPB><<<grid, RPB * 8, 0, (cudaStream_t)stream>>>(
         (const uint8_t *)mid_q, (const uint8_t *)mid_s, (const ExpertPtrs *)table, dst2src, list,
         used_count, out, n, k, max_used);
     return (int)cudaGetLastError();

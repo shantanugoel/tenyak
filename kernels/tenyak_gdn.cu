@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
     const int *__restrict__ nseg_ptr, const int *__restrict__ seg_slot,
     const int *__restrict__ seg_start, const int *__restrict__ seg_count,
     float *__restrict__ aux_out, float *__restrict__ utk_out, float *__restrict__ utq_out,
-    int Hk, int Hv, int Dk, int C, int Hpk, int nchunks, int inv) {
+    int Hk, int Hv, int Dk, int C, int Hpk, int nchunks, int inv, int q_period, int q_phase) {
     extern __shared__ char smem_raw[];
     // rows padded to DKP = Dk + 8 bf16: a 272-byte stride puts 8 consecutive
     // rows' 16-byte segments in different banks (a 256-byte stride put every
@@ -387,7 +387,10 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
         for (int i = tid; i < C * nv; i += GDN_BLK) {
             const int t = i / nv, c = i - t * nv;
             const int nb = (t < cn) ? 16 : 0;
-            gdn_cp_async16(&sQ[(size_t)t * DKP + c * 8], qp + (size_t)t * qk_stride + c * 8, nb);
+            const int row = row0 + t;
+            const bool qok = t < cn && (q_period <= 0 || (row % q_period) == q_phase);
+            gdn_cp_async16(&sQ[(size_t)t * DKP + c * 8], qp + (size_t)t * qk_stride + c * 8,
+                           qok ? 16 : 0);
             gdn_cp_async16(&sK[(size_t)t * DKP + c * 8], kp + (size_t)t * qk_stride + c * 8, nb);
         }
         gdn_cp_async_commit();
@@ -813,7 +816,8 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk2(
     const int *__restrict__ seg_start, const int *__restrict__ seg_count,
     float *__restrict__ state, bf16 *__restrict__ out, int Hk, int Hv, int Dk, int Dv,
     int ndv, int Hpk, int DKP, const float *__restrict__ aux_in,
-    const float *__restrict__ utk_in, const float *__restrict__ utq_in, int cap) {
+    const float *__restrict__ utk_in, const float *__restrict__ utq_in, int cap,
+    int q_period, int q_phase, int out_period, int out_phase) {
     extern __shared__ char smem_raw[];
     static_assert(DV_BLK == 32, "tile mapping assumes 8 column quads");
     static_assert(C % 4 == 0 && C <= 64, "chunk");
@@ -858,8 +862,10 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk2(
             const bf16 *qp = q_raw + (size_t)(row0 + c0) * qk_stride + (size_t)hk * Dk;
             for (int i = tid; i < C * nvk; i += GDN_BLK) {
                 const int t = i / nvk, c = i - t * nvk;
+                const int row = row0 + c0 + t;
+                const bool qok = t < cn && (q_period <= 0 || (row % q_period) == q_phase);
                 gdn_cp_async16(&sQ[(size_t)t * DKP + c * 8], qp + (size_t)t * qk_stride + c * 8,
-                               t < cn ? 16 : 0);
+                               qok ? 16 : 0);
             }
             const bf16 *vp = v_raw + (size_t)(row0 + c0) * v_stride + (size_t)hv * Dv + dv0;
             for (int i = tid; i < C * (DV_BLK / 8); i += GDN_BLK) {
@@ -1068,7 +1074,10 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk2(
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     const int t = m0 + i;
-                    if (t < cn) {
+                    const int row = row0 + c0 + t;
+                    const bool outok =
+                        t < cn && (out_period <= 0 || (row % out_period) == out_phase);
+                    if (outok) {
                         __nv_bfloat162 lo = __floats2bfloat162_rn(qacc[i][0] + acc[i][0],
                                                                   qacc[i][1] + acc[i][1]);
                         __nv_bfloat162 hi = __floats2bfloat162_rn(qacc[i][2] + acc[i][2],
@@ -1076,7 +1085,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk2(
                         uint2 o;
                         o.x = *(unsigned *)&lo;
                         o.y = *(unsigned *)&hi;
-                        *(uint2 *)(out + (size_t)(row0 + c0 + t) * v_stride + (size_t)hv * Dv +
+                        *(uint2 *)(out + (size_t)row * v_stride + (size_t)hv * Dv +
                                    dv0 + n0) = o;
                     }
                 }
@@ -1391,12 +1400,13 @@ extern "C" size_t ty_gdn_chunk_workspace_bytes_ex(int T, int Hv, int chunk_size)
     return ty_gdn_workspace_bytes(T) + nchunks * (size_t)Hv * per * sizeof(float);
 }
 
-extern "C" int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const void *v_raw,
+static int ty_gdn_chunk_impl(const void *q_raw, const void *k_raw, const void *v_raw,
                                   const void *a, const void *b, const float *A_log,
                                   const float *dt_bias, const int *slot, float *state, void *out,
                                   void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
                                   int Dk, int Dv, int chunk_size, int inv_opt, int chunk2_opt,
-                                  int *ran, void *stream) {
+                                  int *ran, void *stream, int q_period, int q_phase,
+                                  int out_period, int out_phase) {
     if (ran) *ran = 0;
     if ((inv_opt != -1 && inv_opt != 0 && inv_opt != 1) ||
         (chunk2_opt != -1 && chunk2_opt != 0 && chunk2_opt != 1))
@@ -1472,7 +1482,7 @@ extern "C" int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const voi
     k_gdn_prepass<<<pgrid, GDN_BLK, pre_smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)a, (const bf16 *)b, A_log,
         dt_bias, nseg, seg_slot, seg_start, seg_count, aux, utk, utq, Hk, Hv, Dk, C, Hpk,
-        nchunks, inv);
+        nchunks, inv, q_period, q_phase);
     TY_CHECK(cudaGetLastError());
     (void)per;
 
@@ -1498,7 +1508,8 @@ extern "C" int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const voi
             kern<<<grid, GDN_BLK, smem2, (cudaStream_t)stream>>>(
                 (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, A_log, nseg,
                 seg_slot, seg_start, seg_count, (float *)state, (bf16 *)out, Hk, Hv, Dk, Dv,
-                Dv / 32, Hpk, DKP, aux, utk, utq, nchunks);
+                Dv / 32, Hpk, DKP, aux, utk, utq, nchunks, q_period, q_phase, out_period,
+                out_phase);
             TY_CHECK(cudaGetLastError());
             return 0;
         };
@@ -1521,6 +1532,17 @@ extern "C" int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const voi
     return 0;
 }
 
+extern "C" int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const void *v_raw,
+                                  const void *a, const void *b, const float *A_log,
+                                  const float *dt_bias, const int *slot, float *state, void *out,
+                                  void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
+                                  int Dk, int Dv, int chunk_size, int inv_opt, int chunk2_opt,
+                                  int *ran, void *stream) {
+    return ty_gdn_chunk_impl(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
+                             workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, chunk_size, inv_opt,
+                             chunk2_opt, ran, stream, 0, 0, 0, 0);
+}
+
 extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw,
                              const void *a, const void *b, const float *A_log,
                              const float *dt_bias, const int *slot, float *state, void *out,
@@ -1529,6 +1551,17 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
     return ty_gdn_chunk_opts(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
                              workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, chunk_size, -1, -1,
                              nullptr, stream);
+}
+
+extern "C" int ty_gdn_chunk_pat(const void *q_raw, const void *k_raw, const void *v_raw,
+                                const void *a, const void *b, const float *A_log,
+                                const float *dt_bias, const int *slot, float *state, void *out,
+                                void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
+                                int Dk, int Dv, int chunk_size, int q_period, int q_phase,
+                                int out_period, int out_phase, void *stream) {
+    return ty_gdn_chunk_impl(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
+                             workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, chunk_size, -1, -1,
+                             nullptr, stream, q_period, q_phase, out_period, out_phase);
 }
 
 // `snap` (optional): receives each segment's state as it was before the call,
