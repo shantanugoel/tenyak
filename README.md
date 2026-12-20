@@ -25,7 +25,7 @@ slots, with the prefix cache on. Every row was measured under
 |---|---:|---:|---:|---:|
 | max context per slot, 4 slots, bf16 KV | 640k | 320k | 512k | 768k |
 | max context per slot, 4 slots, fp8 KV | 1M | 576k | 1M | 1M |
-| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 14.4 / 21.8 GiB | 9.2 / 11.2 GiB | 11.9 / 9.6 GiB | 15.9 / 23.3 GiB |
+| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 13.0 / 20.9 GiB | 9.6 / 9.9 GiB | 10.8 / 8.6 GiB | 16.0 / 22.9 GiB |
 | cold boot, every weight on the device | 5.2 s | 8.2 s | 2.9 s | 8.7 s |
 | 1-stream decode, best drafter | **73.4 tok/s** (gate 1x) | 52.3 tok/s (gate 1x) | 42.0 tok/s (32-token chat, v0.8.1) | 40.8 tok/s (gate 1x) |
 | 4-stream decode, total | **115.4 tok/s** (gate 4x) | 87.6 tok/s (gate 4x) | 132.9 tok/s (32-token chat, v0.8.1) | 90.4 tok/s (gate 4x) |

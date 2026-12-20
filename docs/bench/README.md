@@ -83,8 +83,8 @@ rows in the model docs record those long-run starts 115.66 / 115.74 / 115.81 GiB
 `R_boot = draw − allocated slab − required_peak` (the `effective_peak` residual is informational), check the
 measured minimum and OOM count, and check coding. The recommended Qwen4 DFlash2 row (Qwen4 BF16, fp8 KV, 576k,
 vision and disk on) boots from 103.35 GiB and its plan-level dense/HC minima are ~113.61/~115.27 GiB; its newest
-long-run minimum `MemAvailable` is 11.16 GiB (117.36 GiB start, dense+hc). The BF16/fp8 640k config remains published and still boots, but it may run
-without coded weights below about 117 GiB free. FP8/bf16 is recommended at 640k, not 704k ([why](qwen4-35b-a3b.md#207-re-verification-2026-12-18)); its newest long-run minimum `MemAvailable` is 14.43 GiB (117.38 GiB start, dense+hc). Both are from the 2026-12-18/19 v0.10.0 release runs on `f209326c` (same tree as main); all six are recorded in the model files. The historical tables below
+long-run minimum `MemAvailable` is 9.93 GiB (116.48 GiB start, dense+hc). The BF16/fp8 640k config remains published and still boots, but it may run
+without coded weights below about 117 GiB free. FP8/bf16 is recommended at 640k, not 704k ([why](qwen4-35b-a3b.md#207-re-verification-2026-12-18)); its newest long-run minimum `MemAvailable` is 13.02 GiB (116.51 GiB start, dense+hc). Both are from the 2026-12-21 v0.11.0 release runs on `767864f4`; all eight are recorded in the model files. The historical tables below
 predate #112/#113; their old `memplan` columns
 overstated the real minimum by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and
 buffers the old plan left out), and are kept as dated observations, not as current guarantees. Both models plan
