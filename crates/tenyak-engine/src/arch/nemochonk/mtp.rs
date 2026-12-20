@@ -19,6 +19,7 @@ use crate::forward::Engine;
 use crate::spec::{DraftBatch, DraftDriver, DrafterCaps, DrafterOps, OneDraft, MTP_CHAIN_MIN};
 use crate::prefixstore::{AuxBank, AuxId, AuxRows};
 use crate::state::copy_device_to_device;
+use crate::vision::at;
 use crate::ROW_INVARIANT_MAX_T;
 use crate::scheduler::SPEC_MAX_K;
 
@@ -551,6 +552,11 @@ enum LayerMode<'a> {
 /// Run the shared MTP layer input path (`mtp_norm_e`, `mtp_norm_h`,
 /// `mtp_linear`, `attention_norm`) and either fill only the KV/indexer rows
 /// (`Fill`) or run the whole sparse+MoE layer (`Full`).
+fn image_embed_row(map: &[(usize, usize)], rel: usize) -> Option<usize> {
+    map.binary_search_by_key(&rel, |&(r, _)| r).ok().map(|i| map[i].1)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn layer_core(
     rt: &crate::runner::Runtime,
     n: &NemoRunner,
@@ -559,6 +565,7 @@ fn layer_core(
     tokens: LayerTokens<'_>,
     hidden: *const c_void,
     mode: LayerMode<'_>,
+    splices: &[(usize, usize)],
 ) -> Result<(), String> {
     if rows == 0 || rows > mtp.max_rows {
         return Err(format!(
@@ -603,6 +610,25 @@ fn layer_core(
             h,
         ),
     )?;
+    if !splices.is_empty() {
+        let out = n
+            .vision_out
+            .as_ref()
+            .ok_or("NemoChonk MTP: vision_out missing for image embeddings")?;
+        for &(row, embed_row) in splices {
+            if row >= rows {
+                return Err(format!("NemoChonk MTP: splice row {row} outside {rows}"));
+            }
+            if (embed_row + 1) * h * 2 > out.bytes() {
+                return Err(format!(
+                    "NemoChonk MTP: image embedding row {embed_row} outside vision_out"
+                ));
+            }
+            let src = unsafe { at(out.as_ptr(), embed_row * h * 2) } as *const c_void;
+            let dst = unsafe { at(mtp.emb.as_ptr(), row * h * 2) };
+            copy_device_to_device(s, dst, src, h * 2)?;
+        }
+    }
     cuda(
         "norm e",
         nemochonk::mtp_norm(
@@ -1086,6 +1112,7 @@ impl Engine {
             LayerTokens::Host(tokens),
             hidden,
             LayerMode::Full { positions, slots, prefill },
+            &[],
         )
     }
 
@@ -1258,7 +1285,7 @@ impl Engine {
             };
             {
                 let (rt, n, mtp) = self.split_nemo_mtp()?;
-                layer_core(rt, n, mtp, rows, tokens, hidden, mode)?;
+                layer_core(rt, n, mtp, rows, tokens, hidden, mode, &[])?;
             }
             self.nemo_head_round_from(rows, cols, 0, out_tok, out_prob)?;
             if device_chain {
@@ -1397,6 +1424,16 @@ impl Engine {
             return Ok(());
         }
         let h = self.split_nemo().1.cfg.hidden;
+        let (image_token, maps) = {
+            let (_, n) = self.split_nemo();
+            (
+                n.image_token_id.map(|t| t as u32),
+                plans
+                    .iter()
+                    .map(|p| n.image_sync_for(p.slot).to_vec())
+                    .collect::<Vec<_>>(),
+            )
+        };
         if total > 0 && total <= limit {
             let (ws_hidden, hidden_in) = {
                 let (_, n) = self.split_nemo();
@@ -1408,10 +1445,12 @@ impl Engine {
             let mut toks = Vec::with_capacity(total);
             let mut slots = Vec::with_capacity(total);
             let mut positions = Vec::with_capacity(total);
+            let mut splices: Vec<(usize, usize)> = Vec::new();
             let mut row = 0usize;
             {
                 let (rt, _) = self.split_nemo();
-                for p in &plans {
+                for (pi, p) in plans.iter().enumerate() {
+                    let map = &maps[pi];
                     if p.a > 0 {
                         let dst = unsafe { hidden_in.add(row * h * 2) } as *mut c_void;
                         copy_device_to_device(
@@ -1420,6 +1459,11 @@ impl Engine {
                             p.pending_ptr as *const c_void,
                             h * 2,
                         )?;
+                        if Some(p.tokens[0]) == image_token {
+                            if let Some(emb) = image_embed_row(map, 0) {
+                                splices.push((row, emb));
+                            }
+                        }
                         toks.push(p.tokens[0]);
                         slots.push(p.slot);
                         positions.push(p.a - 1);
@@ -1432,7 +1476,13 @@ impl Engine {
                         };
                         let dst = unsafe { hidden_in.add(row * h * 2) } as *mut c_void;
                         copy_device_to_device(&rt.stream, dst, src, h * 2)?;
-                        toks.push(p.tokens[1 + r]);
+                        let rel = 1 + r;
+                        if Some(p.tokens[rel]) == image_token {
+                            if let Some(emb) = image_embed_row(map, rel) {
+                                splices.push((row, emb));
+                            }
+                        }
+                        toks.push(p.tokens[rel]);
                         slots.push(p.slot);
                         positions.push(p.a + r);
                         row += 1;
@@ -1453,6 +1503,7 @@ impl Engine {
                         slots: &slots,
                         positions: &positions,
                     },
+                    &splices,
                 )?;
             }
             for p in &plans {
@@ -1482,6 +1533,12 @@ impl Engine {
                 let ptr = p.pending_ptr as *mut c_void;
                 let (rt, n) = self.split_nemo();
                 let mtp = n.mtp()?;
+                let mut splices = Vec::new();
+                if Some(p.tokens[0]) == image_token {
+                    if let Some(emb) = image_embed_row(n.image_sync_for(p.slot), 0) {
+                        splices.push((0, emb));
+                    }
+                }
                 layer_core(
                     rt,
                     n,
@@ -1493,6 +1550,7 @@ impl Engine {
                         slot: p.slot,
                         pos0: p.a - 1,
                     },
+                    &splices,
                 )?;
             }
             let mut r0 = 0usize;
@@ -1501,6 +1559,17 @@ impl Engine {
                 let tok_slice = &p.tokens[1 + r0..1 + r0 + rows];
                 let (rt, n) = self.split_nemo();
                 let mtp = n.mtp()?;
+                let map = n.image_sync_for(p.slot);
+                let mut splices = Vec::new();
+                if image_token.is_some() {
+                    for (i, &tok) in tok_slice.iter().enumerate() {
+                        if Some(tok) == image_token {
+                            if let Some(emb) = image_embed_row(map, 1 + r0 + i) {
+                                splices.push((i, emb));
+                            }
+                        }
+                    }
+                }
                 let hidden = unsafe {
                     (n.ws.hidden.as_ptr() as *const u8).add((p.off + r0) * h * 2)
                         as *const c_void
@@ -1516,6 +1585,7 @@ impl Engine {
                         slot: p.slot,
                         pos0: p.a + r0,
                     },
+                    &splices,
                 )?;
                 r0 += rows;
             }

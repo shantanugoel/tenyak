@@ -1238,6 +1238,41 @@ fn main() {
         if ra.out.hashes == rb.out.hashes {
             fail("two different images gave the same rows".into());
         }
+        if has_spec {
+            let k = if has_head { 3 } else { 1 };
+            let mut sc = ctx.sched(k, Fault::None);
+            let (s0, _) = sc.spec_stats();
+            let c0 = sc.spec_counts();
+            let ra_s = ctx.run(
+                &mut sc,
+                "image A speculative",
+                &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)], points: Vec::new() },
+            );
+            let rb_s = ctx.run(
+                &mut sc,
+                "image B speculative",
+                &Req { tokens: with_image.clone(), max_new: m, images: vec![image(2)], points: Vec::new() },
+            );
+            let (s1, _) = sc.spec_stats();
+            let c1 = sc.spec_counts();
+            ctx.put(sc);
+            let (cold_a, _) = ctx.cold_spec(&ra_s, 0);
+            let (cold_b, _) = ctx.cold_spec(&rb_s, 0);
+            let tokens_same = ra_s.out.tokens == cold_a.tokens && rb_s.out.tokens == cold_b.tokens;
+            let hashes_same = ra_s.out.hashes == cold_a.hashes && rb_s.out.hashes == cold_b.hashes;
+            println!(
+                "image with {} k={k}: output {} plain decoding ({} speculative steps, draft tokens accepted {} of {}, logits rows {})",
+                if has_head { "MTP" } else { "DSpark" },
+                if tokens_same { "identical to" } else { "DIFFERS from" },
+                s1 - s0,
+                c1.accepted - c0.accepted,
+                c1.draft_tokens - c0.draft_tokens,
+                if hashes_same { "identical" } else { "DIFFER" },
+            );
+            if !tokens_same || !hashes_same {
+                fail("image speculative output differs from plain decoding".into());
+            }
+        }
     } else {
         println!("images: the checkpoint has no vision tower, skipped");
     }

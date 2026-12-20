@@ -422,7 +422,17 @@ pub struct NemoRunner {
     pub(crate) vision: Option<NemoVisionTower>,
     vision_config: Option<tenyak_model::NemoVisionConfig>,
     pub(crate) image_token_id: Option<u64>,
-    vision_out: Option<DeviceBuf>,
+    pub(crate) vision_out: Option<DeviceBuf>,
+    /// Per slot, `(token index in the sequence's last chunk, image embedding
+    /// row)` for the `[IMG]` tokens of the last forward (consumed by the MTP
+    /// prefill sync before the next forward).
+    pub(crate) image_sync: Vec<Vec<(usize, usize)>>,
+}
+
+impl NemoRunner {
+    pub(crate) fn image_sync_for(&self, slot: usize) -> &[(usize, usize)] {
+        self.image_sync.get(slot).map_or(&[], |v| v.as_slice())
+    }
 }
 
 fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
@@ -627,6 +637,7 @@ impl NemoRunner {
             vision_config,
             image_token_id,
             vision_out: None,
+            image_sync: vec![Vec::new(); slots],
         })
     }
 
@@ -1308,6 +1319,9 @@ impl NemoRunner {
             return Err("NemoChonk token outside vocabulary".into());
         }
         let h_embed = self.cfg.hidden;
+        for map in &mut self.image_sync {
+            map.clear();
+        }
         let mut img_positions: Vec<usize> = Vec::new();
         let mut embeds_ptr: *const c_void = ptr::null();
         if !images.is_empty() {
@@ -1386,6 +1400,19 @@ impl NemoRunner {
             embeds_ptr = vision_out.as_ptr() as *const c_void;
         }
         let groups = Engine::groups(t, slots)?;
+        if !img_positions.is_empty() {
+            let mut starts = vec![0usize; self.image_sync.len()];
+            for g in &groups {
+                if let Some(s) = starts.get_mut(g.slot) {
+                    *s = g.start;
+                }
+            }
+            for (ord, &p) in img_positions.iter().enumerate() {
+                let slot = slots[p];
+                let start = starts.get(slot).copied().unwrap_or(0);
+                self.image_sync[slot].push((p - start, ord));
+            }
+        }
         let mut positions = Vec::with_capacity(t);
         for g in &groups {
             let start = *self
