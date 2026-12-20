@@ -42,7 +42,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         """A disposable copy of the files the renderer reads."""
         root = os.path.join(self.tmp, name)
         for rel in ("README.md", "bench/headlines.toml", "bench/baseline.json",
-                    "docs/bench/qwen4-35b-a3b.md", "docs/bench/inkling-2-mini.md"):
+                    "docs/bench/qwen4-35b-a3b.md", "docs/bench/inkling-2-mini.md",
+                    "docs/bench/nemochonk-nano-95b-a7b.md"):
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             shutil.copy2(os.path.join(REAL_ROOT, rel), os.path.join(root, rel))
         return root
@@ -63,7 +64,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertEqual(RN.expected_readme(REAL_ROOT, cfg, baseline, readme), readme)
         self.assertEqual(readme.count(RN.START), 1)
         self.assertEqual(readme.count(RN.END), 1)
-        # 10 gate cells, 13 baseline metrics (3 cold + 2 + 2 decode + 6 prefill)
+        # 14 gate cells, 18 baseline metrics (4 cold + 3 + 3 decode + 8 prefill)
         cols = [c["id"] for c in cfg["columns"]]
         gate_cells = metrics = 0
         for rid, row in cfg["rows"].items():
@@ -75,7 +76,7 @@ class ReadmeNumbersTest(unittest.TestCase):
                 elif "metrics" in cell:
                     gate_cells += 1
                     metrics += len(cell["metrics"])
-        self.assertEqual((gate_cells, metrics), (10, 13))
+        self.assertEqual((gate_cells, metrics), (14, 18))
         self.assertIn("5,428", readme)
         # labels and the bold move: 4-stream bold is the gate set's FP8 value, not Inkling's short chat
         self.assertIn("**73.4 tok/s** (gate 1x)", readme)
@@ -90,7 +91,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertIn("14.4 / 21.8 GiB", readme)
         self.assertIn("9.2 / 11.2 GiB", readme)
         self.assertIn("**0.21 s** (cold: 13.3 s)", readme)
-        self.assertIn("_Baseline `96bff14af` recorded 2026-12-18; per-metric commits:", readme)
+        recorded = json.load(open(os.path.join(REAL_ROOT, "bench/baseline.json")))["recorded"].split("T")[0]
+        self.assertIn(f"_Baseline `96bff14af` recorded {recorded}; per-metric commits:", readme)
 
     def test_rounding_is_half_up(self):
         self.assertEqual(RN.fmt_num(5426.5, 0, True), "5,427")

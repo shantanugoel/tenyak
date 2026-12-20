@@ -2,55 +2,117 @@
 
 [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
 as shipped: MXFP4 experts, MXFP8 attention and FFN, BF16 for the rest, 52.8 GiB
-resident. Text completions with plain decoding; no MTP, images or prefix cache yet.
+resident. Text and images, reasoning effort, tool calls, the prefix cache, 1M
+context and the built-in MTP drafter. How it works: [DESIGN.md](../DESIGN.md#24-nemochonk-nano-95b-a7b).
 
-Measured 2026-12-19 at `2d23f686`, FP8 KV, under `tools/gpu --exclusive`. Method and
-hardware: [README](README.md). These are not gate baselines yet. The
-8k rows were re-measured at `f3167b3d` and stayed within 1%.
+Measured 2026-12-20 under `tools/gpu --exclusive`, with the default FP8 KV:
+speculation at `bddc72ac`, the rest at `a25146e5` (same kernels). Method and
+hardware: [README](README.md).
 
 ## Speed
 
-`ctxbench --drafter off --chunk 8192 --decode 256 --repeat 2 --warm-first`, pass 2,
-weights held by `tenyak-hold`:
+Plain decode and prefill by context, real text (`ctxbench --drafter off --chunk 8192
+--decode 256 --warm-first --prompt TEXT`):
 
 | context per stream | 8k | 32k | 128k |
 |---|---:|---:|---:|
-| 1 stream, decode | 41.6 ms/token (24.1 tok/s) | 41.8 (23.9) | 42.6 (23.5) |
-| 4 streams, decode, total | 69.6 tok/s | 68.5 | 66.3 |
-| 1 stream, prefill | 3,009 tok/s | 2,924 | 2,767 |
-| 4 streams, prefill | 3,021 tok/s | 2,925 | 2,771 |
+| prefill, 1 stream | 3,956 tok/s | 3,778 | 3,477 |
+| prefill, 4 streams | 3,971 tok/s | 3,781 | 3,490 |
+| decode, 1 stream | 34.5 ms/token (29.0 tok/s) | 35.0 (28.6) | 35.1 (28.5) |
+| decode, 4 streams, total | 78.2 tok/s | 77.9 | 74.4 |
 
-The first prefill of a process is slower (2,729 tok/s at 8k), because the GPU
-libraries load on first use.
+The gate's `ctxbench` rows use synthetic tokens, which decode faster at 4 streams
+(81.8 tok/s at 8k).
 
-**1M context** (one slot of 1,048,576, through `tenyak-serve`): a 1,048,512-token
-prompt took 579 s (1,811 tok/s), then 46.5 ms/token. The answer had all three
-numbers hidden in the prompt.
+### Speculation
 
-## Memory
+Both drafters are on by default and change no output token: the MTP head, and
+prompt lookup, which proposes text that already occurred in the prompt or the reply.
+`multibench`, 384 tokens (256 for several streams), total tok/s:
 
-| | planned peak | measured |
-|---|---:|---:|
-| 4 × 256k, every slot filled, `ctxbench` with a 32,768-row budget | 69.5 GiB | 71.0 GiB, 45.9 GiB still free |
+| prompt | plain | MTP only | default (MTP + lookup) |
+|---|---:|---:|---:|
+| prose | 28.9 | 43.3 | 43.1 |
+| code | 29.0 | 42.1 | 42.4 |
+| math | 28.4 | 52.0 | 51.9 |
+| JSON | 29.0 | 50.1 | 49.9 |
+| Chinese | 28.9 | 35.2 | 35.8 |
+| agent: edit a file | 28.6 | 47.9 | 48.4 |
+| agent: edit a Rust file | 28.5 | 51.4 | **65.9** |
+| agent: write a diff | 28.6 | 46.4 | 47.1 |
+| agent: write a file | 28.4 | 45.4 | 44.4 |
+| 2 streams | 49.9 | 65.9 | 66.1 |
+| 4 streams, mixed | 79.8 | 89.3 | 91.1 |
+| 4 streams, agent edits | 73.4 | 95.0 | 97.0 |
 
-The difference is memory the plan cannot itemise (the CUDA context and libraries);
-the shared 3.56 GiB startup allowance covers it.
-At the server's default of 16,384 rows the same configuration plans 64.5 GiB.
+- **MTP.** One layer applied up to three times. One stream plans each step's draft
+  length from the head's own confidence (scaled by 0.6 to match what is accepted) and
+  the measured cost of a verify: 36.3 / 40.8 / 45.7 / 56.2 / 72.8 ms for 1 / 2 / 4 / 8 / 16
+  rows. Several streams share a cap of 2 (two streams) or 1 (more).
+  `--spec-k` and `TENYAK_SPEC_MTP_K` still fix the length.
+- **Draft head.** Drafts are scored with a 4-bit copy of the output head, built at
+  load, and its best 64 candidates are rescored with the real one. It covers the first
+  131,072 token ids, and all 262,144 when a text uses the rest.
+- **Lookup.** `TENYAK_LOOKUP=0` turns it off.
+- **Lossless packing.** The large BF16 matrices are read in a 24% smaller lossless form
+  during decode (4.36 GiB extra memory, skipped when memory is short).
+
+## Next-turn latency
+
+`prefixbench --history 8192,32000,65536`, time to first token:
+
+| history | cold | next turn, cached | regenerate, cached |
+|---|---:|---:|---:|
+| 8,192 | 2.17 s | **0.29 s** (8,255 of 8,512 tokens) | 0.05 s |
+| 32,000 | 8.39 s | **0.31 s** (32,063 of 32,320) | 0.05 s |
+| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |
+
+A snapshot of the running state is 27.1 MiB, whatever the context.
+
+While three agents decode and a fourth client sends an uncached 64k prompt, the agents'
+tokens arrive 296 ms apart on average (p99 588 ms) and the long prompt's first token
+comes after 38.4 s ([method](README.md#mixed-load-latency-105)).
+
+## Verified maximum context (4 slots)
+
+`tools/maxctx` long runs ([method](README.md#verified-maximum-context)): one long
+real-text prompt beside three streaming chats, drafter, vision and prefix store on.
+
+| KV | `--max-len` | start (GiB) | min (GiB / phase) | coding | prompt tokens / wall (s) |
+|---|---:|---:|---:|---|---:|
+| fp8 (default) | 1M (model max) | 116.48 | **23.28** / long | dense | 728,083 / 542 |
+| bf16 | 768k (786,432) | 115.17 | **15.90** / settle | dense | 554,128 / 385 |
+
+The vision weights load with the first image, so a server that has seen one has
+about 3 GiB less than this table shows.
+
+## Images
+
+PNG and JPEG, up to 1,540 pixels a side (3,025 tokens); larger ones are scaled down.
+A 640×480 photo with a short question takes about 0.45 s to the first token.
+
+Against vLLM (`nightly-9192bb29`) on that photo and "Describe this image.":
+
+| | result |
+|---|---|
+| prompt token ids | 451, identical |
+| image embeddings, relative error against fp32 | 0.200; vLLM 0.199 |
+| 128 tokens of vLLM's greedy answer, scored by us | same top token at 120; mean \|Δ logprob\| 0.052 (its own two runs: 0.027) |
 
 ## Correctness
 
-Mistral's fork is not repeatable on this machine: the same greedy prompt gives
-different text after 7 to 35 tokens on three of four prompts. So the comparison is
-by layer and by likelihood, not by token.
+Mistral's vLLM fork is not repeatable on this machine: the same greedy prompt gives
+different text after 7 to 35 tokens on three of four prompts. So the comparison is by
+layer and by likelihood, not by token. The gate's `nemochonk` stage runs all of it.
 
 | check | result |
 |---|---|
-| tiny random model against PyTorch (`forwardcheck`) | pass |
-| real weights, layer by layer against captured values (`forwardcheck`) | pass |
-| mean NLL on 16,384 tokens of text | 2.1641; the fork's two runs gave 2.1623 and 2.1613 |
-| mean per-token difference from the fork | 0.093; between the fork's own two runs 0.084 |
-| prefill in chunks of 1,024 or 8,192 | same NLL and same top token at all 16,384 positions |
-| last 512 tokens decoded one by one | mean NLL 2.1643; same top token as prefill at 479 of 512 |
+| tiny random model against PyTorch, trunk, drafter and vision | pass |
+| real weights, layer by layer against captured values | pass |
+| mean NLL on 16,384 tokens of text | 2.1614; the fork's two runs gave 2.1623 and 2.1613 |
+| mean per-token difference from the fork | 0.094; between the fork's own two runs 0.084 |
+| FP8 KV against BF16 KV, same text | same top token at 94.9%, mean NLL −0.003; one-by-one decoding differs from prefill by as much |
+| speculation, prefix cache, snapshots, forks, real weights | bit-identical to plain, cold and split runs |
 
 One known difference: we round the expert inputs to MXFP8, the precision the model
 was trained at, while the fork keeps them in BF16 on this GPU.

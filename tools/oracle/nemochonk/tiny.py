@@ -2,7 +2,7 @@
 
 Usage::
 
-    refdata/venv-oracle/bin/python -m tools.oracle.nemochonk.tiny --out refdata/nemochonk/tiny
+    refdata/venv-oracle/bin/python -m tools.oracle.nemochonk.tiny
     refdata/venv-oracle/bin/python -m tools.oracle.nemochonk.tiny --check
 
 The checkpoint mimics the published Mistral consolidated layout (``params.json``
@@ -15,9 +15,11 @@ The goldens come in two modes:
 * ``fp32``: every computation in float32; FP8/MXFP4 weights are the dequantised
   values after their checkpoint rounding; no activation rounding.
 * ``served``: BF16 streams and activations, MXFP8 activation rounding, FP8 KV
-  rows (the MTP sparse layer keeps its BF16 KV cache as params.json says), and
-  BF16 rounding in the same places as the fork's fused kernels.  Routed experts
-  take MXFP8 inputs (both w1 and w2), as requested for this model's served mode.
+  rows (including the MTP layer: the fork defaults the whole engine to
+  ``fp8_ds_mla`` and the draft inherits it; ``mtp.dsa.fp8_kv_cache`` is not
+  read), and BF16 rounding in the same places as the fork's fused kernels.
+  Routed experts take MXFP8 inputs (both w1 and w2), as requested for this
+  model's served mode.
 
 All floating golden tensors are stored as float32 (BF16 values are lossless in
 float32); raw KV/indexer rows are uint8 bytes.
@@ -406,7 +408,7 @@ def build_tiny_params() -> dict[str, Any]:
         "norm_eps": NORM_EPS,
         "vocab_size": VOCAB_SIZE,
         "tied_embeddings": False,
-        "max_position_embeddings": 4096,
+        "max_position_embeddings": 1048576,
         "ragged_attention": None,
         "nope": "nope",
         "softmax_tanh_gating": None,
@@ -1429,6 +1431,46 @@ class TinyOracleModel:
     def init_mtp_cache(self) -> dict[str, Any]:
         return {}
 
+    @staticmethod
+    def _mtp_cache_len(state: dict[str, Any]) -> int:
+        for key in ("kv_rows", "kv_f32"):
+            if key in state:
+                return int(state[key].shape[0])
+        for key in ("idx_rows", "idx_k"):
+            if key in state:
+                return int(state[key].shape[0])
+        return 0
+
+    @staticmethod
+    def _mtp_idx_len(state: dict[str, Any]) -> int:
+        for key in ("idx_rows", "idx_k"):
+            if key in state:
+                return int(state[key].shape[0])
+        return 0
+
+    @staticmethod
+    def truncate_mtp_cache(state: dict[str, Any], length: int) -> None:
+        """Roll the MTP KV and indexer caches back to ``length`` rows.
+
+        The fork keeps paged drafter caches addressed by sequence position: a
+        rejection leaves stale rows past the accepted prefix, which the next
+        drafter prefill overwrites.  A dense oracle models that by slicing the
+        cache to the prefix the next prefill starts from.
+        """
+        for key in ("kv_rows", "kv_f32", "idx_rows", "idx_k"):
+            if key in state:
+                assert state[key].shape[0] >= length, (
+                    key,
+                    tuple(state[key].shape),
+                    length,
+                )
+                state[key] = state[key][:length].contiguous()
+        assert TinyOracleModel._mtp_cache_len(state) == length
+
+    @staticmethod
+    def clone_mtp_cache(state: dict[str, Any]) -> dict[str, Any]:
+        return {k: v.detach().clone() for k, v in state.items()}
+
     # ---- full trunk forward ---------------------------------------------
 
     def run_trunk(
@@ -1563,30 +1605,52 @@ class TinyOracleModel:
 
     # ---- MTP layer -------------------------------------------------------
 
-    def run_mtp_step(
+    def mtp_forward_batch(
         self,
         state: dict[str, Any],
         hidden_in_act: torch.Tensor,
-        token_id: int,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
         dump: dict[str, torch.Tensor] | None,
         prefix: str,
+        is_prefill: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the single shared MTP layer over a batch of teacher-forced rows.
+
+        ``hidden_in_act`` is the trunk's final (post-norm) hidden state at each
+        row's target position, ``token_ids`` is the token at the next position
+        (the fork's one-position-ahead shift), and ``positions`` are the
+        absolute draft cache positions the rows are written to.  The MTP KV and
+        indexer caches are extended in place.
+        """
         mp = "mtp_layers.0."
-        tok = torch.tensor([token_id], dtype=torch.int64)
-        embed = self.t["tok_embeddings.weight"][tok]
+        token_ids = token_ids.to(torch.int64)
+        positions = positions.to(torch.int64)
+        t_count = int(token_ids.shape[0])
+        assert hidden_in_act.shape[0] == t_count and positions.shape[0] == t_count
+        cache_len = self._mtp_cache_len(state)
+        assert positions.tolist() == list(range(cache_len, cache_len + t_count)), (
+            positions.tolist(),
+            cache_len,
+            t_count,
+        )
+        embed = self.t["tok_embeddings.weight"][token_ids]  # BF16
         embed_act = embed.to(self.act_dtype) if self.served else embed.to(torch.float32)
-        hidden_in = hidden_in_act.to(torch.float32)
-        if not self.served:
-            hidden_in = hidden_in_act
+        hidden_in = (
+            hidden_in_act.to(torch.bfloat16)
+            if self.served
+            else hidden_in_act.to(torch.float32)
+        )
         norm_e = self._rms_norm_ir(embed_act, "mtp_norm_e.weight")
-        norm_h = self._rms_norm_ir(hidden_in_act, "mtp_norm_h.weight")
+        norm_h = self._rms_norm_ir(hidden_in, "mtp_norm_h.weight")
+        # Megatron norm strategy concatenates [norm_e(embed), norm_h(hidden)].
         eagle_in = torch.cat([norm_e.to(torch.float32), norm_h.to(torch.float32)], dim=-1)
         if self.served:
             eagle_in = eagle_in.to(torch.bfloat16)
-        x = self._linear_fp8(eagle_in, "mtp_linear.weight")  # eagle output, act dtype
+        x = self._linear_fp8(eagle_in, "mtp_linear.weight")
 
         normed_attn = self._rms_norm_ir(x, mp + "attention_norm.weight")
-        residual = x
+        residual_pre_attn = x
         mixer_out = self._sparse_forward(
             None,
             normed_attn,
@@ -1594,11 +1658,13 @@ class TinyOracleModel:
             dump,
             prefix,
             "attention",
-            use_fp8_kv=False,
-            is_prefill=False,
+            use_fp8_kv=True,
+            is_prefill=is_prefill,
         )
-        # post_attention_layernorm(attn_out, residual) = fused_add_rms_norm
-        sum_f32 = mixer_out.to(torch.float32) + residual.to(torch.float32)
+        assert self._mtp_cache_len(state) == cache_len + t_count
+        assert self._mtp_idx_len(state) == cache_len + t_count
+        # post_attention_layernorm(attn_out, residual) = fused_add_rms_norm.
+        sum_f32 = mixer_out.to(torch.float32) + residual_pre_attn.to(torch.float32)
         if self.served:
             residual_act = sum_f32.to(torch.bfloat16)
         else:
@@ -1606,7 +1672,7 @@ class TinyOracleModel:
         normed_ffn = self._rms_norm_from_f32(sum_f32, mp + "ffn_norm.weight")
 
         # Shortcut MoE: routed side reads shortcut_norm(x before attention).
-        routed_in = self._rms_norm_ir(residual, mp + "shortcut_moe_pre_norm.weight")
+        routed_in = self._rms_norm_ir(residual_pre_attn, mp + "shortcut_moe_pre_norm.weight")
         router_logits = self._linear_bf16(routed_in, mp + "gate.weight", out_f32=True)
         keys, topk_ids, topk_weights = self._route(router_logits, mp)
         routed_input = self._linear_bf16(routed_in, mp + "routed_expert_down_proj.weight")
@@ -1625,6 +1691,9 @@ class TinyOracleModel:
         greedy = logits.argmax(dim=-1).to(torch.int64)
         if dump is not None:
             d = dump
+            d[f"{prefix}input_hidden"] = hidden_in
+            d[f"{prefix}input_token"] = token_ids
+            d[f"{prefix}input_position"] = positions
             d[f"{prefix}embedding"] = embed_act
             d[f"{prefix}norm_e_embed"] = norm_e
             d[f"{prefix}norm_h_hidden"] = norm_h
@@ -1648,6 +1717,33 @@ class TinyOracleModel:
             d[f"{prefix}logits"] = logits
             d[f"{prefix}greedy_token"] = greedy
         return final_hidden, logits, greedy
+
+    def run_mtp_step(
+        self,
+        state: dict[str, Any],
+        hidden_in_act: torch.Tensor,
+        token_id: int,
+        dump: dict[str, torch.Tensor] | None,
+        prefix: str,
+        position: int | None = None,
+        is_prefill: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if hidden_in_act.dim() == 1:
+            hidden_in_act = hidden_in_act.unsqueeze(0)
+        if position is None:
+            position = self._mtp_cache_len(state)
+        tok = torch.tensor([int(token_id)], dtype=torch.int64)
+        pos = torch.tensor([int(position)], dtype=torch.int64)
+        hidden, logits, greedy = self.mtp_forward_batch(
+            state,
+            hidden_in_act,
+            tok,
+            pos,
+            dump,
+            prefix,
+            is_prefill=is_prefill,
+        )
+        return hidden, logits, greedy
 
 
 # ---------------------------------------------------------------------------
@@ -1676,6 +1772,208 @@ def make_prompt_ids(seed: int, length: int) -> torch.Tensor:
     return torch.randint(0, VOCAB_SIZE, (length,), generator=g, dtype=torch.int64)
 
 
+def _clone_state_value(value: Any) -> Any:
+    if torch.is_tensor(value):
+        return value.detach().clone()
+    if isinstance(value, dict):
+        return {k: _clone_state_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_state_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_state_value(v) for v in value)
+    return value
+
+
+def _mtp_cache_snapshot(state: dict[str, Any]) -> dict[str, torch.Tensor]:
+    return {
+        key: state[key].detach().clone()
+        for key in ("kv_rows", "kv_f32", "idx_rows", "idx_k")
+        if key in state
+    }
+
+
+def _dump_mtp_cache(
+    dump: dict[str, torch.Tensor],
+    prefix: str,
+    model: TinyOracleModel,
+    state: dict[str, Any],
+) -> None:
+    dump[f"{prefix}kv_len"] = torch.tensor([model._mtp_cache_len(state)], dtype=torch.int64)
+    dump[f"{prefix}idx_len"] = torch.tensor([model._mtp_idx_len(state)], dtype=torch.int64)
+    for key, value in _mtp_cache_snapshot(state).items():
+        dump[f"{prefix}{key}"] = value
+
+
+def build_mtp_goldens(
+    model: TinyOracleModel,
+    prompt: torch.Tensor,
+    prefill_hidden: torch.Tensor,
+    prefill_greedy: torch.Tensor,
+    decode_hidden: list[torch.Tensor],
+    decode_greedy: list[torch.Tensor],
+    prefill_trunk_state: dict[int, dict[str, Any]],
+) -> dict[str, torch.Tensor]:
+    """Golden trace of the shared MTP layer: prefill, 3-step rounds, rollback."""
+    out: dict[str, torch.Tensor] = {}
+    prompt = prompt.to(torch.int64)
+    length = int(prompt.shape[0])
+    next_prompt_token = int(prefill_greedy[-1].item())
+    out["init_hidden"] = prefill_hidden[-1:].clone()
+    out["init_token"] = torch.tensor([next_prompt_token], dtype=torch.int64)
+
+    # 1. Drafter prefill over the prompt: row p pairs trunk hidden h_p with the
+    # token at p+1, and the last row gets the trunk's next sampled token.
+    shifted_tokens = torch.cat(
+        [prompt[1:], torch.tensor([next_prompt_token], dtype=torch.int64)], dim=0
+    )
+    positions = torch.arange(length, dtype=torch.int64)
+    mtp_state = model.init_mtp_cache()
+    prefill_dump: dict[str, torch.Tensor] = {}
+    mtp_prefill_hidden, _, mtp_prefill_greedy = model.mtp_forward_batch(
+        mtp_state,
+        prefill_hidden,
+        shifted_tokens,
+        positions,
+        prefill_dump,
+        "prefill.",
+        is_prefill=True,
+    )
+    out.update(prefill_dump)
+    _dump_mtp_cache(out, "prefill.cache.", model, mtp_state)
+    prompt_cache = model.clone_mtp_cache(mtp_state)
+
+    # 2. One 3-step draft round per trunk decode position.  The round's step 0
+    # is the teacher-forced row at target position p = PREFILL_LEN + d, pairing
+    # the trunk's post-norm hidden h_p with its next greedy token t_{p+1};
+    # steps 1 and 2 chain the drafter's own final hidden and greedy token.
+    # Before each round the cache is rolled back to the accepted prefix length p.
+    for d, (hidden_d, greedy_d) in enumerate(zip(decode_hidden, decode_greedy)):
+        p = length + d
+        model.truncate_mtp_cache(mtp_state, p)
+        hidden_in = hidden_d[-1:].clone()
+        token_in = int(greedy_d[-1].item())
+        draft_tokens: list[int] = []
+        for s in range(MTP_DEPTH):
+            prefix = f"decode.{d}.step.{s}."
+            step_hidden, _, step_greedy = model.mtp_forward_batch(
+                mtp_state,
+                hidden_in,
+                torch.tensor([token_in], dtype=torch.int64),
+                torch.tensor([p + s], dtype=torch.int64),
+                out,
+                prefix,
+                is_prefill=False,
+            )
+            _dump_mtp_cache(out, f"{prefix}cache.", model, mtp_state)
+            token_in = int(step_greedy[0].item())
+            draft_tokens.append(token_in)
+            hidden_in = step_hidden
+        out[f"decode.{d}.draft_tokens"] = torch.tensor(draft_tokens, dtype=torch.int64)
+
+    # 3. Partial acceptance: after the prompt prefill round (3 drafts),
+    # accept 1 of 3, reject 2, run the next round, and dump the cache state
+    # after rollback and after the next round.
+    partial_state = model.clone_mtp_cache(prompt_cache)
+    # Round 0 step 0 is the prompt prefill's last row (position length-1).
+    for key, value in prefill_dump.items():
+        rest = key[len("prefill."):]
+        if value.ndim > 0 and value.shape[0] == length:
+            out[f"partial.round0.step.0.{rest}"] = value[length - 1 : length].clone()
+        else:
+            out[f"partial.round0.step.0.{rest}"] = value.clone()
+    _dump_mtp_cache(out, "partial.round0.step.0.cache.", model, prompt_cache)
+    draft0 = int(mtp_prefill_greedy[-1].item())
+    round0_drafts = [draft0]
+    hidden_in = mtp_prefill_hidden[-1:].clone()
+    token_in = draft0
+    for s in (1, 2):
+        prefix = f"partial.round0.step.{s}."
+        pos = length - 1 + s  # length, length+1
+        step_hidden, _, step_greedy = model.mtp_forward_batch(
+            partial_state,
+            hidden_in,
+            torch.tensor([token_in], dtype=torch.int64),
+            torch.tensor([pos], dtype=torch.int64),
+            out,
+            prefix,
+            is_prefill=False,
+        )
+        _dump_mtp_cache(out, f"{prefix}cache.", model, partial_state)
+        token_in = int(step_greedy[0].item())
+        round0_drafts.append(token_in)
+        hidden_in = step_hidden
+    out["partial.round0.draft_tokens"] = torch.tensor(round0_drafts, dtype=torch.int64)
+    _dump_mtp_cache(out, "partial.before_rollback.", model, partial_state)
+
+    # Target verification of [t_{L}, draft0, draft1, draft2] at positions
+    # L..L+3 from the trunk's post-prefill state.  One draft is scripted
+    # accepted; the correction token is the trunk's greedy token at row 1.
+    verify_tokens = torch.tensor(
+        [next_prompt_token, *round0_drafts], dtype=torch.int64
+    )
+    verify_positions = torch.arange(length, length + 4, dtype=torch.int64)
+    verify_state = _clone_state_value(prefill_trunk_state)
+    verify_logits, verify_hidden, verify_greedy = model.run_trunk(
+        verify_tokens, verify_state, None, prefix="", is_prefill=True
+    )
+    correction = int(verify_greedy[1].item())
+    out["partial.verify.target_input_tokens"] = verify_tokens.clone()
+    out["partial.verify.target_positions"] = verify_positions.clone()
+    out["partial.verify.target_hidden"] = verify_hidden.clone()
+    out["partial.verify.target_logits"] = verify_logits.clone()
+    out["partial.verify.target_greedy_token"] = verify_greedy.clone()
+    out["partial.verify.accepted_draft_tokens"] = torch.tensor(
+        [round0_drafts[0]], dtype=torch.int64
+    )
+    out["partial.verify.accepted"] = torch.tensor([1], dtype=torch.int64)
+    out["partial.verify.rejected"] = torch.tensor([2], dtype=torch.int64)
+    out["partial.verify.next_token"] = torch.tensor([correction], dtype=torch.int64)
+
+    # Roll back the speculative draft rows (positions >= the pre-verify
+    # computed length L), then run the next drafter prefill over the 2 accepted
+    # target rows: hidden h_L,h_{L+1} with shifted tokens [draft0, correction].
+    model.truncate_mtp_cache(partial_state, length)
+    _dump_mtp_cache(out, "partial.after_rollback.", model, partial_state)
+    accepted_hidden = verify_hidden[:2].clone()
+    accepted_tokens = torch.tensor([round0_drafts[0], correction], dtype=torch.int64)
+    accepted_positions = torch.arange(length, length + 2, dtype=torch.int64)
+    next_dump_prefix = "partial.next_round.prefill."
+    next_prefill_dump: dict[str, torch.Tensor] = {}
+    next_hidden, _, next_greedy = model.mtp_forward_batch(
+        partial_state,
+        accepted_hidden,
+        accepted_tokens,
+        accepted_positions,
+        next_prefill_dump,
+        next_dump_prefix,
+        is_prefill=True,
+    )
+    out.update(next_prefill_dump)
+    _dump_mtp_cache(out, f"{next_dump_prefix}cache.", model, partial_state)
+    next_drafts = [int(next_greedy[-1].item())]
+    hidden_in = next_hidden[-1:].clone()
+    token_in = next_drafts[0]
+    for s in (1, 2):
+        prefix = f"partial.next_round.step.{s}."
+        pos = length + 1 + s  # length+2, length+3
+        step_hidden, _, step_greedy = model.mtp_forward_batch(
+            partial_state,
+            hidden_in,
+            torch.tensor([token_in], dtype=torch.int64),
+            torch.tensor([pos], dtype=torch.int64),
+            out,
+            prefix,
+            is_prefill=False,
+        )
+        _dump_mtp_cache(out, f"{prefix}cache.", model, partial_state)
+        token_in = int(step_greedy[0].item())
+        next_drafts.append(token_in)
+        hidden_in = step_hidden
+    out["partial.next_round.draft_tokens"] = torch.tensor(next_drafts, dtype=torch.int64)
+    _dump_mtp_cache(out, "partial.after_next_round.", model, partial_state)
+    return out
+
+
 def write_goldens(
     out_dir: str,
     tensors: dict[str, torch.Tensor],
@@ -1695,6 +1993,7 @@ def write_goldens(
         _, final_hidden, greedy = model.run_trunk(
             prompt, state, forward_dump, prefix="", is_prefill=True
         )
+        trunk_prefill_state = _clone_state_value(state)
         # Decode 16 steps carrying state.
         decode_dump: dict[str, torch.Tensor] = {}
         cur = int(greedy[-1].item())
@@ -1705,21 +2004,21 @@ def write_goldens(
                 tok, state, decode_dump, prefix=f"step.{step}.", is_prefill=False
             )
             cur = int(greedy_s[0].item())
-        # MTP: three draft steps chained from the trunk's last hidden/token.
-        mtp_state = model.init_mtp_cache()
-        cur_h = final_hidden[-1:].clone()
-        cur_t = int(greedy[-1].item())
-        mtp_dump: dict[str, torch.Tensor] = {
-            "init_hidden": cur_h,
-            "init_token": torch.tensor([cur_t], dtype=torch.int64),
-        }
-        for step in range(MTP_DEPTH):
-            mtp_dump[f"step.{step}.input_hidden"] = cur_h
-            mtp_dump[f"step.{step}.input_token"] = torch.tensor([cur_t], dtype=torch.int64)
-            cur_h, _, greedy_m = model.run_mtp_step(
-                mtp_state, cur_h, cur_t, mtp_dump, prefix=f"step.{step}."
-            )
-            cur_t = int(greedy_m[0].item())
+        decode_hidden = [
+            decode_dump[f"step.{step}.final_hidden"] for step in range(DECODE_STEPS)
+        ]
+        decode_greedy = [
+            decode_dump[f"step.{step}.greedy_tokens"] for step in range(DECODE_STEPS)
+        ]
+        mtp_dump = build_mtp_goldens(
+            model,
+            prompt,
+            final_hidden,
+            greedy,
+            decode_hidden,
+            decode_greedy,
+            trunk_prefill_state,
+        )
 
         f_meta = _save_golden_file(os.path.join(mdir, "forward.safetensors"), forward_dump)
         d_meta = _save_golden_file(os.path.join(mdir, "decode.safetensors"), decode_dump)
@@ -1738,12 +2037,13 @@ def write_goldens(
                 "gdp": "gdp_state is [24,64,128] float32; gdp_conv_state is [3, 16896] last 3 raw inputs; gdp_beta is [tokens,24,3] fp32 sigmoid; gdp_g [tokens,24] fp32",
                 "indexer": "indexer_scores [tokens, cache_len] lower-causal fp32, -inf above the diagonal; selected_positions [tokens,64] int32 sorted ascending valid positions then -1; ties at the cut go to the lowest position; indexer_weights are raw weights_proj outputs; indexer_q/indexer_k are dequantized values; indexer_scales are the power-of-two scales",
                 "kv": (
-                    "served trunk: kv_rows are raw 528-byte rows (K fp8[256] | V fp8[256] | 4 fp32 scales), kv is the dequantized [tokens,2,256] view; indexer_rows are raw 132-byte rows (k fp8[128] | fp32 scale). MTP kv is BF16 (fp8_kv_cache false) stored as f32. fp32: kv and indexer_k/q are full-precision values, no FP8 rows."
+                    "served trunk and MTP: kv_rows are raw 528-byte rows (K fp8[256] | V fp8[256] | 4 fp32 scales), kv is the dequantized [tokens,2,256] view; indexer_rows are raw 132-byte rows (k fp8[128] | fp32 scale). The fork defaults the engine to fp8_ds_mla so the MTP layer also uses FP8 KV by default (params.json mtp.dsa.fp8_kv_cache=false is not read). fp32: kv is [tokens,2,256] full-precision K,V; indexer_k [tokens,128] and indexer_q [tokens,4,128] full precision; no FP8 rounding."
                     if mode == "served"
-                    else "fp32: kv is [tokens,2,256] full-precision K,V; indexer_k [tokens,128] and indexer_q [tokens,4,128] full precision; no FP8 rounding."
+                    else "fp32: kv is [tokens,2,256] full-precision K,V; indexer_k [tokens,128] and indexer_q [tokens,4,128] full precision; no FP8 rounding; MTP cache uses kv_f32/idx_k."
                 ),
                 "decode": "forward.safetensors holds the prefill over prompt_ids; decode.safetensors holds steps 0..15 with state carried over; per-step kv/kv_rows/indexer_rows are the newly written row(s), indexer_scores is the new row(s) over the full visible cache",
-                "mtp": "init_hidden/init_token are the trunk's last prefill hidden state and greedy token; steps 0..2 chain previous draft hidden and greedy token with draft KV/indexer cache carried over",
+                "mtp": "mtp.safetensors: prefill.* is the shared MTP layer over the prompt rows 0..255 (final hidden from trunk prefill, shifted tokens prompt[1:]+trunk last greedy token, positions 0..255, KV/indexer rows filled for all 256 positions). decode.D.step.S.* are three sequential draft-layer applications for each trunk decode position D=0..15 at positions 256+D, 257+D, 258+D: step 0 pairs the trunk decode step D final hidden with its greedy token, steps 1 and 2 chain the previous step final hidden and greedy token; the cache is rolled back to the accepted prefix before each round. init_hidden/init_token are the trunk prefill last hidden and greedy token. Every row records input_hidden/input_token/input_position, embedding, norm_e_embed, norm_h_hidden, eagle_input, eagle_out (mtp_linear projection), attention_normed, attention_out (o_proj), attention.* (indexer scores/q/k/weights/scales, selected_positions, raw kv rows/kv, attn_out before o_proj), residual_before_ffn, ffn_input (post-attention norm), shortcut_input (shortcut_moe_pre_norm of eagle_out), router_logits/keys, topk_ids/weights, routed_input/weighted/output, shared_output, ffn_out, final_hidden (mtp_norm of ffn_out+residual), logits and greedy_token. cache.* records the KV/indexer cache length and raw cache rows at that step.",
+                "mtp_partial": "partial.* is the partial-acceptance case: round0 runs the 3 drafts from the prompt prefill (step 0 is the last prefill row, steps 1..2 append positions 256,257); partial.verify.* is the trunk forward over [last_trunk_greedy_token, draft0, draft1, draft2] with 1 of 3 drafts scripted accepted and next_token = trunk greedy at row 1; partial.before_rollback.* and partial.after_rollback.* show the cache before and after truncating the two speculative rows (to length 256); partial.next_round.prefill.* is the next drafter prefill over the 2 accepted target rows (positions 256,257, shifted tokens [draft0, next_token]) and partial.next_round.step.1/2.* its two draft decode steps at positions 258,259, followed by partial.after_next_round.* cache state. cache.* names are kv_rows/idx_rows for served and kv_f32/idx_k for fp32.",
                 "routed_experts": (
                     "served: both w1 (latent) and w2 (intermediate, after float32 ClampedRelu2 activation) inputs are rounded to MXFP8 blocks of 32 with the wide_residual bit rule; expert GEMMs accumulate fp32; weighted sum fp32 then cast bf16 before routed_expert_norm"
                     if mode == "served"
@@ -1751,7 +2051,7 @@ def write_goldens(
                 ),
                 "final": "final_mix is the wide-residual readout mix before norm cast; final_hidden and final_norm are the post-norm hidden state; logits are fp32; greedy_tokens is argmax per position (int64).",
                 "block_fields": "block.i.entry.mixer_* / shortcut_*, mixer_out, streams_after_mixer, ffn_mix/ffn_input, router_logits/keys, topk_ids/topk_weights, routed_input/routed_weighted/routed_output/shared_output or mlp_output, streams_after_ffn; no-FFN blocks have no ffn/router/FFN-write keys; MTP uses step.s.attention.* for its sparse/indexer/KV trace and step.s.<field> for the rest.",
-                "mtp_kv": "MTP attention.kv and attention.indexer_rows (served) are the newly written row at each draft step; the draft KV/indexer cache is carried across the three steps as documented in the header notes.",
+                "mtp_kv": "MTP attention.kv_rows and attention.indexer_rows (served) are the newly written rows at each step; the draft KV/indexer cache is carried across steps and rolled back between rounds as documented above.",
             },
             "files": {
                 "forward.safetensors": f_meta,
@@ -1974,6 +2274,51 @@ def run_check() -> None:
         mtp_last = mt
     _check("served smoke MTP 3 steps finite", mtp_ok, f"last_greedy={mtp_last}")
 
+    # 5. MTP batch prefill fills the FP8 caches; rollback truncates them.
+    st_mtp = sm.init_trunk_caches()
+    _, hidden_m, greedy_m = sm.run_trunk(ids[:8], st_mtp, None, is_prefill=True)
+    mcache = sm.init_mtp_cache()
+    mtok = torch.cat([ids[1:8], greedy_m[-1:]], dim=0)
+    mp_dump: dict[str, torch.Tensor] = {}
+    _, ml8, _ = sm.mtp_forward_batch(
+        mcache,
+        hidden_m,
+        mtok,
+        torch.arange(8, dtype=torch.int64),
+        mp_dump,
+        "prefill.",
+        is_prefill=True,
+    )
+    _check(
+        "served MTP prefill fills FP8 KV and indexer caches",
+        "kv_rows" in mcache
+        and "idx_rows" in mcache
+        and tuple(mcache["kv_rows"].shape) == (8, 528)
+        and tuple(mcache["idx_rows"].shape) == (8, 132)
+        and ml8.shape == (8, VOCAB_SIZE)
+        and bool(torch.isfinite(ml8).all())
+        and "prefill.attention.selected_positions" in mp_dump,
+        f"kv={tuple(mcache['kv_rows'].shape)} idx={tuple(mcache['idx_rows'].shape)}",
+    )
+    sm.truncate_mtp_cache(mcache, 5)
+    _, ml1, _ = sm.mtp_forward_batch(
+        mcache,
+        hidden_m[-1:],
+        greedy_m[-1:],
+        torch.tensor([5], dtype=torch.int64),
+        None,
+        "",
+        is_prefill=False,
+    )
+    _check(
+        "MTP rollback truncates caches and reappends at the rolled-back position",
+        tuple(mcache["kv_rows"].shape) == (6, 528)
+        and tuple(mcache["idx_rows"].shape) == (6, 132)
+        and ml1.shape == (1, VOCAB_SIZE)
+        and bool(torch.isfinite(ml1).all()),
+        f"kv={tuple(mcache['kv_rows'].shape)} idx={tuple(mcache['idx_rows'].shape)}",
+    )
+
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -1981,7 +2326,7 @@ def run_check() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", default="refdata/nemochonk/tiny", help="output checkpoint/golden directory")
+    parser.add_argument("--out", default="refdata/nemochonk/tiny-mtp", help="output checkpoint/golden directory")
     parser.add_argument("--seed", type=int, default=TINY_SEED)
     parser.add_argument("--check", action="store_true", help="run self-checks and exit")
     args = parser.parse_args(argv)
@@ -2012,6 +2357,7 @@ def main(argv: list[str] | None = None) -> int:
             "Vision tensors are omitted; params.json keeps the published vision_encoder key set with tiny values.",
             "MXFP4 nibble order: even element in the low nibble (mxfp4_utils.py:260: 'two E2M1 values per byte, the even element in the low nibble'), unpack line 264, pack line 398 'out_tensor = evens | (odds << 4)'.",
             "Routed experts in served mode take MXFP8 inputs for both w1 and w2 (per orchestrator update), overriding the SM90 BF16 route for experts only.",
+            "MTP goldens: served mode uses the fork's engine-wide FP8 528-byte KV rows for the MTP layer as well (the engine defaults cache_dtype to fp8_ds_mla; mtp.dsa.fp8_kv_cache=false in params.json is not read by sparse_mqa.py). fp32 mode keeps full-precision arrays. See goldens/<mode>/manifest.json for the prefill/decode/partial field map.",
         ],
     }
     with open(os.path.join(args.out, "manifest.json"), "w") as fh:

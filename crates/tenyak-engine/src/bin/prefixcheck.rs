@@ -177,6 +177,9 @@ struct Ctx {
     pcfg: PrefixConfig,
     image_token: Option<u64>,
     sampled: bool,
+    /// Ids a synthetic tiny-model reply must never sample: EOS would end the
+    /// request early and an image placeholder would end every prefix match.
+    ban: Rc<Vec<usize>>,
 }
 
 impl Ctx {
@@ -197,7 +200,12 @@ impl Ctx {
         self.eng = Some(sc.into_engine());
     }
     fn hooks(&self, out: &Rc<RefCell<Out>>) -> Box<dyn RequestHooks> {
-        Box::new(Rec { out: out.clone(), seed: self.sampled.then_some(0x9E3779B97F4A7C15) })
+        let rec = Rec { out: out.clone(), seed: self.sampled.then_some(0x9E3779B97F4A7C15) };
+        if self.ban.is_empty() {
+            Box::new(rec)
+        } else {
+            Box::new(MaskRec { rec, ban: self.ban.clone() })
+        }
     }
 
     /// Submit `r` and run it to the end on `sc`.
@@ -460,6 +468,19 @@ fn shallow_resume(ctx: &mut Ctx, sh: &Shared, store_bytes: usize, new_msg: &[u32
     let adm_x2 = r.adm;
     ctx.put(sc);
     (adm_y, stats, adm_x2, adm_y2)
+}
+
+/// A tiny model's store budget covers `n` conversations, each holding its
+/// live end and up to the default checkpoints, in whole arena blocks, plus a
+/// block of rows each.  A snapshot that does not divide the arena block (a
+/// larger model, or one with a bigger running state) therefore gets the
+/// budget its own geometry needs instead of a fixed 96 MiB.
+fn tiny_store_budget(ctx: &Ctx, n: usize) -> usize {
+    let snap = ctx.eng.as_ref().expect("engine").prefix_snapshot_bytes();
+    let block = tenyak_engine::prefixstore::BLOCK;
+    let snap_blocks = snap.div_ceil(block).max(1) * block;
+    let pts = 1 + tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
+    (96usize << 20).max(n * (pts * snap_blocks + block))
 }
 
 /// More conversations than slots, with the prefix store: `n` conversations
@@ -957,6 +978,13 @@ fn main() {
     } else {
         PrefixConfig::default()
     };
+    // the break/end markers of NemoChonk's image rows
+    let image_rows = match &cfg.vision {
+        Some(tenyak_model::VisionArchConfig::Nemo(v)) => {
+            Some([v.image_break_token_id, v.image_end_token_id])
+        }
+        _ => None,
+    };
     // text: avoid image/video/eos special markers in synthetic tiny-model text
     let text = |seed: usize, len: usize| -> Vec<u32> {
         if tiny {
@@ -967,14 +995,17 @@ fn main() {
                 .split_whitespace()
                 .map(|t| {
                     let t: u32 = t.parse().unwrap();
-                    if (t as usize) < vocab {
+                    let special = |v: u32| {
+                        image_token == Some(v as u64)
+                            || video_token == Some(v as u64)
+                            || image_rows.is_some_and(|r| r.contains(&(v as u64)))
+                            || eos_tokens.contains(&v)
+                    };
+                    if (t as usize) < vocab && !special(t) {
                         t
                     } else {
                         let mut v = 8 + (t as usize) % (vocab - 9);
-                        while image_token == Some(v as u64)
-                            || video_token == Some(v as u64)
-                            || eos_tokens.contains(&(v as u32))
-                        {
+                        while special(v as u32) {
                             v = 8 + (v + 1 - 8) % (vocab - 9);
                         }
                         v as u32
@@ -994,11 +1025,21 @@ fn main() {
     let mut eng = checkkit::build(checkkit::options(dir, budget, 4, max_len, SPEC_MAX_ROWS)).expect("engine");
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
-    let has_head = eng.mtp().is_some();
+    let has_head = eng.drafter_caps().name == "mtp";
     let has_dspark = eng.drafter_caps().name == "dspark";
     let has_aux = eng.has_prefix_aux();
     let has_spec = has_head || has_dspark;
-    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
+    let mut ban: Vec<usize> = if tiny {
+        let mut v: Vec<usize> = eos_tokens.iter().map(|&t| t as usize).collect();
+        v.extend(image_token.map(|t| t as usize));
+        v.extend(video_token.map(|t| t as usize));
+        v
+    } else {
+        Vec::new()
+    };
+    ban.sort_unstable();
+    ban.dedup();
+    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false, ban: Rc::new(ban) };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
         println!("FAIL {msg}");
@@ -1149,6 +1190,12 @@ fn main() {
                 let eff = v.native_patch_size * v.adapter_merge_size;
                 (g, n, n * eff * eff * v.num_channels)
             }
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => {
+                let g = [1u32, 8, 8];
+                let m = v.spatial_merge_size as u32;
+                let n = ((g[1] / m) * (g[2] / m)) as usize;
+                (g, n, (g[1] * g[2]) as usize * v.patch_elems())
+            }
             _ => {
                 let g = [1u32, 8, 8];
                 let n = (g[1] * g[2] / 4) as usize;
@@ -1168,7 +1215,22 @@ fn main() {
         let t = if tiny { text(7, 40) } else { text(7, 600) };
         let u = if tiny { text(8, 24) } else { text(8, 200) };
         let mut with_image = t.clone();
-        with_image.extend(std::iter::repeat_n(tok, n_img));
+        match &cfg.vision {
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => {
+                let m = v.spatial_merge_size as u32;
+                let rows = grid[1] / m;
+                let cols = grid[2] / m;
+                for row in 0..rows {
+                    with_image.extend(std::iter::repeat_n(tok, cols as usize));
+                    with_image.push(if row + 1 == rows {
+                        v.image_end_token_id as u32
+                    } else {
+                        v.image_break_token_id as u32
+                    });
+                }
+            }
+            _ => with_image.extend(std::iter::repeat_n(tok, n_img)),
+        }
         with_image.extend(&u);
         let r0 = ctx.run(&mut sc, "text before the image", &req(t.clone(), m));
         let ra = ctx.run(&mut sc, "image A", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)], points: Vec::new() });
@@ -1199,6 +1261,41 @@ fn main() {
         }
         if ra.out.hashes == rb.out.hashes {
             fail("two different images gave the same rows".into());
+        }
+        if has_spec {
+            let k = if has_head { 3 } else { 1 };
+            let mut sc = ctx.sched(k, Fault::None);
+            let (s0, _) = sc.spec_stats();
+            let c0 = sc.spec_counts();
+            let ra_s = ctx.run(
+                &mut sc,
+                "image A speculative",
+                &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)], points: Vec::new() },
+            );
+            let rb_s = ctx.run(
+                &mut sc,
+                "image B speculative",
+                &Req { tokens: with_image.clone(), max_new: m, images: vec![image(2)], points: Vec::new() },
+            );
+            let (s1, _) = sc.spec_stats();
+            let c1 = sc.spec_counts();
+            ctx.put(sc);
+            let (cold_a, _) = ctx.cold_spec(&ra_s, 0);
+            let (cold_b, _) = ctx.cold_spec(&rb_s, 0);
+            let tokens_same = ra_s.out.tokens == cold_a.tokens && rb_s.out.tokens == cold_b.tokens;
+            let hashes_same = ra_s.out.hashes == cold_a.hashes && rb_s.out.hashes == cold_b.hashes;
+            println!(
+                "image with {} k={k}: output {} plain decoding ({} speculative steps, draft tokens accepted {} of {}, logits rows {})",
+                if has_head { "MTP" } else { "DSpark" },
+                if tokens_same { "identical to" } else { "DIFFERS from" },
+                s1 - s0,
+                c1.accepted - c0.accepted,
+                c1.draft_tokens - c0.draft_tokens,
+                if hashes_same { "identical" } else { "DIFFER" },
+            );
+            if !tokens_same || !hashes_same {
+                fail("image speculative output differs from plain decoding".into());
+            }
         }
     } else {
         println!("images: the checkpoint has no vision tower, skipped");
@@ -1408,7 +1505,7 @@ fn main() {
         let n = 8;
         let convs: Vec<Vec<u32>> = (0..n).map(|i| if tiny { text(40 + i, 50 + 3 * i) } else { text(40 + i, 700 + 40 * i) }).collect();
         let msgs: Vec<Vec<u32>> = (0..n).map(|i| if tiny { text(60 + i, 12) } else { text(60 + i, 120) }).collect();
-        let store_bytes = if tiny { 96 << 20 } else { 3 << 30 };
+        let store_bytes = if tiny { tiny_store_budget(&ctx, 8) } else { 3 << 30 };
         let (steps, digests, stats, _) = store_scenario(&mut ctx, &convs, &msgs, n, 2, k_head, Fault::None, store_bytes, m);
         // every second and third turn resumes from the store: the second at
         // its live end, the third at the second turn's prompt end
@@ -1493,7 +1590,11 @@ fn main() {
         // stored) are out of a slot at a time, a stored turn supersedes the
         // one it continued, and an entry restored at its live end goes first
         {
-            let tight = (stats.used_bytes as usize * 6 / 8).next_multiple_of(2 << 20);
+            // A budget that holds about six entries: six average entries of
+            // this checkpoint's own entry size (its snapshot dominates on
+            // NemoChonk, where a 2 MiB block is smaller than one snapshot).
+            let avg_entry = stats.used_bytes as usize / stats.entries.max(1) as usize;
+            let tight = (avg_entry * 6).next_multiple_of(2 << 20);
             let (steps, _, st, _) = store_scenario(&mut ctx, &convs, &msgs, n, 2, 0, Fault::None, tight, m);
             let later = &steps[n..];
             let hit = later.iter().filter(|s| s.adm.store && s.adm.cached > 0).count();
@@ -1563,7 +1664,12 @@ fn main() {
         {
             let disk_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-disk-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&disk_dir);
-            let small_l1 = if tiny { 16 << 20 } else { 512 << 20 };
+            let snap = ctx.eng.as_ref().unwrap().prefix_snapshot_bytes();
+            let snap_round = snap.div_ceil(tenyak_engine::prefixstore::BLOCK).max(1)
+                * tenyak_engine::prefixstore::BLOCK;
+            // The L1 arena holds about eight snapshots, at most 512 MiB, so eight
+            // conversations overflow it and reach the disk.
+            let small_l1 = if tiny { 16 << 20 } else { snap_round.saturating_mul(8).min(512 << 20) };
             let disk_budget: u64 = if tiny { 128 << 20 } else { 8u64 << 30 };
             let dcfg = PrefixConfig {
                 store_bytes: small_l1,
@@ -1605,8 +1711,11 @@ fn main() {
             let mut exact_ok = 0usize;
             for (s, dg) in &disk_steps {
                 let (cold, dc) = ctx.cold_spec(s, k_head);
-                if cold.hashes == s.out.hashes && dg.iter().zip(&dc).all(|(a, b)| a.1 == b.1) {
+                let diff: Vec<&str> = dg.iter().zip(&dc).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+                if cold.hashes == s.out.hashes && diff.is_empty() {
                     exact_ok += 1;
+                } else {
+                    println!("disk tier mismatch {}: rows same {}, parts differ {:?}", s.name, cold.hashes == s.out.hashes, diff);
                 }
             }
             let mut total_resident = 0usize;
@@ -1783,7 +1892,7 @@ fn main() {
                 a.cached, a.copied, a.lost, stats.discards, stats.lost_tokens, x2.cached, y2.cached, y2.lost, y2.source
             ));
         }
-        let store_bytes = if tiny { 96 << 20 } else { 3 << 30 };
+        let store_bytes = if tiny { tiny_store_budget(&ctx, 8) } else { 3 << 30 };
         let (a, stats, x2, y2) = shallow_resume(&mut ctx, &sh, store_bytes, &new_msg, &busy_users);
         let ok = a.cached == sh.sys.len() && !a.copied && a.lost == 0 && stats.discards == 0 && stats.lost_tokens == 0
             && x2.store && x2.cached > sh.sys.len() && y2.lost == 0;

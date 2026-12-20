@@ -47,14 +47,19 @@ extern "C" {
 typedef struct TyLt TyLt;
 
 /* ---- tenyak_nemochonk.cu ---- */
+int ty_nemo_mtp_norm(const void *x, const void *weight, void *out, int rows, int h, float eps,
+                     void *stream);
+int ty_nemo_mtp_add_norm(const void *a, const void *b, const void *weight, void *residual,
+                         void *out, int rows, int h, float eps, void *stream);
 int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const void *a_log,
                        const void *dt_bias, const void *norm_weight, const int *slots,
-                       const int *positions, void *conv_state, float *state_in, float *state_out, void *qkv,
+                       const int *banks, const int *group_starts, int ngroups, void *conv_bank0,
+                       void *conv_bank1, float *state_bank0, float *state_bank1, void *qkv,
                        void *recurrent, void *out, float *g_capture, float *beta_capture,
                        int rows, void *stream);
 
 int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight, const void *a_log,
-                        const void *dt_bias, const void *norm_weight, void *conv_state,
+                        const void *dt_bias, const void *norm_weight, void *conv_in, void *conv_out,
                         const float *state_in, float *state_out, void *expanded, float *state_work,
                         void *workspace, size_t workspace_bytes, void *out, float *g_capture,
                         float *beta_capture, int rows, void *stream);
@@ -70,6 +75,8 @@ int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const void *wq, co
                               void *out, int rows, int n, int k, void *stream);
 int ty_nemo_stacked_decode(const void *x, const void *w, float *router, void *latent, int rows,
                            int experts, int latent_n, int hidden, void *stream);
+int ty_nemo_router_topk(const float *logits, const float *bias, float *weights, int *indices,
+                        int T, int E, int top_k, float route_scale, void *stream);
 int ty_nemo_stacked_split(const float *tmp, float *router, void *latent, int rows, int experts,
                           int latent_n, void *stream);
 int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair_token, int *list,
@@ -84,6 +91,27 @@ int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *
 int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *topk_w,
                              const void *norm_w, float *latent_sum, void *normed, int rows,
                              int topk, int latent, void *stream);
+int ty_nemo_head_quantize(const void *w, void *q, void *s, int n, int k, void *stream);
+int ty_nemo_head_score(const void *x, const void *q, const void *s, float *logits, int rows,
+                       int cols, int k, void *stream);
+int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i, float *part_m,
+                      float *part_s, int *cand_i, float *cand_v, float *sm_m, float *sm_s,
+                      int rows, int cols, void *stream);
+int ty_nemo_head_rescore(const void *x, const void *w, const int *cand_i, const float *cand_v,
+                         const float *sm_m, const float *sm_s, float *cand_scores,
+                         int *out_tok, float *out_prob, int rows, int cols, int h, void *stream);
+
+/* ---- tenyak_nemochonk_coded.cu ---- */
+TY_CUDA_ONLY int ty_skinny_gemm_coded_extra(const void *x, const void *cw, const void *rawtab,
+                                            int base, int ks, int nblk, void *y, int m, int n,
+                                            int k, void *stream);
+TY_CUDA_ONLY int ty_nemo_lm_head_f32_coded_extra(const void *x, const void *cw,
+                                                 const void *rawtab, int base, int ks, int nblk,
+                                                 float *out, int m, int n, int k, float cap,
+                                                 void *stream);
+int ty_nemo_stacked_decode_coded(const void *x, const void *cw, const void *rawtab, int base,
+                                 int ks, int nblk, float *router, void *latent, int rows,
+                                 int experts, int latent_n, int hidden, void *stream);
 
 /* ---- tenyak_nemochonk_sparse.cu ---- */
 int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const void *wq, const void *ws,
@@ -95,6 +123,8 @@ int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void
 int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const void *k_norm_w,
                          const void *k_norm_b, void *q_fp8, void *scaled_w,
                          void *index_rows, int rows, void *stream);
+int ty_nemo_indexer_prep_k(const void *kw_lin, const void *k_norm_w, const void *k_norm_b,
+                           void *index_rows, int rows, void *stream);
 int ty_nemo_sparse_cache_write(const void *k, const void *v, const void *index_rows, void *kv,
                                void *k_bank, void *v_bank, void *indexer, const int *slots,
                                const int *positions, int rows, int slot0, int pos0,
@@ -110,25 +140,24 @@ int ty_nemo_select_rows(const float *scores, const int *tmax, const int *positio
 
 /* ---- tenyak_nemochonk_mma.cu ---- */
 int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const void *table,
-                            const int *tile_expert, const int *tile_start,
-                            const int *tile_count, const int *pair_token, void *out_q,
-                            void *out_s, int N, int K, int max_tiles, void *stream);
+                            const int *expert_offset, const int *expert_count,
+                            const int *pair_token, void *out_q, void *out_s, int N, int K,
+                            int experts, void *stream);
 int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *table,
-                            const int *tile_expert, const int *tile_start,
-                            const int *tile_count, float *out, int N, int K, int max_tiles,
-                            void *stream);
+                            const int *expert_offset, const int *expert_count, float *out,
+                            int N, int K, int experts, void *stream);
 int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, const void *ws,
                                void *out, int M, int N, int K, void *stream);
 
 /* ---- tenyak_nemochonk_sparse_mma.cu ---- */
 int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *index_layer,
                           long long index_slot_bytes, int slot, int pos0, int nrows, int max_vis,
-                          int ntiles, int chunk_tiles, float *scores, int *tmax,
-                          int score_stride, int ntile_max, void *stream);
+                          int ntiles, float *scores, int *tmax, int score_stride, int ntile_max,
+                          void *stream);
 int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                               const void *v_bank, long long kv_slot_bytes, int slot,
                               const int *selected, int rows, int idx_width, int fp8_kv,
-                              void *out, void *stream);
+                              void *union_ws, void *out, void *stream);
 int ty_nemo_attention_decode(const void *q, const void *kv, const void *k_bank,
                              const void *v_bank, long long kv_slot_bytes, const int *slots,
                              const int *selected, int rows, int idx_width, int topk, int fp8_kv,
@@ -777,6 +806,8 @@ int ty_vision_scatter_cls_and_patches(const void *class_emb, const void *cls_pos
                                       int num_images, int num_patches, int dim, void *stream);
 int ty_vision_gather_patches(const void *src, const void *patch_index, void *out, int num_patches,
                              int dim, void *stream);
+int ty_vision_nemo_merge(const void *src, void *dst, int rows, int cols, int hidden,
+                         int patch_major, void *stream);
 int ty_vision_attn(const void *q, const void *k, const void *v, const void *cu_seqlens, void *out,
                    int tokens, int heads, int dim, int num_segments, int max_seg_len, int q_col,
                    int q_row, int k_col, int k_row, int v_col, int v_row, float scale, int variant,

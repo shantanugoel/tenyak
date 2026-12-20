@@ -31,7 +31,7 @@ TOKEN = "TENYAK_" + "FAKE_TOKEN"
 SPEC_MTP_K = "TENYAK_" + "SPEC_MTP_K"
 
 # ---- the gate's own patterns, verbatim (see the drift guard) --------------
-PREFILL_TPS = r"prefill 1 x \d+ tokens: .*\(([0-9.]+) tok/s overall"
+PREFILL_TPS = r"prefill \d+ x \d+ tokens: .*\(([0-9.]+) tok/s overall"
 DECODE_MS_PER_TOKEN = r"decode 256 steps .* ([0-9.]+) ms/token"
 ENGINE_LOAD = r"engine load: ([0-9.]+)(ms|s)"
 FIRST_CHUNK = r"first chunk ([0-9.]+) ms"

@@ -977,8 +977,9 @@ class QuietTest(unittest.TestCase):
         marker_bytes = b"the outer gate's own run directory\n"
         # the suites run in full against the disposable outer checkout, so it needs what
         # `cpu_items()` and `env_check()` read from their ROOT
-        if os.path.isdir(os.path.join(REAL_ROOT, "models", "inkling-2-mini")):
-            os.makedirs(os.path.join(self.main, "models", "inkling-2-mini"), exist_ok=True)
+        for model in ("inkling-2-mini", "nemochonk-nano-95b-a7b"):
+            if os.path.isdir(os.path.join(REAL_ROOT, "models", model)):
+                os.makedirs(os.path.join(self.main, "models", model), exist_ok=True)
         os.symlink(os.path.join(REAL_ROOT, "kernels"), os.path.join(self.main, "kernels"))
         cases = (("quiet lock tests", test_gate_models, test_gate_models.GateModelsTest, 11),
                  ("knob policy tests", test_knob_policy, test_knob_policy.KnobPolicyTest, 23))

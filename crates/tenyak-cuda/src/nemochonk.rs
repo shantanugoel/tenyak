@@ -12,10 +12,13 @@ extern "C" {
         dt_bias: *const c_void,
         norm_weight: *const c_void,
         slots: *const i32,
-        positions: *const i32,
-        conv_state: *mut c_void,
-        state_in: *mut f32,
-        state_out: *mut f32,
+        banks: *const i32,
+        group_starts: *const i32,
+        ngroups: c_int,
+        conv_bank0: *mut c_void,
+        conv_bank1: *mut c_void,
+        state_bank0: *mut f32,
+        state_bank1: *mut f32,
         qkv: *mut c_void,
         recurrent: *mut c_void,
         out: *mut c_void,
@@ -30,7 +33,8 @@ extern "C" {
         a_log: *const c_void,
         dt_bias: *const c_void,
         norm_weight: *const c_void,
-        conv_state: *mut c_void,
+        conv_in: *mut c_void,
+        conv_out: *mut c_void,
         state_in: *const f32,
         state_out: *mut f32,
         expanded: *mut c_void,
@@ -59,6 +63,26 @@ extern "C" {
         mix2: *mut f32,
         rows: c_int,
         h: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_mtp_norm(
+        x: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        h: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_mtp_add_norm(
+        a: *const c_void,
+        b: *const c_void,
+        weight: *const c_void,
+        residual: *mut c_void,
+        out: *mut c_void,
+        rows: c_int,
+        h: c_int,
+        eps: f32,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_mxfp8_quant(
@@ -91,6 +115,32 @@ extern "C" {
     fn ty_nemo_stacked_decode(
         x: *const c_void,
         w: *const c_void,
+        router: *mut f32,
+        latent: *mut c_void,
+        rows: c_int,
+        experts: c_int,
+        latent_n: c_int,
+        hidden: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_router_topk(
+        logits: *const f32,
+        bias: *const f32,
+        weights: *mut f32,
+        indices: *mut i32,
+        T: c_int,
+        E: c_int,
+        top_k: c_int,
+        route_scale: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_stacked_decode_coded(
+        x: *const c_void,
+        cw: *const c_void,
+        rawtab: *const c_void,
+        base: c_int,
+        ks: c_int,
+        nblk: c_int,
         router: *mut f32,
         latent: *mut c_void,
         rows: c_int,
@@ -160,32 +210,77 @@ extern "C" {
         latent: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_head_quantize(
+        w: *const c_void,
+        q: *mut c_void,
+        s: *mut c_void,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_score(
+        x: *const c_void,
+        q: *const c_void,
+        s: *const c_void,
+        logits: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_topk(
+        logits: *const f32,
+        part_v: *mut f32,
+        part_i: *mut c_int,
+        part_m: *mut f32,
+        part_s: *mut f32,
+        cand_i: *mut c_int,
+        cand_v: *mut f32,
+        sm_m: *mut f32,
+        sm_s: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_rescore(
+        x: *const c_void,
+        w: *const c_void,
+        cand_i: *const c_int,
+        cand_v: *const f32,
+        sm_m: *const f32,
+        sm_s: *const f32,
+        cand_scores: *mut f32,
+        out_tok: *mut c_int,
+        out_prob: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        h: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_expert_w1_mxfp4(
         xq: *const c_void,
         xs: *const c_void,
         table: *const c_void,
-        tile_expert: *const c_int,
-        tile_start: *const c_int,
-        tile_count: *const c_int,
+        expert_offset: *const c_int,
+        expert_count: *const c_int,
         pair_token: *const c_int,
         out_q: *mut c_void,
         out_s: *mut c_void,
         n: c_int,
         k: c_int,
-        max_tiles: c_int,
+        experts: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_expert_w2_mxfp4(
         mid_q: *const c_void,
         mid_s: *const c_void,
         table: *const c_void,
-        tile_expert: *const c_int,
-        tile_start: *const c_int,
-        tile_count: *const c_int,
+        expert_offset: *const c_int,
+        expert_count: *const c_int,
         out: *mut f32,
         n: c_int,
         k: c_int,
-        max_tiles: c_int,
+        experts: c_int,
         stream: *mut c_void,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
@@ -221,7 +316,6 @@ extern "C" {
         nrows: c_int,
         max_vis: c_int,
         ntiles: c_int,
-        chunk_tiles: c_int,
         scores: *mut f32,
         tmax: *mut i32,
         score_stride: c_int,
@@ -258,6 +352,7 @@ extern "C" {
         rows: c_int,
         idx_width: c_int,
         fp8_kv: c_int,
+        union_ws: *mut c_void,
         out: *mut c_void,
         stream: *mut c_void,
     ) -> c_int;
@@ -278,6 +373,14 @@ extern "C" {
         k_norm_b: *const c_void,
         q_fp8: *mut c_void,
         scaled_w: *mut c_void,
+        index_rows: *mut c_void,
+        rows: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_indexer_prep_k(
+        kw_lin: *const c_void,
+        k_norm_w: *const c_void,
+        k_norm_b: *const c_void,
         index_rows: *mut c_void,
         rows: c_int,
         stream: *mut c_void,
@@ -345,8 +448,8 @@ extern "C" {
     ) -> c_int;
 }
 
-/// One token per distinct slot. GDP states are `[slots, 24, 64, 128]` in
-/// fp32; convolution history is in chronological order, with three raw rows.
+/// Groups of consecutive rows of one slot. GDP states are `[slots, 24, 64, 128]`
+/// in fp32; convolution history is in chronological order, with three raw rows.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_decode(
     stream: &Stream,
@@ -356,10 +459,13 @@ pub fn gdp_decode(
     dt_bias: *const c_void,
     norm_weight: *const c_void,
     slots: *const i32,
-    positions: *const i32,
-    conv_state: *mut c_void,
-    state_in: *mut f32,
-    state_out: *mut f32,
+    banks: *const i32,
+    group_starts: *const i32,
+    ngroups: usize,
+    conv_bank0: *mut c_void,
+    conv_bank1: *mut c_void,
+    state_bank0: *mut f32,
+    state_bank1: *mut f32,
     qkv: *mut c_void,
     recurrent: *mut c_void,
     out: *mut c_void,
@@ -375,10 +481,13 @@ pub fn gdp_decode(
             dt_bias,
             norm_weight,
             slots,
-            positions,
-            conv_state,
-            state_in,
-            state_out,
+            banks,
+            group_starts,
+            ngroups as c_int,
+            conv_bank0,
+            conv_bank1,
+            state_bank0,
+            state_bank1,
             qkv,
             recurrent,
             out,
@@ -401,7 +510,8 @@ pub fn gdp_prefill(
     a_log: *const c_void,
     dt_bias: *const c_void,
     norm_weight: *const c_void,
-    conv_state: *mut c_void,
+    conv_in: *mut c_void,
+    conv_out: *mut c_void,
     state_in: *const f32,
     state_out: *mut f32,
     expanded: *mut c_void,
@@ -420,7 +530,8 @@ pub fn gdp_prefill(
             a_log,
             dt_bias,
             norm_weight,
-            conv_state,
+            conv_in,
+            conv_out,
             state_in,
             state_out,
             expanded,
@@ -497,6 +608,56 @@ pub fn residual(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn mtp_norm(
+    stream: &Stream,
+    x: *const c_void,
+    weight: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    h: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_mtp_norm(
+            x,
+            weight,
+            out,
+            rows as c_int,
+            h as c_int,
+            eps,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn mtp_add_norm(
+    stream: &Stream,
+    a: *const c_void,
+    b: *const c_void,
+    weight: *const c_void,
+    residual: *mut c_void,
+    out: *mut c_void,
+    rows: usize,
+    h: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_mtp_add_norm(
+            a,
+            b,
+            weight,
+            residual,
+            out,
+            rows as c_int,
+            h as c_int,
+            eps,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
 pub fn mxfp8_quant(
     stream: &Stream,
     x: *const c_void,
@@ -575,6 +736,70 @@ pub fn stacked_decode(
         ty_nemo_stacked_decode(
             x,
             w,
+            router,
+            latent,
+            rows as c_int,
+            experts as c_int,
+            latent_n as c_int,
+            hidden as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn router_topk(
+    stream: &Stream,
+    logits: *const f32,
+    bias: *const f32,
+    weights: *mut f32,
+    indices: *mut i32,
+    t: usize,
+    e: usize,
+    top_k: usize,
+    route_scale: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_router_topk(
+            logits,
+            bias,
+            weights,
+            indices,
+            t as c_int,
+            e as c_int,
+            top_k as c_int,
+            route_scale,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stacked_decode_coded(
+    stream: &Stream,
+    x: *const c_void,
+    cw: *const c_void,
+    rawtab: *const c_void,
+    base: i32,
+    ks: i32,
+    nblk: i32,
+    router: *mut f32,
+    latent: *mut c_void,
+    rows: usize,
+    experts: usize,
+    latent_n: usize,
+    hidden: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_stacked_decode_coded(
+            x,
+            cw,
+            rawtab,
+            base as c_int,
+            ks as c_int,
+            nblk as c_int,
             router,
             latent,
             rows as c_int,
@@ -716,30 +941,28 @@ pub fn expert_w1_mxfp4(
     xq: *const c_void,
     xs: *const c_void,
     table: *const c_void,
-    tile_expert: *const i32,
-    tile_start: *const i32,
-    tile_count: *const i32,
+    expert_offset: *const i32,
+    expert_count: *const i32,
     pair_token: *const i32,
     out_q: *mut c_void,
     out_s: *mut c_void,
     n: usize,
     k: usize,
-    max_tiles: usize,
+    experts: usize,
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_expert_w1_mxfp4(
             xq,
             xs,
             table,
-            tile_expert,
-            tile_start,
-            tile_count,
+            expert_offset,
+            expert_count,
             pair_token,
             out_q,
             out_s,
             n as c_int,
             k as c_int,
-            max_tiles as c_int,
+            experts as c_int,
             stream.as_ptr(),
         )
     };
@@ -752,26 +975,24 @@ pub fn expert_w2_mxfp4(
     mid_q: *const c_void,
     mid_s: *const c_void,
     table: *const c_void,
-    tile_expert: *const i32,
-    tile_start: *const i32,
-    tile_count: *const i32,
+    expert_offset: *const i32,
+    expert_count: *const i32,
     out: *mut f32,
     n: usize,
     k: usize,
-    max_tiles: usize,
+    experts: usize,
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_expert_w2_mxfp4(
             mid_q,
             mid_s,
             table,
-            tile_expert,
-            tile_start,
-            tile_count,
+            expert_offset,
+            expert_count,
             out,
             n as c_int,
             k as c_int,
-            max_tiles as c_int,
+            experts as c_int,
             stream.as_ptr(),
         )
     };
@@ -882,6 +1103,27 @@ pub fn indexer_prep(
             k_norm_b,
             q_fp8,
             scaled_w,
+            index_rows,
+            rows as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn indexer_prep_k(
+    stream: &Stream,
+    kw_lin: *const c_void,
+    k_norm_w: *const c_void,
+    k_norm_b: *const c_void,
+    index_rows: *mut c_void,
+    rows: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_indexer_prep_k(
+            kw_lin,
+            k_norm_w,
+            k_norm_b,
             index_rows,
             rows as c_int,
             stream.as_ptr(),
@@ -1066,7 +1308,6 @@ pub fn score_prefill(
     nrows: usize,
     max_vis: usize,
     ntiles: usize,
-    chunk_tiles: usize,
     scores: *mut f32,
     tmax: *mut i32,
     score_stride: usize,
@@ -1083,7 +1324,6 @@ pub fn score_prefill(
             nrows as c_int,
             max_vis as c_int,
             ntiles as c_int,
-            chunk_tiles as c_int,
             scores,
             tmax,
             score_stride as c_int,
@@ -1107,6 +1347,7 @@ pub fn attention_prefill(
     rows: usize,
     idx_width: usize,
     fp8_kv: bool,
+    union_ws: *mut c_void,
     out: *mut c_void,
 ) -> CudaResult<()> {
     let rc = unsafe {
@@ -1121,6 +1362,7 @@ pub fn attention_prefill(
             rows as c_int,
             idx_width as c_int,
             fp8_kv as c_int,
+            union_ws,
             out,
             stream.as_ptr(),
         )
@@ -1162,6 +1404,116 @@ pub fn attention_decode(
             partial,
             ml,
             out,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn head_quantize(
+    stream: &Stream,
+    w: *const c_void,
+    q: *mut c_void,
+    s: *mut c_void,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_quantize(w, q, s, n as c_int, k as c_int, stream.as_ptr())
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_score(
+    stream: &Stream,
+    x: *const c_void,
+    q: *const c_void,
+    s: *const c_void,
+    logits: *mut f32,
+    rows: usize,
+    cols: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_score(
+            x,
+            q,
+            s,
+            logits,
+            rows as c_int,
+            cols as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_topk(
+    stream: &Stream,
+    logits: *const f32,
+    part_v: *mut f32,
+    part_i: *mut i32,
+    part_m: *mut f32,
+    part_s: *mut f32,
+    cand_i: *mut i32,
+    cand_v: *mut f32,
+    sm_m: *mut f32,
+    sm_s: *mut f32,
+    rows: usize,
+    cols: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_topk(
+            logits,
+            part_v,
+            part_i,
+            part_m,
+            part_s,
+            cand_i,
+            cand_v,
+            sm_m,
+            sm_s,
+            rows as c_int,
+            cols as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_rescore(
+    stream: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    cand_i: *const i32,
+    cand_v: *const f32,
+    sm_m: *const f32,
+    sm_s: *const f32,
+    cand_scores: *mut f32,
+    out_tok: *mut i32,
+    out_prob: *mut f32,
+    rows: usize,
+    cols: usize,
+    h: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_rescore(
+            x,
+            w,
+            cand_i,
+            cand_v,
+            sm_m,
+            sm_s,
+            cand_scores,
+            out_tok,
+            out_prob,
+            rows as c_int,
+            cols as c_int,
+            h as c_int,
             stream.as_ptr(),
         )
     };

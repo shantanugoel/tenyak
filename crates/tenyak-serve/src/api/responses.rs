@@ -793,7 +793,7 @@ mod tests {
             {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}]}]}), None).unwrap();
         assert_eq!(c.tools.as_ref().unwrap().len(), 1, "a hosted tool is left out");
         assert_eq!(c.tools.as_ref().unwrap()[0]["function"]["name"], "ns.f");
-        let item = call_item("fc", "c", &Call { name: "ns.f".into(), arguments: Map::new() }, "completed", &ctx.namespaces);
+        let item = call_item("fc", "c", &Call { id: None, name: "ns.f".into(), arguments: Map::new() }, "completed", &ctx.namespaces);
         assert_eq!((item["namespace"].as_str(), item["name"].as_str()), (Some("ns"), Some("f")));
         assert!(r(json!({"input": "hi", "background": true})).is_err());
         assert!(r(json!({"input": "hi", "background": false})).is_ok());

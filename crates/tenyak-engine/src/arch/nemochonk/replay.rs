@@ -1,7 +1,6 @@
 //! Replay captured inputs through the NemoChonk trunk operations.
 
 use super::{cuda, Batch, NemoRunner};
-use crate::arch::nemochonk::head::HeadWeights;
 use crate::runner::Runtime;
 use tenyak_model::nemochonk::{NemoConfig as C, NemoMixer};
 
@@ -12,6 +11,19 @@ pub(crate) struct ReplayBlock {
 }
 
 impl NemoRunner {
+    fn stage_decode(&self, slot: usize, pos: usize) -> Result<(), String> {
+        cuda("", "replay slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
+        cuda("", "replay position", self.ws.positions.copy_from_host(&[pos as i32]))?;
+        cuda("", 
+            "replay bank",
+            self.ws
+                .banks
+                .copy_from_host(&[self.state.live_bank(slot) as i32]),
+        )?;
+        cuda("", "replay groups", self.ws.groups.copy_from_host(&[0i32, 1]))?;
+        Ok(())
+    }
+
     /// Replay the mixer on the exact inputs captured by a different partition.
     pub(crate) fn replay_mixer(
         &self,
@@ -25,14 +37,10 @@ impl NemoRunner {
     ) -> Result<Vec<f32>, String> {
         let rows = input.len() / self.cfg.hidden;
         assert_eq!(input.len(), rows * self.cfg.hidden);
-        cuda("check mixer input", self.ws.input.copy_from_host(input))?;
+        cuda("", "check mixer input", self.ws.input.copy_from_host(input))?;
         if !prefill {
             assert_eq!(rows, 1);
-            cuda("check slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
-            cuda(
-                "check position",
-                self.ws.positions.copy_from_host(&[pos as i32]),
-            )?;
+            self.stage_decode(slot, pos)?;
         }
         self.mixer(
             rt,
@@ -41,6 +49,7 @@ impl NemoRunner {
                 rows,
                 origin: prefill.then_some((slot, pos)),
                 max_vis: self.max_vis(pos + rows),
+                ngroups: 1,
             },
             index,
             bank,
@@ -68,11 +77,10 @@ impl NemoRunner {
         let width = C::STREAMS * h;
         let rows = input.len() / width;
         assert_eq!(input.len(), rows * width);
-        cuda("replay streams", self.ws.streams.copy_from_host(input))?;
+        cuda("", "replay streams", self.ws.streams.copy_from_host(input))?;
         if !prefill {
             assert_eq!(rows, 1);
-            cuda("replay slot", self.ws.slots.copy_from_host(&[slot as i32]))?;
-            cuda("replay position", self.ws.positions.copy_from_host(&[pos as i32]))?;
+            self.stage_decode(slot, pos)?;
         }
         let spec = &self.cfg.blocks[index];
         let batch = Batch {
@@ -80,6 +88,7 @@ impl NemoRunner {
             rows,
             origin: prefill.then_some((slot, pos)),
             max_vis: self.max_vis(pos + rows),
+            ngroups: 1,
         };
         if !self.expert_tables_ready {
             self.fill_expert_table(rt, index)?;
@@ -107,7 +116,7 @@ impl NemoRunner {
             return Err("NemoChonk replay: missing FFN capture".into());
         }
         let selected = if spec.mixer == NemoMixer::Sparse {
-            cuda("replay sync", rt.stream.sync())?;
+            cuda("", "replay sync", rt.stream.sync())?;
             let mut v = vec![0i32; rows * self.cfg.index_topk];
             self.ws
                 .sparse
@@ -136,22 +145,23 @@ impl NemoRunner {
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let h = self.cfg.hidden;
         assert_eq!(streams.len(), rows * C::STREAMS * h);
-        cuda("replay tail streams", self.ws.streams.copy_from_host(streams))?;
+        cuda("", "replay tail streams", self.ws.streams.copy_from_host(streams))?;
         let hidden = self.ws.hidden.as_ptr();
         self.residual(rt, rows, None, &self.readout, None, hidden)?;
         let hidden_vals = rt.download_bf16(hidden, rows * h);
         let idx: Vec<usize> = (0..rows).collect();
         self.ws.head.stage_rows(&idx)?;
-        let weights = HeadWeights::resolve(&rt.store)?;
         self.ws.head.project(
             &rt.stream,
             &rt.lt,
-            &weights,
+            &rt.store,
+            &self.head,
+            None,
             hidden,
             rows,
             self.ws.logits.as_ptr().cast(),
         )?;
-        cuda("replay tail sync", rt.stream.sync())?;
+        cuda("", "replay tail sync", rt.stream.sync())?;
         let mut logits = vec![0f32; rows * self.cfg.vocab];
         let rc = unsafe {
             tenyak_cuda::device_to_host(

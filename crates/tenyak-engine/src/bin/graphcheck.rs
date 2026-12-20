@@ -305,13 +305,19 @@ fn check_call_stats(
         Expect::Miss => d.hits == 0 && d.captures == 0 && d.misses_eager == 1,
         Expect::Capture => d.hits == 0 && d.captures == 1 && d.misses_eager == 0,
         Expect::Hit => d.hits == 1 && d.captures == 0 && d.misses_eager == 0,
+        Expect::Ungraphable => {
+            d.hits == 0
+                && d.captures == 0
+                && d.misses_eager == 0
+                && d.eager_steps_ungraphable == 1
+        }
     };
     let clean = d.steps() == 1
         && d.capture_failures == 0
         && d.flushes == 0
         && d.evicted_entries == 0
         && d.invalidated_entries == 0
-        && d.eager_steps_ungraphable == 0;
+        && (expect == Expect::Ungraphable || d.eager_steps_ungraphable == 0);
     let want_held = held_before + usize::from(expect == Expect::Capture);
     if kind_ok && clean && held_after == want_held && d.explains(held_before, held_after) {
         return Ok(());
@@ -451,7 +457,6 @@ fn main() {
     }
     let prompt: Vec<u32> = (0..plen).map(|i| fold_into_vocab(((i * 7919 + 13) % 150000) as u32, vocab)).collect();
 
-    // The permutation cases (T, A, B, C) and the two boundary shapes.
     let cases: [(usize, &[usize], &[usize], &[usize]); 4] = [
         (16, &[1, 3, 8, 4], &[4, 4, 4, 4], &[8, 1, 4, 3]),
         (20, &[16, 2, 1, 1], &[5, 5, 5, 5], &[1, 16, 2, 1]),
@@ -553,15 +558,13 @@ fn main() {
             } else {
                 ["T=16 all rows", "T=20 all rows", "T=32 all rows", "T=64 all rows"][case_idx]
             };
-            traces.push(build_trace(
-                name,
-                case_idx,
-                &groups,
-                use_batch,
-                vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit],
-                false,
-                vocab,
-            ));
+            let t: usize = [a, a, b, c].iter().map(|g| g.iter().sum::<usize>()).max().unwrap_or(0);
+            let expected = if graph.decode_window.is_none_or(|w| t <= w) {
+                vec![Expect::Miss, Expect::Capture, Expect::Hit, Expect::Hit]
+            } else {
+                vec![Expect::Ungraphable; 4]
+            };
+            traces.push(build_trace(name, case_idx, &groups, use_batch, expected, false, vocab));
         }
     }
     traces.push(build_trace(

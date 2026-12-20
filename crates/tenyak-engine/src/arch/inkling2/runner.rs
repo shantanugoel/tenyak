@@ -23,7 +23,7 @@ use crate::spec::ActiveDrafter;
 use crate::forward::Engine;
 use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, PassRun, Runtime, EXTRA_LOGITS_ROWS};
 use crate::slots::{ResetScope, SlotCx, SlotState};
-use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered};
+use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered, PrefixState};
 use crate::arch::inkling2::vision_inkling2::Inkling2VisionTower;
 
 // Split-K partitions of a decode row's keys (at least 128 keys each; #52).
@@ -1141,6 +1141,24 @@ impl Inkling2StatePool {
 
     pub(crate) fn positional_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
         self.global_kv.positional(slot, r, true, false)
+    }
+}
+
+impl PrefixState for Inkling2StatePool {
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        self.prefix_pieces(slot)
+    }
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.positional_ranges(slot, r)
+    }
+    fn idx_ranges(&self, _slot: usize, _r: usize) -> Vec<(*mut c_void, usize)> {
+        Vec::new()
+    }
+    fn kv_token_bytes(&self) -> usize {
+        self.num_global_visits * 2 * self.global_kv.kv_row
+    }
+    fn skip_recurrent_pieces(&self) -> usize {
+        self.num_swa_visits * 4 + self.num_global_visits * 2 + self.num_visits * 2
     }
 }
 
@@ -2449,9 +2467,10 @@ impl Inkling2Runner {
         }
         if self.state.paged {
             let full_kv = self.drafter.kv_bank();
-            let banks: Vec<&KvBank> = match full_kv {
-                Some(fk) => vec![&self.state.global_kv, fk],
-                None => vec![&self.state.global_kv],
+            let trunk: &dyn crate::state::PositionalBank = &self.state.global_kv;
+            let banks: Vec<&dyn crate::state::PositionalBank> = match full_kv {
+                Some(fk) => vec![trunk, fk],
+                None => vec![trunk],
             };
             for g in &groups {
                 rt.kv_ensure_banks(
@@ -2539,9 +2558,10 @@ impl Inkling2Runner {
         }
         if self.state.paged && !done {
             let full_kv = self.drafter.kv_bank();
-            let banks: Vec<&KvBank> = match full_kv {
-                Some(fk) => vec![&self.state.global_kv, fk],
-                None => vec![&self.state.global_kv],
+            let trunk: &dyn crate::state::PositionalBank = &self.state.global_kv;
+            let banks: Vec<&dyn crate::state::PositionalBank> = match full_kv {
+                Some(fk) => vec![trunk, fk],
+                None => vec![trunk],
             };
             let ends: Vec<(usize, usize)> = groups
                 .iter()

@@ -18,6 +18,8 @@ pub enum GraphExpectation {
     Miss,
     Capture,
     Hit,
+    /// The call is on the model's ungraphable prefill path: one eager step.
+    Ungraphable,
 }
 
 pub struct GraphCheck {
@@ -25,6 +27,9 @@ pub struct GraphCheck {
     pub row_boundary: &'static [GraphExpectation],
     pub group_boundary: &'static [GraphExpectation],
     pub long_boundary: &'static [GraphExpectation],
+    /// Calls with more rows than this take the ungraphable path (`None`: every
+    /// row count is graphable).
+    pub decode_window: Option<usize>,
     pub verdict: &'static str,
 }
 
@@ -38,15 +43,22 @@ pub struct Driver {
 }
 
 fn driver(arch: ModelArch) -> &'static Driver {
-    use GraphExpectation::{Capture, Hit, Miss};
+    use GraphExpectation::{Capture, Hit, Miss, Ungraphable};
 
     match arch {
         ModelArch::NemoChonk => &Driver {
             forward: Some(forwardcheck::run_nemochonk),
             multimodal: None,
-            vision: None,
-            graph: None,
-            verify_window: None,
+            vision: Some(visioncheck::run_nemo),
+            graph: Some(&GraphCheck {
+                name: "nemochonk",
+                row_boundary: &[Ungraphable, Ungraphable, Ungraphable, Ungraphable, Ungraphable],
+                group_boundary: &[Miss, Capture, Miss, Capture],
+                long_boundary: &[Ungraphable, Ungraphable, Ungraphable, Ungraphable, Ungraphable],
+                decode_window: Some(crate::ROW_INVARIANT_MAX_T),
+                verdict: "new key per group count in the decode window, longer calls ungraphable, as expected",
+            }),
+            verify_window: Some(|_| None),
         },
         ModelArch::Qwen4Moe => &Driver {
             forward: Some(forwardcheck::run_qwen4),
@@ -57,6 +69,7 @@ fn driver(arch: ModelArch) -> &'static Driver {
                 row_boundary: &[Miss, Capture, Miss, Capture, Hit],
                 group_boundary: &[Miss, Capture, Miss, Capture],
                 long_boundary: &[Miss, Capture, Miss, Capture, Hit],
+                decode_window: None,
                 verdict: "new key at 16->17 rows and 4->2 groups, as expected",
             }),
             verify_window: Some(|_| None),
@@ -70,6 +83,7 @@ fn driver(arch: ModelArch) -> &'static Driver {
                 row_boundary: &[Miss, Capture, Hit, Hit, Hit],
                 group_boundary: &[Miss, Capture, Hit, Hit],
                 long_boundary: &[Miss, Capture, Hit, Hit, Hit],
+                decode_window: None,
                 verdict: "one key across both, as expected",
             }),
             // The trunk keeps the SWA ring. Its window determines when the ring wraps.

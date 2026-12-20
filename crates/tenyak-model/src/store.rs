@@ -33,7 +33,7 @@
 //! bandwidth-bound.
 
 use std::collections::HashMap;
-use crate::nemochonk::{NemoConfig, NemoInventory, layout::{self as nemo_layout, Conversion}};
+use crate::nemochonk::{NemoConfig, NemoInventory, layout::Conversion};
 use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::os::raw::c_void;
@@ -138,7 +138,8 @@ fn holder_import_plan(bytes: usize, views: &[(usize, usize, usize)]) -> Result<V
 /// Options controlling which tensors [`ModelStore`] warms and counts as resident.
 #[derive(Debug, Clone, Copy)]
 pub struct StoreOptions {
-    /// Whether `mtp.*` tensors are warmed and counted toward [`ModelStore::all_resident`].
+    /// Whether the checkpoint's drafter tensors (`mtp.*`, or NemoChonk's
+    /// `mtp_*`) are warmed and counted toward [`ModelStore::all_resident`].
     pub include_mtp: bool,
 }
 
@@ -157,14 +158,14 @@ pub struct StorePolicy {
     pub host_stream_prefixes: Vec<&'static str>,
     /// Tensor name markers eligible for per-expert VMM sliced promotion.
     pub sliceable_markers: Vec<&'static str>,
-    /// Whether to run [`crate::layout::fuse_per_expert`] on per-expert tensors.
-    pub fuse_per_expert: bool,
-    /// Whether to run [`crate::layout::fuse_inkling_attn`] on Inkling-2's
-    /// concatenated attention projection tensors.
-    pub fuse_inkling_attn: bool,
     /// Additional safetensors files in the checkpoint directory to mmap and
     /// expose as `(filename, tensor_name_prefix)`.
     pub extra_files: Vec<(String, String)>,
+    /// Tensor name prefixes the background warmer skips: promoted on demand
+    /// only (NemoChonk's vision tower, so text-only requests do not pay).
+    pub lazy_markers: Vec<&'static str>,
+    layout: LayoutAdapter,
+    /// Parsed NemoChonk parameters, needed by [`LayoutAdapter::NemoChonk`].
     nemochonk: Option<NemoConfig>,
 }
 
@@ -174,11 +175,30 @@ impl StorePolicy {
         Self::from_caps(ModelArch::Qwen4Moe.caps().store, true)
     }
 
+    /// No layout adaptation and no streaming: every tensor in the directory as
+    /// named (used by the vision checks on a vision-only checkpoint).
+    pub fn identity() -> Self {
+        Self {
+            host_stream_prefixes: Vec::new(),
+            sliceable_markers: Vec::new(),
+            extra_files: Vec::new(),
+            lazy_markers: Vec::new(),
+            layout: LayoutAdapter::Identity,
+            nemochonk: None,
+        }
+    }
+
     /// Derive a [`StorePolicy`] from a parsed [`ModelConfig`].
     pub fn from_config(cfg: &ModelConfig, include_mtp: bool) -> Self {
         let mut policy = Self::from_caps(cfg.caps().store, include_mtp);
         if let crate::ArchConfig::NemoChonk(nemo) = &cfg.arch {
             policy.nemochonk = Some((**nemo).clone());
+            policy.lazy_markers = vec![
+                "vision_encoder.",
+                "patch_merger.",
+                "pre_mm_projector_norm.",
+                "vision_language_adapter.",
+            ];
         }
         policy
     }
@@ -187,8 +207,8 @@ impl StorePolicy {
         Self {
             host_stream_prefixes: caps.host_stream_prefixes.to_vec(),
             sliceable_markers: caps.sliceable_markers.to_vec(),
-            fuse_per_expert: caps.layout == LayoutAdapter::FusePerExpert,
-            fuse_inkling_attn: caps.layout == LayoutAdapter::FuseInklingAttn,
+            lazy_markers: Vec::new(),
+            layout: caps.layout,
             nemochonk: None,
             extra_files: caps
                 .mtp_file
@@ -200,15 +220,7 @@ impl StorePolicy {
     }
 
     pub fn layout_adapter(&self) -> LayoutAdapter {
-        debug_assert!(
-            !(self.fuse_per_expert && self.fuse_inkling_attn),
-            "fuse_per_expert and fuse_inkling_attn are exclusive"
-        );
-        match (self.fuse_per_expert, self.fuse_inkling_attn) {
-            (true, false) => LayoutAdapter::FusePerExpert,
-            (false, true) => LayoutAdapter::FuseInklingAttn,
-            _ => LayoutAdapter::Identity,
-        }
+        self.layout
     }
 
     pub fn is_host_stream(&self, name: &str) -> bool {
@@ -219,6 +231,10 @@ impl StorePolicy {
 
     pub fn is_sliceable(&self, name: &str) -> bool {
         self.sliceable_markers.iter().any(|m| name.contains(m))
+    }
+
+    pub fn is_lazy(&self, name: &str) -> bool {
+        self.lazy_markers.iter().any(|m| name.starts_with(m))
     }
 }
 
@@ -235,6 +251,11 @@ fn is_companion_name(name: &str) -> bool {
 
 fn prefixes_overlap(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// Whether a tensor belongs to the checkpoint's own drafter.
+fn is_mtp_name(name: &str) -> bool {
+    name.starts_with("mtp.") || name.starts_with("mtp_")
 }
 
 /// A byte range of one shard file.
@@ -473,7 +494,9 @@ pub fn visit_residency(
 ) -> ResidencyTotals {
     let mut t = ResidencyTotals::default();
     let should_warm = |i: &TensorInfo| -> bool {
-        !policy.is_host_stream(&i.name) && (include_mtp || !i.name.starts_with("mtp."))
+        !policy.is_host_stream(&i.name)
+            && !policy.is_lazy(&i.name)
+            && (include_mtp || !is_mtp_name(&i.name))
     };
     for i in infos {
         if !should_warm(i) || is_companion[i.id] {
@@ -963,15 +986,11 @@ impl ModelStore {
             }
         }
 
-        let (nemo_inventory, conversions) = if let Some(cfg) = &policy.nemochonk {
-            let (inventory, conversions) = nemo_layout::adapt(cfg, &mut infos, &mut index)
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
-            (Some(inventory), conversions)
-        } else {
-            policy.layout_adapter().apply(&mut infos, &mut index)
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
-            (None, HashMap::new())
-        };
+        let applied = policy
+            .layout_adapter()
+            .apply(&mut infos, &mut index, policy.nemochonk.as_ref())
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (nemo_inventory, conversions) = (applied.nemo_inventory, applied.conversions);
 
         let (companions, is_companion) = Self::discover_companions(&infos, &index, &policy);
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
@@ -1396,7 +1415,7 @@ impl ModelStore {
                     && dir.join(filename).exists()
             })
         };
-        let stem = if dir.join("params.json").is_file() && !dir.join("config.json").exists() {
+        let stem = if crate::config::params_without_config(dir) {
             "consolidated"
         } else {
             "model"
@@ -1492,7 +1511,8 @@ impl ModelStore {
     /// toward [`ModelStore::all_resident`].
     pub fn should_warm(&self, info: &TensorInfo) -> bool {
         !self.policy.is_host_stream(&info.name)
-            && (self.include_mtp || !info.name.starts_with("mtp."))
+            && !self.policy.is_lazy(&info.name)
+            && (self.include_mtp || !is_mtp_name(&info.name))
     }
 
     /// Whether every weight the engine will actually read is fully resident
@@ -2074,10 +2094,10 @@ impl ModelStore {
             let result = match conversion {
                 Conversion::Exponent => raw[off * 4..(off + len) * 4].as_chunks::<4>().0.iter()
                     .zip(output).try_for_each(|(scale, byte)| {
-                        *byte = nemo_layout::exponent(*scale)?;
+                        *byte = crate::nemochonk::layout::exponent(*scale)?;
                         Ok(())
                     }),
-                Conversion::Fp8 { scale } => nemo_layout::quantize(
+                Conversion::Fp8 { scale } => crate::nemochonk::layout::quantize(
                     &raw[off * 2..(off + len) * 2],
                     &read(scale)?[off / 8..(off + len) / 8],
                     output,
@@ -2905,20 +2925,19 @@ mod tests {
     #[test]
     fn policies_select_fusion_adapter_and_leave_qwen_untouched() {
         let q = StorePolicy::qwen4_default();
-        assert!(q.fuse_per_expert && !q.fuse_inkling_attn);
         assert_eq!(q.layout_adapter(), LayoutAdapter::FusePerExpert);
 
         let inkling_dir = repo_root().join("tools/oracle/tiny-inkling2");
         let cfg = ModelConfig::from_dir(&inkling_dir).expect("inkling config");
         let i = StorePolicy::from_config(&cfg, true);
-        assert!(!i.fuse_per_expert && i.fuse_inkling_attn);
         assert_eq!(i.layout_adapter(), LayoutAdapter::FuseInklingAttn);
 
         let qwen_dir = repo_root().join("tools/oracle/tiny-model-stacked");
         let qcfg = ModelConfig::from_dir(&qwen_dir).expect("qwen config");
         let qp = StorePolicy::from_config(&qcfg, true);
-        assert!(qp.fuse_per_expert && !qp.fuse_inkling_attn);
         assert_eq!(qp.layout_adapter(), LayoutAdapter::FusePerExpert);
+
+        assert_eq!(ModelArch::NemoChonk.caps().store.layout, LayoutAdapter::NemoChonk);
 
         // Qwen's adapter does not touch Inkling attention projections.
         let mut infos = vec![TensorInfo {
@@ -2932,7 +2951,7 @@ mod tests {
             pieces: vec![Piece { shard: 0, offset: 0, nbytes: 8 }],
         }];
         let mut index = HashMap::new();
-        assert_eq!(qp.layout_adapter().apply(&mut infos, &mut index).unwrap(), 0);
+        assert!(qp.layout_adapter().apply(&mut infos, &mut index, None).unwrap().nemo_inventory.is_none());
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].name, "model.llm.layers.0.attn.wq_du.weight");
     }

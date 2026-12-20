@@ -61,6 +61,7 @@ use crate::runner::ImageInput;
 use crate::golden::Golden;
 use crate::vision::{Grid, VisionTower};
 use crate::arch::inkling2::vision_inkling2::Inkling2VisionTower;
+use crate::arch::nemochonk::vision::{NemoVisionFault, NemoVisionTower};
 use tenyak_model::{
     Config, ModelConfig, ModelStore, StoreOptions, StorePolicy, VisionArchConfig,
 };
@@ -89,6 +90,8 @@ pub(super) struct Args {
     model_dir: String,
     golden_dir: String,
     fp32_dir: Option<String>,
+    served_dir: Option<String>,
+    case_filter: Option<String>,
     capture_blocks: Vec<usize>,
     neg_control: bool,
     bench_grid: Option<(usize, usize)>,
@@ -112,6 +115,8 @@ fn parse_args() -> Args {
         model_dir: a[1].clone(),
         golden_dir: a[2].clone(),
         fp32_dir: None,
+        served_dir: None,
+        case_filter: None,
         capture_blocks: vec![0, 13, 26],
         neg_control: false,
         bench_grid: None,
@@ -123,6 +128,14 @@ fn parse_args() -> Args {
         match a[i].as_str() {
             "--fp32" => {
                 args.fp32_dir = a.get(i + 1).cloned();
+                i += 2;
+            }
+            "--served" => {
+                args.served_dir = a.get(i + 1).cloned();
+                i += 2;
+            }
+            "--case" => {
+                args.case_filter = a.get(i + 1).cloned();
                 i += 2;
             }
             "--capture-blocks" => {
@@ -360,6 +373,428 @@ pub fn run() {
     let mcfg = super::model_config(Path::new(&args.model_dir));
     let run = super::require_vision(&mcfg, "visioncheck", |d| d.vision);
     run(&mcfg, &args);
+}
+
+fn rel_l2_diff(got: &[f32], want: &[f32]) -> Option<(f64, f32)> {
+    if got.len() != want.len() {
+        return None;
+    }
+    let d = diff(got, want);
+    if d.non_finite > 0 {
+        return None;
+    }
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (&g, &w) in got.iter().zip(want) {
+        let df = g as f64 - w as f64;
+        num += df * df;
+        den += (w as f64) * (w as f64);
+    }
+    let rel = if den == 0.0 {
+        if num == 0.0 { 0.0 } else { f64::INFINITY }
+    } else {
+        (num / den).sqrt()
+    };
+    Some((rel, d.max_abs))
+}
+
+fn nemo_golden_dirs(args: &Args) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let base = Path::new(&args.golden_dir);
+    let pick = |candidate: &Path| candidate.join("vision.safetensors").is_file().then(|| candidate.to_path_buf());
+    let from_base = if let Some(p) = pick(&base.join("goldens/fp32")) {
+        Some((
+            p,
+            pick(&base.join("goldens/served")).ok_or_else(|| {
+                format!("{}: missing goldens/served/vision.safetensors", base.display())
+            })?,
+        ))
+    } else if let Some(p) = pick(&base.join("fp32")) {
+        Some((
+            p,
+            pick(&base.join("served")).ok_or_else(|| {
+                format!("{}: missing served/vision.safetensors", base.display())
+            })?,
+        ))
+    } else {
+        None
+    };
+    if let Some(pair) = from_base {
+        return Ok(pair);
+    }
+    if let Some(fp32) = &args.fp32_dir {
+        let fp32 = Path::new(fp32).to_path_buf();
+        let served = match &args.served_dir {
+            Some(s) => Path::new(s).to_path_buf(),
+            None => return Err("pass --served <served-golden-dir> with --fp32".into()),
+        };
+        return Ok((fp32, served));
+    }
+    Err(format!(
+        "{}: no goldens/fp32/vision.safetensors (pass a real-vision/tiny-vision base dir or --fp32/--served)",
+        base.display()
+    ))
+}
+
+pub(super) fn run_nemo(model_cfg: &ModelConfig, args: &Args) {
+    let vcfg = match &model_cfg.vision {
+        Some(VisionArchConfig::Nemo(v)) => v.clone(),
+        other => panic!("expected NemoChonk vision_config, got {other:?}"),
+    };
+    let t_store = Instant::now();
+    let store = std::sync::Arc::new(
+        ModelStore::open_with_policy(
+            Path::new(&args.model_dir),
+            StorePolicy::identity(),
+            StoreOptions { include_mtp: false },
+        )
+        .expect("store"),
+    );
+    println!(
+        "store: {} shards mapped, {} tensors indexed, {:.2} GiB (store open {:.1} ms)",
+        store.shards.len(),
+        store.infos().len(),
+        store.total_bytes() as f64 / (1u64 << 30) as f64,
+        t_store.elapsed().as_secs_f64() * 1e3
+    );
+    let (fp32_dir, served_dir) = match nemo_golden_dirs(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("visioncheck (nemochonk): {e}");
+            std::process::exit(2);
+        }
+    };
+    let fp32 = Golden::open(&fp32_dir.join("vision.safetensors")).expect("fp32 golden");
+    let served = Golden::open(&served_dir.join("vision.safetensors")).expect("served golden");
+    let manifest_path = fp32_dir.join("manifest.json");
+    let mut cases: Vec<String> = if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("cases").and_then(serde_json::Value::as_array).map(|a| {
+                    a.iter()
+                        .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if cases.is_empty() {
+        let mut names: Vec<String> = fp32
+            .names()
+            .into_iter()
+            .filter_map(|n| n.strip_suffix(".inputs.patches").map(str::to_string))
+            .collect();
+        names.sort();
+        cases = names;
+    }
+    if let Some(only) = &args.case_filter {
+        cases.retain(|c| c == only);
+    }
+    if cases.is_empty() {
+        println!("visioncheck (nemochonk): no cases selected");
+        std::process::exit(1);
+    }
+    println!(
+        "nemochonk vision tower: {} layers, hidden {}, heads {}, head_dim {}, patch {}, merge {}, cases {:?}",
+        vcfg.num_hidden_layers,
+        vcfg.hidden_size,
+        vcfg.num_attention_heads,
+        vcfg.head_dim(),
+        vcfg.patch_size,
+        vcfg.spatial_merge_size,
+        cases
+    );
+
+    struct CaseInputs {
+        name: String,
+        images: Vec<ImageInput>,
+        patch_counts: Vec<usize>,
+        merged_counts: Vec<usize>,
+    }
+    let mut inputs = Vec::new();
+    let mut max_patches = 1usize;
+    for name in &cases {
+        let key = format!("{name}.inputs.patches");
+        let patches = fp32.f32s(&key).unwrap_or_else(|e| panic!("{key}: {e}"));
+        let grids = fp32
+            .ints(&format!("{name}.inputs.grids"))
+            .unwrap_or_else(|e| panic!("{name}.inputs.grids: {e}"));
+        let patch_counts: Vec<usize> = fp32
+            .ints(&format!("{name}.inputs.patch_counts"))
+            .unwrap_or_else(|e| panic!("{name}.inputs.patch_counts: {e}"))
+            .into_iter()
+            .map(|v| v as usize)
+            .collect();
+        let merged_counts: Vec<usize> = fp32
+            .ints(&format!("{name}.inputs.merged_counts"))
+            .unwrap_or_else(|e| panic!("{name}.inputs.merged_counts: {e}"))
+            .into_iter()
+            .map(|v| v as usize)
+            .collect();
+        let total_patches: usize = patch_counts.iter().sum();
+        let row_len = patches.len() / total_patches.max(1);
+        assert_eq!(row_len, vcfg.patch_elems(), "{name}: patch row length");
+        let mut images = Vec::with_capacity(patch_counts.len());
+        let mut off = 0usize;
+        for (j, &n) in patch_counts.iter().enumerate() {
+            let rows = grids[2 * j] as u32;
+            let cols = grids[2 * j + 1] as u32;
+            let pv = patches[off * row_len..(off + n) * row_len].to_vec();
+            images.push(ImageInput { pixel_values: pv, grid: [1, rows, cols] });
+            off += n;
+        }
+        max_patches = max_patches.max(total_patches);
+        inputs.push(CaseInputs { name: name.clone(), images, patch_counts, merged_counts });
+    }
+
+    let stream = Stream::new().expect("stream");
+    let mut tower = NemoVisionTower::load(store, &vcfg, max_patches).expect("load nemochonk vision");
+    println!(
+        "nemochonk vision workspace: max {} patches, {:.1} MiB device bytes",
+        tower.max_patches(),
+        tower.device_bytes() as f64 / (1024.0 * 1024.0)
+    );
+    let text_hidden = tower.text_hidden_size();
+    let h = vcfg.hidden_size;
+
+    let run_case = |tower: &mut NemoVisionTower, case: &CaseInputs| -> Vec<(String, Vec<f32>)> {
+        tower.set_capture(true);
+        let out = tower.encode(&stream, &case.images).expect("encode");
+        let mut caps: std::collections::HashMap<String, Vec<f32>> =
+            tower.take_captures().into_iter().collect();
+        tower.set_capture(false);
+        let total_merged: usize = case.merged_counts.iter().sum();
+        assert_eq!(out.len(), total_merged * text_hidden, "encode output length");
+        if let Some(p) = caps.get("projected") {
+            assert_eq!(p, &out, "encode output differs from projected capture");
+        }
+        let final_v = caps.get("final").cloned().unwrap_or_default();
+        let mut off_p = 0usize;
+        for (j, &n) in case.patch_counts.iter().enumerate() {
+            caps.insert(
+                format!("final.image.{j}"),
+                final_v[off_p * h..(off_p + n) * h].to_vec(),
+            );
+            off_p += n;
+        }
+        let projected = caps.get("projected").cloned().unwrap_or_default();
+        let mut off_m = 0usize;
+        for (j, &n) in case.merged_counts.iter().enumerate() {
+            caps.insert(
+                format!("projected.image.{j}"),
+                projected[off_m * text_hidden..(off_m + n) * text_hidden].to_vec(),
+            );
+            off_m += n;
+        }
+        let mut v: Vec<(String, Vec<f32>)> = caps.into_iter().collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
+
+    // (field, case, own_vs_fp32, floor=served_vs_fp32, vs_served, bound)
+    let mut rows: Vec<(String, String, f64, f64, f64, bool)> = Vec::new();
+    let mut ok = true;
+    for case in &inputs {
+        let caps = run_case(&mut tower, case);
+        let prefix = format!("{}.", case.name);
+        let mut seen = std::collections::HashSet::new();
+        for (field, got) in &caps {
+            let key = format!("{prefix}{field}");
+            if !fp32.has(&key) {
+                continue;
+            }
+            seen.insert(field.clone());
+            let int_field = field.starts_with("inputs.");
+            let want = fp32
+                .f32s(&key)
+                .or_else(|_| fp32.ints(&key).map(|v| v.into_iter().map(|x| x as f32).collect()))
+                .unwrap_or_else(|e| panic!("golden {key}: {e}"));
+            let served_v = served
+                .f32s(&key)
+                .or_else(|_| served.ints(&key).map(|v| v.into_iter().map(|x| x as f32).collect()))
+                .unwrap_or_else(|e| panic!("served golden {key}: {e}"));
+            if got.len() != want.len() || served_v.len() != want.len() {
+                println!("{:<44} FAIL (length {} vs golden {}, served {})", key, got.len(), want.len(), served_v.len());
+                ok = false;
+                continue;
+            }
+            let (own, floor, vs_served, field_ok);
+            if int_field {
+                // Geometry tables must match the golden exactly.
+                let exact_got = got.iter().zip(&want).all(|(a, b)| a == b);
+                own = if exact_got { 0.0 } else { f64::INFINITY };
+                floor = if served_v.iter().zip(&want).all(|(a, b)| a == b) { 0.0 } else { f64::INFINITY };
+                vs_served = if got.iter().zip(&served_v).all(|(a, b)| a == b) { 0.0 } else { f64::INFINITY };
+                field_ok = exact_got;
+            } else {
+                let (o, oa) = rel_l2_diff(got, &want).unwrap_or((f64::INFINITY, f32::NAN));
+                let (f, _) = rel_l2_diff(&served_v, &want).unwrap_or((f64::INFINITY, f32::NAN));
+                let (s, _) = rel_l2_diff(got, &served_v).unwrap_or((f64::INFINITY, f32::NAN));
+                own = o;
+                floor = f;
+                vs_served = s;
+                // The measured BF16 rounding floor is the served golden's own
+                // distance from the exact fp32 answer (SPEC-vision section 7).
+                // The engine is a second independent BF16 realization (and
+                // uses ops::rmsnorm's one-round form where the served oracle
+                // rounds the normalised value first, <=1 BF16 ulp per norm),
+                // so it may sit up to two measured floors from fp32: one for
+                // the served oracle's distance and one for its own BF16
+                // rounding.  Fields whose goldens agree bit for bit must be
+                // matched bit for bit.
+                if served_v.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                    field_ok = oa == 0.0;
+                } else {
+                    let bound = 2.0 * floor;
+                    field_ok = own <= bound && own.is_finite() && floor.is_finite();
+                }
+            }
+            if !field_ok {
+                ok = false;
+            }
+            rows.push((key, field.clone(), own, floor, vs_served, field_ok));
+        }
+        // Every golden field of the case must have been captured.
+        let mut missing = Vec::new();
+        for name in fp32.names() {
+            if let Some(field) = name.strip_prefix(&prefix) {
+                if !seen.contains(field) {
+                    missing.push(field.to_string());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            missing.sort();
+            println!("case {}: {} golden fields not captured: {}", case.name, missing.len(), missing.join(", "));
+            ok = false;
+        }
+    }
+    rows.sort_by(|a, b| {
+        let ra = if a.3 > 0.0 { a.2 / a.3 } else if a.2 == 0.0 { 1.0 } else { f64::INFINITY };
+        let rb = if b.3 > 0.0 { b.2 / b.3 } else if b.2 == 0.0 { 1.0 } else { f64::INFINITY };
+        rb.total_cmp(&ra)
+    });
+    println!(
+        "{:<44} {:>11} {:>11} {:>11}  {:<6}",
+        "field", "own/fp32", "floor", "vs served", "verdict"
+    );
+    for (key, _, own, floor, vs_served, field_ok) in &rows {
+        println!(
+            "{key:<44} {:>11.3e} {:>11.3e} {:>11.3e}  {:<6}",
+            own,
+            floor,
+            vs_served,
+            if *field_ok { "ok" } else { "FAIL" }
+        );
+    }
+    let n_fail = rows.iter().filter(|r| !r.5).count();
+    println!(
+        "\nchecked {} fields in {} case(s) against the fp32 goldens; {n_fail} failed",
+        rows.len(),
+        inputs.len()
+    );
+
+    // The device-output paths the runner uses must agree with encode().
+    {
+        let mini = inputs
+            .iter()
+            .min_by_key(|c| c.images.iter().map(|i| i.pixel_values.len()).sum::<usize>())
+            .unwrap();
+        let merged: usize = mini.merged_counts.iter().sum();
+        let mut dev = DeviceBuf::new(merged * text_hidden * 2).expect("vision out");
+        let written = tower.encode_into(&stream, &mini.images, &mut dev).expect("encode_into");
+        assert_eq!(written, merged);
+        let written = tower
+            .encode_into_ptr(&stream, &mini.images, dev.as_ptr(), merged)
+            .expect("encode_into_ptr");
+        assert_eq!(written, merged);
+        stream.sync().expect("sync");
+        let mut bits = vec![0u16; merged * text_hidden];
+        dev.copy_to_host(&mut bits).expect("D2H");
+        let got: Vec<f32> = bits.into_iter().map(bf16_to_f32).collect();
+        let want = tower.encode(&stream, &mini.images).expect("encode");
+        let same = got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+        println!(
+            "device output (encode_into / encode_into_ptr) on {}: {} encode()",
+            mini.name,
+            if same { "identical to" } else { "DIFFERS from" }
+        );
+        ok &= same;
+    }
+
+    if args.neg_control {
+        println!("\nnegative controls (every one must be rejected):");
+        let mut controls_ok = true;
+        let faults = [
+            ("patch-major merge", NemoVisionFault::PatchMajorMerge),
+            ("swapped h/w RoPE", NemoVisionFault::SwappedRopeHw),
+            ("cross-image attention", NemoVisionFault::CrossImageAttention),
+        ];
+        for (label, fault) in faults {
+            let Some(case) = inputs.iter().find(|c| {
+                if fault == NemoVisionFault::CrossImageAttention {
+                    c.images.len() > 1
+                } else {
+                    true
+                }
+            }) else {
+                if fault == NemoVisionFault::CrossImageAttention {
+                    println!("  {label}: no multi-image case selected, skipped");
+                }
+                continue;
+            };
+            tower.set_fault(Some(fault));
+            let caps = run_case(&mut tower, case);
+            tower.set_fault(None);
+            let prefix = format!("{}.", case.name);
+            let mut worst = (String::new(), 0.0f64);
+            let mut rejected = false;
+            for (field, got) in &caps {
+                let key = format!("{prefix}{field}");
+                if !fp32.has(&key) || field.starts_with("inputs.") {
+                    continue;
+                }
+                let want = fp32
+                    .f32s(&key)
+                    .or_else(|_| fp32.ints(&key).map(|v| v.into_iter().map(|x| x as f32).collect()))
+                    .unwrap();
+                let served_v = served
+                    .f32s(&key)
+                    .or_else(|_| served.ints(&key).map(|v| v.into_iter().map(|x| x as f32).collect()))
+                    .unwrap();
+                let (own, _) = rel_l2_diff(got, &want).unwrap_or((f64::INFINITY, f32::NAN));
+                let (floor, _) = rel_l2_diff(&served_v, &want).unwrap_or((f64::INFINITY, f32::NAN));
+                if !(own <= 2.0 * floor) {
+                    rejected = true;
+                    let ratio = if floor > 0.0 { own / floor } else { f64::INFINITY };
+                    if ratio > worst.1 {
+                        worst = (key, ratio);
+                    }
+                }
+            }
+            println!(
+                "  {label} ({}): {}",
+                case.name,
+                if rejected {
+                    format!("rejected (ok), worst {} at {:.1}x the floor", worst.0, worst.1)
+                } else {
+                    "ACCEPTED (BAD)".to_string()
+                }
+            );
+            controls_ok &= rejected;
+        }
+        ok &= controls_ok;
+    }
+
+    if ok {
+        println!("\nvisioncheck (nemochonk): PASS");
+    } else {
+        println!("\nvisioncheck (nemochonk): FAIL");
+        std::process::exit(1);
+    }
 }
 
 pub(super) fn run_qwen4(_cfg: &ModelConfig, args: &Args) {

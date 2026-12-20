@@ -4,16 +4,20 @@ use std::ffi::c_void;
 use std::ptr;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
+use tenyak_cuda::coded::W;
 use tenyak_cuda::{kernels, nemochonk, DeviceBuf, Lt, Stream};
+use crate::coded::CodedState;
 use tenyak_model::{nemochonk::NemoConfig as C, ModelStore};
+
+use super::cuda;
 
 const GATE: usize = C::GDP_HEADS * C::GDP_V;
 const CHUNK_STEPS: usize = 32;
 pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
-const PROJECTION: usize = C::CONV_CHANNELS + GATE + C::GDP_HEADS * (1 + C::GDP_UPDATES);
+pub(crate) const PROJECTION: usize = C::CONV_CHANNELS + GATE + C::GDP_HEADS * (1 + C::GDP_UPDATES);
 
-pub(crate) struct GdpWeights<'a> {
-    store: &'a ModelStore,
+#[derive(Clone, Copy)]
+pub(crate) struct GdpWeights {
     input: usize,
     conv: usize,
     a_log: usize,
@@ -22,15 +26,14 @@ pub(crate) struct GdpWeights<'a> {
     output: usize,
 }
 
-impl<'a> GdpWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, sublayer: usize) -> Result<Self, String> {
+impl GdpWeights {
+    pub(crate) fn resolve(store: &ModelStore, sublayer: usize) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("layers.{sublayer}.attention.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {
-            store,
             input: id("input.weight")?,
             conv: id("conv1d.weight")?,
             a_log: id("decay.A_log")?,
@@ -56,6 +59,14 @@ pub(crate) struct GdpPrefillWorkspace {
 }
 
 impl GdpPrefillWorkspace {
+    pub(crate) fn expanded_ptr(&self) -> *mut c_void {
+        self.expanded.as_ptr()
+    }
+
+    pub(crate) fn expanded_bytes(&self) -> usize {
+        self.expanded.bytes()
+    }
+
     pub(crate) fn specs(capacity: usize) -> BufTable {
         let steps = capacity * C::GDP_UPDATES;
         let h = C::GDP_HEADS;
@@ -99,9 +110,16 @@ impl GdpPrefillWorkspace {
 
 #[derive(Clone, Copy)]
 pub(crate) struct GdpBanks {
-    pub(crate) conv: *mut c_void,
-    pub(crate) input: *mut c_void,
-    pub(crate) output: *mut c_void,
+    pub(crate) conv_in: *mut c_void,
+    pub(crate) conv_out: *mut c_void,
+    pub(crate) input: *mut f32,
+    pub(crate) output: *mut f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GdpDecodeBanks {
+    pub(crate) conv: [*mut c_void; 2],
+    pub(crate) state: [*mut f32; 2],
 }
 
 pub(crate) struct GdpCapture<'a> {
@@ -115,10 +133,6 @@ impl GdpCapture<'_> {
             (c.g.as_ptr().cast(), c.beta.as_ptr().cast())
         })
     }
-}
-
-fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-    result.map_err(|e| format!("NemoChonk GDP {op}: CUDA error {e}"))
 }
 
 impl GdpWorkspace {
@@ -156,14 +170,70 @@ impl GdpWorkspace {
         Ok(workspace)
     }
 
+    pub(crate) fn projection_ptr(&self) -> *const c_void {
+        self.projection.as_ptr()
+    }
+
+    pub(crate) fn projection_mut(&self) -> *mut c_void {
+        self.projection.as_ptr()
+    }
+
+    /// Replay the conv and state kernels over precomputed projection rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay(
+        &self,
+        stream: &Stream,
+        store: &ModelStore,
+        weights: &GdpWeights,
+        state: GdpDecodeBanks,
+        slots: *const i32,
+        banks: *const i32,
+        group_starts: *const i32,
+        ngroups: usize,
+        projection: *const c_void,
+        rows: usize,
+    ) -> Result<(), String> {
+        assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
+        let w = |id| store.device_ptr(id);
+        cuda("GDP ", 
+            "replay",
+            nemochonk::gdp_decode(
+                stream,
+                projection,
+                w(weights.conv)?,
+                w(weights.a_log)?,
+                w(weights.dt_bias)?,
+                w(weights.norm)?,
+                slots,
+                banks,
+                group_starts,
+                ngroups,
+                state.conv[0],
+                state.conv[1],
+                state.state[0],
+                state.state[1],
+                self.qkv.as_ptr(),
+                self.recurrent.as_ptr(),
+                self.normed.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                rows,
+            ),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode(
         &self,
         stream: &Stream,
-        weights: &GdpWeights<'_>,
-        state: GdpBanks,
+        store: &ModelStore,
+        weights: &GdpWeights,
+        coded: Option<(&Lt, &CodedState)>,
+        state: GdpDecodeBanks,
         slots: *const i32,
-        positions: *const i32,
+        banks: *const i32,
+        group_starts: *const i32,
+        ngroups: usize,
         input: *const c_void,
         output: *mut c_void,
         rows: usize,
@@ -171,21 +241,34 @@ impl GdpWorkspace {
         capture: Option<GdpCapture<'_>>,
     ) -> Result<(), String> {
         assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
-        let w = |id| weights.store.device_ptr(id);
-        cuda(
+        let w = |id| store.device_ptr(id);
+        let gemm = |id: usize,
+                    x: *const c_void,
+                    y: *mut c_void,
+                    n: usize,
+                    k: usize,
+                    op: &'static str|
+         -> Result<(), String> {
+            let raw = w(id)?;
+            if let Some((lt, coded)) = coded {
+                if let Some(cm) = coded.get(id) {
+                    return lt
+                        .gemm_w(stream, x, W::Coded { raw, c: cm }, y, rows, n, k)
+                        .map_err(|e| format!("NemoChonk GDP {op}: CUDA error {e}"));
+                }
+            }
+            cuda("GDP ", op, kernels::skinny_gemm(stream, x, raw, y, rows, n, k))
+        };
+        gemm(
+            weights.input,
+            input,
+            self.projection.as_ptr(),
+            PROJECTION,
+            hidden,
             "input projection",
-            kernels::skinny_gemm(
-                stream,
-                input,
-                w(weights.input)?,
-                self.projection.as_ptr(),
-                rows,
-                PROJECTION,
-                hidden,
-            ),
         )?;
         let (g, beta) = GdpCapture::pointers(capture);
-        cuda(
+        cuda("GDP ", 
             "decode",
             nemochonk::gdp_decode(
                 stream,
@@ -195,10 +278,13 @@ impl GdpWorkspace {
                 w(weights.dt_bias)?,
                 w(weights.norm)?,
                 slots,
-                positions,
-                state.conv,
-                state.input.cast(),
-                state.output.cast(),
+                banks,
+                group_starts,
+                ngroups,
+                state.conv[0],
+                state.conv[1],
+                state.state[0],
+                state.state[1],
                 self.qkv.as_ptr(),
                 self.recurrent.as_ptr(),
                 self.normed.as_ptr(),
@@ -207,17 +293,13 @@ impl GdpWorkspace {
                 rows,
             ),
         )?;
-        cuda(
+        gemm(
+            weights.output,
+            self.normed.as_ptr(),
+            output,
+            hidden,
+            GATE,
             "output projection",
-            kernels::skinny_gemm(
-                stream,
-                self.normed.as_ptr(),
-                w(weights.output)?,
-                output,
-                rows,
-                hidden,
-                GATE,
-            ),
         )
     }
 
@@ -226,7 +308,8 @@ impl GdpWorkspace {
         &self,
         stream: &Stream,
         lt: &Lt,
-        weights: &GdpWeights<'_>,
+        store: &ModelStore,
+        weights: &GdpWeights,
         workspace: &GdpPrefillWorkspace,
         state: GdpBanks,
         input: *const c_void,
@@ -236,8 +319,8 @@ impl GdpWorkspace {
         capture: Option<GdpCapture<'_>>,
     ) -> Result<(), String> {
         assert!((1..=self.capacity).contains(&rows));
-        let w = |id| weights.store.device_ptr(id);
-        cuda(
+        let w = |id| store.device_ptr(id);
+        cuda("GDP ", 
             "prefill input projection",
             lt.gemm_bf16_raw(
                 stream,
@@ -253,7 +336,7 @@ impl GdpWorkspace {
         let chunk_bytes =
             kernels::gdn_chunk_workspace_bytes_ex(rows * C::GDP_UPDATES, C::GDP_HEADS, CHUNK_STEPS);
         assert!(chunk_bytes <= workspace.chunk.bytes());
-        cuda(
+        cuda("GDP ", 
             "prefill",
             nemochonk::gdp_prefill(
                 stream,
@@ -262,9 +345,10 @@ impl GdpWorkspace {
                 w(weights.a_log)?,
                 w(weights.dt_bias)?,
                 w(weights.norm)?,
-                state.conv,
-                state.input.cast(),
-                state.output.cast(),
+                state.conv_in,
+                state.conv_out,
+                state.input,
+                state.output,
                 workspace.expanded.as_ptr(),
                 workspace.state_work.as_ptr().cast(),
                 workspace.chunk.as_ptr(),
@@ -275,7 +359,7 @@ impl GdpWorkspace {
                 rows,
             ),
         )?;
-        cuda(
+        cuda("GDP ", 
             "prefill output projection",
             lt.gemm_bf16_raw(
                 stream,

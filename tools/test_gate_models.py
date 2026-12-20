@@ -126,6 +126,24 @@ EXPECTED_ROWS = [
     ("inkling", "decode experts: decoded tail vs tensor-core experts"),
     ("inkling", "decode experts: decoded-tail KLD vs tensor-core experts"),
     ("inkling", "inkling GPU tests (real checkpoint)"),
+    ("nemochonk", "plain 4x vs reference"),
+    ("nemochonk", "mtp 4x == plain"),
+    ("nemochonk", "plain 1x vs reference"),
+    ("nemochonk", "mtp 1x == plain"),
+    ("nemochonk", "forwardcheck NemoChonk"),
+    ("nemochonk", "NLL vs saved reference"),
+    ("nemochonk", "fp8 KV: NLL vs bf16 KV"),
+    ("nemochonk", "fp8 KV: mtp 4x == plain"),
+    ("nemochonk", "prefixcheck NemoChonk"),
+    ("nemochonk", "forkcheck NemoChonk"),
+    ("nemochonk", "schedcheck spec NemoChonk"),
+    ("nemochonk", "rowinv NemoChonk T=16"),
+    ("nemochonk", "detcheck NemoChonk T=1"),
+    ("nemochonk", "detcheck NemoChonk T=20"),
+    ("nemochonk", "detcheck NemoChonk T=400"),
+    ("nemochonk", "visioncheck NemoChonk"),
+    ("nemochonk", "visionfwd NemoChonk"),
+    ("nemochonk", "serve_e2e NemoChonk"),
     ("perf", "all metrics"),
 ]
 EXPECTED_CALLS = [
@@ -387,6 +405,69 @@ EXPECTED_CALLS = [
     ("inkling GPU tests (real checkpoint)",
      ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_inkling2_real", "--", "--nocapture"],
      [], False, 'default', 3600),
+    ("multibench nemochonk_4x-plain",
+     ["./target/release/multibench", "models/nemochonk-nano-95b-a7b", "--prompts", "refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids", "--decode", "256", "--save", "<run>/run/nemochonk_multi/4x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
+    ("multibench nemochonk_4x-mtp",
+     ["./target/release/multibench", "models/nemochonk-nano-95b-a7b", "--prompts", "refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/nemochonk_multi/4x-plain"],
+     [], True, None, 3600),
+    ("multibench nemochonk_1x-plain",
+     ["./target/release/multibench", "models/nemochonk-nano-95b-a7b", "--prompts", "refdata/nemochonk/prompts/write.ids", "--decode", "256", "--save", "<run>/run/nemochonk_multi/1x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
+    ("multibench nemochonk_1x-mtp",
+     ["./target/release/multibench", "models/nemochonk-nano-95b-a7b", "--prompts", "refdata/nemochonk/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/nemochonk_multi/1x-plain"],
+     [], True, None, 3600),
+    ("forwardcheck NemoChonk",
+     ["./target/release/forwardcheck", "models/nemochonk-nano-95b-a7b", "refdata/nemochonk/real"],
+     [], True, None, 3600),
+    ("nllcheck NemoChonk 16384 vs saved reference",
+     ["./target/release/nllcheck", "models/nemochonk-nano-95b-a7b", "--ids", "refdata/nemochonk/nll/ids.txt", "--n", "16384", "--chunk", "8192", "--save", "<run>/run/nemo-nll-16384.txt"],
+     [], True, None, 3600),
+    ("nllcheck nemochonk kv bf16 8192",
+     ["./target/release/nllcheck", "models/nemochonk-nano-95b-a7b", "--ids", "refdata/nemochonk/nll/ids.txt", "--n", "16384", "--chunk", "8192", "--save", "<run>/run/nemochonk_nll-kv-bf16-8192.txt", "--kv-cache-dtype", "bf16"],
+     [], True, None, 3600),
+    ("nllcheck nemochonk kv bf16 512 decode tail (floor)",
+     ["./target/release/nllcheck", "models/nemochonk-nano-95b-a7b", "--ids", "refdata/nemochonk/nll/ids.txt", "--n", "16384", "--chunk", "8192", "--cmp", "<run>/run/nemochonk_nll-kv-bf16-8192.txt", "--decode", "512", "--kv-cache-dtype", "bf16"],
+     [], True, None, 3600),
+    ("nllcheck nemochonk kv fp8 8192",
+     ["./target/release/nllcheck", "models/nemochonk-nano-95b-a7b", "--ids", "refdata/nemochonk/nll/ids.txt", "--n", "16384", "--chunk", "8192", "--cmp", "<run>/run/nemochonk_nll-kv-bf16-8192.txt", "--kv-cache-dtype", "fp8"],
+     [], True, None, 3600),
+    ("multibench nemochonk kv fp8 4x-plain",
+     ["./target/release/multibench", "models/nemochonk-nano-95b-a7b", "--prompts", "refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids", "--decode", "256", "--save", "<run>/run/nemochonk_kv-fp8-4x-plain", "--repeat", "1", "--spec-k", "0", "--kv-cache-dtype", "fp8"],
+     [], True, None, 3600),
+    ("multibench nemochonk kv fp8 4x-mtp",
+     ["./target/release/multibench", "models/nemochonk-nano-95b-a7b", "--prompts", "refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/nemochonk_kv-fp8-4x-plain", "--repeat", "1", "--kv-cache-dtype", "fp8"],
+     [], True, None, 3600),
+    ("prefixcheck NemoChonk",
+     ["./target/release/prefixcheck", "models/nemochonk-nano-95b-a7b"],
+     [], True, None, 3600),
+    ("forkcheck NemoChonk",
+     ["./target/release/forkcheck", "models/nemochonk-nano-95b-a7b"],
+     [], True, None, 3600),
+    ("schedcheck spec NemoChonk",
+     ["./target/release/schedcheck", "models/nemochonk-nano-95b-a7b", "--spec-only"],
+     [], True, None, 3600),
+    ("rowinv NemoChonk T=16",
+     ["./target/release/rowinv", "models/nemochonk-nano-95b-a7b", "--prompt", "refdata/nemochonk/prompts/longdoc.ids", "--t", "16", "--control"],
+     [], True, None, 3600),
+    ("detcheck NemoChonk T=1",
+     ["./target/release/detcheck", "models/nemochonk-nano-95b-a7b", "--t", "1", "--runs", "2", "--control"],
+     [], True, None, 3600),
+    ("detcheck NemoChonk T=20",
+     ["./target/release/detcheck", "models/nemochonk-nano-95b-a7b", "--t", "20", "--runs", "2", "--control"],
+     [], True, None, 3600),
+    ("detcheck NemoChonk T=400",
+     ["./target/release/detcheck", "models/nemochonk-nano-95b-a7b", "--t", "400", "--runs", "2", "--control", "--nocap"],
+     [], True, None, 3600),
+    ("visioncheck NemoChonk",
+     ["./target/release/visioncheck", "models/nemochonk-nano-95b-a7b", "refdata/nemochonk/real-vision", "--neg-control"],
+     [], True, None, 3600),
+    ("visionfwd NemoChonk",
+     ["./target/release/visionfwd", "models/nemochonk-nano-95b-a7b", "refdata/nemochonk/real-vision", "--case", "photo_640x480", "--max-image"],
+     [], True, None, 3600),
+    ("serve_e2e NemoChonk",
+     ["python3", "tools/serve_e2e.py", "--model", "models/nemochonk-nano-95b-a7b", "--server", "./target/release/tenyak-serve"],
+     [], True, None, 3600),
 ]
 
 
@@ -470,7 +551,8 @@ class GateModelsTest(unittest.TestCase):
                                                                      "models/inkling-2-mini"))
         self.assertEqual(mod.DFLASH, "models/dflash2")
         self.assertEqual(mod.CHAT, "bench/prompts")
-        self.assertEqual(mod.OPTIONAL, {"fp8": "models/qwen4-35b-a3b-fp8", "inkling": "models/inkling-2-mini"})
+        self.assertEqual(mod.OPTIONAL, {"fp8": "models/qwen4-35b-a3b-fp8", "inkling": "models/inkling-2-mini",
+                                        "nemochonk": "models/nemochonk-nano-95b-a7b"})
         self.assertEqual(list(mod.SETS), ["4x", "2x", "1x"])
         self.assertEqual(list(mod.INK_SETS), ["4x", "1x"])
         self.assertEqual(list(mod.DRAFTERS), ["plain", "mtp", "dflash"])
@@ -501,12 +583,17 @@ class GateModelsTest(unittest.TestCase):
             self.assertIn(p, mod.NEEDS["inkling"])
             if p.startswith("refdata/oracle/"):
                 self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
-        # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 16, 4, 16, 11, 7, 10, 22, 10])
+        # the preflight's fixtures and the builders' item counts are pinned
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [33, 20, 4, 20, 11, 7, 10, 22, 11, 13])
+        # a required stage must not need an optional checkpoint
+        for s in set(mod.STAGES) - set(mod.OPTIONAL):
+            self.assertFalse(set(mod.NEEDS[s]) & set(mod.OPTIONAL.values()), s)
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
-            "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json", "bench/prompts/agent-fresh.json"]))
+            "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json", "bench/prompts/agent-fresh.json",
+            "refdata/nemochonk/prompts/agent-diff.ids", "refdata/nemochonk/prompts/agent-edit-rs.ids",
+            "refdata/nemochonk/prompts/agent-write.ids"]))
         self.assertEqual(sorted(mod.NEEDS["fast"]), sorted([
             "tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "tools/oracle/tiny-qwen4-tokenizer",
@@ -516,7 +603,9 @@ class GateModelsTest(unittest.TestCase):
             "tools/oracle/tiny-inkling2-tokenizer",
             "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode",
             "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode",
-            "refdata/nemochonk/tiny", "refdata/nemochonk/tiny/goldens/served"]))
+            "refdata/nemochonk/tiny-mtp", "refdata/nemochonk/tiny-mtp/goldens/served",
+            "refdata/nemochonk/tiny-vision-mtp", "refdata/nemochonk/tiny-vision",
+            "refdata/nemochonk/tiny-vision/goldens", "refdata/nemochonk/tiny-vision/goldens/fp32"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
@@ -527,16 +616,20 @@ class GateModelsTest(unittest.TestCase):
         # to `gpu_test_items`; #170 added the `decodecheck uncapped` row to `tiny_items`;
         # #114 added the `maxctx tests` row to `unit_items`; #141 the `lt_pins tests` row;
         # #117 added the two tiny verifycheck rows; #189 the `decodecheck uncapped bf16` row;
-        # #190 the tiny Inkling batchcheck row
+        # #190 the tiny Inkling batchcheck row; batch 2 added the tiny NemoChonk rows
+        # (sched, prefix incl. pooled/faults, fork, kvpool, graph, rowinv, detcheck, batch
+        # at fp8 and bf16 KV), forwardcheck coded with its zero-trailer negative control,
+        # and nemoheadcheck; the vision batch added visioncheck/visionfwd, the tiny
+        # combined-model vision prefixcheck rows and the two tiny vision serve smokes
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 85, 4, 7])
-        self.assertEqual(len(mod.MULTI_KEYS), 24)
+                         [11, 126, 4, 8])
+        self.assertEqual(len(mod.MULTI_KEYS), 26)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
         self.assertEqual(mod.MIXED["long_len"], 65536)
         self.assertEqual(sorted(mod.MIXED_KEYS), sorted(k for p in c["presets"].values() for k in p["mixed"]))
         self.assertEqual(mod.MIXED_TOL, gm.mixed_tol(c))
-        self.assertEqual(mod.MIXED_ENGINE, {"": dflash, "fp8_": dflash, "inkling_": {}, "nemochonk_": {"spec_k": 0}})
+        self.assertEqual(mod.MIXED_ENGINE, {"": dflash, "fp8_": dflash, "inkling_": {}, "nemochonk_": {}})
 
     # ---- engine settings (#121) -------------------------------------------
     def gate_settings(self):
@@ -592,7 +685,8 @@ class GateModelsTest(unittest.TestCase):
         # lowered Qwen FP8/bf16 from 704k to 640k, off the 8 GiB floor.
         # #132 measured 4 x 1M Inkling with FP8 KV at 11.13 GiB minimum, so the
         # recommended fp8 maximum is the model maximum.
-        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 1048576)}
+        published = {"qwen_bf16": (327680, 589824), "qwen_fp8": (655360, 1048576), "inkling": (524288, 1048576),
+                     "nemochonk": (786432, 1048576)}
         for mid, (bf16, fp8) in published.items():
             p = c["presets"][mid]
             self.assertEqual(p["model"], mid)
@@ -612,7 +706,7 @@ class GateModelsTest(unittest.TestCase):
         perf_models = [mid for mid in c["model_order"] if "perf" in c["models"][mid]["stages"]]
         speed = {k for mid in perf_models for k in gm.speed_keys(c, mid)}
         boot = {k for mid in perf_models for k in gm.boot_keys(c, mid)}
-        self.assertEqual((len(speed), len(boot)), (43, 9))
+        self.assertEqual((len(speed), len(boot)), (56, 12))
         self.assertEqual(speed | boot, baseline)
 
     def test_mixed_tolerances_are_the_manifests(self):
@@ -625,7 +719,7 @@ class GateModelsTest(unittest.TestCase):
         perf_prefixes = [c["models"][mid]["prefix"] for mid in c["model_order"]
                          if "perf" in c["models"][mid]["stages"]]
         tol = {k: v for k, v in tol.items() if any(k.startswith(p + "mixed_") for p in perf_prefixes)}
-        self.assertEqual(len(tol), 9)
+        self.assertEqual(len(tol), 12)
         for k, v in tol.items():
             self.assertIn(k, metrics, k)
             self.assertEqual(metrics[k]["tol_pct"], v, k)
@@ -1601,7 +1695,7 @@ class GateModelsTest(unittest.TestCase):
         g.stages, g.stage_at, g.cur_stage = ["perf"], 0, "perf"
         seen = []
 
-        def ctxbench(bin_dir, length, chunk, tag, model=None):
+        def ctxbench(bin_dir, length, chunk, tag, model=None, slots=1):
             seen.append(("ctx", tag, model))
             return 1.0, 2.0
 
@@ -1640,7 +1734,7 @@ class GateModelsTest(unittest.TestCase):
         os.makedirs(os.path.dirname(os.path.join(self.base, prompt)), exist_ok=True)
         shutil.copy2(os.path.join(REAL_ROOT, prompt), os.path.join(self.base, prompt))
         mod.GATE_REF = ref
-        stages = ["correct", "exact", "fp8", "inkling", "perf"]
+        stages = ["correct", "exact", "fp8", "inkling", "nemochonk", "perf"]
         args = types.SimpleNamespace(stages=stages, update_baseline=False, merge_baseline=False,
                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                     baseline_file=None, allow_env=False)
@@ -1701,8 +1795,10 @@ class GateModelsTest(unittest.TestCase):
             g.stage_fp8()
             g.cur_stage, g.stage_at = "inkling", 3
             g.stage_inkling()
+            g.cur_stage, g.stage_at = "nemochonk", 4
+            g.stage_nemochonk()
             g.metrics = {k: v["value"] for k, v in g.baseline["metrics"].items()}
-            g.cur_stage, g.stage_at = "perf", 4
+            g.cur_stage, g.stage_at = "perf", 5
             g.stage_perf()
         return [(s, n) for s, n, _, _ in g.checks], calls, measured
 
@@ -1742,7 +1838,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(norm, [(n, tuple(c), tuple(e), r, h, t) for n, c, e, r, h, t in EXPECTED_CALLS])
         self.assertEqual(measured[0][1], "new")
         produced = set(rows)
-        replayed = {"correct", "exact", "fp8", "inkling", "perf"}
+        replayed = {"correct", "exact", "fp8", "inkling", "nemochonk", "perf"}
         for r in gm.matrix_rows(self.catalog()):
             for mid, spec in r["cells"].items():
                 for e in spec["evidence"]:
@@ -1780,7 +1876,7 @@ class GateModelsTest(unittest.TestCase):
         g.stages, g.stage_at, g.cur_stage = ["exact", "perf"], 0, "perf"
         seen = []
 
-        def ctxbench(bin_dir, length, chunk, tag, model=None):
+        def ctxbench(bin_dir, length, chunk, tag, model=None, slots=1):
             seen.append(("ctx", tag, model))
             return 1.0, 2.0
 
@@ -1799,19 +1895,24 @@ class GateModelsTest(unittest.TestCase):
             return {k: 8.0 for k in mod.CATALOG["presets"][mid]["mixed"]}
 
         g.mixed = mixed
-        g.stages = ["exact", "fp8", "inkling", "perf"]
+        g.stages = ["exact", "fp8", "inkling", "nemochonk", "perf"]
         got = g.measure("./target/release", "new")
         self.assertEqual([s[1] for s in seen if s[0] == "ctx"],
                          ["8k new", "64k new", "inkling 8k new", "inkling 64k new",
-                          "fp8 8k new", "fp8 64k new"])
-        self.assertEqual([s[1] for s in seen if s[0] == "boot"], ["new", "inkling new", "fp8 new"])
-        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"] * 3)
+                          "fp8 8k new", "fp8 64k new", "nemochonk 8k new", "nemochonk 64k new",
+                          "nemochonk 4x8k new"])
+        self.assertEqual([s[1] for s in seen if s[0] == "boot"],
+                         ["new", "inkling new", "fp8 new", "nemochonk new"])
+        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"] * 3 + ["ctx", "ctx", "ctx", "mixed", "boot"])
         self.assertEqual([s[2] for s in seen if s[0] == "ctx"],
                          ["models/qwen4-35b-a3b", "models/qwen4-35b-a3b", "models/inkling-2-mini",
-                          "models/inkling-2-mini", "models/qwen4-35b-a3b-fp8", "models/qwen4-35b-a3b-fp8"])
-        self.assertEqual(len(got), 30)  # 12 ctxbench, 9 boot and 9 mixed metrics, no multibench
+                          "models/inkling-2-mini", "models/qwen4-35b-a3b-fp8", "models/qwen4-35b-a3b-fp8",
+                          "models/nemochonk-nano-95b-a7b", "models/nemochonk-nano-95b-a7b",
+                          "models/nemochonk-nano-95b-a7b"])
+        self.assertEqual(len(got), 42)  # 18 ctxbench, 12 boot and 12 mixed metrics, no multibench
         self.assertEqual(got["inkling_decode_8k_ms"], 2.0)
         self.assertEqual(got["fp8_warm_first_s"], 5.0)
+        self.assertEqual(got["nemochonk_decode_4x8k_ms"], 2.0)
         # a run without the optional stages measures the primary alone, unfiltered
         seen.clear()
         g.stages = ["exact", "perf"]
@@ -1884,7 +1985,7 @@ class GateModelsTest(unittest.TestCase):
 
     def _report(self, sha, count=386, *, stages=None, envline=None, header=None,
                 rows=None, detail=None):
-        stages = stages if stages is not None else "unit fast cpu sanitize correct exact perf"
+        stages = stages if stages is not None else "unit fast cpu sanitize correct exact nemochonk perf"
         lines = [header if header is not None else f"# gate PASS: {sha[:9]}",
                  f"2026-01-02T03:04:05, 56.0 min, stages: {stages}",
                  envline if envline is not None else "environment: default; gate-internal: none",
@@ -2090,7 +2191,7 @@ class GateModelsTest(unittest.TestCase):
         mod = gate_module()
         legacy = (
             f"# gate PASS: {base[:9]}\n"
-            "2026-12-16T01:07:25, 64.5 min, stages: unit fast cpu sanitize correct exact fp8 inkling perf\n"
+            "2026-12-16T01:07:25, 64.5 min, stages: unit fast cpu sanitize correct exact fp8 inkling nemochonk perf\n"
             "environment: default; gate-internal: TENYAK_GATE_INNER=1 TENYAK_GPU_LEASE=0\n"
             "\n| stage | check | result | detail |\n|---|---|---|---|\n"
             "| build | cargo build --release | pass | ok |\n"
@@ -2324,7 +2425,7 @@ class GateModelsTest(unittest.TestCase):
         tip = self._commit(root, "tip")
 
         def emitted(g, sha):
-            g.stages = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "perf"]
+            g.stages = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "nemochonk", "perf"]
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = g.finish(sha, False, time.time() - 60)
             self.assertEqual(rc, 0)
@@ -2942,11 +3043,13 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(cells["sanitize.memcheck_stage"]["cells"]["qwen_bf16"], gm.NOT_RUN)
         self.assertEqual(cells["sanitize.racecheck_stage"]["cells"]["inkling"], gm.NA)
         notes = m["manifest_na"]
-        self.assertEqual(len(notes), 3)
+        self.assertEqual(len(notes), 12)
         md = "\n".join(gm.matrix_markdown(m))
         self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / Inkling:", md)
         self.assertIn("not applicable (bench/models.toml): sanitize · memcheck tiny stagecheck (shared by arch) / Inkling:", md)
         self.assertIn("not applicable (bench/models.toml): sanitize · racecheck tiny stage checks (shared by arch) / Inkling:", md)
+        self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / NemoChonk Nano 95B A7B:", md)
+        self.assertIn("not applicable (bench/models.toml): fast · tiny decodecheck (shared by arch) / NemoChonk Nano 95B A7B:", md)
         # structural N/A is not footnoted as a manifest N/A
         self.assertNotIn("not applicable (bench/models.toml): fast · tiny mtpcheck", md)
 
@@ -2981,6 +3084,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertIsNotNone(re.search(mod.INK_TINY_LOGPROB_PATTERN, logprob_excerpt, re.M))
         smoke_excerpt = (
             "ok   smoke: tenyak-serve ready: after 1.0s\n"
+            "ok   smoke: /v1/models reports the model and max_model_len: status 200, {\"data\": [{\"max_model_len\": 512}]}\n"
             "ok   smoke: streamed chat [DONE]: 5 chunks\n"
             "ok   smoke: streamed chat has chunks and a finish_reason: status 200, finish_reasons [None, 'length']\n"
             "ok   smoke: usage.completion_tokens >= 1: completion_tokens 8\n"
@@ -3002,6 +3106,15 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(ti["goldens"]["decode_fp32"], "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode")
         self.assertEqual(ti["goldens"]["decode_bf16"], "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode")
         self.assertEqual(sorted(ti["not_applicable"]), ["fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage"])
+        tn = c["tiny"]["nemochonk"]
+        self.assertEqual(sorted(tn["not_applicable"]), sorted([
+            "fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage",
+            "fast.tiny_decode", "fast.tiny_logprob",
+            "sanitize.memcheck_decode", "sanitize.racecheck_decode", "sanitize.memcheck_logprob",
+            "sanitize.racecheck_forward"]))
+        self.assertEqual(tn["paths"]["vision"], "refdata/nemochonk/tiny-vision-mtp")
+        self.assertEqual(tn["paths"]["vision_tower"], "refdata/nemochonk/tiny-vision")
+        self.assertEqual(tn["tokenizer"], "refdata/nemochonk/tiny-vision-mtp")
 
     def test_synthetic_all_pass_covers_the_167_cells(self):
         """With synthetic PASS evidence for every row the matrix covers, the

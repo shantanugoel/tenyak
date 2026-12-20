@@ -34,7 +34,7 @@ fn main() {
         return;
     }
     let dir = Path::new(&args[1]);
-    if dir.join("params.json").exists() && !dir.join("config.json").exists() {
+    if tenyak_model::config::params_without_config(dir) {
         let reference = args.iter().position(|a| a == "--reference")
             .and_then(|i| args.get(i + 1)).map(Path::new);
         let result = match reference {

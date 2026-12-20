@@ -391,6 +391,13 @@ enum ChatStreamState {
         parse_tools: bool,
         phase: InklingPhase,
     },
+    Mistral {
+        think_open: u32,
+        think_close: u32,
+        tool_calls: Option<u32>,
+        in_reasoning: bool,
+        in_tool_call: bool,
+    },
 }
 
 impl ChatStreamState {
@@ -451,6 +458,21 @@ impl ChatStreamState {
                     _ => ChatStreamState::Plain,
                 }
             }
+            StreamProtocol::ThinkArgsTags => {
+                let fmt = tok.chat_format();
+                let (think_o, think_c) = fmt.reasoning_delimiters();
+                let sp = |name: &str| tok.special_token_id(name);
+                match (sp(think_o), sp(think_c)) {
+                    (Some(think_open), Some(think_close)) => ChatStreamState::Mistral {
+                        think_open,
+                        think_close,
+                        tool_calls: if parse_tools { sp(fmt.tool_delimiters().0) } else { None },
+                        in_reasoning: false,
+                        in_tool_call: false,
+                    },
+                    _ => ChatStreamState::Plain,
+                }
+            }
             StreamProtocol::Unsupported => ChatStreamState::Plain,
         }
     }
@@ -460,6 +482,7 @@ impl ChatStreamState {
             ChatStreamState::Plain => false,
             ChatStreamState::Qwen4 { in_reasoning, .. } => *in_reasoning,
             ChatStreamState::Inkling2 { phase, .. } => *phase == InklingPhase::InThinking,
+            ChatStreamState::Mistral { in_reasoning, .. } => *in_reasoning,
         }
     }
 
@@ -468,6 +491,7 @@ impl ChatStreamState {
             ChatStreamState::Plain => false,
             ChatStreamState::Qwen4 { in_tool_call, .. } => *in_tool_call,
             ChatStreamState::Inkling2 { phase, .. } => *phase == InklingPhase::InToolJson,
+            ChatStreamState::Mistral { in_tool_call, .. } => *in_tool_call,
         }
     }
 
@@ -479,7 +503,9 @@ impl ChatStreamState {
     fn grammar_active(&self) -> bool {
         match self {
             ChatStreamState::Qwen4 { in_reasoning, .. } => !*in_reasoning,
-            ChatStreamState::Plain | ChatStreamState::Inkling2 { .. } => true,
+            ChatStreamState::Plain
+            | ChatStreamState::Inkling2 { .. }
+            | ChatStreamState::Mistral { .. } => true,
         }
     }
 }
@@ -960,6 +986,33 @@ impl RequestHooks for ServeHooks {
                     return false;
                 }
             }
+            ChatStreamState::Mistral { think_open, think_close, tool_calls, in_reasoning, in_tool_call } => {
+                // (a marker that is not text itself, in reasoning after it, in a tool call after it)
+                let next = if token == *think_open {
+                    Some((true, true, *in_tool_call))
+                } else if token == *think_close {
+                    Some((true, false, *in_tool_call))
+                } else if Some(token) == *tool_calls && !*in_tool_call {
+                    Some((false, false, true))
+                } else {
+                    None
+                };
+                if let Some((marker, reasoning, tool)) = next {
+                    if (reasoning, tool) != (*in_reasoning, *in_tool_call) {
+                        let tail = self.decoder.flush_segment();
+                        let hung = self.emit_delta(tail, token);
+                        if let ChatStreamState::Mistral { in_reasoning, in_tool_call, .. } = &mut self.stream_state {
+                            (*in_reasoning, *in_tool_call) = (reasoning, tool);
+                        }
+                        if hung {
+                            return true;
+                        }
+                    }
+                    if marker {
+                        return false;
+                    }
+                }
+            }
         }
 
         let (delta, hit) = self.decoder.push(token);
@@ -1266,6 +1319,225 @@ mod tests {
         assert!(stop.is_none(), "stop string must not match across segment boundaries");
         assert_eq!(reasoning, "ST");
         assert_eq!(content, "OP");
+    }
+
+    #[test]
+    fn mistral_streaming_routes_thinking_text_tool_calls_and_keeps_grammar_synced() {
+        let tok = crate::test_tok::mistral();
+        let eos = tok.special_token_id("</s>").unwrap();
+        let seq = tok.encode(
+            "[THINK]plan[/THINK]Hi! [TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>",
+        );
+        let (deltas, done) = drive(tok.clone(), &seq, true, false, true, vec![eos], None);
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(streamed_reasoning, "plan");
+        assert_eq!(streamed_content, "Hi! ");
+        let GenEvent::Done { finish, reasoning, tool_text, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(reasoning, "plan");
+        assert!(tool_text.starts_with("[TOOL_CALLS]get_weather[ARGS]"), "{tool_text:?}");
+        assert!(tool_text.ends_with("{\"city\":\"Paris\"}"), "{tool_text:?}");
+
+        // Grammar stays active across the thinking block and the tool call.
+        let grammars = Grammars::new(tok.clone(), 262_144, eos);
+        let toks = ToolTokens {
+            open: tok.special_token_id("[TOOL_CALLS]").unwrap(),
+            close: tok.special_token_id("[ARGS]").unwrap(),
+        };
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let lark = build_lark(
+            ChatFormat::Mistral,
+            &Spec {
+                json: None,
+                tools: vec![crate::grammar::ToolDef {
+                    name: "get_weather".into(),
+                    parameters: Some(schema),
+                    strict: true,
+                }],
+                choice: ToolChoice::Required,
+                parallel: true,
+            },
+            Some(toks),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let matcher = grammars.compile(&lark).unwrap();
+        let g_seq = tok.encode(
+            "[THINK]hmm[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>",
+        );
+        let (tx, rx) = channel();
+        let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
+        req.chat_stream = true;
+        req.parse_tools = true;
+        req.stop_tokens = vec![eos];
+        let mut hooks = ServeHooks::new(tok.clone(), &req, Arc::new(WorkerStats::new(128)), Arc::default())
+            .with_grammar(Some(matcher));
+        let mut row = vec![0.0f32; 262_144];
+        for &t in &g_seq {
+            row.fill(0.0);
+            let _ = hooks.sample(&mut row);
+            assert!(row[t as usize].is_finite(), "token {t} ({:?}) was masked out", tok.decode(&[t]));
+            let stop = hooks.on_token(t);
+            if t == eos {
+                assert!(stop);
+            } else {
+                assert!(!stop);
+            }
+        }
+        hooks.on_finish(&g_seq, FinishReason::Eos);
+        let mut got_done = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let GenEvent::Done { content, reasoning, finish, .. } = ev {
+                assert_eq!(finish, Finish::Stop);
+                assert_eq!(reasoning, "hmm");
+                assert!(content.starts_with("[TOOL_CALLS]get_weather[ARGS]"), "{content:?}");
+                got_done = true;
+            }
+        }
+        assert!(got_done);
+    }
+
+    #[test]
+    fn mistral_streaming_matches_reference_for_every_byte_split() {
+        use std::collections::{HashMap, HashSet};
+
+        let tok = crate::test_tok::mistral();
+        let eos = tok.special_token_id("</s>").unwrap();
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tenyak-tokenizer/tests/fixtures/mistral_chat_reference.json");
+        let fixture: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&fixture_path)
+                .unwrap_or_else(|e| panic!("{}: {e}", fixture_path.display())),
+        )
+        .expect("mistral chat fixture is valid JSON");
+        let specials: HashSet<u32> =
+            tok.special_tokens().into_iter().map(|(_, id)| id).collect();
+        let single: HashMap<u8, u32> = (0..tok.vocab_size() as u32)
+            .filter(|id| !specials.contains(id))
+            .filter_map(|id| {
+                let b = tok.core().token_bytes(id)?;
+                (b.len() == 1).then_some((b[0], id))
+            })
+            .collect();
+        assert_eq!(single.len(), 256, "every byte has a one-byte token");
+        // Split every ordinary token into one token per byte; control tokens stay
+        // atomic, as the model emits them.
+        let byte_split = |ids: &[u32]| -> Vec<u32> {
+            let mut out = Vec::new();
+            for &t in ids {
+                if specials.contains(&t) {
+                    out.push(t);
+                    continue;
+                }
+                for &b in tok.core().token_bytes(t).expect("token bytes") {
+                    out.push(*single.get(&b).expect("one-byte token"));
+                }
+            }
+            out
+        };
+        let fields = |ev: &GenEvent| match ev {
+            GenEvent::Done { finish, content, reasoning, tool_text, .. } => {
+                (*finish, content.clone(), reasoning.clone(), tool_text.clone())
+            }
+            _ => panic!("expected Done"),
+        };
+
+        let responses = fixture["responses"].as_array().expect("fixture responses");
+        assert!(!responses.is_empty());
+        for case in responses {
+            let name = case["name"].as_str().unwrap();
+            let ids: Vec<u32> = case["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let byte_ids = byte_split(&ids);
+            assert_eq!(
+                tok.decode(&byte_ids),
+                tok.decode(&ids),
+                "{name}: byte split changes no text"
+            );
+
+            let (deltas, done) = drive(tok.clone(), &ids, true, false, true, vec![eos], None);
+            let (byte_deltas, byte_done) =
+                drive(tok.clone(), &byte_ids, true, false, true, vec![eos], None);
+            let joined = |deltas: &[(String, String)]| -> (String, String) {
+                (
+                    deltas.iter().map(|(c, _)| c.as_str()).collect(),
+                    deltas.iter().map(|(_, r)| r.as_str()).collect(),
+                )
+            };
+            let (streamed_content, streamed_reasoning) = joined(&deltas);
+            let (byte_content, byte_reasoning) = joined(&byte_deltas);
+            assert_eq!(streamed_content, byte_content, "{name}: streamed content at every byte");
+            assert_eq!(streamed_reasoning, byte_reasoning, "{name}: streamed reasoning at every byte");
+            assert_eq!(
+                fields(&done),
+                fields(&byte_done),
+                "{name}: Done fields at every byte"
+            );
+
+            let want_reasoning = case["reasoning_content"].as_str().unwrap_or("");
+            let want_content = case["content"].as_str().unwrap_or("");
+            assert_eq!(streamed_reasoning, want_reasoning, "{name}: reasoning");
+            assert_eq!(streamed_content, want_content, "{name}: content");
+
+            for (done, tag) in [(&done, "whole"), (&byte_done, "byte-split")] {
+                let ids = match done {
+                    GenEvent::Done { token_ids, .. } => token_ids,
+                    _ => unreachable!(),
+                };
+                let parsed = tok.parse_assistant_response_ids(ids);
+                if case["parse_error"] == true {
+                    assert!(parsed.is_err(), "{name} ({tag}) must not parse");
+                    continue;
+                }
+                let parsed = parsed.unwrap_or_else(|e| panic!("{name} ({tag}): parse: {e}"));
+                assert_eq!(
+                    parsed.reasoning_content.as_deref(),
+                    case["reasoning_content"].as_str(),
+                    "{name} ({tag}): parsed reasoning"
+                );
+                assert_eq!(
+                    parsed.content.as_deref(),
+                    case["content"].as_str(),
+                    "{name} ({tag}): parsed content"
+                );
+                let want_calls = case["tool_calls"].as_array().unwrap();
+                assert_eq!(
+                    parsed.tool_calls.len(),
+                    want_calls.len(),
+                    "{name} ({tag}): tool call count"
+                );
+                for (got, want) in parsed.tool_calls.iter().zip(want_calls) {
+                    assert_eq!(
+                        got.id.as_deref(),
+                        want["id"].as_str(),
+                        "{name} ({tag}): tool id"
+                    );
+                    assert_eq!(
+                        got.name,
+                        want["name"].as_str().unwrap(),
+                        "{name} ({tag}): tool name"
+                    );
+                    assert_eq!(
+                        serde_json::Value::Object(got.arguments.clone()),
+                        want["arguments"],
+                        "{name} ({tag}): tool arguments"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

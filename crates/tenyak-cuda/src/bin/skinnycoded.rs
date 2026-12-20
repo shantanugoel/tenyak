@@ -89,8 +89,8 @@ fn parse_big_n(args: &[String]) -> Result<Option<u32>, String> {
 // Pin the dispatch limits from tenyak_skinny_coded_launch.h in the check.
 fn expected_coded_max_m(k: usize, ks: i32) -> usize {
     match (k, ks) {
-        (2304 | 3072, 1) => 13,
-        (2304 | 3072, 2) => 8,
+        (2304, 1) => 13,
+        (2304 | 3072 | 1536 | 768, 2) => 8,
         _ => 16,
     }
 }
@@ -438,6 +438,7 @@ fn selftest_coded_head(s: &Stream, small: bool, zero_trailer: bool) -> Result<(u
     let mut shapes = vec![(128, 128, 2)];
     if !small {
         shapes.push((200_058, 2304, 1));
+        shapes.push((8192, 3072, 1));
     }
     let (mut total, mut diffs) = (0, 0);
     for (n, k, ks) in shapes {
@@ -488,6 +489,55 @@ fn selftest_coded_head(s: &Stream, small: bool, zero_trailer: bool) -> Result<(u
     Ok((total, diffs))
 }
 
+/// The coded stacked router/latent kernel against `stacked_decode`: same bits for
+/// router (fp32) and latent (bf16), rows 1..=16, for the three-chunk (K = 3072, KS 2)
+/// and four-chunk (tiny) layouts, with escapes and raw blocks in the packed copy.
+fn selftest_stacked(s: &Stream, zero_trailer: bool) -> Result<(usize, usize), String> {
+    let mut total = 0usize;
+    let mut diffs = 0usize;
+    for (tag, experts, latent, hidden) in [("K=3072", 64usize, 768usize, 3072usize), ("K=128", 32, 128, 128)] {
+        let n = experts + latent;
+        let c = Case { name: "stacked", n, k: hidden, esc: 0.0005, special: true, prefix: 0, view: (0, 0) };
+        let w = gen_weights(&c, 777 + hidden as u64);
+        let dw = upload(s, &w);
+        let ks = coded::skinny_ks(n, hidden);
+        let pk = pack(dw.as_ptr(), n, hidden, ks, zero_trailer)?;
+        let mat = *pk.set.get(pk.key).ok_or("stacked: packer rejected the matrix")?;
+        let mut rng = Rng(99);
+        let x: Vec<u16> = (0..16 * hidden).map(|_| bf16(rng.normal())).collect();
+        let dx = upload(s, &x);
+        let r0 = DeviceBuf::new(16 * experts * 4).unwrap();
+        let r1 = DeviceBuf::new(16 * experts * 4).unwrap();
+        let l0 = DeviceBuf::new(16 * latent * 2).unwrap();
+        let l1 = DeviceBuf::new(16 * latent * 2).unwrap();
+        for m in 1..=16 {
+            tenyak_cuda::nemochonk::stacked_decode(
+                s, dx.as_ptr(), dw.as_ptr(), r0.as_ptr().cast(), l0.as_ptr().cast(), m, experts, latent, hidden,
+            )
+            .map_err(|e| format!("stacked raw: cuda {e}"))?;
+            tenyak_cuda::nemochonk::stacked_decode_coded(
+                s, dx.as_ptr(), mat.cw, mat.rawtab, mat.base, mat.ks, mat.nblk,
+                r1.as_ptr().cast(), l1.as_ptr().cast(), m, experts, latent, hidden,
+            )
+            .map_err(|e| format!("stacked coded: cuda {e}"))?;
+            s.sync().map_err(|e| format!("stacked sync: cuda {e}"))?;
+            let a: Vec<u32> = d2h(r0.as_ptr().cast(), m * experts);
+            let b: Vec<u32> = d2h(r1.as_ptr().cast(), m * experts);
+            let la: Vec<u16> = d2h(l0.as_ptr().cast(), m * latent);
+            let lb: Vec<u16> = d2h(l1.as_ptr().cast(), m * latent);
+            let d = a.iter().zip(&b).filter(|(x, y)| x != y).count()
+                + la.iter().zip(&lb).filter(|(x, y)| x != y).count();
+            total += a.len() + la.len();
+            diffs += d;
+            if d > 0 && !zero_trailer {
+                return Err(format!("stacked {tag}: M={m}: {d} outputs differ"));
+            }
+        }
+    }
+    println!("stacked router/latent coded: {total} outputs, {diffs} differ");
+    Ok((total, diffs))
+}
+
 fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
     let s = Stream::new().expect("stream");
     let ms_all: Vec<usize> = (1..=16).collect();
@@ -521,6 +571,9 @@ fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
             case("tiny ks2 k=128", 256, 128, 0.0, true, 0),
             case("Inkling qrg_sink_w", 6552, 2304, 0.001, true, 0),
             case("Inkling wo_ud", 2304, 3072, 0.001, true, 0),
+            case("Nemo wo k=1536", 3072, 1536, 0.0005, true, 0),
+            case("Nemo up k=768", 3072, 768, 0.0005, true, 0),
+            case("Nemo k=3072 ks1", 4096, 3072, 0.0005, true, 0),
             case("tiny ks2 k=64 n=128", 128, 64, 0.001, true, 0),
         ]
     };
@@ -547,6 +600,16 @@ fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
         }
     }
     match selftest_coded_head(&s, small, zero_trailer) {
+        Ok((t, d)) => {
+            total += t;
+            diffs += d;
+        }
+        Err(e) => {
+            eprintln!("  ERROR {e}");
+            errors += 1;
+        }
+    }
+    match selftest_stacked(&s, zero_trailer) {
         Ok((t, d)) => {
             total += t;
             diffs += d;

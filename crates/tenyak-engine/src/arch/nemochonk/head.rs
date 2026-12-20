@@ -4,26 +4,22 @@
 use std::ffi::c_void;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
+use tenyak_cuda::coded::CodedMat;
 use tenyak_cuda::inkling2;
 use tenyak_cuda::{ops, DeviceBuf, Lt, Stream};
 use tenyak_model::ModelStore;
 
-pub(crate) struct HeadWeights<'a> {
-    pub(crate) store: &'a ModelStore,
+#[derive(Clone, Copy)]
+pub(crate) struct HeadWeights {
     pub(crate) weight: usize,
     pub vocab: usize,
     pub hidden: usize,
 }
 
-impl<'a> HeadWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore) -> Result<Self, String> {
+impl HeadWeights {
+    pub(crate) fn resolve(store: &ModelStore) -> Result<Self, String> {
         let t = store.require("output.weight")?;
-        Ok(Self {
-            store,
-            weight: t.id,
-            vocab: t.shape[0],
-            hidden: t.shape[1],
-        })
+        Ok(Self { weight: t.id, vocab: t.shape[0], hidden: t.shape[1] })
     }
 }
 
@@ -76,7 +72,9 @@ impl HeadWorkspace {
         &self,
         stream: &Stream,
         lt: &Lt,
-        weights: &HeadWeights<'_>,
+        store: &ModelStore,
+        weights: &HeadWeights,
+        coded: Option<&CodedMat>,
         hidden: *const c_void,
         count: usize,
         out: *mut f32,
@@ -94,11 +92,26 @@ impl HeadWorkspace {
             self.hidden,
         )
         .map_err(|e| format!("NemoChonk head gather: CUDA error {e}"))?;
-        let w = weights
-            .store
+        let w = store
             .device_ptr(weights.weight)
             .map_err(|e| format!("NemoChonk head weight: {e}"))?;
         if count <= crate::ROW_INVARIANT_MAX_T {
+            if let Some(cm) = coded {
+                let ran = inkling2::lm_head_f32_coded(
+                    stream,
+                    self.gathered.as_ptr(),
+                    cm,
+                    out,
+                    count,
+                    weights.vocab,
+                    self.hidden,
+                    0.0,
+                )
+                .map_err(|e| format!("NemoChonk coded head: CUDA error {e}"))?;
+                if ran {
+                    return Ok(());
+                }
+            }
             inkling2::lm_head_f32_softcap(
                 stream,
                 self.gathered.as_ptr(),

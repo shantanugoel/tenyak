@@ -107,7 +107,7 @@ pub fn collect_inputs(
     store: &Arc<ModelStore>,
     req: &PlanRequest,
 ) -> Result<PlanInputs, String> {
-    let (arch, qwen, inkling, nemo) = match &model_cfg.arch {
+    let (arch, qwen, inkling, nemo, nemo_vision) = match &model_cfg.arch {
         ArchConfig::Qwen4Moe(tc) => {
             let cfg = (**tc).clone();
             // Match `Qwen4Weights::resolve`: the runtime builds the MTP head whenever
@@ -134,7 +134,7 @@ pub fn collect_inputs(
                 mrope_pool: req.mrope_pool,
                 has_mtp,
             };
-            (PlanArch::Qwen4Moe, Some(q), None, None)
+            (PlanArch::Qwen4Moe, Some(q), None, None, None)
         }
         ArchConfig::Inkling2Loop(tc) => {
             let cfg = (**tc).clone();
@@ -161,15 +161,28 @@ pub fn collect_inputs(
                 derived_layers,
                 dspark_derived,
             };
-            (PlanArch::Inkling2Loop, None, Some(i), None)
+            (PlanArch::Inkling2Loop, None, Some(i), None, None)
         }
-        ArchConfig::NemoChonk(tc) => (PlanArch::NemoChonk, None, None, Some((**tc).clone())),
+        ArchConfig::NemoChonk(tc) => {
+            let vision = match &model_cfg.vision {
+                Some(VisionArchConfig::Nemo(v)) => Some(v.clone()),
+                Some(_) => return Err("NemoChonk plan received a non-NemoChonk vision_config".into()),
+                None => None,
+            };
+            (PlanArch::NemoChonk, None, None, Some((**tc).clone()), vision)
+        }
     };
 
     // Drafter resolution for the plan.  A DFlash2 checkpoint's header is read
     // (no payload); a missing weight file leaves no drafter footprint.
     let drafter = match arch {
-        PlanArch::NemoChonk => DrafterInfo::Off,
+        PlanArch::NemoChonk => {
+            if req.include_mtp && nemo.as_ref().is_some_and(|n| n.mtp_layers > 0) {
+                DrafterInfo::CheckpointOwn
+            } else {
+                DrafterInfo::Off
+            }
+        }
         PlanArch::Qwen4Moe => {
             let wants_dflash = matches!(req.drafter, Some(Kind::Dflash2(_))) || req.dflash_dir.is_some();
             if wants_dflash {
@@ -216,7 +229,13 @@ pub fn collect_inputs(
 
     // Coded copy projections: metadata only.
     let coded = match arch {
-        PlanArch::NemoChonk => CodedInfo::none(),
+        PlanArch::NemoChonk => {
+            let cfg = nemo.as_ref().ok_or("missing NemoChonk config")?;
+            let st = crate::arch::nemochonk::runner::plan_coded(store, cfg, coded_mode());
+            let dense_rows = st.packer_rows_dense().rows().to_vec();
+            let requested = !dense_rows.is_empty();
+            CodedInfo { both_rows: dense_rows.clone(), dense_rows, requested }
+        }
         PlanArch::Qwen4Moe => {
             let mode = coded_mode();
             let tc = qwen.as_ref().map(|q| &q.cfg).ok_or("missing QwenInfo")?;
@@ -237,10 +256,12 @@ pub fn collect_inputs(
 
     let mut assumptions = req.assumptions.clone();
     if let Some(inv) = store.nemo_inventory() {
-        assumptions.push(format!(
-            "NemoChonk does not support packed vision ({} B) or MTP ({} B) weights yet; prefix snapshots are deferred",
-            inv.vision_bytes, inv.mtp_bytes
-        ));
+        if matches!(&drafter, DrafterInfo::Off) && inv.mtp_bytes > 0 {
+            assumptions.push(format!(
+                "NemoChonk MTP weights ({} B) are loaded only when the MTP drafter is on",
+                inv.mtp_bytes
+            ));
+        }
     }
     if let Some(p) = &req.weights_partial {
         assumptions.push(p.clone());
@@ -274,6 +295,7 @@ pub fn collect_inputs(
         qwen,
         inkling,
         nemo,
+        nemo_vision,
         assumptions,
     })
 }

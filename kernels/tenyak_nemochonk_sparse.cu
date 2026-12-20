@@ -127,11 +127,6 @@ __global__ void k_nemo_layer_norm(const bf16 *__restrict__ x, const bf16 *__rest
     }
 }
 
-__device__ __forceinline__ float e4m3_one(uint8_t c) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3);
-    return __half2float(*reinterpret_cast<const __half *>(&h));
-}
-
 __device__ __forceinline__ float e8m0_val(uint8_t e) {
     if (e == 0) return ldexpf(1.f, -127);
     return __uint_as_float((uint32_t)e << 23);
@@ -139,14 +134,20 @@ __device__ __forceinline__ float e8m0_val(uint8_t e) {
 
 // The indexer query projection preserves ascending-K accumulation so BF16
 // rounding keeps the FP8 query codes and the selection cutoff stable.
-template <int MR, int NC, int Threads>
+template <int MR, int NC, int Threads, int BK>
 __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
     const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
     const uint8_t *__restrict__ wq, const uint8_t *__restrict__ ws,
     bf16 *__restrict__ out, int M, int N, int K) {
-    constexpr int BK = 64;
-    __shared__ __align__(16) uint8_t swq[NC][BK];
-    __shared__ uint8_t sws[NC][2];
+    constexpr int VChunks = BK / 16;
+    constexpr int SChunks = BK / 32;
+    static_assert(MR == 1 || BK == 64);
+    // Pad each decode weight row by 16 bytes so the compute threads read
+    // distinct shared-memory banks across NC; prefill uses the compact layout.
+    constexpr int SWQ = BK + (MR == 1 ? 16 : 0);
+    constexpr int SWS = SChunks + (MR == 1 ? 1 : 0);
+    __shared__ __align__(16) uint8_t swq[NC][SWQ];
+    __shared__ uint8_t sws[NC][SWS];
     __shared__ float sx[MR][BK];
     const int tid = threadIdx.x;
     const int m0 = blockIdx.x * MR;
@@ -157,20 +158,23 @@ __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
     float sum[MR] = {};
     for (int k0 = 0; k0 < K; k0 += BK) {
         const int ks0 = k0 >> 5;
-        for (int idx = tid; idx < nc * 4; idx += Threads) {
-            const int n = idx >> 2, ch = idx & 3;
-            *reinterpret_cast<uint4 *>(&swq[n][ch * 16]) =
-                *reinterpret_cast<const uint4 *>(wq + (size_t)(n0 + n) * K + k0 + ch * 16);
+        for (int idx = tid; idx < nc * VChunks; idx += Threads) {
+            const int n = idx / VChunks, ch = idx % VChunks;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (k0 + ch * 16 < K)
+                v = *reinterpret_cast<const uint4 *>(
+                    wq + (size_t)(n0 + n) * K + k0 + ch * 16);
+            *reinterpret_cast<uint4 *>(&swq[n][ch * 16]) = v;
         }
-        for (int idx = tid; idx < nc * 2; idx += Threads) {
-            const int n = idx >> 1, b = idx & 1;
-            sws[n][b] = ws[(size_t)(n0 + n) * K32 + ks0 + b];
+        for (int idx = tid; idx < nc * SChunks; idx += Threads) {
+            const int n = idx / SChunks, b = idx % SChunks;
+            sws[n][b] = ks0 + b < K32 ? ws[(size_t)(n0 + n) * K32 + ks0 + b] : 0;
         }
-        for (int task = tid; task < MR * 2; task += Threads) {
-            const int r = task >> 1, half = task & 1;
-            const int c0 = half * 32;
-            if (r < nr) {
-                const float sc = e8m0_val(xs[(size_t)(m0 + r) * K32 + ks0 + half]);
+        for (int task = tid; task < MR * SChunks; task += Threads) {
+            const int r = task / SChunks, b = task % SChunks;
+            const int c0 = b * 32;
+            if (r < nr && k0 + c0 < K) {
+                const float sc = e8m0_val(xs[(size_t)(m0 + r) * K32 + ks0 + b]);
                 const uint8_t *src = xq + (size_t)(m0 + r) * K + k0 + c0;
                 const uint4 raw0 = *reinterpret_cast<const uint4 *>(src);
                 const uint4 raw1 = *reinterpret_cast<const uint4 *>(src + 16);
@@ -195,20 +199,37 @@ __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
         }
         __syncthreads();
         if (tid < nc) {
-            const float ws0 = e8m0_val(sws[tid][0]);
-            const float ws1 = e8m0_val(sws[tid][1]);
+            if constexpr (MR == 1) {
+#pragma unroll 1
+                for (int b = 0; b < SChunks; ++b) {
+                    const float ws_ = e8m0_val(sws[tid][b]);
 #pragma unroll
-            for (int c = 0; c < BK; c += 2) {
-                const float ws = c < 32 ? ws0 : ws1;
-                const uint16_t raw =
-                    *reinterpret_cast<const uint16_t *>(&swq[tid][c]);
-                const float2 fw = nemo::fp8x2_to_f32(raw);
-                const float w0 = fw.x * ws, w1 = fw.y * ws;
+                    for (int c = 0; c < 32; c += 2) {
+                        const int j = b * 32 + c;
+                        const uint16_t raw =
+                            *reinterpret_cast<const uint16_t *>(&swq[tid][j]);
+                        const float2 fw = nemo::fp8x2_to_f32(raw);
+                        const float w0 = fw.x * ws_, w1 = fw.y * ws_;
+                        sum[0] = fmaf(sx[0][j], w0, sum[0]);
+                        sum[0] = fmaf(sx[0][j + 1], w1, sum[0]);
+                    }
+                }
+            } else {
+                const float ws0 = e8m0_val(sws[tid][0]);
+                const float ws1 = e8m0_val(sws[tid][1]);
 #pragma unroll
-                for (int r = 0; r < MR; ++r) {
-                    if (r < nr) {
-                        sum[r] = fmaf(sx[r][c], w0, sum[r]);
-                        sum[r] = fmaf(sx[r][c + 1], w1, sum[r]);
+                for (int c = 0; c < BK; c += 2) {
+                    const float ws = c < 32 ? ws0 : ws1;
+                    const uint16_t raw =
+                        *reinterpret_cast<const uint16_t *>(&swq[tid][c]);
+                    const float2 fw = nemo::fp8x2_to_f32(raw);
+                    const float w0 = fw.x * ws, w1 = fw.y * ws;
+#pragma unroll
+                    for (int r = 0; r < MR; ++r) {
+                        if (r < nr) {
+                            sum[r] = fmaf(sx[r][c], w0, sum[r]);
+                            sum[r] = fmaf(sx[r][c + 1], w1, sum[r]);
+                        }
                     }
                 }
             }
@@ -226,11 +247,10 @@ __global__ __launch_bounds__(Threads) void k_nemo_fp8_linear_serial(
 
 // The indexer [wk; weights_proj] projection preserves ascending-K FMA order.
 // Prefill shares each weight tile across 16 rows.
-template <int MR, int NC, int Threads>
+template <int MR, int NC, int Threads, int BK>
 __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w, bf16 *__restrict__ out,
     int M, int N, int K) {
-    constexpr int BK = 64;
     // Stride 68 bf16 (136 B) keeps sw[tid][c] at two banks per row and 8-byte
     // aligned for vector stores; no 32-way bank conflict.
     constexpr int SW = BK + 4;
@@ -244,14 +264,14 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
         const int nk = min(BK, K - k0);
         if (nk == BK) {
             for (int idx = tid; idx < MR * (BK / 8); idx += Threads) {
-                const int r = idx >> 3, ch = idx & 7;
+                const int r = idx / (BK / 8), ch = idx % (BK / 8);
                 const uint4 v = r < nr
                     ? *reinterpret_cast<const uint4 *>(x + (size_t)(m0 + r) * K + k0 + ch * 8)
                     : make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(&sx[r][ch * 8]) = v;
             }
             for (int idx = tid; idx < nc * (BK / 8); idx += Threads) {
-                const int n = idx >> 3, ch = idx & 7;
+                const int n = idx / (BK / 8), ch = idx % (BK / 8);
                 const uint4 v = *reinterpret_cast<const uint4 *>(
                     w + (size_t)(n0 + n) * K + k0 + ch * 8);
                 uint2 *dst = reinterpret_cast<uint2 *>(&sw[n][ch * 8]);
@@ -270,7 +290,8 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
         }
         __syncthreads();
         if (tid < nc) {
-#pragma unroll
+            constexpr int Unroll = BK <= 64 ? BK : 8;
+#pragma unroll Unroll
             for (int c = 0; c < BK; ++c) {
                 const float wv = ty_to_f(sw[tid][c]);
 #pragma unroll
@@ -285,6 +306,56 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
             out[(size_t)(m0 + r) * N + n0 + tid] = ty_to_b(sum[r]);
     }
 }
+
+// The k LayerNorm -> bf16 -> FP8 indexer row, done by one warp.
+__device__ __forceinline__ void indexer_key_row(const bf16 *__restrict__ kw,
+                                                const bf16 *__restrict__ k_norm_w,
+                                                const bf16 *__restrict__ k_norm_b,
+                                                uint8_t *__restrict__ row, int lane) {
+    float vals[8];
+    if (lane < 16) {
+        for (int i = 0; i < 8; ++i) vals[i] = ty_to_f(kw[i * 16 + lane]);
+    } else {
+        for (int i = 0; i < 8; ++i) vals[i] = 0.f;
+    }
+    float sum = 0.f;
+    if (lane < 16)
+        for (int i = 0; i < 8; ++i) sum = __fadd_rn(sum, vals[i]);
+    const float total = reduce_v4u4_lane(sum, lane);
+    const float mean = __fdiv_rn(total, (float)IdxD);
+    float var = 0.f;
+    if (lane < 16) {
+        for (int i = 0; i < 8; ++i) {
+            const float d = __fsub_rn(vals[i], mean);
+            var = __fadd_rn(var, __fmul_rn(d, d));
+        }
+    }
+    const float vsum = reduce_v4u4_lane(var, lane);
+    const float inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(vsum, (float)IdxD), 1e-6f)));
+    float y[8];
+    float amax = 0.f;
+    if (lane < 16) {
+        for (int i = 0; i < 8; ++i) {
+            const int idx = i * 16 + lane;
+            const float d = __fsub_rn(vals[i], mean);
+            const float n = __fmul_rn(__fmul_rn(d, inv), ty_to_f(k_norm_w[idx]));
+            y[i] = bf16_round(__fadd_rn(n, ty_to_f(k_norm_b[idx])));
+            amax = fmaxf(amax, fabsf(y[i]));
+        }
+    }
+    amax = warp_max(amax);
+    const uint32_t sb = pow2_scale_bits(amax);
+    const float invs = inv_scale_of(sb);
+    if (lane < 16) {
+        for (int i = 0; i < 8; ++i) {
+            const int idx = i * 16 + lane;
+            const float qv = fminf(fmaxf(y[i] * invs, -448.f), 448.f);
+            row[idx] = (uint8_t)__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3);
+        }
+        if (lane == 0) *reinterpret_cast<float *>(row + IdxD) = __uint_as_float(sb);
+    }
+}
+
 // One block per row: four warps quantise q per (row, head) and one warp does
 // the k LayerNorm -> bf16 -> FP8 row.
 __global__ __launch_bounds__(160) void k_nemo_indexer_prep(
@@ -319,50 +390,16 @@ __global__ __launch_bounds__(160) void k_nemo_indexer_prep(
             scaled_w[(size_t)r * IdxHeads + warp] = wraw * scale * WeightScale;
         }
     } else if (warp == IdxHeads) {
-        float vals[8];
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) vals[i] = ty_to_f(kw[i * 16 + lane]);
-        } else {
-            for (int i = 0; i < 8; ++i) vals[i] = 0.f;
-        }
-        float sum = 0.f;
-        if (lane < 16)
-            for (int i = 0; i < 8; ++i) sum = __fadd_rn(sum, vals[i]);
-        const float total = reduce_v4u4_lane(sum, lane);
-        const float mean = __fdiv_rn(total, (float)IdxD);
-        float var = 0.f;
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) {
-                const float d = __fsub_rn(vals[i], mean);
-                var = __fadd_rn(var, __fmul_rn(d, d));
-            }
-        }
-        const float vsum = reduce_v4u4_lane(var, lane);
-        const float inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(vsum, (float)IdxD), 1e-6f)));
-        float y[8];
-        float amax = 0.f;
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) {
-                const int idx = i * 16 + lane;
-                const float d = __fsub_rn(vals[i], mean);
-                const float n = __fmul_rn(__fmul_rn(d, inv), ty_to_f(k_norm_w[idx]));
-                y[i] = bf16_round(__fadd_rn(n, ty_to_f(k_norm_b[idx])));
-                amax = fmaxf(amax, fabsf(y[i]));
-            }
-        }
-        amax = warp_max(amax);
-        const uint32_t sb = pow2_scale_bits(amax);
-        const float invs = inv_scale_of(sb);
-        uint8_t *row = index_rows + (size_t)r * IndexRow;
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) {
-                const int idx = i * 16 + lane;
-                const float qv = fminf(fmaxf(y[i] * invs, -448.f), 448.f);
-                row[idx] = (uint8_t)__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3);
-            }
-            if (lane == 0) *reinterpret_cast<float *>(row + IdxD) = __uint_as_float(sb);
-        }
+        indexer_key_row(kw, k_norm_w, k_norm_b, index_rows + (size_t)r * IndexRow, lane);
     }
+}
+
+// Fill-only: the k row of indexer_prep, for rows whose query never runs.
+__global__ __launch_bounds__(32) void k_nemo_indexer_prep_k(
+    const bf16 *__restrict__ kw_lin, const bf16 *__restrict__ k_norm_w,
+    const bf16 *__restrict__ k_norm_b, uint8_t *__restrict__ index_rows) {
+    const size_t r = blockIdx.x;
+    indexer_key_row(kw_lin + r * 132, k_norm_w, k_norm_b, index_rows + r * IndexRow, threadIdx.x);
 }
 
 // One block (128 threads) per row: FP8 KV row uses four warps, one per
@@ -1134,11 +1171,11 @@ extern "C" int ty_nemo_fp8_linear_serial(const void *xq, const void *xs, const v
     const auto s = (cudaStream_t)stream;
     // Keep the ascending-K fma order; tile rows and output channels for reuse.
     if (M <= TY_ROW_INVARIANT_MAX_T) {
-        k_nemo_fp8_linear_serial<1, 128, 128><<<dim3(M, (N + 127) / 128), 128, 0, s>>>(
+        k_nemo_fp8_linear_serial<1, 16, 128, 1024><<<dim3(M, (N + 15) / 16), 128, 0, s>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
             (const uint8_t *)ws, (bf16 *)out, M, N, K);
     } else {
-        k_nemo_fp8_linear_serial<64, 256, 256><<<dim3((M + 63) / 64, (N + 255) / 256), 256, 0, s>>>(
+        k_nemo_fp8_linear_serial<64, 256, 256, 64><<<dim3((M + 63) / 64, (N + 255) / 256), 256, 0, s>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const uint8_t *)wq,
             (const uint8_t *)ws, (bf16 *)out, M, N, K);
     }
@@ -1154,10 +1191,10 @@ extern "C" int ty_nemo_bf16_linear_serial(const void *x, const void *w, void *ou
     // block (sum[16] stays in registers) and reads the 132-row weight matrix
     // from L2 each time.
     if (M <= TY_ROW_INVARIANT_MAX_T) {
-        k_nemo_bf16_linear_serial<1, 32, 64><<<dim3(M, (N + 31) / 32), 64, 0, s>>>(
+        k_nemo_bf16_linear_serial<1, 16, 256, 1024><<<dim3(M, (N + 15) / 16), 256, 0, s>>>(
             (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
     } else {
-        k_nemo_bf16_linear_serial<16, 136, 160><<<dim3((M + 15) / 16, 1), 160, 0, s>>>(
+        k_nemo_bf16_linear_serial<16, 136, 160, 64><<<dim3((M + 15) / 16, 1), 160, 0, s>>>(
             (const bf16 *)x, (const bf16 *)w, (bf16 *)out, M, N, K);
     }
     return (int)cudaGetLastError();
@@ -1179,6 +1216,16 @@ extern "C" int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const
     k_nemo_indexer_prep<<<rows, 160, 0, (cudaStream_t)stream>>>(
         (const bf16 *)q_lin, (const bf16 *)kw_lin, (const bf16 *)k_norm_w,
         (const bf16 *)k_norm_b, (uint8_t *)q_fp8, (float *)scaled_w,
+        (uint8_t *)index_rows);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_indexer_prep_k(const void *kw_lin, const void *k_norm_w,
+                                      const void *k_norm_b, void *index_rows, int rows,
+                                      void *stream) {
+    if (rows <= 0) return 0;
+    k_nemo_indexer_prep_k<<<rows, 32, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)kw_lin, (const bf16 *)k_norm_w, (const bf16 *)k_norm_b,
         (uint8_t *)index_rows);
     return (int)cudaGetLastError();
 }

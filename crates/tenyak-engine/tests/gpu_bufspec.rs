@@ -237,7 +237,7 @@ fn nemo_state_pool_allocates_its_table() {
     use tenyak_engine::arch::nemochonk::{StatePlan, StatePool};
 
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../refdata/nemochonk/tiny");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../refdata/nemochonk/tiny-mtp");
     let tenyak_model::ArchConfig::NemoChonk(cfg) =
         tenyak_model::ModelConfig::from_dir(&dir).expect("tiny NemoChonk config").arch
     else {
@@ -247,7 +247,7 @@ fn nemo_state_pool_allocates_its_table() {
         for paged in [false, true] {
             let plan = StatePlan::new(&cfg, 2, 4096, paged, dtype).expect("NemoChonk plan");
             let pool = StatePool::build(&cfg, &plan).expect("NemoChonk pool");
-            let table = plan.specs(&cfg, plan.slots, paged);
+            let table = plan.specs(&cfg);
             table.validate().expect("NemoChonk table");
             let live = pool.buffers();
             assert_eq!(live.len(), table.rows().len());

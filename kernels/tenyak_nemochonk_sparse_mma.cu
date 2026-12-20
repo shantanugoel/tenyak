@@ -14,29 +14,29 @@ constexpr int IdxHeads = 4;
 constexpr int IdxD = 128;
 constexpr int TileKeys = 64;
 
-// Prefill indexer scorer: a block owns 64 queries and a chunk of 64-key tiles.
+// Prefill indexer scorer: a block owns SBM queries and a chunk of 64-key tiles.
 // Q is (query, head) rows against key rows on MXFP8 tensor cores; q scale is
 // folded into scaled_w, the k row's scale exponent is the B block scale.
-constexpr int SBM = 64;
 constexpr int SBN = 64;
-constexpr int SROW = 144; // 128 bytes + 16 pad
-constexpr int SNWM = 4;
-constexpr int SNWN = 2;
 constexpr int SNT = 256;
-constexpr int SWM = SBM / SNWM; // 16 -> MI 1
-constexpr int SWN = SBN / SNWN; // 32 -> NI 4
-constexpr int SNI = SWN / 8;
+constexpr int SROW = 144; // 128 bytes + 16 pad
 
-__host__ __device__ __forceinline__ size_t score_prefill_smem() {
-    return (size_t)IdxHeads * SBM * SROW + (size_t)2 * SBN * SROW + (size_t)2 * SBN * 8 +
-           (size_t)8 * SBM * sizeof(float);
+__host__ __device__ __forceinline__ size_t score_prefill_smem(int sbm) {
+    return (size_t)IdxHeads * sbm * SROW + (size_t)2 * SBN * SROW + (size_t)2 * SBN * 8 +
+           (size_t)8 * sbm * sizeof(float);
 }
 
+template <int SBM>
 __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
     const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
     const uint8_t *__restrict__ index_base, float *__restrict__ scores,
     unsigned *__restrict__ tmax, int nrows, int pos0, int max_vis, int ntiles, int chunk_tiles,
     int score_stride, int ntile_max) {
+    constexpr int SNWM = SBM / 16;
+    constexpr int SNWN = SNT / 32 / SNWM;
+    constexpr int SWM = SBM / SNWM; // 16 -> MI 1
+    constexpr int SWN = SBN / SNWN;
+    constexpr int SNI = SWN / 8;
     const int chunk = blockIdx.y;
     const int tile_start = chunk * chunk_tiles;
     const int tile_end = min(ntiles, tile_start + chunk_tiles);
@@ -200,7 +200,7 @@ __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
             mhi = fmaxf(mhi, __shfl_xor_sync(0xffffffffu, mhi, 1));
             mhi = fmaxf(mhi, __shfl_xor_sync(0xffffffffu, mhi, 2));
             if (tig == 0) {
-                const int st = wn * 4 + ni;
+                const int st = wn * SNI + ni;
                 sMax[st * SBM + m_lo] = mlo;
                 sMax[st * SBM + m_hi] = mhi;
             }
@@ -428,6 +428,328 @@ __device__ __forceinline__ void attn_pv(AttnSmem &s, float (&o)[8][4]) {
     __syncthreads();
 }
 
+// ---------------------------------------------------------------- prefill union
+
+// A block owns UR adjacent query rows.  Neighbouring rows select mostly the
+// same positions, so the block walks the union of their selections once in
+// position order, 32 keys at a time, loading each key row once; each warp owns
+// one token's 16 query heads and compacts that token's selected entries out of
+// the union tile before QK/PV.  k_nemo_union_pos builds each group's sorted union
+// from the sorted selections.
+constexpr int UR = 8;
+constexpr int UKT = 32;
+constexpr int UD = AttnD;
+constexpr int UThreads = UR * 32;
+
+__device__ __forceinline__ int uoff(int row, int chunk) {
+    return row * UD + ((chunk ^ (row & 7)) << 3);
+}
+
+__device__ __forceinline__ unsigned upack(float lo, float hi) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<unsigned *>(&v);
+}
+
+__global__ void k_nemo_union_pos(const int *__restrict__ selected, int rows, int idx_width,
+                                 int *__restrict__ upos, int *__restrict__ ucount,
+                                 int group_stride) {
+    const int g = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int r0 = g * UR;
+    int idx = 0;
+    int head = INT_MAX;
+    if (lane < UR) {
+        const int row = r0 + lane;
+        if (row < rows) {
+            const int v = selected[(size_t)row * idx_width];
+            head = v >= 0 ? v : INT_MAX;
+        }
+    }
+    int *out = upos + (size_t)g * group_stride;
+    int n = 0;
+    for (;;) {
+        int mn = head;
+        mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 1));
+        mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 2));
+        mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 4));
+        mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 8));
+        mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 16));
+        if (mn == INT_MAX) break;
+        if (lane == 0) out[n] = mn;
+        ++n;
+        if (lane < UR && head == mn) {
+            ++idx;
+            const int row = r0 + lane;
+            int v = -1;
+            if (row < rows && idx < idx_width) {
+                v = selected[(size_t)row * idx_width + idx];
+            }
+            head = v >= 0 ? v : INT_MAX;
+        }
+    }
+    if (lane == 0) ucount[g] = n;
+}
+
+__host__ __device__ __forceinline__ size_t union_smem_bytes() {
+    return ((size_t)2 * UKT * UD * sizeof(bf16) + (size_t)UKT * 4 + (size_t)UR * UKT * 4 + 255) &
+           ~(size_t)15;
+}
+
+template <bool FP8>
+__global__ __launch_bounds__(UThreads) void k_nemo_attn_union(
+    const bf16 *__restrict__ q, const void *__restrict__ kv, const void *__restrict__ k_bank,
+    const void *__restrict__ v_bank, long long slot_bytes, int slot,
+    const int *__restrict__ selected, const int *__restrict__ upos,
+    const int *__restrict__ ucount, int group_stride, bf16 *__restrict__ out, int rows,
+    int idx_width) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    bf16 *sK = (bf16 *)smem;
+    bf16 *sV = sK + UKT * UD;
+    int *sPos = (int *)(sV + UKT * UD);
+    int *sLst = sPos + UKT;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int gid = lane >> 2;
+    const int q4 = lane & 3;
+    const int g = blockIdx.x;
+    const int r0 = g * UR;
+    const int row = r0 + warp;
+    const bool active = row < rows;
+    const int srow = active ? row : rows - 1;
+    const int n = ucount[g];
+    const int ntiles = (n + UKT - 1) / UKT;
+    const int *up = upos + (size_t)g * group_stride;
+
+    // Q fragments: 16 heads of this warp's token as m16 rows.
+    const bf16 *qa = q + ((size_t)srow * 16 + gid) * UD;
+    const bf16 *qb = q + ((size_t)srow * 16 + gid + 8) * UD;
+    unsigned qf[16][4];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        const int col = kk * 16 + 2 * q4;
+        qf[kk][0] = *reinterpret_cast<const unsigned *>(qa + col);
+        qf[kk][1] = *reinterpret_cast<const unsigned *>(qb + col);
+        qf[kk][2] = *reinterpret_cast<const unsigned *>(qa + col + 8);
+        qf[kk][3] = *reinterpret_cast<const unsigned *>(qb + col + 8);
+    }
+
+    float o[32][4];
+#pragma unroll
+    for (int d = 0; d < 32; ++d)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) o[d][e] = 0.f;
+    float m0 = -CUDART_INF_F, m1 = -CUDART_INF_F, l0 = 0.f, l1 = 0.f;
+
+    const uint8_t *kvslot = (const uint8_t *)kv + (size_t)slot * (size_t)slot_bytes;
+    const bf16 *kb = (const bf16 *)k_bank + ((size_t)slot * (size_t)slot_bytes) / 2;
+    const bf16 *vb = (const bf16 *)v_bank + ((size_t)slot * (size_t)slot_bytes) / 2;
+    int sel_ptr = 0;
+    const float scale_log2 = (1.f / 16.f) * 1.4426950408889634f;
+
+    for (int tile = 0; tile < ntiles; ++tile) {
+        if (tid < UKT) {
+            const int e = tile * UKT + tid;
+            sPos[tid] = e < n ? up[e] : -1;
+        }
+        __syncthreads();
+
+        if constexpr (FP8) {
+            for (int it = 0; it < UKT / UR; ++it) {
+                const int r = warp * (UKT / UR) + it;
+                const int p = sPos[r];
+                const bool ok = p >= 0;
+                const size_t roff = (size_t)(ok ? p : 0) * 528;
+                const uint4 raw = ok ? *reinterpret_cast<const uint4 *>(kvslot + roff + lane * 16)
+                                     : make_uint4(0, 0, 0, 0);
+                const bool isv = lane >= 16;
+                const int l = lane & 15;
+                const int blk = l >> 3;
+                const float sc = ok ? *reinterpret_cast<const float *>(
+                                           kvslot + roff + 512 + (isv ? 8 : 0) + blk * 4)
+                                    : 0.f;
+                const uint32_t wv[4] = {raw.x, raw.y, raw.z, raw.w};
+                uint32_t outw[8];
+#pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const float2 lo = nemo::fp8x2_to_f32((uint16_t)(wv[wi] & 0xffffu));
+                    const float2 hi = nemo::fp8x2_to_f32((uint16_t)(wv[wi] >> 16));
+                    const __nv_bfloat162 p0 = __floats2bfloat162_rn(lo.x * sc, lo.y * sc);
+                    const __nv_bfloat162 p1 = __floats2bfloat162_rn(hi.x * sc, hi.y * sc);
+                    outw[2 * wi] = *reinterpret_cast<const uint32_t *>(&p0);
+                    outw[2 * wi + 1] = *reinterpret_cast<const uint32_t *>(&p1);
+                }
+                bf16 *base = isv ? sV : sK;
+                *reinterpret_cast<uint4 *>(base + uoff(r, 2 * l)) =
+                    *reinterpret_cast<const uint4 *>(outw);
+                *reinterpret_cast<uint4 *>(base + uoff(r, 2 * l + 1)) =
+                    *reinterpret_cast<const uint4 *>(outw + 4);
+            }
+            __syncthreads();
+        } else {
+            for (int it = 0; it < UKT / UR; ++it) {
+                const int r = warp * (UKT / UR) + it;
+                const int p = sPos[r];
+                const bool ok = p >= 0;
+                const int sp = ok ? p : 0;
+                ty_cp_async_16(sK + uoff(r, lane), kb + (size_t)sp * UD + lane * 8, ok);
+                ty_cp_async_16(sV + uoff(r, lane), vb + (size_t)sp * UD + lane * 8, ok);
+            }
+            ty_cp_async_commit();
+            ty_cp_async_wait<0>();
+            __syncthreads();
+        }
+
+        if (active) {
+            // Which entries of this union tile are in this row's selected list?
+            const int u = sPos[lane];
+            int selv = INT_MAX;
+            if (sel_ptr + lane < idx_width) {
+                const int sv = selected[(size_t)srow * idx_width + sel_ptr + lane];
+                if (sv >= 0) selv = sv;
+            }
+            bool found = false;
+            int lo = 0, hi = 32;
+#pragma unroll
+            for (int it = 0; it < 6; ++it) {
+                int mid = (lo + hi) >> 1;
+                if (mid > 31) mid = 31;
+                const int val = __shfl_sync(0xffffffffu, selv, mid);
+                if (lo < hi) {
+                    if (u >= 0 && val < u) lo = mid + 1;
+                    else hi = mid;
+                }
+            }
+            {
+                const int idx = lo < 32 ? lo : 0;
+                const int val = __shfl_sync(0xffffffffu, selv, idx);
+                if (u >= 0 && lo < 32) found = val == u;
+            }
+            const unsigned mask = __ballot_sync(0xffffffffu, found);
+            const int c = __popc(mask);
+            sel_ptr += c;
+            int *lst = sLst + warp * UKT;
+            const bool sel_l = (mask >> lane) & 1u;
+            if (sel_l) lst[__popc(mask & ((1u << lane) - 1u))] = lane;
+            __syncwarp();
+
+            if (c > 0) {
+                const int nj = (c + 7) >> 3;
+                const int nk2 = (c + 15) >> 4;
+                int krow[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int sl = 8 * j + (lane & 7);
+                    krow[j] = sl < c ? lst[sl] : 0;
+                }
+                float sc[4][4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) sc[j][e] = 0.f;
+#pragma unroll
+                for (int kk2 = 0; kk2 < 8; ++kk2) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (j < nj) {
+                            unsigned b0, b1, b2, b3;
+                            const int ch = 4 * kk2 + (lane >> 3);
+                            ty_ldmatrix_x4(b0, b1, b2, b3, sK + uoff(krow[j], ch));
+                            ty_mma_m16n8k16_bf16(sc[j], qf[2 * kk2], b0, b1);
+                            ty_mma_m16n8k16_bf16(sc[j], qf[2 * kk2 + 1], b2, b3);
+                        }
+                    }
+                }
+                float mx0 = -CUDART_INF_F, mx1 = -CUDART_INF_F;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int sl = 8 * j + 2 * q4 + e;
+                        const bool ok = sl < c;
+                        const float s0 = ok ? sc[j][e] * scale_log2 : -CUDART_INF_F;
+                        const float s1 = ok ? sc[j][2 + e] * scale_log2 : -CUDART_INF_F;
+                        sc[j][e] = s0;
+                        sc[j][2 + e] = s1;
+                        mx0 = fmaxf(mx0, s0);
+                        mx1 = fmaxf(mx1, s1);
+                    }
+                }
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+                const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
+                const float mu0 = (mn0 == -CUDART_INF_F) ? 0.f : mn0;
+                const float mu1 = (mn1 == -CUDART_INF_F) ? 0.f : mn1;
+                const float csc0 = exp2f(m0 - mu0), csc1 = exp2f(m1 - mu1);
+                m0 = mn0;
+                m1 = mn1;
+                float ls0 = 0.f, ls1 = 0.f;
+                unsigned pa[2][4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float p0 = exp2f(sc[j][0] - mu0);
+                    const float p1 = exp2f(sc[j][1] - mu0);
+                    const float p2 = exp2f(sc[j][2] - mu1);
+                    const float p3 = exp2f(sc[j][3] - mu1);
+                    ls0 += p0 + p1;
+                    ls1 += p2 + p3;
+                    const unsigned lo = upack(p0, p1);
+                    const unsigned hi = upack(p2, p3);
+                    pa[j >> 1][(j & 1) * 2 + 0] = lo;
+                    pa[j >> 1][(j & 1) * 2 + 1] = hi;
+                }
+                l0 = l0 * csc0 + ls0;
+                l1 = l1 * csc1 + ls1;
+#pragma unroll
+                for (int d = 0; d < 32; ++d) {
+                    o[d][0] *= csc0;
+                    o[d][1] *= csc0;
+                    o[d][2] *= csc1;
+                    o[d][3] *= csc1;
+                }
+#pragma unroll
+                for (int j2 = 0; j2 < 2; ++j2) {
+                    if (j2 < nk2) {
+                        const int mi = lane >> 3;
+                        const int sl = 16 * j2 + (mi & 1) * 8 + (lane & 7);
+                        const int vrow = sl < c ? lst[sl] : 0;
+#pragma unroll
+                        for (int d = 0; d < 32; d += 2) {
+                            unsigned b0, b1, b2, b3;
+                            const int ch = d + (mi >> 1);
+                            ty_ldmatrix_x4_trans(b0, b1, b2, b3, sV + uoff(vrow, ch));
+                            ty_mma_m16n8k16_bf16(o[d], pa[j2], b0, b1);
+                            ty_mma_m16n8k16_bf16(o[d + 1], pa[j2], b2, b3);
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+        const float i0 = l0 > 0.f ? 1.f / l0 : 0.f;
+        const float i1 = l1 > 0.f ? 1.f / l1 : 0.f;
+        bf16 *oa = out + ((size_t)srow * 16 + gid) * UD;
+        bf16 *ob = out + ((size_t)srow * 16 + gid + 8) * UD;
+#pragma unroll
+        for (int d = 0; d < 32; ++d) {
+            const __nv_bfloat162 v0 = __floats2bfloat162_rn(o[d][0] * i0, o[d][1] * i0);
+            const __nv_bfloat162 v1 = __floats2bfloat162_rn(o[d][2] * i1, o[d][3] * i1);
+            *reinterpret_cast<__nv_bfloat162 *>(oa + 8 * d + 2 * q4) = v0;
+            *reinterpret_cast<__nv_bfloat162 *>(ob + 8 * d + 2 * q4) = v1;
+        }
+    }
+}
 __device__ __forceinline__ void attn_store_prefill(const AttnSmem &s, float (&o)[8][4],
                                                    bf16 *out, int row) {
     const int tid = threadIdx.x;
@@ -444,34 +766,7 @@ __device__ __forceinline__ void attn_store_prefill(const AttnSmem &s, float (&o)
             __floats2bfloat162_rn(o[t][2] * inv_hi, o[t][3] * inv_hi);
     }
 }
-} // namespace
-
-extern "C" int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w,
-                                     const void *index_layer, long long index_slot_bytes, int slot,
-                                     int pos0, int nrows, int max_vis, int ntiles, int chunk_tiles,
-                                     float *scores, int *tmax, int score_stride, int ntile_max,
-                                     void *stream) {
-    if (nrows <= 0 || ntiles <= 0) return 0;
-    if (chunk_tiles <= 0) return -1;
-    const int qblocks = (nrows + SBM - 1) / SBM;
-    const int chunks = (ntiles + chunk_tiles - 1) / chunk_tiles;
-    const size_t smem = score_prefill_smem();
-    static bool attr = false;
-    if (!attr) {
-        TY_CHECK(cudaFuncSetAttribute(k_nemo_score_prefill,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-        attr = true;
-    }
-    const uint8_t *index_base =
-        (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
-    k_nemo_score_prefill<<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
-        (const uint8_t *)q_fp8, scaled_w, index_base, scores,
-        reinterpret_cast<unsigned *>(tmax), nrows, pos0, max_vis, ntiles, chunk_tiles, score_stride,
-        ntile_max);
-    return (int)cudaGetLastError();
-}
-
-__global__ __launch_bounds__(AttnNT) void k_nemo_attn_prefill(
+__global__ __launch_bounds__(AttnNT) void k_nemo_attn_prefill_row(
     const bf16 *__restrict__ q, const void *__restrict__ kv_cache,
     const void *__restrict__ k_cache, const void *__restrict__ v_cache, long long slot_bytes,
     const int *__restrict__ selected, bf16 *__restrict__ out, int rows, int idx_width, int fp8_kv,
@@ -522,6 +817,43 @@ __global__ __launch_bounds__(AttnNT) void k_nemo_attn_prefill(
         attn_pv(s, o);
     }
     attn_store_prefill(s, o, out, row);
+}
+
+} // namespace
+
+template <int SBM>
+static int launch_score_prefill(const uint8_t *q_fp8, const float *scaled_w,
+                                const uint8_t *index_base, float *scores, int *tmax, int nrows,
+                                int pos0, int max_vis, int ntiles, int score_stride,
+                                int ntile_max, void *stream) {
+    const int qblocks = (nrows + SBM - 1) / SBM;
+    const int chunks = min((96 + qblocks - 1) / qblocks, ntiles);
+    const int chunk_tiles = (ntiles + chunks - 1) / chunks;
+    const size_t smem = score_prefill_smem(SBM);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_score_prefill<SBM>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        attr = true;
+    }
+    k_nemo_score_prefill<SBM><<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
+        q_fp8, scaled_w, index_base, scores, reinterpret_cast<unsigned *>(tmax), nrows, pos0,
+        max_vis, ntiles, chunk_tiles, score_stride, ntile_max);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w,
+                                     const void *index_layer, long long index_slot_bytes, int slot,
+                                     int pos0, int nrows, int max_vis, int ntiles,
+                                     float *scores, int *tmax, int score_stride, int ntile_max,
+                                     void *stream) {
+    if (nrows <= 0 || ntiles <= 0) return 0;
+    const uint8_t *index_base =
+        (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
+    // Near 1M positions a score batch is under 32 rows: a 64-row query tile would be half empty.
+    const auto launch = nrows <= 32 ? launch_score_prefill<32> : launch_score_prefill<64>;
+    return launch((const uint8_t *)q_fp8, scaled_w, index_base, scores, tmax, nrows, pos0, max_vis,
+                  ntiles, score_stride, ntile_max, stream);
 }
 
 __global__ __launch_bounds__(AttnNT) void k_nemo_attn_decode_part(
@@ -629,19 +961,50 @@ __global__ __launch_bounds__(512) void k_nemo_attn_decode_combine(
 extern "C" int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                                          const void *v_bank, long long kv_slot_bytes, int slot,
                                          const int *selected, int rows, int idx_width,
-                                         int fp8_kv, void *out, void *stream) {
+                                         int fp8_kv, void *union_ws, void *out, void *stream) {
     if (rows <= 0) return 0;
-    const size_t smem = attn_smem_bytes();
-    static bool attr = false;
+    if (idx_width <= 0 || union_ws == nullptr) return -1;
     cudaStream_t st = (cudaStream_t)stream;
+    // The tiny reference rounds P to BF16 against the row's maximum. With a single 64-key
+    // window the row kernel does the same, so its goldens match exactly; the union's running
+    // maximum is as accurate but rounds differently.
+    if (idx_width <= 64) {
+        const size_t row_smem = attn_smem_bytes();
+        static bool row_attr = false;
+        if (!row_attr) {
+            TY_CHECK(cudaFuncSetAttribute(k_nemo_attn_prefill_row,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          (int)row_smem));
+            row_attr = true;
+        }
+        k_nemo_attn_prefill_row<<<rows, AttnNT, row_smem, st>>>(
+            (const bf16 *)q, kv, k_bank, v_bank, kv_slot_bytes, selected, (bf16 *)out, rows,
+            idx_width, fp8_kv, slot);
+        return (int)cudaGetLastError();
+    }
+    const int groups = (rows + UR - 1) / UR;
+    const int stride = UR * idx_width;
+    int *upos = (int *)union_ws;
+    int *ucount = upos + (size_t)groups * stride;
+    const size_t smem = union_smem_bytes();
+    static bool attr = false;
     if (!attr) {
-        TY_CHECK(cudaFuncSetAttribute(k_nemo_attn_prefill,
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_attn_union<true>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_attn_union<false>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
         attr = true;
     }
-    k_nemo_attn_prefill<<<rows, AttnNT, smem, st>>>(
-        (const bf16 *)q, kv, k_bank, v_bank, kv_slot_bytes, selected, (bf16 *)out, rows, idx_width,
-        fp8_kv, slot);
+    k_nemo_union_pos<<<groups, 32, 0, st>>>(selected, rows, idx_width, upos, ucount, stride);
+    TY_CHECK(cudaGetLastError());
+    if (fp8_kv)
+        k_nemo_attn_union<true><<<groups, UThreads, smem, st>>>(
+            (const bf16 *)q, kv, k_bank, v_bank, kv_slot_bytes, slot, selected, upos, ucount,
+            stride, (bf16 *)out, rows, idx_width);
+    else
+        k_nemo_attn_union<false><<<groups, UThreads, smem, st>>>(
+            (const bf16 *)q, kv, k_bank, v_bank, kv_slot_bytes, slot, selected, upos, ucount,
+            stride, (bf16 *)out, rows, idx_width);
     return (int)cudaGetLastError();
 }
 

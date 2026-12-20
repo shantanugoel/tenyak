@@ -1,34 +1,11 @@
 """Teacher-forced check of tiny.py's math on real weights against captures of Mistral's fork."""
-import importlib.util, json, sys, torch
+import json, sys, torch
 from safetensors import safe_open
-torch.set_num_threads(8); torch.set_grad_enabled(False)
+
+from refmodel import load_real
+
 TINY, MODEL, CAP = sys.argv[1:4]
-sp = importlib.util.spec_from_file_location("tiny", TINY); T = importlib.util.module_from_spec(sp); sys.modules["tiny"] = T; sp.loader.exec_module(T)
-par = json.load(open(f"{MODEL}/params.json"))
-T.HIDDEN_SIZE, T.VOCAB_SIZE, T.INDEX_TOPK, T.MOE_EXPERTS = 3072, 262144, 2048, 512
-T.DENSE_INTER, T.EXPERT_INTER, T.EXPERT_LATENT = 12288, 4096, 768
-idx = json.load(open(f"{MODEL}/consolidated.safetensors.index.json"))["weight_map"]
-files = {}
-def raw(n):
-    f = idx[n]; files.setdefault(f, safe_open(f"{MODEL}/{f}", "pt")); return files[f].get_tensor(n)
-class W(dict):
-    def __missing__(s, k): s[k] = raw(k); return s[k]
-    def __contains__(s, k): return k in idx
-class Dq(dict):
-    def __init__(s, t): s.t = t
-    def __missing__(s, k): s[k] = T.quantize_weight_mxfp8(s.t[k], s.t[k.replace(".weight", ".qscale_weight")])[1]; return s[k]
-class Ex:
-    def __init__(s, t, p, w): s.t, s.p, s.w = t, p, w
-    def __getitem__(s, e): n = f"{s.p}experts.{e}.{s.w}.weight"; return T.mxfp4_decode(raw(n), raw(n + "_scale"))
-class Exs(dict):
-    def __init__(s, t): s.t = t
-    def __missing__(s, p): s[p] = (Ex(s.t, p, "w1"), Ex(s.t, p, "w2")); return s[p]
-m = object.__new__(T.TinyOracleModel)
-m.t = W(); m.params = par; m.mode = "served"; m.served = True; m.act_dtype = torch.bfloat16
-pat = next(v for v in [par.get("hybrid_layer_pattern")] + [x.get("hybrid_layer_pattern") for x in par.values() if isinstance(x, dict)] if v)
-m.blocks = T.build_block_specs(pat); m.h = 3072; m.vocab = 262144
-m.q_dim, m.k_dim, m.v_dim = 3072, 9216, 4608; m.qkv_dim = 16896; m.sparse_q_dim, m.sparse_kv_dim = 4096, 256
-m.fp8_dq = Dq(m.t); m.experts_dq = Exs(m.t); m._stack_cache = {}
+T, m, raw = load_real(TINY, MODEL)
 cap = safe_open(f"{CAP}/text600.safetensors", "pt")
 g = lambda n: cap.get_tensor("call0." + n)
 def cmp(name, a, b):

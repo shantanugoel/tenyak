@@ -13,10 +13,12 @@
 //!   (`tenyak-tokenize encode`) -- unless the file is nothing but integers
 //!   (`prompt-16k.txt`), which is saved ids like `X.ids`;
 //! * `X.ids`: the ids as saved when the model's tokenizer is Qwen4's (so every
-//!   Qwen4 number and saved reference stays bit-identical) or the checkpoint
-//!   has none (the tiny test models); for any other tokenizer, the sibling
-//!   `X.json` or `X.txt` tokenized instead, and an error when there is none.
-//!   Ids outside the vocabulary are an error, not a panic in a kernel.
+//!   Qwen4 number and saved reference stays bit-identical), when the checkpoint
+//!   has none (the tiny test models), or when a Mistral checkpoint has no
+//!   sibling `X.json` / `X.txt` source (the saved NemoChonk prompt sets); for
+//!   any other tokenizer, the sibling `X.json` or `X.txt` tokenized instead, and
+//!   an error when there is none.  Ids outside the vocabulary are an error, not
+//!   a panic in a kernel.
 //!
 //! Tokenizing `longdoc.json`, `essay.txt` and every `bench/prompts/*.json`
 //! with Qwen4's tokenizer reproduces the saved `.ids` exactly.
@@ -34,9 +36,6 @@ pub struct PromptLoader {
     /// only saved ids can be read, checked against the vocabulary.
     tok: Option<Tokenizer>,
     vocab: usize,
-    /// NemoChonk has no chat template yet; its benchmarks pass saved ids
-    /// tokenized with its own tokenizer (checked against the vocabulary).
-    saved_ids: bool,
 }
 
 impl PromptLoader {
@@ -57,11 +56,7 @@ impl PromptLoader {
         };
         // the unpadded vocabulary: rows past it are padding the logits never
         // carry
-        Ok(Self {
-            tok,
-            vocab: cfg.common.unpadded_vocab_size,
-            saved_ids: !cfg.caps().chat_format.has_chat_template(),
-        })
+        Ok(Self { tok, vocab: cfg.common.unpadded_vocab_size })
     }
 
     pub fn tokenizer(&self) -> Option<&Tokenizer> {
@@ -72,11 +67,9 @@ impl PromptLoader {
     /// tokenizer is Qwen4's (its chat format *and* its vocabulary; the tiny
     /// test tokenizer has the format but 532 tokens), or there is none.
     pub fn takes_saved_ids(&self) -> bool {
-        self.saved_ids
-            || self
-                .tok
-                .as_ref()
-                .is_none_or(|t| t.chat_format() == ChatFormat::Qwen4 && t.vocab_size() == SAVED_IDS_VOCAB)
+        self.tok
+            .as_ref()
+            .is_none_or(|t| t.chat_format() == ChatFormat::Qwen4 && t.vocab_size() == SAVED_IDS_VOCAB)
     }
 
     fn tok(&self, path: &Path) -> Result<&Tokenizer, String> {
@@ -105,6 +98,8 @@ impl PromptLoader {
                 self.chat(&json)?
             } else if txt.is_file() && txt != path && !is_id_list(&txt)? {
                 self.text(&txt)?
+            } else if self.tok.as_ref().is_some_and(|t| t.chat_format() == ChatFormat::Mistral) {
+                read_ids(path)?
             } else {
                 return Err(format!(
                     "{}: saved Qwen4 ids, and no {} or {} source to tokenize for this model",
@@ -307,5 +302,19 @@ mod tests {
         assert!(ids.len() > 1000);
         // saved ids with no source to re-tokenize are refused
         assert!(l.load(&p16).unwrap_err().contains("saved Qwen4 ids"));
+
+        // NemoChonk has its chat template now, so it re-tokenizes the source too.
+        let nemo = r.join("refdata/nemochonk/hf");
+        require(&nemo.join("params.json"));
+        require(&nemo.join("tekken.json"));
+        let l = PromptLoader::new(&nemo).unwrap();
+        assert_eq!(l.tokenizer().expect("mistral tokenizer loaded").chat_format(), ChatFormat::Mistral);
+        assert!(!l.takes_saved_ids());
+        let ids = l.load(&doc).unwrap();
+        assert_ne!(ids, read_ids(&doc).unwrap());
+        assert!(ids.len() > 1000);
+        // a saved Mistral id file with no sibling source is fed as it is
+        let nemo_prompt = require(&r.join("refdata/nemochonk/prompts/write.ids"));
+        assert_eq!(l.load(&nemo_prompt).unwrap(), read_ids(&nemo_prompt).unwrap());
     }
 }

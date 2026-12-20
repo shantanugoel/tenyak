@@ -45,7 +45,8 @@ usage: memplan MODEL_DIR [options]\n\
   --prefix-store-dir DIR     O_DIRECT prefix disk tier (plans the pinned ring; no I/O)\n\
   --prefix-store-gb G        disk tier budget in GiB (default 64 with the directory)\n\
   --vision / --no-vision     plan the vision tower (default: on when the checkpoint has one)\n\
-  --vision-max-patches N     patches the vision tower allocates for (default 4096)\n\
+  --vision-max-patches N     patches the vision tower allocates for (default 4096;\n\
+                             12100 for NemoChonk, its largest image)\n\
   -h, --help                 show this help and exit\n\
 \n\
 Both models plan GPU-free.  The report has an invariant figures section (peaks\n\
@@ -80,7 +81,7 @@ fn main() {
     let mut store_dir: Option<std::path::PathBuf> = None;
     let mut prefix_cache = true;
     let mut vision_flag: Option<bool> = None;
-    let mut vision_patches = 4096usize;
+    let mut vision_patches = None;
     let mut dflash_dir: Option<std::path::PathBuf> = None;
     let mut spec_k: Option<usize> = None;
     let mut i = 1;
@@ -166,7 +167,7 @@ fn main() {
                     }
                     spec_k = Some(k);
                 }
-                "--vision-max-patches" => vision_patches = parse_usize(value),
+                "--vision-max-patches" => vision_patches = Some(parse_usize(value)),
                 other => {
                     eprintln!("memplan: unknown argument {other}");
                     std::process::exit(2);
@@ -299,7 +300,11 @@ fn main() {
         .drafter(resolved.into())
         .spec_k(spec_k)
         .startup(PlannedStartup {
-            vision_max_patches: vision_on.then_some(vision_patches),
+            vision_max_patches: vision_on.then(|| {
+                vision_patches
+                    .or(model_cfg.vision.as_ref().map(|v| v.default_max_patches()))
+                    .unwrap_or(4096)
+            }),
             prefix: prefix_cache.then(|| PrefixConfig {
                 checkpoints,
                 store_bytes: ram_requested,

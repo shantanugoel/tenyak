@@ -14,6 +14,7 @@ use crate::arch::nemochonk::sparse::{SparseWeights, SparseWorkspace};
 use crate::arch::nemochonk::state::{StatePlan, StatePool};
 use crate::golden::Golden;
 
+use super::nemo_common::{raw_bf16, read_device};
 use super::nemo_gdp::relative_l2;
 
 fn bf16_bits_to_f32(raw: &[u8]) -> Vec<f32> {
@@ -22,12 +23,6 @@ fn bf16_bits_to_f32(raw: &[u8]) -> Vec<f32> {
         .iter()
         .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
         .collect()
-}
-
-fn download_bf16_bits(buf: &DeviceBuf, n: usize) -> Vec<u16> {
-    let mut v = vec![0u16; n];
-    buf.copy_to_host(&mut v).unwrap();
-    v
 }
 
 const BF16_BOUND: f64 = 1.0 / 128.0;
@@ -44,26 +39,13 @@ const SCORE_BOUND: f64 = 1e-4;
 const REAL_PREFILL_BOUND: f64 = 1e-2;
 const REAL_DECODE_BOUND: f64 = 2e-2;
 
-fn raw_bytes<T: Copy>(buf: &DeviceBuf, n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n * size_of::<T>()];
-    buf.copy_to_host(&mut v).unwrap();
-    v
-}
-
-fn device_bytes(ptr: *const c_void, n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n];
-    let rc = unsafe { tenyak_cuda::device_to_host(v.as_mut_ptr().cast(), ptr, n) };
-    assert_eq!(rc, 0, "device_to_host");
-    v
-}
-
 fn offset_ptr<T>(ptr: *mut c_void, bytes: usize) -> *mut T {
     unsafe { (ptr as *mut u8).add(bytes) as *mut T }
 }
 
-fn setup<'a>(
+fn setup(
     cfg: &C,
-    store: &'a ModelStore,
+    store: &ModelStore,
     capacity: usize,
     max_len: usize,
     slots: usize,
@@ -72,7 +54,7 @@ fn setup<'a>(
     StatePlan,
     StatePool,
     SparseWorkspace,
-    Vec<SparseWeights<'a>>,
+    Vec<SparseWeights>,
 ) {
     let stream = Stream::new().unwrap();
     let plan = StatePlan::with_granularity(
@@ -90,7 +72,7 @@ fn setup<'a>(
     let mut weights = Vec::new();
     for block in &cfg.blocks {
         if block.mixer == NemoMixer::Sparse {
-            weights.push(SparseWeights::resolve(store, block.sublayer).unwrap());
+            weights.push(SparseWeights::resolve(store, &format!("layers.{}.attention", block.sublayer)).unwrap());
         }
     }
     (stream, plan, pool, ws, weights)
@@ -99,11 +81,12 @@ fn setup<'a>(
 #[allow(clippy::too_many_arguments)]
 fn check_block(
     cfg: &C,
+    store: &ModelStore,
     golden: &Golden,
     decode: &Golden,
     sparse_index: usize,
     block_index: usize,
-    weights: &SparseWeights<'_>,
+    weights: &SparseWeights,
     plan: &StatePlan,
     pool: &StatePool,
     ws: &SparseWorkspace,
@@ -127,7 +110,7 @@ fn check_block(
 
     // Prefill in one chunk.
     ws.prefill(
-        stream,
+        stream, store,
         weights,
         state,
         0,
@@ -142,12 +125,12 @@ fn check_block(
     let want_idx = golden
         .raw(&format!("block.{block_index}.indexer_rows"))
         .unwrap();
-    let got_idx = raw_bytes::<u8>(&ws.index_rows, rows * 132);
+    let got_idx = read_device::<u8>(ws.index_rows.as_ptr(), rows * 132);
     let idx_bad = got_idx.iter().zip(want_idx).filter(|(a, b)| a != b).count();
     let want_kv = golden
         .raw(&format!("block.{block_index}.kv_rows"))
         .unwrap();
-    let got_kv = device_bytes(state.kv, rows * plan.kv_row);
+    let got_kv = read_device::<u8>(state.kv, rows * plan.sparse.kv_row);
     let kv_bad = got_kv.iter().zip(want_kv).filter(|(a, b)| a != b).count();
     println!(
         "block {block_index} prefill indexer rows mismatch {idx_bad} bytes, KV rows mismatch {kv_bad} bytes"
@@ -224,7 +207,7 @@ fn check_block(
         let sel_buf = DeviceBuf::new(rows * topk * 4).unwrap();
         sel_buf.copy_from_host(&sel_last).unwrap();
         ws.finish_prefill(
-            stream,
+            stream, store,
             weights,
             state,
             0,
@@ -269,7 +252,7 @@ fn check_block(
         input.copy_from_host(&to_bf16(slice)).unwrap();
         let out_ptr = offset_ptr::<c_void>(output2.as_ptr(), offset * hidden * 2);
         ws.prefill(
-            stream,
+            stream, store,
             weights,
             state2,
             0,
@@ -307,13 +290,13 @@ fn check_block(
         }
         offset += count;
     }
-    let split_got_idx = device_bytes(state2.indexer, rows * 132);
+    let split_got_idx = read_device::<u8>(state2.indexer, rows * 132);
     let split_idx_bad = split_got_idx
         .iter()
         .zip(want_idx)
         .filter(|(a, b)| a != b)
         .count();
-    let split_got_kv = device_bytes(state2.kv, rows * plan2.kv_row);
+    let split_got_kv = read_device::<u8>(state2.kv, rows * plan2.sparse.kv_row);
     let split_kv_bad = split_got_kv
         .iter()
         .zip(want_kv)
@@ -351,7 +334,7 @@ fn check_block(
         slots.copy_from_host(&[0i32]).unwrap();
         positions.copy_from_host(&[pos as i32]).unwrap();
         ws.decode(
-            stream,
+            stream, store,
             weights,
             state,
             input.as_ptr(),
@@ -382,12 +365,12 @@ fn check_block(
             dec_mix = me;
         }
         let want_row = decode.raw(&format!("{pref}.indexer_rows")).unwrap();
-        let got_row = raw_bytes::<u8>(&ws.index_rows, 132);
+        let got_row = read_device::<u8>(ws.index_rows.as_ptr(), 132);
         decode_bad += got_row.iter().zip(want_row).filter(|(a, b)| a != b).count();
         let want_kv_row = decode.raw(&format!("{pref}.kv_rows")).unwrap();
-        let got_kv_row = device_bytes(
-            unsafe { (state.kv as *const u8).add(pos * plan.kv_row) }.cast(),
-            plan.kv_row,
+        let got_kv_row = read_device::<u8>(
+            unsafe { (state.kv as *const u8).add(pos * plan.sparse.kv_row) }.cast(),
+            plan.sparse.kv_row,
         );
         decode_bad += got_kv_row
             .iter()
@@ -427,9 +410,10 @@ fn check_block(
 
 fn paged_check(
     cfg: &C,
+    store: &ModelStore,
     golden: &Golden,
     block_index: usize,
-    weights: &SparseWeights<'_>,
+    weights: &SparseWeights,
     ws: &SparseWorkspace,
 ) -> bool {
     let rows = golden
@@ -450,7 +434,7 @@ fn paged_check(
             .unwrap();
     let dense_pool = StatePool::build(cfg, &dense_plan).unwrap();
     ws.prefill(
-        &stream,
+        &stream, store,
         weights,
         dense_pool.sparse_state(0, 0),
         0,
@@ -469,7 +453,7 @@ fn paged_check(
     let committed = paged_pool.committed(0);
     let mut ok = need == mapped && mapped == committed && mapped > 0;
     ws.prefill(
-        &stream,
+        &stream, store,
         weights,
         paged_pool.sparse_state(0, 0),
         0,
@@ -492,7 +476,7 @@ fn paged_check(
     ok &= freed == mapped && after_trim == 0;
     let remapped = paged_pool.commit(0, rows).unwrap();
     ws.prefill(
-        &stream,
+        &stream, store,
         weights,
         paged_pool.sparse_state(0, 0),
         0,
@@ -519,9 +503,10 @@ fn paged_check(
 
 fn bf16_check(
     cfg: &C,
+    store: &ModelStore,
     golden: &Golden,
     block_index: usize,
-    weights: &SparseWeights<'_>,
+    weights: &SparseWeights,
     ws: &SparseWorkspace,
 ) -> bool {
     let rows = golden
@@ -541,7 +526,7 @@ fn bf16_check(
         .unwrap();
     input.copy_from_host(&to_bf16(&x)).unwrap();
     ws.prefill(
-        &stream,
+        &stream, store,
         weights,
         state,
         0,
@@ -555,13 +540,13 @@ fn bf16_check(
     let want_idx = golden
         .raw(&format!("block.{block_index}.indexer_rows"))
         .unwrap();
-    let got_idx = raw_bytes::<u8>(&ws.index_rows, rows * 132);
+    let got_idx = read_device::<u8>(ws.index_rows.as_ptr(), rows * 132);
     let idx_bad = got_idx.iter().zip(want_idx).filter(|(a, b)| a != b).count();
-    let want_k = raw_bytes::<u8>(&ws.k, rows * 256 * 2);
-    let got_k = device_bytes(state.k, rows * 512);
+    let want_k = read_device::<u8>(ws.k.as_ptr(), rows * 256 * 2);
+    let got_k = read_device::<u8>(state.k, rows * 512);
     let k_bad = want_k.iter().zip(&got_k).filter(|(a, b)| a != b).count();
-    let want_v = raw_bytes::<u8>(&ws.v, rows * 256 * 2);
-    let got_v = device_bytes(state.v, rows * 512);
+    let want_v = read_device::<u8>(ws.v.as_ptr(), rows * 256 * 2);
+    let got_v = read_device::<u8>(state.v, rows * 512);
     let v_bad = want_v.iter().zip(&got_v).filter(|(a, b)| a != b).count();
     let want_mix = golden
         .f32s(&format!("block.{block_index}.mixer_out"))
@@ -609,7 +594,7 @@ fn bf16_check(
     poison_state.v = unsafe { (vbuf.as_ptr() as *mut u8).add(512).cast() };
     input.copy_from_host(&to_bf16(&x[..short * hidden])).unwrap();
     ws.prefill(
-        &stream,
+        &stream, store,
         weights,
         poison_state,
         0,
@@ -628,7 +613,7 @@ fn bf16_check(
     slots.copy_from_host(&[0i32]).unwrap();
     positions.copy_from_host(&[short as i32]).unwrap();
     ws.decode(
-        &stream,
+        &stream, store,
         weights,
         poison_state,
         input.as_ptr(),
@@ -666,10 +651,11 @@ fn bf16_check(
 
 fn decode_invariance(
     cfg: &C,
+    store: &ModelStore,
     golden: &Golden,
     decode: &Golden,
     block_index: usize,
-    weights: &SparseWeights<'_>,
+    weights: &SparseWeights,
     ws: &SparseWorkspace,
 ) -> bool {
     let hidden = cfg.hidden;
@@ -698,7 +684,7 @@ fn decode_invariance(
         let out = DeviceBuf::new(len * hidden * 2).unwrap();
         for pool in [&batch_pool, &solo_pool] {
             ws.prefill(
-                &stream,
+                &stream, store,
                 weights,
                 pool.sparse_state(0, 0),
                 slot,
@@ -728,7 +714,7 @@ fn decode_invariance(
     let max_vis = lengths.iter().copied().max().unwrap() + 1;
     let out_batch = DeviceBuf::new(4 * hidden * 2).unwrap();
     ws.decode(
-        &stream,
+        &stream, store,
         weights,
         batch_pool.sparse_state(0, 0),
         input.as_ptr(),
@@ -747,12 +733,12 @@ fn decode_invariance(
     };
     let batch_attn = tenyak_cuda::testutil::download(&ws.attn, 4 * 4096);
     let batch_mix = tenyak_cuda::testutil::download(&out_batch, 4 * hidden);
-    let batch_idx = raw_bytes::<u8>(&ws.index_rows, 4 * 132);
+    let batch_idx = read_device::<u8>(ws.index_rows.as_ptr(), 4 * 132);
     let mut batch_kv = Vec::new();
     for (slot, &len) in lengths.iter().enumerate() {
         let st = batch_pool.sparse_state(0, slot);
-        let p = unsafe { (st.kv as *const u8).add(len * plan.kv_row) };
-        batch_kv.extend(device_bytes(p.cast(), plan.kv_row));
+        let p = unsafe { (st.kv as *const u8).add(len * plan.sparse.kv_row) };
+        batch_kv.extend(read_device::<u8>(p.cast(), plan.sparse.kv_row));
     }
     let mut digest = DefaultHasher::new();
     for v in &batch_sel {
@@ -775,7 +761,7 @@ fn decode_invariance(
         let out_solo = DeviceBuf::new(hidden * 2).unwrap();
         let in_ptr = offset_ptr::<c_void>(input.as_ptr(), slot * hidden * 2);
         ws.decode(
-            &stream,
+            &stream, store,
             weights,
             solo_pool.sparse_state(0, 0),
             in_ptr.cast(),
@@ -794,10 +780,10 @@ fn decode_invariance(
         };
         let solo_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
         let solo_mix = tenyak_cuda::testutil::download(&out_solo, hidden);
-        let solo_idx = raw_bytes::<u8>(&ws.index_rows, 132);
+        let solo_idx = read_device::<u8>(ws.index_rows.as_ptr(), 132);
         let st = solo_pool.sparse_state(0, slot);
-        let p = unsafe { (st.kv as *const u8).add(len * plan.kv_row) };
-        let solo_kv = device_bytes(p.cast(), plan.kv_row);
+        let p = unsafe { (st.kv as *const u8).add(len * plan.sparse.kv_row) };
+        let solo_kv = read_device::<u8>(p.cast(), plan.sparse.kv_row);
         let sel_eq = solo_sel[..] == batch_sel[slot * topk..(slot + 1) * topk];
         let attn_eq = solo_attn
             .iter()
@@ -808,7 +794,7 @@ fn decode_invariance(
             .zip(&batch_mix[slot * hidden..(slot + 1) * hidden])
             .all(|(a, b)| a.to_bits() == b.to_bits());
         let idx_eq = solo_idx[..] == batch_idx[slot * 132..(slot + 1) * 132];
-        let kv_eq = solo_kv[..] == batch_kv[slot * plan.kv_row..(slot + 1) * plan.kv_row];
+        let kv_eq = solo_kv[..] == batch_kv[slot * plan.sparse.kv_row..(slot + 1) * plan.sparse.kv_row];
         ok &= sel_eq && attn_eq && mix_eq && idx_eq && kv_eq;
         println!(
             "block {block_index} decode slot {slot} len {len} solo == batch: selected {sel_eq}, attn {attn_eq}, mixer {mix_eq}, indexer row {idx_eq}, KV row {kv_eq}"
@@ -822,10 +808,6 @@ fn decode_invariance(
     ok
 }
 
-
-fn raw_bf16(golden: &Golden, name: &str) -> Vec<f32> {
-    bf16_bits_to_f32(golden.raw(name).unwrap())
-}
 
 // With identical Q, K, V and selected positions, compare both CUDA paths to
 // a double-precision scalar softmax and to the fork's BF16 p*V-scale rule.
@@ -910,7 +892,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
         if block.mixer != NemoMixer::Sparse {
             continue;
         }
-        let w = SparseWeights::resolve(store, block.sublayer).unwrap();
+        let w = SparseWeights::resolve(store, &format!("layers.{}.attention", block.sublayer)).unwrap();
         let state = pool.sparse_state(sparse_index, 0);
         let pref = format!("call0.block{block_index}");
         let raw_in = golden
@@ -919,7 +901,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
         assert_eq!(raw_in.len(), rows * hidden * 2);
         input.copy_from_host(raw_in).unwrap();
         ws.prefill(
-            &stream,
+            &stream, store,
             &w,
             state,
             0,
@@ -945,7 +927,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
             let pos = rows + call - 1;
             positions.copy_from_host(&[pos as i32]).unwrap();
             ws.decode(
-                &stream,
+                &stream, store,
                 &w,
                 state,
                 input.as_ptr(),
@@ -968,11 +950,11 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
             if block_index == 17 && (call == 1 || err >= dec) {
                 let decode_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
                 let q = tenyak_cuda::testutil::download(&ws.q, 4096);
-                let cache = device_bytes(state.kv, (pos + 1) * plan.kv_row);
+                let cache = read_device::<u8>(state.kv, (pos + 1) * plan.sparse.kv_row);
                 let mut selected = vec![0; cfg.index_topk];
                 ws.selected.copy_to_host(&mut selected).unwrap();
                 let (exact, fork_rule) = attention_references(&q, &cache, &selected);
-                ws.finish_prefill(&stream, &w, state, 0, ws.selected.as_ptr().cast(), 1, output.as_ptr()).unwrap();
+                ws.finish_prefill(&stream, store, &w, state, 0, ws.selected.as_ptr().cast(), 1, output.as_ptr()).unwrap();
                 stream.sync().unwrap();
                 let prefill_attn = tenyak_cuda::testutil::download(&ws.attn, 4096);
                 let pre_mixer = tenyak_cuda::testutil::download(&output, hidden);
@@ -1044,7 +1026,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                 .filter(|b| b.mixer == NemoMixer::Sparse)
                 .position(|b| b.sublayer == cfg.blocks[3].sublayer)
                 .unwrap();
-            let w = SparseWeights::resolve(store, cfg.blocks[3].sublayer).unwrap();
+            let w = SparseWeights::resolve(store, &format!("layers.{}.attention", cfg.blocks[3].sublayer)).unwrap();
             let state = long_pool.sparse_state(sparse_index, 0);
             let chunk_in = DeviceBuf::new(chunk * hidden * 2).unwrap();
             let chunk_out = DeviceBuf::new(chunk * hidden * 2).unwrap();
@@ -1062,7 +1044,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                 chunk_in.copy_from_host(in_slice).unwrap();
                 long_ws
                     .prefill(
-                        &long_stream,
+                        &long_stream, store,
                         &w,
                         state,
                         0,
@@ -1073,7 +1055,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, dir: &std::path::Path) -> boo
                     )
                     .unwrap();
                 long_stream.sync().unwrap();
-                let got_bits = download_bf16_bits(&chunk_out, len * hidden);
+                let got_bits = read_device::<u16>(chunk_out.as_ptr(), len * hidden);
                 let got: Vec<f32> = got_bits.iter().map(|&b| bf16_to_f32(b)).collect();
                 let want_raw = &raw_out[start * hidden * 2..(start + len) * hidden * 2];
                 let want: Vec<f32> = bf16_bits_to_f32(want_raw);
@@ -1309,6 +1291,7 @@ pub(in crate::checkkit::driver) fn run_tiny(
         let w = &weights[sparse_index];
         ok &= check_block(
             cfg,
+            store,
             &golden,
             &decode,
             sparse_index,
@@ -1328,9 +1311,9 @@ pub(in crate::checkkit::driver) fn run_tiny(
         .position(|b| b.mixer == NemoMixer::Sparse)
         .unwrap();
     let w0 = &weights[0];
-    ok &= paged_check(cfg, &golden, first_sparse, w0, &ws);
-    ok &= bf16_check(cfg, &golden, first_sparse, w0, &ws);
-    ok &= decode_invariance(cfg, &golden, &decode, first_sparse, w0, &ws);
+    ok &= paged_check(cfg, store, &golden, first_sparse, w0, &ws);
+    ok &= bf16_check(cfg, store, &golden, first_sparse, w0, &ws);
+    ok &= decode_invariance(cfg, store, &golden, &decode, first_sparse, w0, &ws);
     println!("NemoChonk sparse tiny checks: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

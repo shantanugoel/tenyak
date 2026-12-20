@@ -867,6 +867,36 @@ impl KvBank {
     }
 }
 
+/// A positional KV bank the shared prefix code addresses through a trait
+/// object: Qwen4's [`KvBank`] and NemoChonk's sparse bank.
+pub(crate) trait PositionalBank: crate::kvpool::KvPages {
+    /// The positional ranges `[0, r)` of `slot`: KV rows when `kv`, indexer
+    /// rows when `idx`.
+    fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)>;
+    /// The facts [`crate::prefixstore::AuxBank::layout`] hashes: the number
+    /// of positional ranges and bytes of KV rows per token over all layers.
+    fn layout_facts(&self, keys: bool) -> (usize, usize);
+    fn is_paged(&self) -> bool;
+}
+
+impl PositionalBank for KvBank {
+    fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)> {
+        KvBank::positional(self, slot, r, kv, idx)
+    }
+
+    fn layout_facts(&self, keys: bool) -> (usize, usize) {
+        let per_layer = 2 + (keys && self.idx_k.is_some()) as usize;
+        (
+            self.kv_k.layers * per_layer,
+            self.kv_k.layers * 2 * self.kv_row,
+        )
+    }
+
+    fn is_paged(&self) -> bool {
+        self.paged
+    }
+}
+
 /// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
 pub fn kv_row_bytes(num_key_value_heads: usize, head_dim: usize, kv_dtype: KvDtype) -> Result<usize, String> {
     kv_dtype.row_bytes(num_key_value_heads, head_dim).ok_or_else(|| {
@@ -1555,6 +1585,55 @@ impl Qwen4StatePool {
             off += n;
         }
         Ok(())
+    }
+}
+
+/// Positional rows, running-state pieces and host metadata a prefix-cache
+/// snapshot, store entry or slot copy moves.  Implemented by each model's
+/// state pool so the shared prefix code is architecture-agnostic.
+pub(crate) trait PrefixState {
+    /// The running-state pieces of a slot's live state, in snapshot order.
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)>;
+    /// The positional KV rows `[0, r)` of the trunk's sparse layers.
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)>;
+    /// The positional pooled/raw indexer rows `[0, r)` of the trunk.
+    fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)>;
+    /// Bytes one token's trunk KV rows take.
+    fn kv_token_bytes(&self) -> usize;
+    /// Leading snapshot pieces to skip for the `Fault::SkipRecurrent` control.
+    fn skip_recurrent_pieces(&self) -> usize;
+    /// Host-side state that belongs in a snapshot (the n-gram context).
+    fn capture_point_meta(&self, _slot: usize) -> Vec<u8> {
+        Vec::new()
+    }
+    fn restore_point_meta(&mut self, _slot: usize, _meta: &[u8]) {}
+}
+
+impl PrefixState for Qwen4StatePool {
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        self.pieces(slot)
+    }
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.positional(slot, r, false)
+    }
+    fn idx_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.pooled_keys(slot, r)
+    }
+    fn kv_token_bytes(&self) -> usize {
+        self.n_full * 2 * self.kv_row
+    }
+    fn skip_recurrent_pieces(&self) -> usize {
+        self.n_linear
+    }
+    fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
+        let u32s: Vec<u32> = self.ngram_ctx[slot].iter().map(|&x| x as u32).collect();
+        crate::runner::encode_u32_slice(&u32s)
+    }
+    fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
+        self.ngram_ctx[slot] = crate::runner::decode_u32_slice(meta)
+            .into_iter()
+            .map(|x| x as u64)
+            .collect();
     }
 }
 

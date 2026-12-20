@@ -7,12 +7,13 @@ use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{nemochonk, DeviceBuf, Stream};
 use tenyak_model::ModelStore;
 
+use super::cuda;
 use super::state::SparseStateView;
 
 pub(crate) const SCORE_TILE: usize = 8;
 
-pub(crate) struct SparseWeights<'a> {
-    pub(crate) store: &'a ModelStore,
+#[derive(Clone, Copy)]
+pub(crate) struct SparseWeights {
     pub(crate) wq: usize,
     pub(crate) wq_s: usize,
     pub(crate) wk: usize,
@@ -30,15 +31,16 @@ pub(crate) struct SparseWeights<'a> {
     pub(crate) k_norm_b: usize,
 }
 
-impl<'a> SparseWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, layer: usize) -> Result<Self, String> {
+impl SparseWeights {
+    /// Resolve a sparse attention layer's weights from a name prefix such as
+    /// `layers.5.attention` or `mtp_layers.0.attention`.
+    pub(crate) fn resolve(store: &ModelStore, prefix: &str) -> Result<Self, String> {
         let id = |name: &str| {
             store
-                .require(&format!("layers.{layer}.attention.{name}"))
+                .require(&format!("{prefix}.{name}"))
                 .map(|t| t.id)
         };
         Ok(Self {
-            store,
             wq: id("wq.weight")?,
             wq_s: id("wq.weight_scale")?,
             wk: id("wk.weight")?,
@@ -57,6 +59,7 @@ impl<'a> SparseWeights<'a> {
         })
     }
 }
+
 
 pub(crate) struct SparseWorkspace {
     pub(crate) capacity: usize,
@@ -81,6 +84,7 @@ pub(crate) struct SparseWorkspace {
     pub(crate) scores: DeviceBuf,
     pub(crate) tmax: DeviceBuf,
     pub(crate) selected: DeviceBuf,
+    pub(crate) union_ws: DeviceBuf,
     pub(crate) positions: DeviceBuf,
     pub(crate) decode_partial: DeviceBuf,
     pub(crate) decode_ml: DeviceBuf,
@@ -102,6 +106,8 @@ impl SparseWorkspace {
         let batch_rows = (score_bytes / per_row).clamp(1, capacity).max(capacity.min(16));
         let decode_rows = capacity.min(16);
         let decode_chunks = topk.div_ceil(64).max(1);
+        let union_groups = capacity.div_ceil(8);
+        let union_bytes = union_groups * (8 * topk * 4 + 4);
         BufTable::from_rows(
             "nemochonk sparse",
             [
@@ -120,6 +126,7 @@ impl SparseWorkspace {
                 BufRow::device("scores", batch_rows * max_len * 4),
                 BufRow::device("tmax", batch_rows * ntile_max * 4),
                 BufRow::device("selected", capacity * topk * 4),
+                BufRow::device("union_ws", union_bytes),
                 BufRow::device("positions", capacity.max(decode_rows) * 4),
                 BufRow::device("decode_partial", decode_rows * decode_chunks * 16 * 256 * 4),
                 BufRow::device("decode_ml", decode_rows * decode_chunks * 16 * 2 * 4),
@@ -156,6 +163,7 @@ impl SparseWorkspace {
         let scores = alloc!("scores");
         let tmax = alloc!("tmax");
         let selected = alloc!("selected");
+        let union_ws = alloc!("union_ws");
         let positions = alloc!("positions");
         let decode_partial = alloc!("decode_partial");
         let decode_ml = alloc!("decode_ml");
@@ -184,22 +192,19 @@ impl SparseWorkspace {
             scores,
             tmax,
             selected,
+            union_ws,
             positions,
             decode_partial,
             decode_ml,
         })
     }
 
-    fn cuda<T>(op: &'static str, r: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-        r.map_err(|e| format!("NemoChonk sparse {op}: CUDA error {e}"))
-    }
-
-    fn w(weights: &SparseWeights<'_>, id: usize) -> Result<*mut c_void, String> {
-        weights.store.device_ptr(id)
+    fn w(store: &ModelStore, id: usize) -> Result<*mut c_void, String> {
+        store.device_ptr(id)
     }
 
     fn quantize(&self, stream: &Stream, input: *const c_void, rows: usize, cols: usize) -> Result<(), String> {
-        Self::cuda(
+        cuda("sparse ", 
             "quantize",
             nemochonk::mxfp8_quant(
                 stream,
@@ -215,7 +220,7 @@ impl SparseWorkspace {
     fn fp8_linear(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
         w: usize,
         w_s: usize,
         out: *mut c_void,
@@ -224,10 +229,10 @@ impl SparseWorkspace {
         k: usize,
         prefill: bool,
     ) -> Result<(), String> {
-        let wq = Self::w(weights, w)?;
-        let ws = Self::w(weights, w_s)?;
+        let wq = Self::w(store, w)?;
+        let ws = Self::w(store, w_s)?;
         match (prefill, rows <= crate::ROW_INVARIANT_MAX_T) {
-            (false, _) | (true, true) => Self::cuda(
+            (false, _) | (true, true) => cuda("sparse ", 
                 "fp8 linear decode",
                 nemochonk::fp8_linear_decode(
                     stream,
@@ -241,7 +246,7 @@ impl SparseWorkspace {
                     k,
                 ),
             ),
-            (true, false) => Self::cuda(
+            (true, false) => cuda("sparse ", 
                 "fp8 linear prefill",
                 nemochonk::fp8_prefill_gemm(
                     stream,
@@ -259,16 +264,16 @@ impl SparseWorkspace {
     }
 
     fn indexer_q_projection(
-        &self, stream: &Stream, weights: &SparseWeights<'_>, rows: usize,
+        &self, stream: &Stream, store: &ModelStore, weights: &SparseWeights, rows: usize,
     ) -> Result<(), String> {
-        Self::cuda(
+        cuda("sparse ", 
             "indexer query projection",
             nemochonk::fp8_linear_serial(
                 stream,
                 self.quant_q.as_ptr(),
                 self.quant_s.as_ptr(),
-                Self::w(weights, weights.wq_b)?,
-                Self::w(weights, weights.wq_b_s)?,
+                Self::w(store, weights.wq_b)?,
+                Self::w(store, weights.wq_b_s)?,
                 self.q_lin.as_ptr(),
                 rows,
                 512,
@@ -278,10 +283,10 @@ impl SparseWorkspace {
     }
 
     fn indexer_key_projection(
-        &self, stream: &Stream, weights: &SparseWeights<'_>, input: *const c_void, rows: usize,
+        &self, stream: &Stream, store: &ModelStore, weights: &SparseWeights, input: *const c_void, rows: usize,
     ) -> Result<(), String> {
-        Self::cuda("indexer key projection", nemochonk::bf16_linear_serial(
-            stream, input, Self::w(weights, weights.kw)?,
+        cuda("sparse ", "indexer key projection", nemochonk::bf16_linear_serial(
+            stream, input, Self::w(store, weights.kw)?,
             self.kw_lin.as_ptr(), rows, 132, self.hidden,
         ))
     }
@@ -293,7 +298,8 @@ impl SparseWorkspace {
     pub(crate) fn prepare(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         input: *const c_void,
         rows: usize,
@@ -310,13 +316,13 @@ impl SparseWorkspace {
         let q = self.q.as_ptr();
         let k = self.k.as_ptr();
         let v = self.v.as_ptr();
-        self.fp8_linear(stream, weights, weights.wq, weights.wq_s, q, rows, 4096, h, prefill)?;
-        self.fp8_linear(stream, weights, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
-        self.fp8_linear(stream, weights, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wq, weights.wq_s, q, rows, 4096, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
 
         // Indexer: LayerNorm then wq_b (FP8), and [wk; weights_proj] in bf16.
-        let w = |id| Self::w(weights, id);
-        Self::cuda(
+        let w = |id| Self::w(store, id);
+        cuda("sparse ", 
             "indexer q layer norm",
             nemochonk::layer_norm(
                 stream,
@@ -330,9 +336,9 @@ impl SparseWorkspace {
             ),
         )?;
         self.quantize(stream, self.q_in_normed.as_ptr(), rows, h)?;
-        self.indexer_q_projection(stream, weights, rows)?;
-        self.indexer_key_projection(stream, weights, input, rows)?;
-        Self::cuda(
+        self.indexer_q_projection(stream, store, weights, rows)?;
+        self.indexer_key_projection(stream, store, weights, input, rows)?;
+        cuda("sparse ", 
             "indexer prep",
             nemochonk::indexer_prep(
                 stream,
@@ -346,13 +352,66 @@ impl SparseWorkspace {
                 rows,
             ),
         )?;
+        self.cache_write(stream, state, rows, slot0, pos0, slots, positions)
+    }
+
+    /// Cache fill only: K/V and the indexer row for rows whose query never runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_fill(
+        &self,
+        stream: &Stream,
+        store: &ModelStore,
+        weights: &SparseWeights,
+        state: SparseStateView,
+        input: *const c_void,
+        rows: usize,
+        slot0: i32,
+        pos0: i32,
+        slots: *const i32,
+        positions: *const i32,
+        prefill: bool,
+    ) -> Result<(), String> {
+        assert!(rows >= 1 && rows <= self.capacity);
+        let h = self.hidden;
+        self.quantize(stream, input, rows, h)?;
+        let k = self.k.as_ptr();
+        let v = self.v.as_ptr();
+        self.fp8_linear(stream, store, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
+        let w = |id| Self::w(store, id);
+        self.indexer_key_projection(stream, store, weights, input, rows)?;
+        cuda("sparse ", 
+            "indexer prep k",
+            nemochonk::indexer_prep_k(
+                stream,
+                self.kw_lin.as_ptr(),
+                w(weights.k_norm)?,
+                w(weights.k_norm_b)?,
+                self.index_rows.as_ptr(),
+                rows,
+            ),
+        )?;
+        self.cache_write(stream, state, rows, slot0, pos0, slots, positions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_write(
+        &self,
+        stream: &Stream,
+        state: SparseStateView,
+        rows: usize,
+        slot0: i32,
+        pos0: i32,
+        slots: *const i32,
+        positions: *const i32,
+    ) -> Result<(), String> {
         let fp8_kv = state.dtype == crate::KvDtype::Fp8;
-        Self::cuda(
+        cuda("sparse ", 
             "cache write",
             nemochonk::sparse_cache_write(
                 stream,
-                k,
-                v,
+                self.k.as_ptr(),
+                self.v.as_ptr(),
                 self.index_rows.as_ptr(),
                 state.kv,
                 state.k,
@@ -367,8 +426,7 @@ impl SparseWorkspace {
                 state.index_slot_bytes,
                 fp8_kv,
             ),
-        )?;
-        Ok(())
+        )
     }
 
     /// Score and select for a contiguous prefill chunk in row batches: the
@@ -395,13 +453,10 @@ impl SparseWorkspace {
             let max_vis = offset + b0 + n;
             let ntiles = max_vis.div_ceil(64).max(1);
             let ntile_max = self.ntile_max;
-            let qblocks = n.div_ceil(64);
-            let nchunks = (96usize.div_ceil(qblocks)).clamp(1, ntiles);
-            let chunk_tiles = ntiles.div_ceil(nchunks);
             let q = unsafe { (self.q_fp8.as_ptr() as *const u8).add(b0 * 512) };
             let sw = unsafe { (self.scaled_w.as_ptr() as *const f32).add(b0 * 4) };
             if max_vis > topk {
-                Self::cuda(
+                cuda("sparse ", 
                     "score prefill",
                     nemochonk::score_prefill(
                         stream,
@@ -414,7 +469,6 @@ impl SparseWorkspace {
                         n,
                         max_vis,
                         ntiles,
-                        chunk_tiles,
                         self.scores.as_ptr().cast(),
                         self.tmax.as_ptr().cast(),
                         self.max_len,
@@ -423,7 +477,7 @@ impl SparseWorkspace {
                 )?;
             }
             let out = unsafe { (self.selected.as_ptr() as *mut i32).add(b0 * topk) };
-            Self::cuda(
+            cuda("sparse ", 
                 "select prefill",
                 nemochonk::select_rows(
                     stream,
@@ -458,7 +512,7 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         assert!(rows >= 1 && rows <= self.capacity.min(16));
         if max_vis > self.topk {
-            Self::cuda(
+            cuda("sparse ", 
                 "score decode",
                 nemochonk::score_decode(
                     stream,
@@ -478,7 +532,7 @@ impl SparseWorkspace {
                 ),
             )?;
         }
-        Self::cuda(
+        cuda("sparse ", 
             "select decode",
             nemochonk::select_rows(
                 stream,
@@ -504,7 +558,7 @@ impl SparseWorkspace {
         slots: *const i32,
     ) -> Result<(), String> {
         let fp8 = state.dtype == crate::KvDtype::Fp8;
-        Self::cuda(
+        cuda("sparse ", 
             "attention decode",
             nemochonk::attention_decode(
                 stream,
@@ -530,7 +584,8 @@ impl SparseWorkspace {
     pub(crate) fn prefill(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         slot: usize,
         input: *const c_void,
@@ -540,6 +595,7 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         self.prepare(
             stream,
+            store,
             weights,
             state,
             input,
@@ -553,6 +609,7 @@ impl SparseWorkspace {
         self.select_prefill(stream, state, slot, offset, rows)?;
         self.finish_prefill(
             stream,
+            store,
             weights,
             state,
             slot,
@@ -568,7 +625,8 @@ impl SparseWorkspace {
     pub(crate) fn finish_prefill(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         slot: usize,
         selected: *const i32,
@@ -576,7 +634,7 @@ impl SparseWorkspace {
         output: *mut c_void,
     ) -> Result<(), String> {
         let fp8 = state.dtype == crate::KvDtype::Fp8;
-        Self::cuda(
+        cuda("sparse ", 
             "attention prefill",
             nemochonk::attention_prefill(
                 stream,
@@ -590,13 +648,14 @@ impl SparseWorkspace {
                 rows,
                 self.topk,
                 fp8,
+                self.union_ws.as_ptr(),
                 self.attn.as_ptr(),
             ),
         )?;
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
             stream,
-            weights,
+            store,
             weights.wo,
             weights.wo_s,
             output,
@@ -611,7 +670,8 @@ impl SparseWorkspace {
     pub(crate) fn decode(
         &self,
         stream: &Stream,
-        weights: &SparseWeights<'_>,
+        store: &ModelStore,
+        weights: &SparseWeights,
         state: SparseStateView,
         input: *const c_void,
         output: *mut c_void,
@@ -622,6 +682,7 @@ impl SparseWorkspace {
     ) -> Result<(), String> {
         self.prepare(
             stream,
+            store,
             weights,
             state,
             input,
@@ -637,7 +698,7 @@ impl SparseWorkspace {
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
             stream,
-            weights,
+            store,
             weights.wo,
             weights.wo_s,
             output,

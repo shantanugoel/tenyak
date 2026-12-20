@@ -114,7 +114,7 @@ fn main() {
     let dir = Path::new(&args[1]);
     let cfg = ModelConfig::from_dir(dir).expect("config");
     // (`--kv-cache-dtype`: the KV rows' format, as the engines below take it)
-    let dtype = checkkit::kv_dtype();
+    let dtype = checkkit::effective_kv_dtype(&cfg);
     let row = tenyak_engine::state::Qwen4StatePool::kv_row_bytes_for_model(&cfg, dtype).expect("kv row");
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");

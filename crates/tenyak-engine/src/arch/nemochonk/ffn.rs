@@ -7,8 +7,10 @@ use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{nemochonk, DeviceBuf, Stream};
 use tenyak_model::ModelStore;
 
-pub(crate) struct FfnWeights<'a> {
-    pub(crate) store: &'a ModelStore,
+use super::cuda;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FfnWeights {
     pub(crate) w1: usize,
     pub(crate) w1_scale: usize,
     pub(crate) w2: usize,
@@ -17,8 +19,8 @@ pub(crate) struct FfnWeights<'a> {
     pub inter: usize,
 }
 
-impl<'a> FfnWeights<'a> {
-    pub(crate) fn resolve(store: &'a ModelStore, prefix: &str) -> Result<Self, String> {
+impl FfnWeights {
+    pub(crate) fn resolve(store: &ModelStore, prefix: &str) -> Result<Self, String> {
         let id = |name: &str| {
             store
                 .require(&format!("{prefix}.{name}"))
@@ -28,15 +30,7 @@ impl<'a> FfnWeights<'a> {
         let (w2, w2_scale) = (id("w2.weight")?, id("w2.weight_scale")?);
         let inter = store.require(&format!("{prefix}.w1.weight"))?.shape[0];
         let hidden = store.require(&format!("{prefix}.w1.weight"))?.shape[1];
-        Ok(Self {
-            store,
-            w1,
-            w1_scale,
-            w2,
-            w2_scale,
-            hidden,
-            inter,
-        })
+        Ok(Self { w1, w1_scale, w2, w2_scale, hidden, inter })
     }
 }
 
@@ -87,11 +81,7 @@ impl FfnWorkspace {
         })
     }
 
-    fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-        result.map_err(|e| format!("NemoChonk FFN {op}: CUDA error {e}"))
-    }
-
-    fn check(&self, weights: &FfnWeights<'_>, rows: usize, max_rows: usize) {
+    fn check(&self, weights: &FfnWeights, rows: usize, max_rows: usize) {
         assert!(self.capacity >= max_rows);
         assert!(rows >= 1 && rows <= max_rows);
         assert_eq!(weights.hidden, self.hidden);
@@ -99,39 +89,40 @@ impl FfnWorkspace {
         assert!(weights.hidden.is_multiple_of(128) && weights.inter.is_multiple_of(128));
     }
 
-    fn w(weights: &FfnWeights<'_>, id: usize) -> Result<*mut c_void, String> {
-        weights.store.device_ptr(id)
+    fn w(store: &ModelStore, id: usize) -> Result<*mut c_void, String> {
+        store.device_ptr(id)
     }
 
     pub(crate) fn decode(
         &self,
         stream: &Stream,
-        weights: &FfnWeights<'_>,
+        store: &ModelStore,
+        weights: &FfnWeights,
         input: *const c_void,
         output: *mut c_void,
         rows: usize,
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity.min(crate::ROW_INVARIANT_MAX_T));
         let (hidden, inter) = (weights.hidden, weights.inter);
-        Self::cuda(
+        cuda("FFN ", 
             "decode quantize",
             nemochonk::mxfp8_quant(stream, input, self.q_in.as_ptr(), self.s_in.as_ptr(), rows, hidden),
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "decode w1",
             nemochonk::fp8_linear_decode(
                 stream,
                 self.q_in.as_ptr(),
                 self.s_in.as_ptr(),
-                Self::w(weights, weights.w1)?,
-                Self::w(weights, weights.w1_scale)?,
+                Self::w(store, weights.w1)?,
+                Self::w(store, weights.w1_scale)?,
                 self.h1.as_ptr(),
                 rows,
                 inter,
                 hidden,
             ),
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "decode activation",
             nemochonk::act_quant(
                 stream,
@@ -142,14 +133,14 @@ impl FfnWorkspace {
                 inter,
             ),
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "decode w2",
             nemochonk::fp8_linear_decode(
                 stream,
                 self.q_act.as_ptr(),
                 self.s_act.as_ptr(),
-                Self::w(weights, weights.w2)?,
-                Self::w(weights, weights.w2_scale)?,
+                Self::w(store, weights.w2)?,
+                Self::w(store, weights.w2_scale)?,
                 output,
                 rows,
                 hidden,
@@ -161,14 +152,15 @@ impl FfnWorkspace {
     pub(crate) fn prefill(
         &self,
         stream: &Stream,
-        weights: &FfnWeights<'_>,
+        store: &ModelStore,
+        weights: &FfnWeights,
         input: *const c_void,
         output: *mut c_void,
         rows: usize,
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity);
         let (hidden, inter) = (weights.hidden, weights.inter);
-        Self::cuda(
+        cuda("FFN ", 
             "prefill quantize",
             nemochonk::mxfp8_quant(stream, input, self.q_in.as_ptr(), self.s_in.as_ptr(), rows, hidden),
         )?;
@@ -187,14 +179,14 @@ impl FfnWorkspace {
         gemm(
             self.q_in.as_ptr(),
             self.s_in.as_ptr(),
-            Self::w(weights, weights.w1)?,
-            Self::w(weights, weights.w1_scale)?,
+            Self::w(store, weights.w1)?,
+            Self::w(store, weights.w1_scale)?,
             self.h1.as_ptr(),
             inter,
             hidden,
             "w1",
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "prefill activation",
             nemochonk::act_quant(
                 stream,
@@ -209,8 +201,8 @@ impl FfnWorkspace {
         gemm(
             self.q_act.as_ptr(),
             self.s_act.as_ptr(),
-            Self::w(weights, weights.w2)?,
-            Self::w(weights, weights.w2_scale)?,
+            Self::w(store, weights.w2)?,
+            Self::w(store, weights.w2_scale)?,
             output,
             hidden,
             inter,

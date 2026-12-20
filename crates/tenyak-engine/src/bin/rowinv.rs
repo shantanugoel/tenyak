@@ -42,7 +42,8 @@ fn main() {
     checkkit::init(&mut args, checkkit::Accept::NONE);
     let model = Path::new(&args[1]);
     let t: usize = arg(&args, "--t").map(|v| v.parse().unwrap()).unwrap_or(8);
-    let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
+    let cfg = ModelConfig::from_dir(model).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
     let nocap = args.iter().any(|a| a == "--nocap");
     let control = args.iter().any(|a| a == "--control");
     let mut prefix: Vec<u32> = ids(&arg(&args, "--prompt").expect("--prompt"))

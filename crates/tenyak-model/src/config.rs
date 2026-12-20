@@ -544,6 +544,14 @@ pub enum ModelArch {
     NemoChonk,
 }
 
+/// Whether a model drafts from the request's own text (`TENYAK_LOOKUP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptLookup {
+    Unsupported,
+    OptIn,
+    Default,
+}
+
 /// A speculative drafter family a model can load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrafterKind {
@@ -552,10 +560,19 @@ pub enum DrafterKind {
     Dspark,
 }
 
+/// A model's recommended sampling defaults when it ships no
+/// `generation_config.json` (the model card's values).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+}
+
 /// What a model architecture supports. Pure, allocation-free and derived from
 /// the architecture alone; loaded heads, processor availability and active
 /// options stay independent checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelCaps {
     pub name: &'static str,
     /// Stable, append-only architecture tag in the prefix-store fingerprint.
@@ -565,7 +582,7 @@ pub struct ModelCaps {
     pub quant_methods: &'static [&'static str],
     /// The chat format a tokenizer for this architecture has.
     pub chat_format: ChatFormat,
-    pub prompt_lookup: bool,
+    pub prompt_lookup: PromptLookup,
     /// Whether the engine can fork a live sequence's state (`n > 1` choices
     /// and prefix snapshots).
     pub sequence_fork: bool,
@@ -578,6 +595,9 @@ pub struct ModelCaps {
     pub default_kv_dtype: KvDtype,
     pub kv_dtypes: &'static [KvDtype],
     pub uses_moed_threshold: bool,
+    /// The model card's sampling defaults when the checkpoint has no
+    /// `generation_config.json` (`None`: OpenAI's defaults).
+    pub sampling_defaults: Option<SamplingDefaults>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,6 +611,7 @@ pub(crate) struct StoreCaps {
 
 const QWEN4_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp, DrafterKind::Dflash2];
 const INKLING2_DRAFTERS: &[DrafterKind] = &[DrafterKind::Dspark];
+const NEMO_DRAFTERS: &[DrafterKind] = &[DrafterKind::Mtp];
 const QWEN4_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8, KvDtype::Nvfp4];
 const INKLING2_KV: &[KvDtype] = &[KvDtype::Bf16, KvDtype::Fp8];
 
@@ -636,7 +657,7 @@ impl ModelArch {
                 },
                 quant_methods: &["fp8"],
                 chat_format: ChatFormat::Qwen4,
-                prompt_lookup: true,
+                prompt_lookup: PromptLookup::OptIn,
                 sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: true,
@@ -647,6 +668,7 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: QWEN4_KV,
                 uses_moed_threshold: false,
+                sampling_defaults: None,
             },
             ModelArch::Inkling2Loop => ModelCaps {
                 name: "Inkling2",
@@ -659,7 +681,7 @@ impl ModelArch {
                 },
                 quant_methods: &["inkling2"],
                 chat_format: ChatFormat::Inkling2,
-                prompt_lookup: false,
+                prompt_lookup: PromptLookup::Unsupported,
                 sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: false,
@@ -670,6 +692,7 @@ impl ModelArch {
                 default_kv_dtype: KvDtype::Bf16,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: true,
+                sampling_defaults: None,
             },
             ModelArch::NemoChonk => ModelCaps {
                 name: "NemoChonk",
@@ -677,22 +700,27 @@ impl ModelArch {
                 store: StoreCaps {
                     host_stream_prefixes: &[],
                     sliceable_markers: &[],
-                    layout: LayoutAdapter::Identity,
+                    layout: LayoutAdapter::NemoChonk,
                     mtp_file: None,
                 },
                 quant_methods: &[],
                 chat_format: ChatFormat::Mistral,
-                prompt_lookup: false,
-                sequence_fork: false,
+                prompt_lookup: PromptLookup::Default,
+                sequence_fork: true,
                 coded_weights: false,
-                qsa_indexer: false,
-                drafters: &[],
-                vision: false,
+                qsa_indexer: true,
+                drafters: NEMO_DRAFTERS,
+                vision: true,
                 video: false,
                 mrope: false,
                 default_kv_dtype: KvDtype::Fp8,
                 kv_dtypes: INKLING2_KV,
                 uses_moed_threshold: false,
+                sampling_defaults: Some(SamplingDefaults {
+                    temperature: 1.0,
+                    top_p: 1.0,
+                    min_p: 0.005,
+                }),
             },
         }
     }
@@ -1009,6 +1037,134 @@ impl Inkling2VisionConfig {
     pub fn intermediate_size(&self) -> usize {
         self.intermediate_size
             .unwrap_or((self.hidden_size as f64 * self.mlp_ratio) as usize)
+    }
+}
+
+/// NemoChonk's Pixtral vision encoder and projector (`params.json`
+/// `vision_encoder`), with the text hidden size from `params.json` `dim`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NemoVisionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub num_channels: usize,
+    pub image_size: usize,
+    pub max_image_size: usize,
+    pub rope_theta: f64,
+    pub image_token_id: u64,
+    pub image_break_token_id: u64,
+    pub image_end_token_id: u64,
+    pub mm_projector_id: String,
+    pub add_pre_mm_projector_layer_norm: bool,
+    pub adapter_bias: bool,
+    pub projector_gelu_tanh_approximate: bool,
+    #[serde(default)]
+    pub text_hidden_size: usize,
+}
+
+impl NemoVisionConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.mm_projector_id != "patch_merge" {
+            return Err(format!(
+                "NemoChonk vision mm_projector_id {:?} is not supported (expected patch_merge)",
+                self.mm_projector_id
+            ));
+        }
+        if !self.add_pre_mm_projector_layer_norm {
+            return Err("NemoChonk vision requires add_pre_mm_projector_layer_norm".into());
+        }
+        if self.adapter_bias {
+            return Err("NemoChonk vision adapter_bias=true is not supported".into());
+        }
+        if !self.projector_gelu_tanh_approximate {
+            return Err("NemoChonk vision requires projector_gelu_tanh_approximate".into());
+        }
+        if self.spatial_merge_size != 2 {
+            return Err(format!(
+                "NemoChonk vision supports spatial_merge_size 2 (got {})",
+                self.spatial_merge_size
+            ));
+        }
+        if self.num_channels != 3 {
+            return Err(format!(
+                "NemoChonk vision supports 3 channels (got {})",
+                self.num_channels
+            ));
+        }
+        if self.hidden_size == 0
+            || self.intermediate_size == 0
+            || self.num_hidden_layers == 0
+            || self.num_attention_heads == 0
+        {
+            return Err("NemoChonk vision dimensions must all be > 0".into());
+        }
+        if !self.hidden_size.is_multiple_of(self.num_attention_heads) {
+            return Err(format!(
+                "NemoChonk vision hidden_size {} is not divisible by {} heads",
+                self.hidden_size, self.num_attention_heads
+            ));
+        }
+        let head_dim = self.hidden_size / self.num_attention_heads;
+        if !matches!(head_dim, 32 | 64 | 72 | 128) {
+            return Err(format!(
+                "NemoChonk vision head_dim {head_dim} unsupported (expected 32, 64, 72, or 128)"
+            ));
+        }
+        if !head_dim.is_multiple_of(4) {
+            return Err(format!(
+                "NemoChonk vision head_dim {head_dim} must be divisible by 4 for 2D RoPE"
+            ));
+        }
+        if self.patch_size == 0
+            || self.image_size == 0
+            || self.max_image_size == 0
+            || self.text_hidden_size == 0
+        {
+            return Err("NemoChonk vision sizes must all be > 0".into());
+        }
+        if !self.image_size.is_multiple_of(self.patch_size) {
+            return Err(format!(
+                "NemoChonk vision image_size {} is not a multiple of patch_size {}",
+                self.image_size, self.patch_size
+            ));
+        }
+        if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
+            return Err(format!("NemoChonk vision rope_theta {} is invalid", self.rope_theta));
+        }
+        Ok(())
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.hidden_size / self.num_attention_heads.max(1)
+    }
+
+    pub fn patch_elems(&self) -> usize {
+        self.num_channels * self.patch_size * self.patch_size
+    }
+
+    pub fn max_grid_side(&self) -> usize {
+        self.image_size / self.patch_size.max(1)
+    }
+
+    /// Bytes of the 276 BF16 vision/projector tensors this config describes.
+    pub fn weight_bytes(&self) -> usize {
+        let h = self.hidden_size;
+        let inter = self.intermediate_size;
+        let p = self.patch_size;
+        let c = self.num_channels;
+        let m = self.spatial_merge_size;
+        let txt = self.text_hidden_size;
+        let per_layer = 4 * h * h + 3 * h * inter + 2 * h;
+        let global = h * c * p * p
+            + h
+            + h
+            + h * h * m * m
+            + txt * h
+            + txt * txt;
+        (self.num_hidden_layers * per_layer + global) * 2
     }
 }
 
@@ -1369,6 +1525,7 @@ pub enum ArchConfig {
 pub enum VisionArchConfig {
     Qwen4(VisionConfig),
     Inkling2(Inkling2VisionConfig),
+    Nemo(NemoVisionConfig),
 }
 
 impl VisionArchConfig {
@@ -1376,6 +1533,16 @@ impl VisionArchConfig {
         match self {
             Self::Qwen4(v) => v.spatial_merge_size,
             Self::Inkling2(v) => v.adapter_merge_size,
+            Self::Nemo(v) => v.spatial_merge_size,
+        }
+    }
+
+    /// Patches the tower allocates for unless told otherwise.  NemoChonk's own
+    /// preprocessing keeps photos at up to 110x110 patches, so it gets them all.
+    pub fn default_max_patches(&self) -> usize {
+        match self {
+            Self::Qwen4(_) | Self::Inkling2(_) => 4096,
+            Self::Nemo(v) => v.max_grid_side() * v.max_grid_side(),
         }
     }
 }
@@ -1535,13 +1702,18 @@ fn checkpoint_quant(
     }
 }
 
+/// Whether `dir` is a NemoChonk checkpoint: `params.json` with no `config.json`.
+pub fn params_without_config(dir: &Path) -> bool {
+    dir.join("params.json").is_file() && !dir.join("config.json").exists()
+}
+
 impl ModelConfig {
     /// Load a checkpoint config directory, supporting both nested `text_config`
     /// and flat text-only `config.json`, plus auto-loading `hf_quant_config.json`.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let p = dir.join("config.json");
         let s = match std::fs::read_to_string(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join("params.json").is_file() => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && params_without_config(dir) => {
                 let path = dir.join("params.json");
                 let params = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let params = serde_json::from_str::<serde_json::Value>(&params)
@@ -1709,7 +1881,7 @@ impl ModelConfig {
             ArchConfig::Qwen4Moe(tc) => tc.state_bytes_per_seq(),
             ArchConfig::Inkling2Loop(tc) => tc.state_bytes_per_seq(),
             ArchConfig::NemoChonk(tc) => (tc.blocks.len() - tc.attention_layers().count()) *
-                (2 * crate::nemochonk::NemoConfig::GDP_STATE_BYTES + crate::nemochonk::NemoConfig::CONV_STATE_BYTES),
+                (2 * crate::nemochonk::NemoConfig::GDP_STATE_BYTES + 2 * crate::nemochonk::NemoConfig::CONV_STATE_BYTES),
         }
     }
 
@@ -2210,7 +2382,7 @@ mod tests {
         assert_eq!(c.name, "Qwen4");
         assert_eq!(c.quant_methods, &["fp8"]);
         assert_eq!(c.chat_format, ChatFormat::Qwen4);
-        assert!(c.prompt_lookup);
+        assert_eq!(c.prompt_lookup, PromptLookup::OptIn);
         assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(c.qsa_indexer);
@@ -2222,6 +2394,7 @@ mod tests {
         assert!(c.video);
         assert!(c.mrope);
         assert_eq!(c.kv_dtypes, QWEN4_KV);
+        assert_eq!(c.sampling_defaults, None);
         assert!(c.supports_kv(KvDtype::Bf16));
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(c.supports_kv(KvDtype::Nvfp4));
@@ -2232,7 +2405,7 @@ mod tests {
         assert_eq!(c.name, "Inkling2");
         assert_eq!(c.quant_methods, &["inkling2"]);
         assert_eq!(c.chat_format, ChatFormat::Inkling2);
-        assert!(!c.prompt_lookup, "Inkling lookup measured NO-GO in #134");
+        assert_eq!(c.prompt_lookup, PromptLookup::Unsupported, "Inkling lookup measured NO-GO in #134");
         assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(!c.qsa_indexer);
@@ -2244,6 +2417,7 @@ mod tests {
         assert!(!c.video);
         assert!(!c.mrope);
         assert_eq!(c.kv_dtypes, INKLING2_KV);
+        assert_eq!(c.sampling_defaults, None);
         assert!(c.supports_kv(KvDtype::Bf16));
         assert!(c.supports_kv(KvDtype::Fp8));
         assert!(!c.supports_kv(KvDtype::Nvfp4), "Inkling refuses NVFP4 KV");
@@ -2254,7 +2428,12 @@ mod tests {
     fn capability_table_has_both_architecture_rows() {
         assert_qwen4_caps(ModelArch::Qwen4Moe.caps());
         assert_inkling2_caps(ModelArch::Inkling2Loop.caps());
-        assert!(!ModelArch::NemoChonk.caps().supports_sequence_fork());
+        assert!(ModelArch::NemoChonk.caps().supports_sequence_fork());
+        assert!(ModelArch::NemoChonk.caps().qsa_indexer);
+        assert_eq!(
+            ModelArch::NemoChonk.caps().sampling_defaults,
+            Some(SamplingDefaults { temperature: 1.0, top_p: 1.0, min_p: 0.005 })
+        );
         let refused = ModelArch::Inkling2Loop.caps().kv_refusal(KvDtype::Nvfp4);
         assert_eq!(refused, "Inkling2 supports bf16 and fp8 KV caches (got nvfp4)");
     }

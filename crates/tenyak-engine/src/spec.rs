@@ -25,7 +25,7 @@ use crate::pick::argmax;
 use crate::scheduler::SPEC_MAX_K;
 use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::prefixstore::AuxBank;
-use crate::state::KvBank;
+use crate::state::PositionalBank;
 
 /// Static capabilities of the active drafter, queried by the scheduler and server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +39,9 @@ pub struct DrafterCaps {
     pub needs_post_sync: bool,
     /// Whether the drafter owns a per-slot QSA KV bank managed by `kvpool`.
     pub has_kv_bank: bool,
+    /// Whether one sequence's default draft depth follows the shared
+    /// confidence planner (`draft_one_planned`) instead of a fixed length.
+    pub planned_single: bool,
 }
 
 impl DrafterCaps {
@@ -76,7 +79,8 @@ pub trait DrafterOps: std::any::Any {
     /// Copy host-side per-slot metadata from `src` to `dst`.
     fn copy_slot_meta(&mut self, _src: usize, _dst: usize) {}
     /// The per-slot KV bank `kvpool` manages alongside the trunk's.
-    fn kv_bank(&self) -> Option<&KvBank> {
+    #[allow(private_interfaces)]
+    fn kv_bank(&self) -> Option<&dyn PositionalBank> {
         None
     }
     /// Running-state device pieces of `slot` saved and restored by prefix snapshots.
@@ -99,6 +103,20 @@ pub trait DrafterOps: std::any::Any {
 pub(crate) trait DraftDriver: Sync {
     /// Up to `max_k` tokens after `token`, for one sequence.
     fn draft_one(&self, e: &mut Engine, slot: usize, token: u32, max_k: usize, cols: usize) -> Result<OneDraft, String>;
+    /// One sequence's default draft: the drafter may stop before `max_k`
+    /// using its confidences and the shared planner.  Drafters without
+    /// `planned_single` keep the fixed [`Self::draft_one`].
+    fn draft_one_planned(
+        &self,
+        e: &mut Engine,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        cols: usize,
+        _calib: f64,
+    ) -> Result<OneDraft, String> {
+        self.draft_one(e, slot, token, max_k, cols)
+    }
     /// Fill `drafts` and `chains` for the sequences of `b.ready`.
     fn draft_multi(
         &self,
@@ -160,7 +178,13 @@ impl ActiveDrafter {
     pub fn caps(&self, logits_rows: usize) -> DrafterCaps {
         match &self.0 {
             Some(d) => d.caps(logits_rows),
-            None => DrafterCaps { name: DrafterCaps::NONE, max_k: 0, needs_post_sync: false, has_kv_bank: false },
+            None => DrafterCaps {
+                name: DrafterCaps::NONE,
+                max_k: 0,
+                needs_post_sync: false,
+                has_kv_bank: false,
+                planned_single: false,
+            },
         }
     }
 
@@ -201,7 +225,7 @@ impl ActiveDrafter {
         }
     }
 
-    pub fn kv_bank(&self) -> Option<&KvBank> {
+    pub(crate) fn kv_bank(&self) -> Option<&dyn PositionalBank> {
         self.0.as_ref().and_then(|d| d.kv_bank())
     }
 
@@ -265,9 +289,9 @@ impl SpecSeq {
 #[derive(Debug, Clone)]
 pub struct OneDraft {
     pub drafts: Vec<u32>,
-    /// Cumulative acceptance probabilities of `drafts` (the DFlash2 and DSpark
-    /// confidences' running products); `None` for the MTP head, whose single-
-    /// sequence draft carries none.
+    /// Cumulative acceptance probabilities of `drafts` (the running products
+    /// of a draft head's confidences); `None` for Qwen4's MTP head, whose
+    /// single-sequence draft carries none.
     pub chain: Option<Vec<f64>>,
     /// Seconds the draft took.
     pub draft_s: f64,
@@ -310,6 +334,10 @@ pub(crate) fn spec_mtp_multi_k(n: usize) -> usize {
     });
     k.unwrap_or(if n <= 2 { 2 } else { 1 }).clamp(1, SPEC_MAX_K)
 }
+
+/// A sequence's MTP head drafts deeper only while its chain so far is at least
+/// this likely to be accepted.
+pub(crate) const MTP_CHAIN_MIN: f64 = 0.3;
 
 /// Running products of per-token confidences: the cumulative probability that
 /// draft `j` is committed (drafts `0..=j` all are).
@@ -577,6 +605,20 @@ impl Engine {
         drv.draft_one(self, slot, token, max_k, draft_cols)
     }
 
+    /// Like [`Engine::drafter_draft_one`], but a drafter with `planned_single`
+    /// chooses its depth with the shared planner from each draft's confidence.
+    pub fn drafter_draft_one_planned(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        draft_cols: usize,
+        calib: f64,
+    ) -> Result<OneDraft, String> {
+        let drv = self.runner.drafter().driver().ok_or("no speculative drafter is enabled")?;
+        drv.draft_one_planned(self, slot, token, max_k, draft_cols, calib)
+    }
+
     /// Draft tokens and cumulative acceptance chains for a batch of decoding
     /// sequences using whichever drafter is active.
     #[allow(clippy::too_many_arguments)]
@@ -690,7 +732,9 @@ impl Engine {
         pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
     ) -> Result<Vec<SpecStep>, String> {
         match &self.runner {
-            crate::runner::ModelRunner::Nemo(_) => Err("NemoChonk does not support draft verification yet".into()),
+            crate::runner::ModelRunner::Nemo(_) => {
+                self.spec_verify_with::<crate::arch::nemochonk::verify::NemoVerify>(seqs, draft_s, pick)
+            }
             crate::runner::ModelRunner::Qwen4(_) => {
                 self.spec_verify_with::<Qwen4Verify>(seqs, draft_s, pick)
             }
@@ -967,7 +1011,13 @@ mod drafter_tests {
 
     impl DrafterOps for Fake {
         fn caps(&self, logits_rows: usize) -> DrafterCaps {
-            DrafterCaps { name: "fake", max_k: logits_rows, needs_post_sync: false, has_kv_bank: false }
+            DrafterCaps {
+                name: "fake",
+                max_k: logits_rows,
+                needs_post_sync: false,
+                has_kv_bank: false,
+                planned_single: false,
+            }
         }
         fn multi_k_cap(&self, _n: usize, spec_k: usize) -> usize {
             spec_k

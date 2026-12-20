@@ -1,6 +1,7 @@
 #include "tenyak_api.h"
 #include "ty_common.cuh"
 #include "tenyak_nemochonk.cuh"
+#include "ty_stream.cuh"
 #include <math_constants.h>
 
 namespace {
@@ -34,17 +35,28 @@ __device__ __forceinline__ bf16 conv_silu(const bf16 *w, bf16 lag3, bf16 lag2, b
 }
 
 __global__ void gdp_decode_conv(const bf16 *projection, const bf16 *weight, const int *slots,
-                                bf16 *conv_state, bf16 *qkv) {
+                                const int *banks, const int *group_starts, void *conv_bank0,
+                                void *conv_bank1, bf16 *qkv) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = blockIdx.y;
+    const int g = blockIdx.y;
     if (c >= Conv) return;
-    bf16 *history = conv_state + (size_t)slots[row] * 3 * Conv + c;
-    const bf16 lag3 = history[0], lag2 = history[Conv], lag1 = history[2 * Conv];
-    const bf16 raw = projection[(size_t)row * Projection + c];
-    qkv[(size_t)row * Conv + c] = conv_silu(weight + 4 * c, lag3, lag2, lag1, raw);
-    history[0] = lag2;
-    history[Conv] = lag1;
-    history[2 * Conv] = raw;
+    const int start = group_starts[g], end = group_starts[g + 1];
+    if (start >= end) return;
+    const int slot = slots[start];
+    const int bank = banks[start];
+    bf16 *in = (bf16 *)(bank ? conv_bank1 : conv_bank0) + (size_t)slot * 3 * Conv + c;
+    bf16 *out = (bf16 *)(bank ? conv_bank0 : conv_bank1) + (size_t)slot * 3 * Conv + c;
+    bf16 lag3 = in[0], lag2 = in[Conv], lag1 = in[2 * Conv];
+    for (int row = start; row < end; ++row) {
+        const bf16 raw = projection[(size_t)row * Projection + c];
+        qkv[(size_t)row * Conv + c] = conv_silu(weight + 4 * c, lag3, lag2, lag1, raw);
+        lag3 = lag2;
+        lag2 = lag1;
+        lag1 = raw;
+    }
+    out[0] = lag3;
+    out[Conv] = lag2;
+    out[2 * Conv] = lag1;
 }
 
 // Four warps own 16 value channels. Each lane carries four adjacent key
@@ -57,85 +69,97 @@ static_assert(KeyPerLane == 4 && Dv % Tile == 0);
 
 __global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
     const bf16 *projection, const bf16 *qkv, const bf16 *a_log, const bf16 *dt_bias,
-    const int *slots, const int *positions, float *state_in, float *state_out, bf16 *recurrent,
-    float *g_capture, float *beta_capture) {
+    const int *slots, const int *banks, const int *group_starts, float *state_bank0,
+    float *state_bank1, bf16 *recurrent, float *g_capture, float *beta_capture) {
     const int hv = blockIdx.x;
-    const int row = blockIdx.y;
+    const int g = blockIdx.y;
     const int tile = blockIdx.z;
+    const int start = group_starts[g], end = group_starts[g + 1];
+    if (start >= end) return;
+    const int slot = slots[start];
+    const int bank = banks[start];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int d = lane * KeyPerLane;
     const int v0 = tile * Tile + warp * ValuesPerWarp;
-    qkv += (size_t)row * Conv;
-    projection += (size_t)row * Projection + Conv + Gate;
-    const size_t state_base = (((size_t)slots[row] * Heads + hv) * Dv + v0) * Dk + d;
-
-    // Odd positions read the second bank, even positions read the first.
-    if (positions && (positions[row] & 1)) {
-        float *first = state_in;
-        state_in = state_out;
-        state_out = first;
-    }
+    const size_t state_base = (((size_t)slot * Heads + hv) * Dv + v0) * Dk + d;
+    float *state_in = (bank ? state_bank1 : state_bank0) + state_base;
+    float *state_out = (bank ? state_bank0 : state_bank1) + state_base;
 
     __shared__ float directions[1 + Updates][Dk];
     __shared__ float beta[Updates], decay;
-    const bf16 *direction = warp == 0 ? qkv + hv * Dk : qkv + Q + (hv * Updates + warp - 1) * Dk;
-    float x[KeyPerLane], square = 0.f;
-    #pragma unroll
-    for (int i = 0; i < KeyPerLane; ++i) {
-        x[i] = ty_to_f(direction[d + i]);
-        square = fmaf(x[i], x[i], square);
-    }
-    float scale = rsqrtf(ty_warp_sum(square) + 1e-6f);
-    if (warp == 0) scale *= rsqrtf((float)Dk);
-    #pragma unroll
-    for (int i = 0; i < KeyPerLane; ++i) directions[warp][d + i] = x[i] * scale;
-    if (threadIdx.x == 0) {
-        const float g = log_decay(ty_to_f(projection[hv]), a_log[hv], dt_bias[hv]);
-        decay = expf(g);
-        if (g_capture && tile == 0) g_capture[row * Heads + hv] = g;
-    }
-    if (threadIdx.x < Updates) {
-        const int u = threadIdx.x;
-        beta[u] = sigmoid(ty_to_f(projection[Heads + hv * Updates + u]));
-        if (beta_capture && tile == 0) beta_capture[(row * Heads + hv) * Updates + u] = beta[u];
-    }
-    __syncthreads();
-
     float state[ValuesPerWarp][KeyPerLane];
     #pragma unroll
     for (int v = 0; v < ValuesPerWarp; ++v) {
-        const float4 s = *reinterpret_cast<const float4 *>(state_in + state_base + v * Dk);
-        state[v][0] = s.x * decay;
-        state[v][1] = s.y * decay;
-        state[v][2] = s.z * decay;
-        state[v][3] = s.w * decay;
+        const float4 s = *reinterpret_cast<const float4 *>(state_in + v * Dk);
+        state[v][0] = s.x;
+        state[v][1] = s.y;
+        state[v][2] = s.z;
+        state[v][3] = s.w;
     }
-    #pragma unroll
-    for (int u = 0; u < Updates; ++u) {
+    for (int row = start; row < end; ++row) {
+        const bf16 *qkv_row = qkv + (size_t)row * Conv;
+        const bf16 *proj_row = projection + (size_t)row * Projection + Conv + Gate;
+        const bf16 *direction =
+            warp == 0 ? qkv_row + hv * Dk : qkv_row + Q + (hv * Updates + warp - 1) * Dk;
+        float x[KeyPerLane], square = 0.f;
+        #pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) {
+            x[i] = ty_to_f(direction[d + i]);
+            square = fmaf(x[i], x[i], square);
+        }
+        float scale = rsqrtf(ty_warp_sum(square) + 1e-6f);
+        if (warp == 0) scale *= rsqrtf((float)Dk);
+        #pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) directions[warp][d + i] = x[i] * scale;
+        if (threadIdx.x == 0) {
+            const float gv = log_decay(ty_to_f(proj_row[hv]), a_log[hv], dt_bias[hv]);
+            decay = expf(gv);
+            if (g_capture && tile == 0) g_capture[(size_t)row * Heads + hv] = gv;
+        }
+        if (threadIdx.x < Updates) {
+            const int u = threadIdx.x;
+            beta[u] = sigmoid(ty_to_f(proj_row[Heads + hv * Updates + u]));
+            if (beta_capture && tile == 0)
+                beta_capture[((size_t)row * Heads + hv) * Updates + u] = beta[u];
+        }
+        __syncthreads();
+
         #pragma unroll
         for (int v = 0; v < ValuesPerWarp; ++v) {
-            float accum = 0.f;
             #pragma unroll
-            for (int i = 0; i < KeyPerLane; ++i) {
-                accum = fmaf(state[v][i], directions[1 + u][d + i], accum);
-            }
-            const float pred = ty_warp_sum(accum);
-            const float value = ty_to_f(qkv[Q + K + (hv * Updates + u) * Dv + v0 + v]);
-            const float delta = (value - pred) * beta[u];
+            for (int i = 0; i < KeyPerLane; ++i) state[v][i] *= decay;
+        }
+        #pragma unroll
+        for (int u = 0; u < Updates; ++u) {
             #pragma unroll
-            for (int i = 0; i < KeyPerLane; ++i) {
-                state[v][i] = fmaf(delta, directions[1 + u][d + i], state[v][i]);
+            for (int v = 0; v < ValuesPerWarp; ++v) {
+                float accum = 0.f;
+                #pragma unroll
+                for (int i = 0; i < KeyPerLane; ++i) {
+                    accum = fmaf(state[v][i], directions[1 + u][d + i], accum);
+                }
+                const float pred = ty_warp_sum(accum);
+                const float value = ty_to_f(qkv_row[Q + K + (hv * Updates + u) * Dv + v0 + v]);
+                const float delta = (value - pred) * beta[u];
+                #pragma unroll
+                for (int i = 0; i < KeyPerLane; ++i) {
+                    state[v][i] = fmaf(delta, directions[1 + u][d + i], state[v][i]);
+                }
             }
         }
+        #pragma unroll
+        for (int v = 0; v < ValuesPerWarp; ++v) {
+            float dot = 0.f;
+            #pragma unroll
+            for (int i = 0; i < KeyPerLane; ++i) dot = fmaf(state[v][i], directions[0][d + i], dot);
+            dot = ty_warp_sum(dot);
+            if (lane == 0) recurrent[((size_t)row * Heads + hv) * Dv + v0 + v] = ty_to_b(dot);
+        }
+        __syncthreads();
     }
     #pragma unroll
     for (int v = 0; v < ValuesPerWarp; ++v) {
-        float dot = 0.f;
-        #pragma unroll
-        for (int i = 0; i < KeyPerLane; ++i) dot = fmaf(state[v][i], directions[0][d + i], dot);
-        dot = ty_warp_sum(dot);
-        if (lane == 0) recurrent[(row * Heads + hv) * Dv + v0 + v] = ty_to_b(dot);
-        *reinterpret_cast<float4 *>(state_out + state_base + v * Dk) =
+        *reinterpret_cast<float4 *>(state_out + v * Dk) =
             make_float4(state[v][0], state[v][1], state[v][2], state[v][3]);
     }
 }
@@ -208,11 +232,13 @@ __global__ void gdp_expand_scalars(const bf16 *projection, const bf16 *a_log, co
     }
 }
 
-__global__ void gdp_update_history(const bf16 *projection, bf16 *history, int rows) {
+__global__ void gdp_update_history(const bf16 *projection, const bf16 *history_in,
+                                  bf16 *history_out, int rows) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= Conv) return;
     #pragma unroll
-    for (int i = 0; i < 3; ++i) history[i * Conv + c] = conv_input(projection, history, rows - 3 + i, c);
+    for (int i = 0; i < 3; ++i)
+        history_out[i * Conv + c] = conv_input(projection, history_in, rows - 3 + i, c);
 }
 
 // The chunk solver stores K first; decode keeps each value channel's keys
@@ -248,48 +274,72 @@ __device__ __forceinline__ float residual_mix(const bf16 *x, const float (&read)
 
 // One row owns its three streams. Write first so both readers see the same
 // bf16 residual, including when the next reads are mixer and MoE shortcut.
-template <bool Write, bool Read2>
+template <bool Write, bool Read2, int H = 0>
 __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16 *retention_logit,
                              const bf16 *update, const bf16 *extra, ResidualRead first,
                              ResidualRead second, int h) {
+    static_assert(H == 0 || H % ResidualThreads == 0);
     constexpr int Warps = ResidualThreads / 32;
     __shared__ float sums[2][Warps];
+    extern __shared__ __align__(16) unsigned char dyn[];
+    bf16 *sa = (bf16 *)dyn;
+    bf16 *sb = sa + h;
     const size_t row = (size_t)blockIdx.x * h;
     bf16 *x = streams + row * Streams;
     const int tid = threadIdx.x;
+    __shared__ float s_a[Streams], s_b[Streams], s_write[Streams], s_retain[Streams];
+    if (tid < Streams) {
+        const int s = tid;
+        s_a[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(first.logit[s]))));
+        if constexpr (Read2) s_b[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(second.logit[s]))));
+        if constexpr (Write) {
+            s_write[s] = 2.f * sigmoid(ty_to_f(write_logit[s]));
+            s_retain[s] = fmaf(sigmoid(-ty_to_f(retention_logit[s])), -.1f, 1.f);
+        }
+    }
+    __syncthreads();
     float a[Streams], b[Streams], write[Streams], retain[Streams];
     #pragma unroll
     for (int s = 0; s < Streams; ++s) {
-        a[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(first.logit[s]))));
-        if constexpr (Read2) b[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(second.logit[s]))));
+        a[s] = s_a[s];
+        if constexpr (Read2) b[s] = s_b[s];
         if constexpr (Write) {
-            write[s] = 2.f * sigmoid(ty_to_f(write_logit[s]));
-            retain[s] = fmaf(sigmoid(-ty_to_f(retention_logit[s])), -.1f, 1.f);
+            write[s] = s_write[s];
+            retain[s] = s_retain[s];
         }
     }
     float sum_a = 0.f, sum_b = 0.f;
-    for (int i = tid; i < h; i += ResidualThreads) {
+    auto body = [&](int i) {
+        bf16 xv[Streams];
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) xv[s] = x[s * h + i];
         if constexpr (Write) {
             float u = ty_to_f(update[row + i]);
             if (extra) u += ty_to_f(extra[row + i]);
-            #pragma unroll
+#pragma unroll
             for (int s = 0; s < Streams; ++s) {
-                bf16 &v = x[s * h + i];
-                v = ty_to_b(fmaf(u, write[s], ty_to_f(v) * retain[s]));
+                xv[s] = ty_to_b(fmaf(u, write[s], ty_to_f(xv[s]) * retain[s]));
+                x[s * h + i] = xv[s];
             }
         }
-        const float av = residual_mix(x + i, a, h);
+        const float av = residual_mix(xv, a, 1);
         if (first.mix) first.mix[row + i] = av;
         const bf16 ar = ty_to_b(av);
-        first.out[row + i] = ar;
+        sa[i] = ar;
         sum_a = fmaf(ty_to_f(ar), ty_to_f(ar), sum_a);
         if constexpr (Read2) {
-            const float bv = residual_mix(x + i, b, h);
+            const float bv = residual_mix(xv, b, 1);
             if (second.mix) second.mix[row + i] = bv;
             const bf16 br = ty_to_b(bv);
-            second.out[row + i] = br;
+            sb[i] = br;
             sum_b = fmaf(ty_to_f(br), ty_to_f(br), sum_b);
         }
+    };
+    if constexpr (H > 0) {
+#pragma unroll
+        for (int i = 0; i < H; i += ResidualThreads) body(i + tid);
+    } else {
+        for (int i = tid; i < h; i += ResidualThreads) body(i);
     }
     sum_a = ty_warp_sum(sum_a);
     if constexpr (Read2) sum_b = ty_warp_sum(sum_b);
@@ -308,11 +358,16 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
     }
     const float ra = rsqrtf(sum_a / h + 1e-5f);
     const float rb = Read2 ? rsqrtf(sum_b / h + 1e-5f) : 0.f;
-    for (int i = tid; i < h; i += ResidualThreads) {
-        first.out[row + i] = ty_to_b(ty_to_f(first.out[row + i]) * ra * ty_to_f(first.weight[i]));
-        if constexpr (Read2) {
-            second.out[row + i] = ty_to_b(ty_to_f(second.out[row + i]) * rb * ty_to_f(second.weight[i]));
-        }
+    auto norm = [&](int i) {
+        first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
+        if constexpr (Read2)
+            second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
+    };
+    if constexpr (H > 0) {
+#pragma unroll
+        for (int i = 0; i < H; i += ResidualThreads) norm(i + tid);
+    } else {
+        for (int i = tid; i < h; i += ResidualThreads) norm(i);
     }
 }
 
@@ -320,18 +375,22 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
 
 extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weight,
                                    const void *a_log, const void *dt_bias, const void *norm_weight,
-                                   const int *slots, const int *positions, void *conv_state, float *state_in,
-                                   float *state_out, void *qkv, void *recurrent, void *out,
-                                   float *g_capture, float *beta_capture, int rows, void *stream) {
-    if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T) return -1;
+                                   const int *slots, const int *banks, const int *group_starts,
+                                   int ngroups, void *conv_bank0, void *conv_bank1,
+                                   float *state_bank0, float *state_bank1, void *qkv,
+                                   void *recurrent, void *out, float *g_capture,
+                                   float *beta_capture, int rows, void *stream) {
+    if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T || ngroups <= 0) return -1;
     const auto s = (cudaStream_t)stream;
     constexpr int Threads = 128;
-    gdp_decode_conv<<<dim3((Conv + Threads - 1) / Threads, rows), Threads, 0, s>>>(
-        (const bf16 *)projection, (const bf16 *)conv_weight, slots, (bf16 *)conv_state, (bf16 *)qkv);
+    gdp_decode_conv<<<dim3((Conv + Threads - 1) / Threads, ngroups), Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_weight, slots, banks, group_starts,
+        conv_bank0, conv_bank1, (bf16 *)qkv);
     TY_CHECK(cudaGetLastError());
-    gdp_decode_state<<<dim3(Heads, rows, Dv / Tile), 32 * DecodeWarps, 0, s>>>(
+    gdp_decode_state<<<dim3(Heads, ngroups, Dv / Tile), 32 * DecodeWarps, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)qkv, (const bf16 *)a_log, (const bf16 *)dt_bias,
-        slots, positions, state_in, state_out, (bf16 *)recurrent, g_capture, beta_capture);
+        slots, banks, group_starts, state_bank0, state_bank1, (bf16 *)recurrent, g_capture,
+        beta_capture);
     TY_CHECK(cudaGetLastError());
     gdp_gate_norm<<<dim3(Heads, rows), 32, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)recurrent, (const bf16 *)norm_weight,
@@ -341,10 +400,11 @@ extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weigh
 
 extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight,
                                     const void *a_log, const void *dt_bias, const void *norm_weight,
-                                    void *conv_state, const float *state_in, float *state_out,
-                                    void *expanded, float *state_work, void *workspace,
-                                    size_t workspace_bytes, void *out, float *g_capture,
-                                    float *beta_capture, int rows, void *stream) {
+                                    void *conv_in, void *conv_out, const float *state_in,
+                                    float *state_out, void *expanded, float *state_work,
+                                    void *workspace, size_t workspace_bytes, void *out,
+                                    float *g_capture, float *beta_capture, int rows,
+                                    void *stream) {
     if (rows <= 0 || rows > 65535) return -1;
     const auto s = (cudaStream_t)stream;
     const size_t steps = (size_t)rows * Updates;
@@ -360,7 +420,7 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
 
     constexpr int Threads = 128, Tiles = (Conv + Threads - 1) / Threads;
     gdp_expand_qkv<<<dim3(Tiles, rows), Threads, 0, s>>>(
-        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_state, q, k, v);
+        (const bf16 *)projection, (const bf16 *)conv_weight, (const bf16 *)conv_in, q, k, v);
     TY_CHECK(cudaGetLastError());
     gdp_expand_scalars<<<(rows + 3) / 4, dim3(32, 4), 0, s>>>(
         (const bf16 *)projection, (const bf16 *)a_log, (const bf16 *)dt_bias, a_log_f32, dt_bias_f32,
@@ -380,7 +440,8 @@ extern "C" int ty_nemo_gdp_prefill(const void *projection, const void *conv_weig
     gdp_transpose_state<Dv, Dk><<<dim3(Dv / 32, Dk / 32, Heads), dim3(32, 8), 0, s>>>(
         state_work, state_out);
     TY_CHECK(cudaGetLastError());
-    gdp_update_history<<<Tiles, Threads, 0, s>>>((const bf16 *)projection, (bf16 *)conv_state, rows);
+    gdp_update_history<<<Tiles, Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_in, (bf16 *)conv_out, rows);
     return (int)cudaGetLastError();
 }
 
@@ -393,16 +454,26 @@ extern "C" int ty_nemo_residual(void *streams, const void *write_logit, const vo
     const ResidualRead first = {(const bf16 *)read_logit, (const bf16 *)weight, (bf16 *)out, mix};
     const ResidualRead second = {(const bf16 *)read2_logit, (const bf16 *)weight2, (bf16 *)out2, mix2};
     const auto s = (cudaStream_t)stream;
-    auto launch = [&](auto kernel) {
-        kernel<<<rows, ResidualThreads, 0, s>>>((bf16 *)streams, (const bf16 *)write_logit,
-            (const bf16 *)retention_logit, (const bf16 *)update, (const bf16 *)extra, first, second, h);
+    const size_t smem1 = (size_t)h * sizeof(bf16);
+    auto go = [&](auto kernel) {
+        kernel<<<rows, ResidualThreads, out2 ? 2 * smem1 : smem1, s>>>(
+            (bf16 *)streams, (const bf16 *)write_logit, (const bf16 *)retention_logit,
+            (const bf16 *)update, (const bf16 *)extra, first, second, h);
     };
-    if (update) {
-        if (out2) launch(nemo_residual<true, true>);
-        else launch(nemo_residual<true, false>);
+    if (h == 3072) {
+        if (update) {
+            if (out2) go(nemo_residual<true, true, 3072>);
+            else go(nemo_residual<true, false, 3072>);
+        } else {
+            if (out2) go(nemo_residual<false, true, 3072>);
+            else go(nemo_residual<false, false, 3072>);
+        }
+    } else if (update) {
+        if (out2) go(nemo_residual<true, true>);
+        else go(nemo_residual<true, false>);
     } else {
-        if (out2) launch(nemo_residual<false, true>);
-        else launch(nemo_residual<false, false>);
+        if (out2) go(nemo_residual<false, true>);
+        else go(nemo_residual<false, false>);
     }
     return (int)cudaGetLastError();
 }
@@ -968,7 +1039,164 @@ __global__ __launch_bounds__(256) void k_nemo_moe_combine_norm(
         normed[(size_t)t * latent + n] = __float2bfloat16_rn(y);
     }
 }
+// The MTP layer's RMSNorms use the served reference's rounding: normalize
+// the input (or the unrounded float32 sum for the fused variants), round the
+// normalized value to bf16, multiply by the bf16 weight, round again.
+constexpr int MtpNormThreads = 256;
+
+__global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_norm(
+    const bf16 *__restrict__ x, const bf16 *__restrict__ weight,
+    bf16 *__restrict__ out, int h, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const bf16 *xr = x + (size_t)row * h;
+    bf16 *orow = out + (size_t)row * h;
+    float sumsq = 0.f;
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const float v = ty_to_f(xr[i]);
+        sumsq = fmaf(v, v, sumsq);
+    }
+    sumsq = ty_warp_sum(sumsq);
+    __shared__ float red[MtpNormThreads / 32];
+    if (lane == 0) red[warp] = sumsq;
+    __syncthreads();
+    float total = 0.f;
+    for (int w = 0; w < MtpNormThreads / 32; ++w) total += red[w];
+    const float inv = rsqrtf(total / (float)h + eps);
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const bf16 xn = ty_to_b(ty_to_f(xr[i]) * inv);
+        orow[i] = ty_to_b(ty_to_f(xn) * ty_to_f(weight[i]));
+    }
+}
+
+__global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_add_norm(
+    const bf16 *__restrict__ a, const bf16 *__restrict__ b,
+    const bf16 *__restrict__ weight, bf16 *__restrict__ residual,
+    bf16 *__restrict__ out, int h, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const bf16 *ar = a + (size_t)row * h;
+    const bf16 *br = b + (size_t)row * h;
+    bf16 *outrow = out + (size_t)row * h;
+    bf16 *resrow = residual + (size_t)row * h;
+    float sumsq = 0.f;
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const float s = ty_to_f(ar[i]) + ty_to_f(br[i]);
+        sumsq = fmaf(s, s, sumsq);
+    }
+    sumsq = ty_warp_sum(sumsq);
+    __shared__ float red[MtpNormThreads / 32];
+    if (lane == 0) red[warp] = sumsq;
+    __syncthreads();
+    float total = 0.f;
+    for (int w = 0; w < MtpNormThreads / 32; ++w) total += red[w];
+    const float inv = rsqrtf(total / (float)h + eps);
+    for (int i = tid; i < h; i += MtpNormThreads) {
+        const float s = ty_to_f(ar[i]) + ty_to_f(br[i]);
+        resrow[i] = ty_to_b(s);
+        const bf16 xn = ty_to_b(s * inv);
+        outrow[i] = ty_to_b(ty_to_f(xn) * ty_to_f(weight[i]));
+    }
+}
+
+__device__ __forceinline__ unsigned long long nemo_warp_max64(unsigned long long v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+// Same sigmoid+bias top-k and weight arithmetic as the shared router kernel,
+// with the candidate scores and keys computed once instead of per pick and
+// one barrier per pick.  Decode only (E <= 512, top_k <= 32).
+__global__ __launch_bounds__(128) void k_nemo_router_topk(
+    const float *__restrict__ logits, const float *__restrict__ bias,
+    float *__restrict__ weights, int *__restrict__ indices, int E, int top_k,
+    float route_scale) {
+    __shared__ float sv[32];
+    __shared__ unsigned long long wm[2][8];
+    __shared__ float red[33];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nw = blockDim.x >> 5;
+    const float *lr = logits + (size_t)t * E;
+    unsigned long long key[4];
+    bool used[4];
+    int nl = 0;
+    for (int e = tid; e < E; e += 128) {
+        const float sg = 1.0f / (1.0f + expf(-lr[e]));
+        const float score = (bias != nullptr) ? (sg + bias[e]) : sg;
+        key[nl] = ((unsigned long long)nemo::sortable_key(score) << 32) |
+                  (unsigned long long)(unsigned)(~e);
+        used[nl] = false;
+        ++nl;
+    }
+    for (int k = 0; k < top_k; ++k) {
+        unsigned long long best = 0ull;
+        for (int i = 0; i < nl; ++i)
+            if (!used[i] && key[i] > best) best = key[i];
+        best = nemo_warp_max64(best);
+        const int buf = k & 1;
+        if (lane == 0) wm[buf][warp] = best;
+        __syncthreads();
+        unsigned long long bm = 0ull;
+        for (int w = 0; w < nw; ++w)
+            if (wm[buf][w] > bm) bm = wm[buf][w];
+        for (int i = 0; i < nl; ++i)
+            if (key[i] == bm) used[i] = true;
+        if (tid == 0) {
+            const int sel = ~(int)(unsigned)(bm & 0xffffffffu);
+            indices[(size_t)t * top_k + k] = sel;
+            sv[k] = 1.0f / (1.0f + expf(-lr[sel]));
+        }
+    }
+    __syncthreads();
+    float ssum = 0.0f;
+    for (int k = tid; k < top_k; k += 128) ssum += sv[k];
+    ssum = ty_warp_sum(ssum);
+    __syncthreads();
+    if (lane == 0) red[warp] = ssum;
+    __syncthreads();
+    if (warp == 0) {
+        float x = (lane < nw) ? red[lane] : 0.0f;
+        x = ty_warp_sum(x);
+        if (lane == 0) red[32] = x;
+    }
+    __syncthreads();
+    const float total = red[32];
+    __syncthreads();
+    const float denom = total + 1e-20f;
+    for (int k = tid; k < top_k; k += 128) {
+        weights[(size_t)t * top_k + k] = route_scale * sv[k] / denom;
+    }
+}
+
 } // namespace
+
+extern "C" int ty_nemo_mtp_norm(const void *x, const void *weight, void *out, int rows,
+                                int h, float eps, void *stream) {
+    if (rows <= 0) return 0;
+    if (h <= 0) return -1;
+    k_nemo_mtp_norm<<<rows, MtpNormThreads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)weight, (bf16 *)out, h, eps);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_mtp_add_norm(const void *a, const void *b, const void *weight,
+                                    void *residual, void *out, int rows, int h, float eps,
+                                    void *stream) {
+    if (rows <= 0) return 0;
+    if (h <= 0) return -1;
+    k_nemo_mtp_add_norm<<<rows, MtpNormThreads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)a, (const bf16 *)b, (const bf16 *)weight, (bf16 *)residual,
+        (bf16 *)out, h, eps);
+    return (int)cudaGetLastError();
+}
 
 extern "C" int ty_nemo_mxfp8_quant(const void *x, void *q, void *s, int rows, int k,
                                    void *stream) {
@@ -1014,6 +1242,16 @@ extern "C" int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const v
         break;
 #undef TY_NEMO_LINEAR_CASE
     }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_router_topk(const float *logits, const float *bias, float *weights,
+                                   int *indices, int T, int E, int top_k, float route_scale,
+                                   void *stream) {
+    if (T <= 0) return 0;
+    if (E <= 0 || E > 512 || top_k <= 0 || top_k > E || top_k > 32) return -1;
+    k_nemo_router_topk<<<T, 128, 0, (cudaStream_t)stream>>>(logits, bias, weights, indices, E,
+                                                            top_k, route_scale);
     return (int)cudaGetLastError();
 }
 
@@ -1110,5 +1348,691 @@ extern "C" int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair
         return -1;
     k_nemo_decode_group<<<1, 256, 0, (cudaStream_t)stream>>>(
         topk_ids, dst2src, pair_token, list, used_count, rows * topk, topk, experts);
+    return (int)cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// Draft-only 4-bit copy of the BF16 output head, with GPU top-k, exact
+// rescore of the candidates and confidence.  Each row's arithmetic is
+// independent of how many rows are drafted together.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr int NemoHeadK = 64;
+constexpr int NemoHeadChunks = 64;
+constexpr int NemoHeadChunkMax = 4096;
+
+__device__ __forceinline__ bool nemo_head_better(float v, int i, float bv, int bi) {
+    if (i == INT_MAX) return false;
+    if (bi == INT_MAX) return true;
+    if (isnan(v)) return false;
+    if (isnan(bv)) return true;
+    return v > bv || (v == bv && i < bi);
+}
+
+// One block quantises 8 rows (one warp each) to signed 4-bit nibbles in
+// blocks of 64 along K, with an fp32 scale per block.
+__global__ __launch_bounds__(256)
+void k_nemo_head_quantize(const bf16 *__restrict__ w, uint8_t *__restrict__ q,
+                          float *__restrict__ s, int n, int k) {
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    int nb = k >> 6;
+    const bf16 *wr = w + (size_t)row * k;
+    uint8_t *qr = q + (size_t)row * (k >> 1);
+    float *sr = s + (size_t)row * nb;
+    for (int b = 0; b < nb; ++b) {
+        int idx = b * 64 + 2 * lane;
+        float v0 = ty_to_f(wr[idx]);
+        float v1 = ty_to_f(wr[idx + 1]);
+        float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        float sc = amax / 7.0f;
+        int q0 = sc > 0.f ? (int)rintf(v0 / sc) : 0;
+        int q1 = sc > 0.f ? (int)rintf(v1 / sc) : 0;
+        q0 = max(-7, min(7, q0));
+        q1 = max(-7, min(7, q1));
+        qr[b * 32 + lane] = (uint8_t)((q0 + 7) | ((q1 + 7) << 4));
+        if (lane == 0) sr[b] = sc;
+    }
+}
+
+template <int R>
+__global__ __launch_bounds__(256)
+void k_nemo_head_score(const bf16 *__restrict__ x, const uint8_t *__restrict__ q,
+                       const float *__restrict__ s, float *__restrict__ logits, int cols,
+                       int h) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    bf16 *sh = (bf16 *)smem;
+    int total = R * h;
+    if ((((uintptr_t)x) & 15) == 0 && (total & 7) == 0) {
+        const uint4 *src = (const uint4 *)x;
+        uint4 *dst = (uint4 *)sh;
+        int vecs = total >> 3;
+        for (int i = threadIdx.x; i < vecs; i += blockDim.x) dst[i] = src[i];
+    } else {
+        for (int i = threadIdx.x; i < total; i += blockDim.x) sh[i] = x[i];
+    }
+    __syncthreads();
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int nb = h >> 6;
+    int nchunks = (nb + 3) >> 2;
+    int col = blockIdx.x * 8 + warp;
+    if (col >= cols) return;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+    for (int ch = 0; ch < nchunks; ++ch) {
+        int b0 = ch * 4;
+        int active = min(4, nb - b0);
+        bool active_lane = lane < active * 8;
+        int hbase = ch * 256 + lane * 8;
+        uint4 hv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (active_lane)
+                hv[r] = *reinterpret_cast<const uint4 *>(sh + r * h + hbase);
+            else
+                hv[r] = make_uint4(0, 0, 0, 0);
+        }
+        int block_idx = b0 + (lane >> 3);
+        int qoff = ch * 128 + lane * 4;
+        const uint8_t *qr = q + (size_t)col * (h >> 1);
+        const float *sr = s + (size_t)col * nb;
+        uint32_t wp = 0;
+        float sc = 0.f;
+        if (active_lane) {
+            wp = __ldg(reinterpret_cast<const uint32_t *>(qr + qoff));
+            sc = __ldg(sr + block_idx);
+        }
+        float wv[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int by = (wp >> (8 * j)) & 255;
+            wv[2 * j] = (float)((by & 15) - 7) * sc;
+            wv[2 * j + 1] = (float)((by >> 4) - 7) * sc;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float2 h0 = bf2(hv[r].x);
+            float2 h1 = bf2(hv[r].y);
+            float2 h2 = bf2(hv[r].z);
+            float2 h3 = bf2(hv[r].w);
+            float a = acc[r];
+            a = fmaf(wv[0], h0.x, a);
+            a = fmaf(wv[1], h0.y, a);
+            a = fmaf(wv[2], h1.x, a);
+            a = fmaf(wv[3], h1.y, a);
+            a = fmaf(wv[4], h2.x, a);
+            a = fmaf(wv[5], h2.y, a);
+            a = fmaf(wv[6], h3.x, a);
+            a = fmaf(wv[7], h3.y, a);
+            acc[r] = a;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) logits[(size_t)r * cols + col] = v;
+    }
+}
+
+template <int R>
+static int launch_head_score(const bf16 *x, const uint8_t *q, const float *s, float *logits,
+                             int cols, int h, cudaStream_t st) {
+    size_t smem = (size_t)R * (size_t)h * 2;
+    if (smem > 48 * 1024) {
+        cudaError_t e = cudaFuncSetAttribute(k_nemo_head_score<R>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int)smem);
+        if (e != cudaSuccess) return (int)e;
+    }
+    int blocks = (cols + 7) / 8;
+    k_nemo_head_score<R><<<blocks, 256, smem, st>>>(x, q, s, logits, cols, h);
+    return (int)cudaGetLastError();
+}
+
+#define NEMO_SORT_DESC(A, B)                                                                 \
+    if (nemo_head_better(lv[B], li[B], lv[A], li[A])) {                                       \
+        float _tv = lv[A];                                                                     \
+        int _ti = li[A];                                                                       \
+        lv[A] = lv[B];                                                                         \
+        li[A] = li[B];                                                                         \
+        lv[B] = _tv;                                                                           \
+        li[B] = _ti;                                                                           \
+    }
+#define NEMO_SORT_ASC(A, B)                                                                  \
+    if (nemo_head_better(lv[A], li[A], lv[B], li[B])) {                                       \
+        float _tv = lv[A];                                                                     \
+        int _ti = li[A];                                                                       \
+        lv[A] = lv[B];                                                                         \
+        li[A] = li[B];                                                                         \
+        lv[B] = _tv;                                                                           \
+        li[B] = _ti;                                                                           \
+    }
+
+// The per-chunk parallel top-K: each thread sorts its (at most 16) chunk
+// entries with a fixed bitonic network, then 64 rounds pick the chunk's
+// descending top-64 from the 256 sorted heads.  Because the lists live
+// transposed ([rank][thread]) a lane's dynamic head read is conflict-free.
+__global__ __launch_bounds__(256)
+void k_nemo_head_topk_part(const float *__restrict__ logits, float *__restrict__ part_v,
+                           int *__restrict__ part_i, float *__restrict__ part_m,
+                           float *__restrict__ part_s, int rows, int cols) {
+    int row = blockIdx.y;
+    int ch = blockIdx.x;
+    if (row >= rows || ch >= NemoHeadChunks) return;
+    int per = (cols + NemoHeadChunks - 1) / NemoHeadChunks;
+    int c0 = ch * per;
+    int c1 = min(cols, c0 + per);
+    int n = max(0, c1 - c0);
+    constexpr int L = 16;
+    __shared__ float sv[L * 256];
+    __shared__ int si[L * 256];
+    __shared__ float rv[8];
+    __shared__ float rs[8];
+    __shared__ int ri[8];
+    __shared__ int rt[8];
+    __shared__ int winner_thread;
+    const float *lr = logits + (size_t)row * cols;
+    int tid = threadIdx.x;
+    float lv[L];
+    int li[L];
+    float lm = -INFINITY;
+    float ls = 0.f;
+#pragma unroll
+    for (int j = 0; j < L; ++j) {
+        int t = tid + j * 256;
+        float v = -INFINITY;
+        int id = INT_MAX;
+        if (t < n) {
+            v = lr[c0 + t];
+            id = c0 + t;
+            if (!isnan(v)) {
+                if (v > lm) {
+                    ls = (lm == -INFINITY) ? 1.f : (ls * __expf(lm - v) + 1.f);
+                    lm = v;
+                } else if (v == lm) {
+                    if (v > -INFINITY) ls += 1.f;
+                } else if (v > -INFINITY) {
+                    ls += __expf(v - lm);
+                }
+            }
+        }
+        lv[j] = v;
+        li[j] = id;
+    }
+    NEMO_SORT_DESC(0, 1);
+    NEMO_SORT_ASC(2, 3);
+    NEMO_SORT_DESC(4, 5);
+    NEMO_SORT_ASC(6, 7);
+    NEMO_SORT_DESC(8, 9);
+    NEMO_SORT_ASC(10, 11);
+    NEMO_SORT_DESC(12, 13);
+    NEMO_SORT_ASC(14, 15);
+    NEMO_SORT_DESC(0, 2);
+    NEMO_SORT_DESC(1, 3);
+    NEMO_SORT_ASC(4, 6);
+    NEMO_SORT_ASC(5, 7);
+    NEMO_SORT_DESC(8, 10);
+    NEMO_SORT_DESC(9, 11);
+    NEMO_SORT_ASC(12, 14);
+    NEMO_SORT_ASC(13, 15);
+    NEMO_SORT_DESC(0, 1);
+    NEMO_SORT_DESC(2, 3);
+    NEMO_SORT_ASC(4, 5);
+    NEMO_SORT_ASC(6, 7);
+    NEMO_SORT_DESC(8, 9);
+    NEMO_SORT_DESC(10, 11);
+    NEMO_SORT_ASC(12, 13);
+    NEMO_SORT_ASC(14, 15);
+    NEMO_SORT_DESC(0, 4);
+    NEMO_SORT_DESC(1, 5);
+    NEMO_SORT_DESC(2, 6);
+    NEMO_SORT_DESC(3, 7);
+    NEMO_SORT_ASC(8, 12);
+    NEMO_SORT_ASC(9, 13);
+    NEMO_SORT_ASC(10, 14);
+    NEMO_SORT_ASC(11, 15);
+    NEMO_SORT_DESC(0, 2);
+    NEMO_SORT_DESC(1, 3);
+    NEMO_SORT_DESC(4, 6);
+    NEMO_SORT_DESC(5, 7);
+    NEMO_SORT_ASC(8, 10);
+    NEMO_SORT_ASC(9, 11);
+    NEMO_SORT_ASC(12, 14);
+    NEMO_SORT_ASC(13, 15);
+    NEMO_SORT_DESC(0, 1);
+    NEMO_SORT_DESC(2, 3);
+    NEMO_SORT_DESC(4, 5);
+    NEMO_SORT_DESC(6, 7);
+    NEMO_SORT_ASC(8, 9);
+    NEMO_SORT_ASC(10, 11);
+    NEMO_SORT_ASC(12, 13);
+    NEMO_SORT_ASC(14, 15);
+    NEMO_SORT_DESC(0, 8);
+    NEMO_SORT_DESC(1, 9);
+    NEMO_SORT_DESC(2, 10);
+    NEMO_SORT_DESC(3, 11);
+    NEMO_SORT_DESC(4, 12);
+    NEMO_SORT_DESC(5, 13);
+    NEMO_SORT_DESC(6, 14);
+    NEMO_SORT_DESC(7, 15);
+    NEMO_SORT_DESC(0, 4);
+    NEMO_SORT_DESC(1, 5);
+    NEMO_SORT_DESC(2, 6);
+    NEMO_SORT_DESC(3, 7);
+    NEMO_SORT_DESC(8, 12);
+    NEMO_SORT_DESC(9, 13);
+    NEMO_SORT_DESC(10, 14);
+    NEMO_SORT_DESC(11, 15);
+    NEMO_SORT_DESC(0, 2);
+    NEMO_SORT_DESC(1, 3);
+    NEMO_SORT_DESC(4, 6);
+    NEMO_SORT_DESC(5, 7);
+    NEMO_SORT_DESC(8, 10);
+    NEMO_SORT_DESC(9, 11);
+    NEMO_SORT_DESC(12, 14);
+    NEMO_SORT_DESC(13, 15);
+    NEMO_SORT_DESC(0, 1);
+    NEMO_SORT_DESC(2, 3);
+    NEMO_SORT_DESC(4, 5);
+    NEMO_SORT_DESC(6, 7);
+    NEMO_SORT_DESC(8, 9);
+    NEMO_SORT_DESC(10, 11);
+    NEMO_SORT_DESC(12, 13);
+    NEMO_SORT_DESC(14, 15);
+#pragma unroll
+    for (int j = 0; j < L; ++j) {
+        sv[j * 256 + tid] = lv[j];
+        si[j * 256 + tid] = li[j];
+    }
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    float lm_local = lm;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
+    if (lane == 0) rv[warp] = lm;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? rv[lane] : -INFINITY;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (lane == 0) rv[0] = v;
+    }
+    __syncthreads();
+    float gm = rv[0];
+    if (gm > -INFINITY && lm_local > -INFINITY && gm != lm_local)
+        ls *= __expf(lm_local - gm);
+    else if (gm == -INFINITY || lm_local == -INFINITY)
+        ls = 0.f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, o);
+    if (lane == 0) rs[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? rs[lane] : 0.f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) rs[0] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        size_t o = (size_t)row * NemoHeadChunks + ch;
+        part_m[o] = gm;
+        part_s[o] = (gm > -INFINITY) ? rs[0] : 0.f;
+    }
+    int ptr = 0;
+    for (int k = 0; k < NemoHeadK; ++k) {
+        float bv = -INFINITY;
+        int bi = INT_MAX;
+        int bt = -1;
+        if (ptr < L) {
+            bv = sv[ptr * 256 + tid];
+            bi = si[ptr * 256 + tid];
+            if (bi == INT_MAX) bv = -INFINITY;
+            else bt = tid;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            int ot = __shfl_xor_sync(0xffffffffu, bt, o);
+            if (nemo_head_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+                bt = ot;
+            }
+        }
+        if (lane == 0) {
+            rv[warp] = bv;
+            ri[warp] = bi;
+            rt[warp] = bt;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? rv[lane] : -INFINITY;
+            int i = (lane < 8) ? ri[lane] : INT_MAX;
+            int t = (lane < 8) ? rt[lane] : -1;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, v, o);
+                int oi = __shfl_xor_sync(0xffffffffu, i, o);
+                int ot = __shfl_xor_sync(0xffffffffu, t, o);
+                if (nemo_head_better(ov, oi, v, i)) {
+                    v = ov;
+                    i = oi;
+                    t = ot;
+                }
+            }
+            if (lane == 0) {
+                size_t o = ((size_t)row * NemoHeadChunks + ch) * NemoHeadK + k;
+                part_v[o] = (i == INT_MAX) ? -INFINITY : v;
+                part_i[o] = (i == INT_MAX) ? -1 : i;
+                winner_thread = (i == INT_MAX) ? -1 : t;
+            }
+        }
+        __syncthreads();
+        if (tid == winner_thread) ++ptr;
+    }
+}
+#undef NEMO_SORT_DESC
+#undef NEMO_SORT_ASC
+
+__global__ __launch_bounds__(32)
+void k_nemo_head_topk_final(const float *__restrict__ part_v, const int *__restrict__ part_i,
+                            const float *__restrict__ part_m, const float *__restrict__ part_s,
+                            int *__restrict__ cand_i, float *__restrict__ cand_v,
+                            float *__restrict__ sm_m, float *__restrict__ sm_s, int rows,
+                            int cols) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int lane = threadIdx.x;
+    int kk = min(NemoHeadK, cols);
+    int pos0 = 0, pos1 = 0;
+#pragma unroll
+    for (int k = 0; k < NemoHeadK; ++k) {
+        float v0 = -INFINITY, v1 = -INFINITY;
+        int i0 = -1, i1 = -1;
+        if (k < kk && pos0 < NemoHeadK) {
+            size_t o = ((size_t)row * NemoHeadChunks + lane) * NemoHeadK + pos0;
+            if (part_i[o] >= 0) {
+                v0 = part_v[o];
+                i0 = part_i[o];
+            }
+        }
+        if (k < kk && pos1 < NemoHeadK) {
+            size_t o = ((size_t)row * NemoHeadChunks + lane + 32) * NemoHeadK + pos1;
+            if (part_i[o] >= 0) {
+                v1 = part_v[o];
+                i1 = part_i[o];
+            }
+        }
+        float bv = v0;
+        int bi = i0;
+        if (nemo_head_better(v1, i1, bv, bi)) {
+            bv = v1;
+            bi = i1;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (nemo_head_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        // Each lane has the same winner; find which lane/chunk owns it.
+        int owner = -1;
+        if (bi >= 0) {
+            if (i0 == bi) owner = lane;
+            if (i1 == bi) owner = lane + 32;
+        }
+        unsigned mask = __ballot_sync(0xffffffffu, owner >= 0);
+        int winner_lane = mask ? (__ffs(mask) - 1) : 0;
+        int winning_chunk = __shfl_sync(0xffffffffu, owner, winner_lane);
+        if (lane == 0) {
+            size_t o = (size_t)row * NemoHeadK + k;
+            if (k < kk && bi >= 0) {
+                cand_i[o] = bi;
+                cand_v[o] = bv;
+            } else {
+                cand_i[o] = -1;
+                cand_v[o] = -INFINITY;
+            }
+        }
+        if (winning_chunk == lane)
+            ++pos0;
+        else if (winning_chunk == lane + 32)
+            ++pos1;
+    }
+    // Combine the chunk online softmax stats.
+    float m0 = part_m[(size_t)row * NemoHeadChunks + lane];
+    float m1 = part_m[(size_t)row * NemoHeadChunks + lane + 32];
+    float s0 = part_s[(size_t)row * NemoHeadChunks + lane];
+    float s1 = part_s[(size_t)row * NemoHeadChunks + lane + 32];
+    float gm = fmaxf(m0, m1);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, o));
+    double z = 0.0;
+    if (gm > -INFINITY) {
+        if (!isnan(m0) && m0 > -INFINITY) z += (double)s0 * exp((double)m0 - (double)gm);
+        if (!isnan(m1) && m1 > -INFINITY) z += (double)s1 * exp((double)m1 - (double)gm);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (lane == 0) {
+        sm_m[row] = gm;
+        sm_s[row] = (float)z;
+    }
+}
+
+__device__ __forceinline__ float nemo_head_dot(const bf16 *x, const bf16 *w, int h, int lane,
+                                               int ks) {
+    if ((h & 7) == 0) {
+        int chunks = h >> 3;
+        const uint4 *xv = (const uint4 *)x;
+        const uint4 *wv = (const uint4 *)w;
+        if (ks <= 1) {
+            float acc = 0.f;
+            for (int c = lane; c < chunks; c += 32)
+                acc = dot8(acc, __ldg(wv + c), __ldg(xv + c));
+            return ty_warp_sum(acc);
+        }
+        int per = (chunks + 1) / 2;
+        float a0 = 0.f, a1 = 0.f;
+        for (int c = lane; c < per && c < chunks; c += 32)
+            a0 = dot8(a0, __ldg(wv + c), __ldg(xv + c));
+        for (int c = per + lane; c < chunks; c += 32)
+            a1 = dot8(a1, __ldg(wv + c), __ldg(xv + c));
+        return ty_warp_sum(a0) + ty_warp_sum(a1);
+    }
+    float acc = 0.f;
+    for (int d = lane; d < h; d += 32) acc = fmaf(ty_to_f(x[d]), ty_to_f(w[d]), acc);
+    return ty_warp_sum(acc);
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_head_rescore(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
+                         const int *__restrict__ cand_i, float *__restrict__ cand_scores,
+                         int rows, int cols, int h) {
+    int row = blockIdx.y;
+    int j = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= rows || j >= NemoHeadK) return;
+    int id = cand_i[(size_t)row * NemoHeadK + j];
+    float val = -INFINITY;
+    if (id >= 0) {
+        int ks = (cols >= 3072) ? 1 : 2;
+        const bf16 *xr = x + (size_t)row * h;
+        const bf16 *wr = w + (size_t)id * h;
+        val = nemo_head_dot(xr, wr, h, lane, ks);
+    }
+    if (lane == 0) cand_scores[(size_t)row * NemoHeadK + j] = val;
+}
+
+__global__ __launch_bounds__(32)
+void k_nemo_head_finalize(const int *__restrict__ cand_i, const float *__restrict__ cand_v,
+                          const float *__restrict__ cand_scores, const float *__restrict__ sm_m,
+                          const float *__restrict__ sm_s, int *__restrict__ out_tok,
+                          float *__restrict__ out_prob, int rows) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int lane = threadIdx.x;
+    float best = -INFINITY;
+    int best_id = -1;
+    float ex0 = -INFINITY, ex1 = -INFINITY;
+    int id0 = -1, id1 = -1;
+    {
+        int j = lane;
+        id0 = cand_i[(size_t)row * NemoHeadK + j];
+        if (id0 >= 0) {
+            ex0 = cand_scores[(size_t)row * NemoHeadK + j];
+            if (!isnan(ex0)) {
+                best = ex0;
+                best_id = id0;
+            }
+        }
+        j = lane + 32;
+        id1 = cand_i[(size_t)row * NemoHeadK + j];
+        if (id1 >= 0) {
+            ex1 = cand_scores[(size_t)row * NemoHeadK + j];
+            if (!isnan(ex1)) {
+                if (best_id < 0 || ex1 > best || (ex1 == best && id1 < best_id)) {
+                    best = ex1;
+                    best_id = id1;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        int oi = __shfl_xor_sync(0xffffffffu, best_id, o);
+        if (oi >= 0 && (best_id < 0 || ov > best || (ov == best && oi < best_id))) {
+            best = ov;
+            best_id = oi;
+        }
+    }
+    if (best_id < 0) {
+        if (lane == 0) {
+            out_tok[row] = 0;
+            out_prob[row] = 0.f;
+        }
+        return;
+    }
+    float ma = sm_m[row];
+    float M = ma;
+    if (id0 >= 0 && !isnan(ex0) && ex0 > M) M = ex0;
+    if (id1 >= 0 && !isnan(ex1) && ex1 > M) M = ex1;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+    double zlane = 0.0;
+    if (lane == 0 && ma > -INFINITY && !isnan(ma))
+        zlane += (double)sm_s[row] * exp((double)ma - (double)M);
+    for (int p = 0; p < 2; ++p) {
+        int j = lane + p * 32;
+        int id = p == 0 ? id0 : id1;
+        float v = p == 0 ? ex0 : ex1;
+        if (id < 0) continue;
+        if (!isnan(v)) zlane += exp((double)v - (double)M);
+        float a = cand_v[(size_t)row * NemoHeadK + j];
+        if (!isnan(a) && a > -INFINITY) zlane -= exp((double)a - (double)M);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        zlane += __shfl_xor_sync(0xffffffffu, zlane, o);
+    if (lane == 0) {
+        double p = 0.0;
+        if (zlane > 0.0 && isfinite(zlane))
+            p = exp((double)best - (double)M) / zlane;
+        if (p < 0.0) p = 0.0;
+        if (p > 1.0) p = 1.0;
+        out_tok[row] = best_id;
+        out_prob[row] = (float)p;
+    }
+}
+
+} // namespace
+
+extern "C" int ty_nemo_head_quantize(const void *w, void *q, void *s, int n, int k,
+                                     void *stream) {
+    if (n <= 0 || k <= 0 || (k % 64) != 0) return -1;
+    int blocks = (n + 7) / 8;
+    k_nemo_head_quantize<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)w, (uint8_t *)q, (float *)s, n, k);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_head_score(const void *x, const void *q, const void *s, float *logits,
+                                  int rows, int cols, int k, void *stream) {
+    if (rows <= 0 || rows > nemo::MaxDecodeRows || cols <= 0 || k <= 0 || (k % 64) != 0)
+        return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+#define TY_NEMO_SCORE_CASE(R)                                                                  \
+    case R:                                                                                    \
+        return launch_head_score<R>((const bf16 *)x, (const uint8_t *)q, (const float *)s,     \
+                                    logits, cols, k, st);
+    switch (rows) {
+        TY_NEMO_SCORE_CASE(1)
+        TY_NEMO_SCORE_CASE(2)
+        TY_NEMO_SCORE_CASE(3)
+        TY_NEMO_SCORE_CASE(4)
+        TY_NEMO_SCORE_CASE(5)
+        TY_NEMO_SCORE_CASE(6)
+        TY_NEMO_SCORE_CASE(7)
+        TY_NEMO_SCORE_CASE(8)
+        TY_NEMO_SCORE_CASE(9)
+        TY_NEMO_SCORE_CASE(10)
+        TY_NEMO_SCORE_CASE(11)
+        TY_NEMO_SCORE_CASE(12)
+        TY_NEMO_SCORE_CASE(13)
+        TY_NEMO_SCORE_CASE(14)
+        TY_NEMO_SCORE_CASE(15)
+        TY_NEMO_SCORE_CASE(16)
+        default: return -1;
+    }
+#undef TY_NEMO_SCORE_CASE
+}
+
+extern "C" int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i, float *part_m,
+                                 float *part_s, int *cand_i, float *cand_v, float *sm_m,
+                                 float *sm_s, int rows, int cols, void *stream) {
+    if (rows <= 0 || rows > nemo::MaxDecodeRows || cols <= 0) return -1;
+    int per = (cols + NemoHeadChunks - 1) / NemoHeadChunks;
+    if (per > NemoHeadChunkMax) return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+    dim3 grid(NemoHeadChunks, rows);
+    k_nemo_head_topk_part<<<grid, 256, 0, st>>>(logits, part_v, part_i, part_m, part_s, rows, cols);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    k_nemo_head_topk_final<<<rows, 32, 0, st>>>(part_v, part_i, part_m, part_s, cand_i, cand_v,
+                                                sm_m, sm_s, rows, cols);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_head_rescore(const void *x, const void *w, const int *cand_i,
+                                    const float *cand_v, const float *sm_m, const float *sm_s,
+                                    float *cand_scores, int *out_tok, float *out_prob, int rows,
+                                    int cols, int h, void *stream) {
+    if (rows <= 0 || rows > nemo::MaxDecodeRows || cols <= 0 || h <= 0) return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+    dim3 grid(8, rows);
+    k_nemo_head_rescore<<<grid, 256, 0, st>>>(
+        (const bf16 *)x, (const bf16 *)w, cand_i, cand_scores, rows, cols, h);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    k_nemo_head_finalize<<<rows, 32, 0, st>>>(cand_i, cand_v, cand_scores, sm_m, sm_s,
+                                              out_tok, out_prob, rows);
     return (int)cudaGetLastError();
 }

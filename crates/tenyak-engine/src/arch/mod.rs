@@ -4,4 +4,5 @@
 
 pub mod inkling2;
 pub mod nemochonk;
+pub mod nemochonk_imgproc;
 pub mod qwen4;

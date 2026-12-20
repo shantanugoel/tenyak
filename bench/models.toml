@@ -99,10 +99,26 @@ tokenizer = "tools/oracle/tiny-inkling2-tokenizer"
 "sanitize.memcheck_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); Inkling's stage tensors are compared one by one by forwardcheck tiny Inkling (94 checks)."
 "sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; Inkling's kernels are racechecked by racecheck forwardcheck tiny Inkling, inkattncheck and inkmoedcheck."
 
-# Generate with tools/oracle/nemochonk/tiny.py. Checkpoint and goldens live in refdata.
+# Generate with tools/oracle/nemochonk/tiny.py and vision.py; the combined
+# trunk+MTP+vision checkpoint and byte-level tokenizer for serving come from
+# tools/oracle/nemochonk/make_tiny_vision_mtp.py.  Checkpoints and goldens live in refdata.
 [tiny.nemochonk]
-paths = { default = "refdata/nemochonk/tiny" }
-goldens = { fp32 = "refdata/nemochonk/tiny/goldens/fp32", served = "refdata/nemochonk/tiny/goldens/served" }
+paths = { default = "refdata/nemochonk/tiny-mtp", vision = "refdata/nemochonk/tiny-vision-mtp", vision_tower = "refdata/nemochonk/tiny-vision" }
+goldens = { fp32 = "refdata/nemochonk/tiny-mtp/goldens/fp32", served = "refdata/nemochonk/tiny-mtp/goldens/served", vision = "refdata/nemochonk/tiny-vision/goldens", vision_fp32 = "refdata/nemochonk/tiny-vision/goldens/fp32" }
+tokenizer = "refdata/nemochonk/tiny-vision-mtp"
+# stagecheck's goldens are Qwen4's per-stage captures; NemoChonk has its own
+# forwardcheck and no DeltaNet/router decode golden, and no golden logprob
+# fixture for logprobcheck.  The real checkpoint is covered by serve_e2e too.
+[tiny.nemochonk.not_applicable]
+"fast.tiny_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); NemoChonk is verified layer by layer by forwardcheck tiny NemoChonk and the GDP/whole-model checks."
+"sanitize.memcheck_stage" = "stagecheck's goldens are Qwen4's per-stage captures; NemoChonk's forwardcheck tiny NemoChonk and decode path are memchecked directly."
+"sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; NemoChonk is racechecked by detcheck tiny NemoChonk (decode at T=1, prefill at T=20 and 100; forwardcheck tiny NemoChonk exceeds the 240 s racecheck timeout)."
+"fast.tiny_decode" = "decodecheck compares Qwen4's per-layer DeltaNet and router captures; NemoChonk has GDP and sparse-attention kernels, covered by forwardcheck tiny NemoChonk instead."
+"fast.tiny_logprob" = "logprobcheck needs a golden logprob fixture; the NemoChonk tiny checkpoints ship forward/decode and vision goldens plus a byte-level serving tokenizer, not a logprob golden."
+"sanitize.memcheck_decode" = "decodecheck's tiny fixture is Qwen4-specific; NemoChonk's decode path is memchecked through forwardcheck, schedcheck and forkcheck."
+"sanitize.racecheck_decode" = "decodecheck's tiny fixture is Qwen4-specific; NemoChonk is racechecked by detcheck tiny NemoChonk (decode at T=1, prefill at T=20 and 100; forwardcheck tiny NemoChonk exceeds the 240 s racecheck timeout)."
+"sanitize.memcheck_logprob" = "logprobcheck needs a golden logprob fixture; the NemoChonk tiny checkpoints ship none."
+"sanitize.racecheck_forward" = "forwardcheck tiny NemoChonk exceeds the 240 s compute-sanitizer racecheck limit; NemoChonk is racechecked by detcheck tiny NemoChonk (decode at T=1, prefill at T=20 and 100)."
 
 # real-checkpoint oracle directories
 [oracles.qwen]
@@ -122,6 +138,11 @@ forward_bf16 = "refdata/oracle/inkling2/real-bf16-w4a4"
 
 [oracles.nemochonk]
 forward = "refdata/nemochonk/real"
+vision = "refdata/nemochonk/real-vision"
+nll_ids = "refdata/nemochonk/nll/ids.txt"
+nll_ref = "refdata/nemochonk/nll/fork_run0.json"
+nll_ref_b = "refdata/nemochonk/nll/fork_run1.json"
+longdoc_ids = "refdata/nemochonk/prompts/longdoc.ids"
 
 [models.qwen_bf16]
 label = "Qwen4 BF16"
@@ -198,14 +219,19 @@ tiny = "nemochonk"
 oracles = "nemochonk"
 prefix = "nemochonk_"
 primary = false
-optional = false
+optional = true
 quantized = true
-stages = ["fast", "cpu"]
+stages = ["unit", "fast", "cpu", "sanitize", "nemochonk", "perf"]
+exact_stage = "nemochonk"
 sets = ["4x", "1x"]
 prompt_source = "ids"
-drafters = ["plain"]
+prompt_files = { 4x = ["refdata/nemochonk/prompts/analyze.ids", "refdata/nemochonk/prompts/zh.ids", "refdata/nemochonk/prompts/longdoc.ids", "refdata/nemochonk/prompts/write.ids"], 1x = ["refdata/nemochonk/prompts/write.ids"] }
+mixed_agents = ["refdata/nemochonk/prompts/agent-edit-rs.ids", "refdata/nemochonk/prompts/agent-write.ids", "refdata/nemochonk/prompts/agent-diff.ids"]
+drafters = ["plain", "mtp"]
 kv_dtypes = ["bf16", "fp8"]
-kv_rows = []
+kv_stage = "nemochonk"
+kv_spec_set = "4x"
+kv_rows = ["nll", "spec"]
 holder = { gib = 0, tag = "", exact = false }
 
 [presets.qwen_bf16]
@@ -273,12 +299,16 @@ quality = ["exact.4x", "exact.1x", "real.forward", "real.prefix", "real.fork",
 model = "nemochonk"
 slots = 4
 min_mem_available_gib = 8
-max_context_tokens = { bf16 = 1, fp8 = 1 }
-context_policy = { bf16 = "none", fp8 = "none" }
+max_context_tokens = { bf16 = 786432, fp8 = 1048576 }
+context_policy = { bf16 = "coded", fp8 = "coded" }
 decode = ["nemochonk_decode_8k_ms", "nemochonk_decode_64k_ms"]
 prefill = ["nemochonk_prefill_8k_tps", "nemochonk_prefill_64k_tps"]
-multibench = ["nemochonk_multi_4x_plain_tps", "nemochonk_multi_1x_plain_tps"]
-quality = ["fast.bufspec"]
+ctxbench_extra = [{ name = "4x8k", slots = 4, len = 8192, chunk = 8192 }]
+multibench = ["nemochonk_multi_4x_plain_tps", "nemochonk_multi_4x_mtp_tps",
+              "nemochonk_multi_1x_plain_tps", "nemochonk_multi_1x_mtp_tps"]
 mixed = ["nemochonk_mixed_itl_p99_ms", "nemochonk_mixed_itl_mean_ms", "nemochonk_mixed_ttft_long_ms"]
-mixed_drafter = "plain"
-mixed_tol_pct = { itl_p99 = 50.0, itl_mean = 50.0, ttft_long = 50.0 }
+mixed_drafter = "mtp"
+mixed_tol_pct = { itl_p99 = 3.0, itl_mean = 3.0, ttft_long = 3.0 }
+quality = ["exact.4x", "exact.1x", "real.forward", "real.nll", "real.prefix", "real.fork",
+           "real.spec_sched", "real.rowinv", "real.detcheck", "real.vision", "real.serve_e2e",
+           "kv.fp8.nll", "kv.fp8.spec", "fast.bufspec"]

@@ -4,7 +4,6 @@ use std::fs;
 use std::os::raw::c_void;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -259,7 +258,6 @@ fn run_extents_job(
 pub(super) fn writer_loop(
     rx: Receiver<WriterMsg>,
     done_tx: Sender<SpillFinished>,
-    in_flight: Arc<AtomicUsize>,
     dir: PathBuf,
     ident: WriterIdentity,
     ring: Arc<PinnedRing>,
@@ -278,7 +276,6 @@ pub(super) fn writer_loop(
             WriterMsg::Extents(job) => {
                 let uid = job.uid;
                 let res = run_extents_job(*job, &dir, &ident, &copy_stream, &ring);
-                in_flight.fetch_sub(1, Ordering::AcqRel);
                 let _ = done_tx.send(SpillFinished { uid, result: res });
             }
             WriterMsg::DirectBegin(plan) => {
@@ -289,7 +286,7 @@ pub(super) fn writer_loop(
                     }
                     Err(e) => {
                         // Keep ActiveDirect alive with fd=None so trailing DirectChunk
-                        // events still sync and in_flight only decrements on DirectFinish/Abort.
+                        // events still sync; the completion is published on DirectFinish/Abort.
                         active_direct = Some(ActiveDirect { plan: *plan, fd: None, failed: Some(e) });
                     }
                 }
@@ -383,7 +380,6 @@ pub(super) fn writer_loop(
                 if res.is_err() {
                     let _ = fs::remove_file(&path);
                 }
-                in_flight.fetch_sub(1, Ordering::AcqRel);
                 let _ = done_tx.send(SpillFinished { uid, result: res });
             }
             WriterMsg::DirectAbort => {
@@ -395,7 +391,6 @@ pub(super) fn writer_loop(
                     if had_fd {
                         let _ = fs::remove_file(&path);
                     }
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
                     let _ = done_tx.send(SpillFinished {
                         uid,
                         result: Err("prefix disk: direct spill aborted".into()),

@@ -23,15 +23,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{
-    check_drift, observe_device, BufAllocError, BufCursor, BufObservation, BufRow, BufTable,
+    check_drift, observe_device, BufObservation, BufRow, BufTable,
 };
 use tenyak_cuda::{
     bf16_to_f32, memcpy_async, vision as vk, DeviceBuf, Event, Lt, Stream,
     MEMCPY_DEVICE_TO_DEVICE, MEMCPY_HOST_TO_DEVICE,
 };
-use tenyak_model::{Dtype, Inkling2VisionConfig, ModelStore};
+use tenyak_model::{Inkling2VisionConfig, ModelStore};
 
 use crate::runner::ImageInput;
+use crate::vision::{alloc, at, require_bf16};
 
 const ROPE_THETA: f64 = 10_000.0;
 
@@ -157,23 +158,6 @@ struct Inkling2VisionWeights {
     proj_in_b: Option<usize>,
     proj_out_w: usize,
     proj_out_b: Option<usize>,
-}
-
-fn require_bf16(store: &ModelStore, name: &str, want: &[usize]) -> Result<usize, String> {
-    let t = store.require(name)?;
-    if t.dtype != Dtype::BF16 {
-        return Err(format!(
-            "{name}: dtype {:?} is not supported (expected BF16)",
-            t.dtype
-        ));
-    }
-    if t.shape != want {
-        return Err(format!(
-            "{name}: shape {:?} does not match expected {want:?}",
-            t.shape
-        ));
-    }
-    Ok(t.id)
 }
 
 impl Inkling2VisionWeights {
@@ -500,16 +484,6 @@ fn build_rope_cos_sin(
 /// Every Inkling vision buffer is at least this long.
 const FLOOR: usize = 256;
 
-/// Allocate the next device row, keeping the owner's error context.
-fn alloc(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
-    cur.alloc_device(name, None).map_err(|e| match e {
-        BufAllocError::Cuda { row, code } => {
-            format!("alloc {what} ({} bytes): {code}", row.spec.bytes)
-        }
-        other => other.to_string(),
-    })
-}
-
 /// The two fused copies one physical layer allocates, in allocation order.
 fn layer_specs(qkv_w_bytes: usize, qkv_b_bytes: usize) -> BufTable {
     BufTable::from_rows(
@@ -519,10 +493,6 @@ fn layer_specs(qkv_w_bytes: usize, qkv_b_bytes: usize) -> BufTable {
             BufRow::device("qkv_b", qkv_b_bytes.max(FLOOR)),
         ],
     )
-}
-
-unsafe fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
-    (p as *mut u8).add(bytes) as *mut c_void
 }
 
 struct Inkling2Workspace {

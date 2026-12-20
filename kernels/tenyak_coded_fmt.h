@@ -29,10 +29,11 @@ constexpr int BLK_CHUNKS = 128;         // 16-byte chunks per block
 constexpr int BLK_WEIGHTS = 1024;
 constexpr int TRAILER_OFF = 1536;
 constexpr int RAW_BLK_BYTES = 2048;     // one raw block in rawtab
-// Inkling's K sizes use three chunks per lane (768 weights, 1,168 B).
-// The remaining shapes keep the original four-chunk format.
+// Inkling's and NemoChonk's K sizes use three chunks per lane (768 weights,
+// 1,168 B): 768, 1,536, 2,304 and 3,072 columns divide into whole three-chunk
+// blocks per K slice.  The remaining shapes keep the four-chunk format.
 constexpr int chunks_per_lane(int k) {
-    return k == 2304 || k == 3072 ? 3 : 4;
+    return k == 2304 || k == 3072 || k == 1536 || k == 768 ? 3 : 4;
 }
 template <int T> struct BlockFormat {
     static constexpr int Chunks = 32 * T;

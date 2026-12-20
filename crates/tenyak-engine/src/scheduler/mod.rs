@@ -133,9 +133,10 @@ use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 
 use fork::ForkGroup;
 use spec::{spec_multi_on, spec_multi_rows};
+pub(crate) use spec::plan_rows;
 #[cfg(test)]
 pub(crate) use spec::lookup_rows;
-use vision_plan::{adjust_for_runs, placeholder_runs};
+use vision_plan::{adjust_for_runs, placeholder_runs, MistralRows};
 
 pub(super) struct Live {
     pub(super) id: u64,
@@ -377,6 +378,9 @@ pub struct Scheduler {
     dry_run: bool,
     /// Draft length of a speculative step (0 = off).  See [`Scheduler::step`].
     pub(super) spec_k: usize,
+    /// The single-stream drafter plans its own depth per step (NemoChonk MTP
+    /// until an explicit draft length is set).
+    pub(super) spec_planned: bool,
     /// Speculative steps run and drafts accepted, for reporting.
     pub(super) spec_steps: u64,
     pub(super) spec_accepted: u64,
@@ -441,6 +445,7 @@ impl Scheduler {
         let max_tokens = engine.max_tokens();
         let slots = engine.slots();
         let logits_rows = engine.logits_rows();
+        let arch = engine.arch();
         // the pooled KV cache: a slot maps ahead only within what admission
         // reserved for it (see `kv_grow`)
         for s in 0..slots {
@@ -476,6 +481,7 @@ impl Scheduler {
             next_id: 0,
             dry_run: false,
             spec_k: 0,
+            spec_planned: false,
             spec_steps: 0,
             spec_accepted: 0,
             pending_sync: Vec::new(),
@@ -494,11 +500,14 @@ impl Scheduler {
             kv_counts: KvCounts::default(),
             kv_floor: None,
             live_wait: false,
-            lookup_cfg: LookupCfg::from_env(),
+            lookup_cfg: LookupCfg::from_env(arch),
         })
         .and_then(|mut sc| {
             let k = sc.engine.spec_k();
+            let planned = sc.engine.spec_k_explicit().is_none()
+                && sc.engine.drafter_caps().planned_single;
             sc.try_set_speculative(k)?;
+            sc.spec_planned = planned;
             Ok(sc)
         })
     }
@@ -652,7 +661,23 @@ impl Scheduler {
             // A video arrives as one image per frame pair whose placeholder
             // rows carry `video_token_id`; both kinds are vision rows.
             let ids = [Some(image_token), self.engine.video_token_id()];
-            runs = placeholder_runs(&tokens, &images, &ids);
+            let mistral = self.engine.mistral_rows_layout().map(|(img, brk, end, merge)| {
+                MistralRows {
+                    image_token: img,
+                    break_token: brk,
+                    end_token: end,
+                    merge,
+                }
+            });
+            if let Some(layout) = mistral {
+                if layout.image_token as u64 != image_token {
+                    return Err(format!(
+                        "the request's image_token_id {image_token} does not match the model's {}",
+                        layout.image_token
+                    ));
+                }
+            }
+            runs = placeholder_runs(&tokens, &images, &ids, mistral);
             if runs.len() != images.len() {
                 return Err(format!(
                     "the prompt has {} runs of image/video placeholders but {} images were given",

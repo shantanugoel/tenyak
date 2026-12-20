@@ -34,7 +34,7 @@ except ModuleNotFoundError:  # Python < 3.11
 MANIFEST = "bench/models.toml"
 VERSION = 1
 # the gate's stages, in run order (tools/gate asserts it has exactly these)
-STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf")
+STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "nemochonk", "perf")
 KV_DTYPES = ("bf16", "fp8", "nvfp4")
 # what a drafter or a gate row may ask of the engine (#121), in command-line order; checkkit
 # parses these flags in every bench and check
@@ -62,12 +62,16 @@ PERF_FAIL = ("FAIL", "REGRESSION", "IMPROVED (A/B)")
 _TOP = {"version", "model_order", "perf_order", "prompt_sets", "ab_prompt_sets", "fixtures", "drafters", "tiny",
         "oracles", "models", "presets", "mixed"}
 _MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
-               "stages", "exact_stage", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows",
+               "stages", "exact_stage", "sets", "prompt_source", "prompt_files", "mixed_agents",
+               "drafters", "kv_dtypes", "kv_rows",
                "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
 _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
                    "stages", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows", "holder")
 _PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "context_policy",
-                "decode", "prefill", "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
+                "decode", "prefill", "ctxbench_extra", "multibench", "quality", "mixed", "mixed_drafter",
+                "mixed_tol_pct"}
+_PRESET_REQUIRED = _PRESET_KEYS - {"ctxbench_extra"}
+_CTXBENCH_EXTRA_KEYS = {"name", "slots", "len", "chunk"}
 CONTEXT_POLICIES = ("coded", "raw", "none")
 _DRAFTER_KEYS = {"path", "engine", "with_head", "fp8_drafter"}
 _TINY_KEYS = {"paths", "goldens", "tokenizer", "not_applicable"}
@@ -436,6 +440,25 @@ def _model(mid, m, catalog):
     if counts != sorted(counts, reverse=True):
         _err(f"{key}.sets", f"must run from the most streams to the fewest, not {sets}")
     out["sets"] = sets
+    if "prompt_files" in m:
+        pf = _table(m["prompt_files"], f"{key}.prompt_files")
+        out["prompt_files"] = {}
+        for sname, files in pf.items():
+            fk = f"{key}.prompt_files.{sname}"
+            if sname not in sets:
+                _err(fk, f"is not one of this model's sets {sets}")
+            files = _strlist(files, fk)
+            want = int(SET_RE.match(sname).group(1))
+            if len(files) != want:
+                _err(fk, f"is named for {want} streams but lists {len(files)} prompt files")
+            for i, p in enumerate(files):
+                _relpath(p, f"{fk}[{i}]")
+            out["prompt_files"][sname] = files
+    if "mixed_agents" in m:
+        agents = _strlist(m["mixed_agents"], f"{key}.mixed_agents")
+        for i, p in enumerate(agents):
+            _relpath(p, f"{key}.mixed_agents[{i}]")
+        out["mixed_agents"] = agents
     drafters = _strlist(m["drafters"], f"{key}.drafters")
     if drafters[0] != "plain":
         _err(f"{key}.drafters", f"must start with plain (the reference every drafter is compared with), not {drafters}")
@@ -552,7 +575,7 @@ def _preset(pid, p, catalog, ids):
     key = f"presets.{pid}"
     _table(p, key)
     _known(p, key, _PRESET_KEYS)
-    for f in _PRESET_KEYS:
+    for f in _PRESET_REQUIRED:
         if f not in p:
             _err(f"{key}.{f}", "is required")
     mid = _str(p["model"], f"{key}.model")
@@ -596,6 +619,41 @@ def _preset(pid, p, catalog, ids):
         if got != want:
             _err(f"{key}.{field}", f"must be exactly {want}, not {got}")
         out[field] = got
+    extra = []
+    if "ctxbench_extra" in p:
+        raw_extra = p["ctxbench_extra"]
+        if not isinstance(raw_extra, list):
+            _err(f"{key}.ctxbench_extra", "must be an array of tables")
+        names = set()
+        for i, spec in enumerate(raw_extra):
+            ek = f"{key}.ctxbench_extra[{i}]"
+            _table(spec, ek)
+            _known(spec, ek, _CTXBENCH_EXTRA_KEYS)
+            for f in _CTXBENCH_EXTRA_KEYS:
+                if f not in spec:
+                    _err(f"{ek}.{f}", "is required")
+            name = _str(spec["name"], f"{ek}.name")
+            if not re.match(r"^[a-z0-9]+$", name):
+                _err(f"{ek}.name", f"must be lower-case letters and digits, not {name!r}")
+            if name in names:
+                _err(f"{ek}.name", f"repeats {name!r}")
+            names.add(name)
+            entry = {"name": name, "slots": _int(spec["slots"], f"{ek}.slots"),
+                     "len": _int(spec["len"], f"{ek}.len"), "chunk": _int(spec["chunk"], f"{ek}.chunk")}
+            for f in ("slots", "len", "chunk"):
+                if entry[f] <= 0:
+                    _err(f"{ek}.{f}", f"must be positive, not {entry[f]}")
+            entry["decode"] = f"{pre}decode_{name}_ms"
+            entry["prefill"] = f"{pre}prefill_{name}_tps"
+            extra.append(entry)
+        got = [e["decode"] for e in extra] + [e["prefill"] for e in extra]
+        have = set(out["decode"] + out["prefill"] + out["multibench"])
+        for k in got:
+            if k in have:
+                _err(f"{key}.ctxbench_extra", f"metric {k!r} collides with another speed metric")
+        out["ctxbench_extra"] = extra
+    else:
+        out["ctxbench_extra"] = []
     quality = _strlist(p["quality"], f"{key}.quality")
     for q in quality:
         if q not in ids:
@@ -639,9 +697,10 @@ def _preset(pid, p, catalog, ids):
 
 # ---- derived keys --------------------------------------------------------
 def speed_keys(catalog, mid):
-    """The preset's declared speed metrics for `mid` (decode, prefill, multibench, mixed load)."""
+    """The preset's declared speed metrics for `mid` (decode, prefill, ctxbench extras, multibench, mixed load)."""
     p = catalog["presets"][mid]
-    return list(p["decode"]) + list(p["prefill"]) + list(p["multibench"]) + list(p["mixed"])
+    extra = [k for e in p.get("ctxbench_extra", []) for k in (e["decode"], e["prefill"])]
+    return list(p["decode"]) + list(p["prefill"]) + extra + list(p["multibench"]) + list(p["mixed"])
 
 
 def mixed_suffix(catalog, key):
@@ -682,9 +741,12 @@ def required_paths(catalog):
     for mid in catalog["model_order"]:
         m = catalog["models"][mid]
         out.append(m["path"])
+        for files in m.get("prompt_files", {}).values():
+            out += files
         if m["prompt_source"] == "json":  # re-tokenized from the saved .json source
             for s in m["sets"]:
-                out += [p.removesuffix(".ids") + ".json" for p in catalog["prompt_sets"][s]]
+                files = m.get("prompt_files", {}).get(s, catalog["prompt_sets"][s])
+                out += [p.removesuffix(".ids") + ".json" for p in files]
     for d in catalog["drafters"].values():
         if "path" in d:
             out.append(d["path"])
@@ -694,9 +756,12 @@ def required_paths(catalog):
         out += files + [p.removesuffix(".ids") + ".json" for p in files]
     mx = catalog.get("mixed")
     if mx:
-        out += list(mx["agents"]) + [mx["long"]]
-        if any(m["prompt_source"] == "json" for m in catalog["models"].values()):  # re-tokenized from the .json
-            out += [p.removesuffix(".ids") + ".json" for p in mx["agents"] if p.endswith(".ids")]
+        out.append(mx["long"])
+        for m in catalog["models"].values():
+            agents = m.get("mixed_agents", mx["agents"])
+            out += agents
+            if m["prompt_source"] == "json":  # re-tokenized from the .json
+                out += [p.removesuffix(".ids") + ".json" for p in agents if p.endswith(".ids")]
     out += list(catalog["fixtures"].values())
     for t in catalog["tiny"].values():
         out += list(t["paths"].values()) + list(t["goldens"].values())
@@ -809,12 +874,18 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck")]}), key="tiny")
     add("fast.tiny_batch", "fast · tiny batchcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "batchcheck")],
-                               "inkling": [_c("fast", "batchcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "batchcheck tiny Inkling")],
+                               "nemochonk": [_c("fast", f"batchcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_forward", "fast · tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
                                         _c("fast", "forwardcheck tiny per-expert")],
                                "inkling": [_c("fast", "forwardcheck tiny Inkling")],
-                               "nemochonk": [_c("fast", "forwardcheck tiny NemoChonk")]}), key="tiny")
+                               "nemochonk": [_c("fast", "forwardcheck tiny NemoChonk"),
+                                             _c("fast", "forwardcheck tiny NemoChonk, coded")]}), key="tiny")
+    add("fast.tiny_vision", "fast · tiny visioncheck / visionfwd",
+        scoped(key="tiny", ev={"nemochonk": [_c("fast", "visioncheck tiny NemoChonk"),
+                                             _c("fast", "visionfwd tiny NemoChonk")]}), key="tiny")
     add("fast.tiny_decode", "fast · tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded"),
                                         _c("fast", "decodecheck uncapped"),
@@ -826,44 +897,71 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("fast", "schedcheck tiny"), _c("fast", "schedcheck tiny MTP"),
                                         _c("fast", "schedcheck tiny invariants")],
                                "inkling": [_c("fast", "schedcheck tiny Inkling"),
-                                           _c("fast", "schedcheck tiny Inkling invariants")]}), key="tiny")
+                                           _c("fast", "schedcheck tiny Inkling invariants")],
+                               "nemochonk": [_c("fast", f"schedcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]
+                               + [_c("fast", f"schedcheck tiny NemoChonk invariants, {dt} KV")
+                                  for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_prefix", "fast · tiny prefixcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny"), _c("fast", "prefixcheck tiny pooled KV")],
                                "inkling": [_c("fast", "prefixcheck tiny Inkling"),
-                                           _c("fast", "prefixcheck tiny Inkling pooled KV")]}), key="tiny")
+                                           _c("fast", "prefixcheck tiny Inkling pooled KV")],
+                               "nemochonk": [_c("fast", f"prefixcheck tiny NemoChonk{pool}, {dt} KV")
+                                             for dt in ("fp8", "bf16")
+                                             for pool in ("", " pooled")]
+                               + [_c("fast", f"prefixcheck tiny NemoChonk vision, {dt} KV")
+                                  for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_prefix_faults", "fast · tiny prefixcheck --faults",
         scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny faults")],
-                               "inkling": [_c("fast", "prefixcheck tiny Inkling faults")]}), key="tiny")
+                               "inkling": [_c("fast", "prefixcheck tiny Inkling faults")],
+                               "nemochonk": [_c("fast", f"prefixcheck tiny NemoChonk faults, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_fork", "fast · tiny forkcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forkcheck tiny"), _c("fast", "forkcheck tiny pooled KV")],
                                "inkling": [_c("fast", "forkcheck tiny Inkling"),
-                                           _c("fast", "forkcheck tiny Inkling pooled KV")]}), key="tiny")
+                                           _c("fast", "forkcheck tiny Inkling pooled KV")],
+                               "nemochonk": [_c("fast", f"forkcheck tiny NemoChonk{pool}, {dt} KV")
+                                             for dt in ("fp8", "bf16")
+                                             for pool in ("", " pooled")]}), key="tiny")
     add("fast.tiny_verify", "fast · tiny verifycheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "verifycheck tiny")],
-                               "inkling": [_c("fast", "verifycheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "verifycheck tiny Inkling")],
+                               "nemochonk": [_c("fast", f"verifycheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_pool", "fast · tiny kvpoolcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")],
-                               "inkling": [_c("fast", "kvpoolcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "kvpoolcheck tiny Inkling")],
+                               "nemochonk": [_c("fast", f"kvpoolcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_logprob", "fast · tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")],
                                "inkling": [_c("fast", "logprobcheck tiny Inkling")]}), key="tiny")
-    add("fast.tiny_serve", "fast · tiny serve_e2e (Inkling: smoke; the full serve_e2e runs on tiny Qwen)",
+    add("fast.tiny_serve", "fast · tiny serve_e2e (Inkling/NemoChonk: smoke; the full serve_e2e runs on tiny Qwen)",
         scoped(key="tiny", ev={"qwen": [_c("fast", "serve_e2e tiny")],
-                               "inkling": [_c("fast", "serve smoke tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "serve smoke tiny Inkling")],
+                               "nemochonk": [_c("fast", "serve smoke tiny NemoChonk"),
+                                             _c("fast", "serve smoke tiny NemoChonk, no drafter")]}), key="tiny")
     add("fast.tiny_graph", "fast · tiny graphcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "graphcheck tiny")],
                                "inkling": [_c("fast", "graphcheck tiny Inkling")]
-                               + [_c("fast", f"graphcheck tiny Inkling, {dt} KV") for dt in tiny_q["inkling"]]}),
+                               + [_c("fast", f"graphcheck tiny Inkling, {dt} KV") for dt in tiny_q["inkling"]],
+                               "nemochonk": [_c("fast", f"graphcheck tiny NemoChonk, {dt} KV")
+                                             for dt in ("fp8", "bf16")]}),
         key="tiny")
     add("fast.tiny_rowinv", "fast · tiny rowinv",
         scoped(key="tiny", ev={"qwen": [_c("fast", "rowinv tiny T=8"), _c("fast", "rowinv tiny T=16")],
                                "inkling": [_c("fast", "rowinv tiny Inkling T=8"), _c("fast", "rowinv tiny Inkling T=16")]
-                               + [_c("fast", f"rowinv tiny Inkling T=16, {dt} KV") for dt in tiny_q["inkling"]]}),
+                               + [_c("fast", f"rowinv tiny Inkling T=16, {dt} KV") for dt in tiny_q["inkling"]],
+                               "nemochonk": [_c("fast", f"rowinv tiny NemoChonk T={t}, {dt} KV")
+                                             for t in (8, 16) for dt in ("fp8", "bf16")]}),
         key="tiny")
     add("fast.tiny_detcheck", "fast · tiny detcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", f"detcheck tiny T={t}") for t in (1, 32, 400)],
                                "inkling": [_c("fast", f"detcheck tiny Inkling T={t}") for t in (1, 8, 16, 20, 400)]
-                               + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]]}),
+                               + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]],
+                               "nemochonk": [_c("fast", f"detcheck tiny NemoChonk T={t}, {dt} KV")
+                                             for t in (1, 400) for dt in ("fp8", "bf16")]
+                               + [_c("fast", f"detcheck tiny NemoChonk union T={t}") for t in (20, 100)]}),
         key="tiny")
     for dt in qdts:
         add(f"fast.tiny_kv.{dt}", f"fast · tiny {dt} KV (sched/prefix/fork/pool)",
@@ -875,7 +973,12 @@ def matrix_rows(catalog):
                        "inkling": [_c("fast", f"schedcheck tiny Inkling, {dt} KV"),
                                    _c("fast", f"prefixcheck tiny Inkling pooled, {dt} KV"),
                                    _c("fast", f"forkcheck tiny Inkling, {dt} KV"),
-                                   _c("fast", f"kvpoolcheck tiny Inkling, {dt} KV")]}), key="tiny")
+                                   _c("fast", f"kvpoolcheck tiny Inkling, {dt} KV")],
+                       **({"nemochonk": [_c("fast", f"schedcheck tiny NemoChonk, {dt} KV"),
+                                         _c("fast", f"prefixcheck tiny NemoChonk pooled, {dt} KV"),
+                                         _c("fast", f"forkcheck tiny NemoChonk, {dt} KV"),
+                                         _c("fast", f"kvpoolcheck tiny NemoChonk, {dt} KV")]}
+                          if dt == "fp8" else {})}), key="tiny")
     add("fast.qsa_selects", "fast · QSA select/scorer kernels",
         scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("fast", "qsaselcheck")]}), key="arch")
     add("fast.inkling_kernels", "fast · Inkling loop-state / decode-expert kernels",
@@ -895,11 +998,13 @@ def matrix_rows(catalog):
         key="tiny")
     add("sanitize.memcheck_batch", "sanitize · memcheck tiny batchcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck batchcheck")],
-                               "inkling": [_c("sanitize", "memcheck batchcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck batchcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck batchcheck tiny NemoChonk, fp8 KV")]}), key="tiny")
     add("sanitize.memcheck_forward", "sanitize · memcheck tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forwardcheck tiny"),
                                         _c("sanitize", "memcheck forwardcheck tiny, coded")],
-                               "inkling": [_c("sanitize", "memcheck forwardcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck forwardcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck forwardcheck tiny NemoChonk")]}), key="tiny")
     add("sanitize.memcheck_decode", "sanitize · memcheck tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck decodecheck"),
                                         _c("sanitize", "memcheck decodecheck coded")],
@@ -909,10 +1014,12 @@ def matrix_rows(catalog):
                ev={"qwen": [_c("sanitize", "memcheck mtpcheck tiny")]}), key="tiny")
     add("sanitize.memcheck_sched", "sanitize · memcheck tiny schedcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck schedcheck tiny MTP")],
-                               "inkling": [_c("sanitize", "memcheck schedcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck schedcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck schedcheck tiny NemoChonk, fp8 KV")]}), key="tiny")
     add("sanitize.memcheck_fork", "sanitize · memcheck tiny forkcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forkcheck tiny")],
-                               "inkling": [_c("sanitize", "memcheck forkcheck tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("sanitize", "memcheck forkcheck tiny Inkling")],
+                               "nemochonk": [_c("sanitize", "memcheck forkcheck tiny NemoChonk, fp8 KV")]}), key="tiny")
     add("sanitize.memcheck_logprob", "sanitize · memcheck tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck logprobcheck tiny")],
                                "inkling": [_c("sanitize", "memcheck logprobcheck tiny Inkling")]}), key="tiny")
@@ -920,7 +1027,9 @@ def matrix_rows(catalog):
         add(f"sanitize.memcheck_prefix.{dt}", f"sanitize · memcheck tiny prefixcheck, {dt} KV",
             scoped(need={"kv": dt}, key="tiny",
                    ev={"qwen": [_c("sanitize", f"memcheck prefixcheck tiny pooled, {dt} KV")],
-                       "inkling": [_c("sanitize", f"memcheck prefixcheck tiny Inkling pooled, {dt} KV")]}), key="tiny")
+                       "inkling": [_c("sanitize", f"memcheck prefixcheck tiny Inkling pooled, {dt} KV")],
+                       **({"nemochonk": [_c("sanitize", f"memcheck prefixcheck tiny NemoChonk pooled, {dt} KV")]}
+                          if dt == "fp8" else {})}), key="tiny")
     add("sanitize.racecheck_stage", "sanitize · racecheck tiny stage checks",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck stagecheck")]}), key="tiny")
     add("sanitize.racecheck_forward", "sanitize · racecheck tiny forwardcheck",
@@ -947,10 +1056,11 @@ def matrix_rows(catalog):
                ev={"inkling2": [_c("sanitize", "racecheck inkattncheck"), _c("sanitize", "racecheck inkmoedcheck")]}),
         key="arch")
 
-    # ---- cpu: the real checkpoints' tokenizer / processor (the primary, plus Inkling's grammarcheck)
+    # ---- cpu: the real checkpoints' tokenizer / processor (the primary, plus Inkling's and NemoChonk's grammarcheck)
     add("cpu.grammar", "cpu · grammarcheck",
         scoped(key="model", ev={"qwen_bf16": [_c("cpu", "grammarcheck")],
-                                "inkling": [_c("cpu", "grammarcheck inkling")]}))
+                                "inkling": [_c("cpu", "grammarcheck inkling")],
+                                "nemochonk": [_c("cpu", "grammarcheck nemochonk")]}))
     add("cpu.videoproc", "cpu · videoproccheck", scoped(key="model", ev={"qwen_bf16": [_c("cpu", "videoproccheck")]}))
 
     # ---- real checkpoints
@@ -988,15 +1098,30 @@ def matrix_rows(catalog):
         "real.rowinv": ["rowinv Inkling T=8", "rowinv Inkling T=16"],
         "real.detcheck": ["detcheck Inkling T=1", "detcheck Inkling T=20", "detcheck Inkling T=400"],
     }
+    NEMO_REAL_ROWS = {
+        "real.forward": ["forwardcheck NemoChonk"],
+        "real.prefix": ["prefixcheck NemoChonk"],
+        "real.fork": ["forkcheck NemoChonk"],
+        "real.spec_sched": ["schedcheck spec NemoChonk"],
+        "real.vision": ["visioncheck NemoChonk", "visionfwd NemoChonk"],
+        "real.rowinv": ["rowinv NemoChonk T=16"],
+        "real.detcheck": ["detcheck NemoChonk T=1", "detcheck NemoChonk T=20", "detcheck NemoChonk T=400"],
+    }
     for rid, (label, names) in real.items():
         ev = {"qwen_bf16": [_c("correct", n) for n in names]}
         if rid == "real.structcheck":
             ev["inkling"] = [_c("inkling", "structcheck DSpark")]
         elif rid in INK_REAL_ROWS:
             ev["inkling"] = [_c("inkling", n) for n in INK_REAL_ROWS[rid]]
+        if rid in NEMO_REAL_ROWS:
+            ev["nemochonk"] = [_c("nemochonk", n) for n in NEMO_REAL_ROWS[rid]]
         if rid == "real.graph":
             ev["inkling"] = [_c("inkling", "graphcheck Inkling")]
         add(rid, label, scoped(key="model", ev=ev))
+    add("real.nll", "real · NLL vs saved reference",
+        scoped(key="model", ev={"nemochonk": [_c("nemochonk", "NLL vs saved reference")]}))
+    add("real.serve_e2e", "real · serve_e2e (images)",
+        scoped(key="model", ev={"nemochonk": [_c("nemochonk", "serve_e2e NemoChonk")]}))
     # an oracle cargo target is its own row: it does not stand in for visioncheck
     add("real.gpu_oracles", "real · GPU oracle tests (cargo)",
         scoped(key="model", ev={"inkling": [_c("inkling", "inkling GPU tests (real checkpoint)")]}))
@@ -1067,6 +1192,19 @@ def matrix_rows(catalog):
                              ("perf.boot_cold_resident", "perf · cold start, fully resident", "cold_resident_s"),
                              ("perf.boot_warm_first", "perf · warm start (holder)", "warm_first_s")):
         add(rid, label, {mid: {"evidence": [_m(models[mid]["prefix"] + name)], "na": None} for mid in order})
+    presets_now = catalog.get("presets", {})
+    extra_names = sorted({e["name"] for p in presets_now.values() for e in p.get("ctxbench_extra", [])})
+    for name in extra_names:
+        for kind, suffix, label in (("decode", "ms", f"perf · decode {name}"),
+                                    ("prefill", "tps", f"perf · prefill {name}")):
+            cells = {}
+            for mid in order:
+                p = presets_now.get(mid)
+                if p and any(e["name"] == name for e in p.get("ctxbench_extra", [])):
+                    cells[mid] = {"evidence": [_m(f"{models[mid]['prefix']}{kind}_{name}_{suffix}")], "na": None}
+                else:
+                    cells[mid] = {"evidence": [], "na": f"no {name} ctxbench row in this preset"}
+            add(f"perf.{kind}_{name}", label, cells)
     for s in sets:
         cells = {}
         for mid in order:
@@ -1176,7 +1314,7 @@ LEGEND = (
     "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
     "checkpoint, and never exercises the real weights; a combined row's failure flags every family it "
     "covers without naming a culprit. The `cpu` rows run against the primary checkpoint, plus "
-    "`grammarcheck` against Inkling when it is present; no `cpu` row runs against the FP8 checkpoint. "
+    "`grammarcheck` against Inkling when it is present and against NemoChonk; no `cpu` row runs against the FP8 checkpoint. "
     "Reasons in bench/models.toml `not_applicable` are footnoted below the table.",
 )
 

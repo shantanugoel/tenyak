@@ -38,7 +38,7 @@ struct Args {
     model_id: String,
     /// `None`: on when the checkpoint has a vision tower.
     vision: Option<bool>,
-    vision_max_patches: usize,
+    vision_max_patches: Option<usize>,
     default_max_tokens: Option<usize>,
     max_max_tokens: Option<usize>,
     max_conns: usize,
@@ -227,8 +227,9 @@ fn usage() -> ! {
   --no-vision               do not build the vision tower (saves its workspace,
                             ~0.17 GiB on Qwen4 and ~0.35 GiB on Inkling); image
                             and video parts are then refused
-  --vision-max-patches N    patches the tower allocates for (default 4096); a
-                            larger image or video frame is scaled down to fit
+  --vision-max-patches N    patches the tower allocates for (default 4096;
+                            12100 for NemoChonk, its largest image); a larger
+                            image or video frame is scaled down to fit
   --no-video                refuse video parts even with the tower built
   --video-fps X             frames sampled per second (default: the checkpoint's, 2)
   --video-max-frames N      at most this many frames (default: the checkpoint's, 768)
@@ -256,7 +257,7 @@ fn parse() -> Args {
         prefill_chunk: 1024,
         model_id: String::new(),
         vision: None,
-        vision_max_patches: 4096,
+        vision_max_patches: None,
         default_max_tokens: None,
         max_max_tokens: None,
         logprobs_mode: Default::default(),
@@ -334,7 +335,7 @@ fn parse() -> Args {
             "--vision" => a.vision = Some(true),
             "--no-vision" => a.vision = Some(false),
             "--vision-max-patches" => {
-                a.vision_max_patches = value(&mut i).parse().expect("vision-max-patches")
+                a.vision_max_patches = Some(value(&mut i).parse().expect("vision-max-patches"))
             }
             "--default-max-tokens" => a.default_max_tokens = Some(num(flag, value(&mut i))),
             "--max-max-tokens" => a.max_max_tokens = Some(num(flag, value(&mut i))),
@@ -509,7 +510,6 @@ fn main() {
         std::process::exit(1);
     });
     let caps = model_cfg.caps();
-    let text_completions_only = !caps.chat_format.has_chat_template();
     if !caps.sequence_fork {
         if a.prefix_cache_gb.is_some() || a.prefix_store_dir.is_some() {
             eprintln!("{} does not support prefix caching yet", caps.name);
@@ -553,13 +553,17 @@ fn main() {
         prune: a.prefix_store_prune,
         ..PrefixConfig::default()
     });
+    let vision_max_patches = a
+        .vision_max_patches
+        .or(model_cfg.vision.as_ref().map(|v| v.default_max_patches()))
+        .unwrap_or(4096);
     let spec = EngineOptions::serving(&a.model, a.slots, a.max_len, a.row_budget)
         .kv_dtype_override(a.kv_dtype)
         .kv_pool(a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes))
         .drafter(drafter.into())
         .spec_k(a.spec_k)
         .startup(PlannedStartup {
-            vision_max_patches: a.vision.unwrap_or(model_cfg.vision.is_some()).then_some(a.vision_max_patches),
+            vision_max_patches: a.vision.unwrap_or(model_cfg.vision.is_some()).then_some(vision_max_patches),
             prefix,
         })
         .resolve()
@@ -682,7 +686,7 @@ fn main() {
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
         let (proc, desc) =
-            ArchImageProcessor::from_model_dir(&model_cfg, &a.model, a.vision_max_patches)
+            ArchImageProcessor::from_model_dir(&model_cfg, &a.model, vision_max_patches)
                 .unwrap_or_else(|e| {
                     eprintln!("image processor: {e}");
                     std::process::exit(1);
@@ -693,7 +697,7 @@ fn main() {
     };
     let (video, video_desc): (Arc<dyn VideoProcessor>, String) =
         if info.has_vision && a.video && model_cfg.caps().video {
-        let mut p = FfmpegVideoProcessor::from_model_dir(&a.model, a.vision_max_patches)
+        let mut p = FfmpegVideoProcessor::from_model_dir(&a.model, vision_max_patches)
             .unwrap_or_else(|e| {
                 eprintln!("video processor: {e}");
                 std::process::exit(1);
@@ -724,7 +728,6 @@ fn main() {
         (Arc::new(NoVideoProcessor), "none".to_string())
     };
     let mut api = Api::new(handle, tok, a.model_id.clone(), processor);
-    api.text_completions_only = text_completions_only;
     api.video = video;
     api.media = MediaPolicy {
         allow_remote: !a.no_remote_media,

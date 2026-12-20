@@ -2,7 +2,6 @@
 
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 use tenyak_cuda::testutil::{download, to_bf16};
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Lt, Stream};
@@ -11,9 +10,11 @@ use tenyak_model::store::{StoreOptions, StorePolicy};
 use tenyak_model::{ModelConfig, ModelStore};
 
 use crate::arch::nemochonk::gdp::{
-    GdpCapture, GdpPrefillWorkspace, GdpBanks, GdpWeights, GdpWorkspace,
+    GdpBanks, GdpCapture, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace,
 };
 use crate::golden::Golden;
+
+use super::nemo_common::same_bits;
 
 const HEADS: usize = C::GDP_HEADS;
 const UPDATES: usize = C::GDP_UPDATES;
@@ -126,6 +127,12 @@ pub(in crate::checkkit::driver) fn run(
     super::nemo_residual::run(cfg_nemo, &store, golden_dir);
     let tiny_ffn_ok = super::nemo_ffn::run_tiny(cfg_nemo, &store, golden_dir);
     let tiny_sparse_ok = super::nemo_sparse::run_tiny(cfg_nemo, &store, golden_dir);
+    if Path::new(golden_dir).join("mtp.safetensors").is_file() {
+        let tiny_mtp_ok = super::nemo_mtp::run(cfg_nemo, model_dir, golden_dir);
+        if !tiny_mtp_ok {
+            std::process::exit(1);
+        }
+    }
     let forward =
         Golden::open(&golden_dir.join("forward.safetensors")).expect("served forward goldens");
     let decode =
@@ -181,18 +188,23 @@ pub(in crate::checkkit::driver) fn run(
             let count = x.len() / hidden;
             let mut got_g = Vec::with_capacity(count * HEADS);
             let mut got_beta = Vec::with_capacity(count * HEADS * UPDATES);
+            let one_group = alloc(2 * 4);
+            one_group.copy_from_host(&[0i32, 1]).unwrap();
+            let one_bank = alloc(4);
+            one_bank.copy_from_host(&[0i32]).unwrap();
             for row in 0..count {
                 workspace
                     .decode(
-                        &stream,
-                        &weights,
-                        GdpBanks {
-                            conv: conv.as_ptr(),
-                            input: state[0].as_ptr(),
-                            output: state[1].as_ptr(),
+                        &stream, &store,
+                        &weights, None,
+                        GdpDecodeBanks {
+                            conv: [conv.as_ptr(), conv.as_ptr()],
+                            state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
                         },
                         slots.as_ptr().cast(),
-                        ptr::null(),
+                        one_bank.as_ptr().cast(),
+                        one_group.as_ptr().cast(),
+                        1,
                         input.as_ptr().wrapping_byte_add(row * hidden * 2),
                         output.as_ptr().wrapping_byte_add(row * hidden * 2),
                         1,
@@ -246,12 +258,14 @@ pub(in crate::checkkit::driver) fn run(
                     .prefill(
                         &stream,
                         &lt,
+                        &store,
                         &weights,
                         &prefill,
                         GdpBanks {
-                            conv: conv.as_ptr(),
-                            input: state[0].as_ptr(),
-                            output: state[1].as_ptr(),
+                            conv_in: conv.as_ptr(),
+                            conv_out: conv.as_ptr(),
+                            input: state[0].as_ptr().cast(),
+                            output: state[1].as_ptr().cast(),
                         },
                         input.as_ptr().wrapping_byte_add(offset * hidden * 2),
                         output.as_ptr().wrapping_byte_add(offset * hidden * 2),
@@ -302,17 +316,22 @@ pub(in crate::checkkit::driver) fn run(
                 .unwrap(),
         );
         input.copy_from_host(&target).unwrap();
+        let one_group = alloc(2 * 4);
+        one_group.copy_from_host(&[0i32, 1]).unwrap();
+        let one_bank = alloc(4);
+        one_bank.copy_from_host(&[0i32]).unwrap();
         workspace
             .decode(
-                &stream,
-                &weights,
-                GdpBanks {
-                    conv: conv.as_ptr(),
-                    input: state[0].as_ptr(),
-                    output: state[1].as_ptr(),
+                &stream, &store,
+                &weights, None,
+                GdpDecodeBanks {
+                    conv: [conv.as_ptr(), conv.as_ptr()],
+                    state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
                 },
                 slots.as_ptr().cast(),
-                ptr::null(),
+                one_bank.as_ptr().cast(),
+                one_group.as_ptr().cast(),
+                1,
                 input.as_ptr(),
                 output.as_ptr(),
                 1,
@@ -329,17 +348,22 @@ pub(in crate::checkkit::driver) fn run(
         batch[2 * hidden..3 * hidden].copy_from_slice(&target);
         slots.copy_from_host(&[2i32, 3, 0, 1]).unwrap();
         input.copy_from_host(&batch).unwrap();
+        let four_groups = alloc(5 * 4);
+        four_groups.copy_from_host(&[0i32, 1, 2, 3, 4]).unwrap();
+        let four_banks = alloc(4 * 4);
+        four_banks.copy_from_host(&[0i32, 0, 0, 0]).unwrap();
         workspace
             .decode(
-                &stream,
-                &weights,
-                GdpBanks {
-                    conv: conv.as_ptr(),
-                    input: state[0].as_ptr(),
-                    output: state[1].as_ptr(),
+                &stream, &store,
+                &weights, None,
+                GdpDecodeBanks {
+                    conv: [conv.as_ptr(), conv.as_ptr()],
+                    state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
                 },
                 slots.as_ptr().cast(),
-                ptr::null(),
+                four_banks.as_ptr().cast(),
+                four_groups.as_ptr().cast(),
+                4,
                 input.as_ptr(),
                 output.as_ptr(),
                 4,
@@ -349,24 +373,9 @@ pub(in crate::checkkit::driver) fn run(
             .unwrap();
         stream.sync().unwrap();
         let batch_result = download(&output, 4 * hidden);
-        let exact = solo
-            .iter()
-            .map(|v| v.to_bits())
-            .eq(batch_result[2 * hidden..3 * hidden]
-                .iter()
-                .map(|v| v.to_bits()))
-            && saved_result.iter().map(|v| v.to_bits()).eq(download_f32(
-                &state[1],
-                C::GDP_STATE_BYTES / 4,
-            )
-            .iter()
-            .map(|v| v.to_bits()))
-            && solo_conv
-                .iter()
-                .map(|v| v.to_bits())
-                .eq(download(&conv, C::CONV_STATE_BYTES / 2)
-                    .iter()
-                    .map(|v| v.to_bits()));
+        let exact = same_bits(&solo, &batch_result[2 * hidden..3 * hidden])
+            && same_bits(&saved_result, &download_f32(&state[1], C::GDP_STATE_BYTES / 4))
+            && same_bits(&solo_conv, &download(&conv, C::CONV_STATE_BYTES / 2));
         ok &= exact;
         println!(
             "block {layer} solo vs 4-slot decode mixer_out, state and history bit-exact: {exact}"
@@ -378,15 +387,16 @@ pub(in crate::checkkit::driver) fn run(
         input.copy_from_host(&target).unwrap();
         workspace
             .decode(
-                &stream,
-                &weights,
-                GdpBanks {
-                    conv: conv.as_ptr(),
-                    input: state[0].as_ptr(),
-                    output: state[1].as_ptr(),
+                &stream, &store,
+                &weights, None,
+                GdpDecodeBanks {
+                    conv: [conv.as_ptr(), conv.as_ptr()],
+                    state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
                 },
                 slots.as_ptr().cast(),
-                ptr::null(),
+                one_bank.as_ptr().cast(),
+                one_group.as_ptr().cast(),
+                1,
                 input.as_ptr(),
                 output.as_ptr(),
                 1,
@@ -453,12 +463,14 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
             .prefill(
                 &stream,
                 &lt,
+                store,
                 &weights,
                 &prefill,
                 GdpBanks {
-                    conv: conv.as_ptr(),
-                    input: state[0].as_ptr(),
-                    output: state[1].as_ptr(),
+                    conv_in: conv.as_ptr(),
+                    conv_out: conv.as_ptr(),
+                    input: state[0].as_ptr().cast(),
+                    output: state[1].as_ptr().cast(),
                 },
                 input.as_ptr(),
                 output.as_ptr(),
@@ -474,19 +486,24 @@ fn real(cfg: &C, store: &ModelStore, captures: &Path) {
         worst = worst.max(error);
         state.swap(0, 1);
         let mut decode_error: f64 = 0.0;
+        let real_group = alloc(2 * 4);
+        real_group.copy_from_host(&[0i32, 1]).unwrap();
+        let real_bank = alloc(4);
+        real_bank.copy_from_host(&[0i32]).unwrap();
         for call in 1..8 {
             input.copy_from_host(&read(call, "in.1", 1)).unwrap();
             workspace
                 .decode(
-                    &stream,
-                    &weights,
-                    GdpBanks {
-                        conv: conv.as_ptr(),
-                        input: state[0].as_ptr(),
-                        output: state[1].as_ptr(),
+                    &stream, store,
+                    &weights, None,
+                    GdpDecodeBanks {
+                        conv: [conv.as_ptr(), conv.as_ptr()],
+                        state: [state[0].as_ptr().cast(), state[1].as_ptr().cast()],
                     },
                     slot.as_ptr().cast(),
-                    ptr::null(),
+                    real_bank.as_ptr().cast(),
+                    real_group.as_ptr().cast(),
+                    1,
                     input.as_ptr(),
                     output.as_ptr(),
                     1,

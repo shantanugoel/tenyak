@@ -29,10 +29,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::nemochonk::layout::{self as nemo_layout, Conversion, NemoInventory};
+use crate::nemochonk::NemoConfig;
 use crate::safetensors::Dtype;
 use crate::store::{Piece, TensorInfo};
 
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+
+/// What a [`LayoutAdapter`] produced besides the rewritten tensor list.
+#[derive(Debug, Default)]
+pub struct LayoutApplied {
+    pub(crate) nemo_inventory: Option<NemoInventory>,
+    pub(crate) conversions: HashMap<usize, Conversion>,
+}
 
 /// Checkpoint layout transformation applied when opening a [`crate::ModelStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +54,9 @@ pub enum LayoutAdapter {
     /// Fuse Inkling-2's six per-layer attention projections into `qrg_sink_w`
     /// and `kv_w` logical tensors.
     FuseInklingAttn,
+    /// Rewrite NemoChonk's consolidated Mistral checkpoint into the logical
+    /// tensors its runner reads, recording the quantised source conversions.
+    NemoChonk,
 }
 
 impl LayoutAdapter {
@@ -52,11 +64,26 @@ impl LayoutAdapter {
         self,
         infos: &mut Vec<TensorInfo>,
         index: &mut HashMap<String, usize>,
-    ) -> Result<usize, String> {
+        nemo: Option<&NemoConfig>,
+    ) -> Result<LayoutApplied, String> {
         match self {
-            LayoutAdapter::Identity => Ok(0),
-            LayoutAdapter::FusePerExpert => fuse_per_expert(infos, index),
-            LayoutAdapter::FuseInklingAttn => fuse_inkling_attn(infos, index),
+            LayoutAdapter::Identity => Ok(LayoutApplied::default()),
+            LayoutAdapter::FusePerExpert => {
+                fuse_per_expert(infos, index)?;
+                Ok(LayoutApplied::default())
+            }
+            LayoutAdapter::FuseInklingAttn => {
+                fuse_inkling_attn(infos, index)?;
+                Ok(LayoutApplied::default())
+            }
+            LayoutAdapter::NemoChonk => {
+                let cfg = nemo.ok_or("NemoChonk layout requires a NemoConfig")?;
+                let (nemo_inventory, conversions) = nemo_layout::adapt(cfg, infos, index)?;
+                Ok(LayoutApplied {
+                    nemo_inventory: Some(nemo_inventory),
+                    conversions,
+                })
+            }
         }
     }
 }

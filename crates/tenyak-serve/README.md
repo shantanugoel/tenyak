@@ -85,7 +85,7 @@ cargo test  --release -p tenyak-serve
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
 | `--no-vision` / `--vision` | on when the checkpoint has a tower | build the vision tower |
-| `--vision-max-patches N` | 4096 | patches the tower allocates for; a larger image or frame pair is scaled down to fit |
+| `--vision-max-patches N` | 4096 (NemoChonk: 12100, its largest image) | patches the tower allocates for; a larger image or frame pair is scaled down to fit |
 | `--no-video` | | refuse video parts even with the tower built |
 | `--video-fps X`, `--video-max-frames N`, `--video-frame-tokens N` | 2, 768, 768 | frame sampling and the per-frame-pair token cap |
 | `--no-remote-media` | | do not fetch `http(s)` media URLs |
@@ -509,7 +509,10 @@ its token tables built from this tokenizer, `src/grammar.rs`):
   or unsatisfiable schema is a 400 when the request is submitted, never a
   failure mid-generation.  Whitespace between JSON tokens is the model's
   choice; `"x-guidance": {"whitespace_flexible": false}` in the schema forces
-  compact JSON.
+  compact JSON.  On Mistral (NemoChonk) a whitespace run between JSON tokens
+  is bounded to 64 bytes so a greedy model that wants to continue prose after a
+  key cannot stall on whitespace before the required colon; a schema's own
+  `x-guidance` overrides this.
 * **Speculative decoding** stays exact: the verify offers its rows to the
   sampler in order, and row `i` is only sampled once rows `0..i` committed
   their drafts, so each row is masked with the grammar state after the tokens
@@ -927,29 +930,32 @@ pub trait ImageProcessor: Send + Sync {
 `ImageRequest` is the base64-decoded file bytes plus the media type from the
 data URL; `ImageInput` is the engine's pre-processed `pixel_values` in
 `(channel, temporal, patch_h, patch_w)` order plus the `(t, h, w)` patch grid.
-With `--vision` the server uses `QwenImageProcessor`, which reads the
-checkpoint's `preprocessor_config.json` (pixel bounds, patch/merge sizes,
-mean/std) and caps the pixel budget at `--vision-max-patches`. It sniffs the
-bytes rather than trusting the media type, decodes PNG or JPEG
-(`tenyak_engine::imageproc` / `tenyak_engine::jpeg`), applies EXIF orientation
+With `--vision` the server picks the checkpoint's processor: `QwenImageProcessor`
+(`preprocessor_config.json` pixel bounds, patch/merge sizes, mean/std),
+`InklingImageProcessor` (`Inkling2ImageProcessor`), or `NemoChonkImageProcessor`
+(Mistral Common's resize, CLIP normalisation and patch packing, with the
+`vision_encoder` geometry from `params.json`). Servers sniff the
+bytes rather than trusting the media type, decode PNG or JPEG
+(`tenyak_engine::imageproc` / `tenyak_engine::jpeg`), apply EXIF orientation
 (JPEG `APP1`, PNG `eXIf`),
-refuses anything over Pillow's 178,956,970-pixel bomb limit before allocating
-(and a PNG whose deflate stream inflates past what the image needs), decodes one
-image at a time, and resizes and normalises exactly like upstream's processor: `pixel_values` are
-bit-identical to HF's (the JPEG decoder is a port of libjpeg-turbo, bit-exact
-against Pillow on 223 files including progressive, restart-marker, grayscale,
-every chroma subsampling and every EXIF orientation). GIF, WebP and anything
-else are refused with a 400. Without `--vision` it is `NoImageProcessor`, which
-answers `ImageError::NotConfigured`; the server turns that into a 501.
+refuse anything over Pillow's 178,956,970-pixel bomb limit before allocating
+(and a PNG whose deflate stream inflates past what the image needs), decode one
+image at a time, and resize and normalise exactly like upstream's processor: `pixel_values` are
+bit-identical to HF's on Qwen4 and Inkling (the JPEG decoder is a port of
+libjpeg-turbo, bit-exact against Pillow on 223 files including progressive,
+restart-marker, grayscale, every chroma subsampling and every EXIF orientation)
+and to Mistral Common's fixtures on NemoChonk. GIF, WebP and anything else are
+refused with a 400. Without `--vision` it is `NoImageProcessor`, which answers
+`ImageError::NotConfigured`; the server turns that into a 501.
 
 Another processor can be plugged in by implementing the trait (or wrapping a
 closure in `FnImageProcessor`) and passing it to `Api::new` in
 `src/bin/tenyak-serve.rs`. Nothing else moves: the server decodes the data URL,
-calls the processor, expands the prompt's single `<|image_pad|>` placeholder into one
-placeholder per merged patch token, and hands the images to
-`Scheduler::submit_with` in prompt order.  The engine re-derives the merged
-token count and rejects a mismatch, so a wrong grid fails loudly instead of
-mis-splicing.
+calls the processor, expands each image placeholder into its merged patch
+tokens (for Mistral, row-wise `[IMG]` cells with `[IMG_BREAK]`/`[IMG_END]`
+terminators), and hands the images to `Scheduler::submit_with` in prompt order.
+The engine re-derives the merged token count and rejects a mismatch, so a wrong
+grid fails loudly instead of mis-splicing.
 
 ## What is not here
 

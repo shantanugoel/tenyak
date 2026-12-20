@@ -326,14 +326,11 @@ pub(crate) fn adapt(
         }
         layout.mixer(cfg, "mtp_layers.0.", NemoMixer::Sparse, false)?;
         layout.ffn(cfg, "mtp_layers.0.", true, false)?;
-        inv.mtp_bytes = layout.output.drain(start..).map(|t| t.nbytes as u64).sum();
+        inv.mtp_bytes = layout.output[start..].iter().map(|t| t.nbytes as u64).sum();
         inv.mtp_tensors = infos
             .iter()
             .filter(|t| layout.used[t.id] && t.name.starts_with("mtp_"))
             .count();
-        layout
-            .conversions
-            .retain(|name, _| !name.starts_with("mtp_"));
     }
     let mut unknown = Vec::new();
     for t in infos.iter().filter(|t| !layout.used[t.id]) {
@@ -351,11 +348,15 @@ pub(crate) fn adapt(
             unknown.join(", ")
         ));
     }
+    // Keep the vision/projector tensors in the store (unabsorbed) so the
+    // vision tower can load them lazily; the fused trunk tensors drop their
+    // source rows.
+    let absorbed: Vec<bool> = layout.used.clone();
     let (output, conversions) = (layout.output, layout.conversions);
     replace_with_fused(
         infos,
         index,
-        vec![true; inv.source_tensors],
+        absorbed,
         output,
         "NemoChonk tensors",
     )?;

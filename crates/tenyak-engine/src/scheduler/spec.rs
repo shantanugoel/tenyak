@@ -70,7 +70,7 @@ fn draft_vocab_for(policy: &crate::DraftVocabPolicy, hi_share: f32, multi: bool)
 ///
 /// The checks use the same capability as the scheduler.
 pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
-    arch.caps().prompt_lookup
+    arch.caps().prompt_lookup != tenyak_model::PromptLookup::Unsupported
 }
 
 /// Most rows a multi-sequence speculative verify uses (`TENYAK_SPEC_ROWS`
@@ -124,7 +124,7 @@ fn spec_calib() -> f64 {
 /// planner adds draft rows best-first while one more row raises the
 /// expected tokens per millisecond under `cost(rows)`, up to `cap` rows in
 /// all.  Returns the draft count per sequence.
-fn plan_rows(chains: &[Vec<f64>], cap: usize, cost: impl Fn(usize) -> f64) -> Vec<usize> {
+pub(crate) fn plan_rows(chains: &[Vec<f64>], cap: usize, cost: impl Fn(usize) -> f64) -> Vec<usize> {
     let n = chains.len();
     let mut ks = vec![0usize; n];
     let mut rows = n;
@@ -230,6 +230,7 @@ impl Scheduler {
         let caps = self.engine.drafter_caps();
         let explicit = self.engine.spec_k_explicit().is_some();
         self.spec_k = draft_len(k, caps.max_k, caps.needs_post_sync, explicit, self.engine.logits_rows());
+        self.spec_planned = false;
         Ok(())
     }
 
@@ -309,11 +310,12 @@ impl Scheduler {
             let seq = &self.live[i];
             seq.max_new_tokens - seq.generated.len()
         };
-        let k = self.spec_k.min(left - 1);
         let policy = self.engine.draft_vocab_policy();
         let cols = self.live[i].draft_cols(&policy, false);
         let slot = self.live[i].slot;
         let token = *self.live[i].generated.last().expect("decoder has a token");
+        let k_cap = if self.spec_planned { self.engine.drafter_caps().max_k } else { self.spec_k };
+        let k = k_cap.min(left - 1);
 
         // ---- prompt lookup: a draft from this request's own history ---------
         let cfg = self.lookup_cfg;
@@ -331,7 +333,11 @@ impl Scheduler {
             }
         }
         // ---- the model's draft ------------------------------------------------
-        let model = self.engine.drafter_draft_one(slot, token, k, cols)?;
+        let model = if self.spec_planned {
+            self.engine.drafter_draft_one_planned(slot, token, k, cols, spec_calib())?
+        } else {
+            self.engine.drafter_draft_one(slot, token, k, cols)?
+        };
         // ---- which one to verify ---------------------------------------------
         let mut drafts = model.drafts.clone();
         let mut head_valid = drafts.len();
@@ -680,11 +686,12 @@ mod tests {
     #[test]
     fn lookup_supported_follows_the_capability_table() {
         assert!(lookup_supported(tenyak_model::ModelArch::Qwen4Moe));
+        assert!(lookup_supported(tenyak_model::ModelArch::NemoChonk));
         assert!(!lookup_supported(tenyak_model::ModelArch::Inkling2Loop));
-        assert_eq!(
-            lookup_supported(tenyak_model::ModelArch::Qwen4Moe),
-            tenyak_model::ModelArch::Qwen4Moe.caps().prompt_lookup
-        );
+        assert!(!LookupCfg::resolve(tenyak_model::ModelArch::Qwen4Moe, None).on);
+        assert!(LookupCfg::resolve(tenyak_model::ModelArch::NemoChonk, None).on);
+        assert!(!LookupCfg::resolve(tenyak_model::ModelArch::NemoChonk, Some("0")).on);
+        assert!(LookupCfg::resolve(tenyak_model::ModelArch::Qwen4Moe, Some("1")).on);
     }
 
     #[test]

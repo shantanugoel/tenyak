@@ -2367,6 +2367,7 @@ impl DrafterOps for DsparkDrafter {
             max_k: self.gamma().min(logits_rows.saturating_sub(1)),
             needs_post_sync: false,
             has_kv_bank: self.full_kv().is_some(),
+            planned_single: false,
         }
     }
 
@@ -2382,8 +2383,9 @@ impl DrafterOps for DsparkDrafter {
         DsparkDrafter::reset_slot(self, slot, include_positional)
     }
 
-    fn kv_bank(&self) -> Option<&KvBank> {
-        self.full_kv()
+    #[allow(private_interfaces)]
+    fn kv_bank(&self) -> Option<&dyn crate::state::PositionalBank> {
+        self.full_kv().map(|b| b as &dyn crate::state::PositionalBank)
     }
 
     #[allow(private_interfaces)]

@@ -551,10 +551,9 @@ impl DiskTier {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let dir_bg = dir.clone();
         let ring_bg = ring.clone();
-        let inflight_bg = in_flight.clone();
         let writer = thread::Builder::new()
             .name("tenyak-prefix-writer".into())
-            .spawn(move || writer_loop(rx, done_tx, inflight_bg, dir_bg, wident, ring_bg))
+            .spawn(move || writer_loop(rx, done_tx, dir_bg, wident, ring_bg))
             .map_err(|e| format!("prefix disk: spawn writer thread: {e}"))?;
 
         Ok(Self {

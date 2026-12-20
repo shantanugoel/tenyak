@@ -414,7 +414,11 @@ extern "C" int ty_inkling_lm_head_f32_coded(const void *x, const void *cw, const
                                             int k, float cap, void *stream) {
     if (m < 1 || m > TY_ROW_INVARIANT_MAX_T || n < 1 || k < 8 || (k & 7) != 0) return 1;
     if (ks != (n >= 3072 ? 1 : 2) || base < 0 || base > 120) return 1;
-    if (ty_coded::chunks_per_lane(k) == 3 && m > ty_skinny::coded_inkling_max_m(ks)) return 1;
+    if (ty_coded::chunks_per_lane(k) == 3 && m > ty_skinny::coded_inkling_max_m(ks)) {
+        if (ks == 1 && k != 2304 && m <= TY_ROW_INVARIANT_MAX_T)
+            return ty_nemo_lm_head_f32_coded_extra(x, cw, rawtab, base, ks, nblk, out, m, n, k, cap, stream);
+        return 1;
+    }
     if ((((uintptr_t)x) | ((uintptr_t)cw) | ((uintptr_t)rawtab)) & 15) return 1;
     int per = ((k >> 3) + ks - 1) / ks;
     int block_chunks = 32 * ty_coded::chunks_per_lane(k);

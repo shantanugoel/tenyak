@@ -286,6 +286,14 @@ has no FFN. There is no position encoding. What differs from Qwen4:
 * **KV.** The default is the model's own FP8 format with a power-of-two scale per
   128 values: 528 B of K/V and 132 B of indexer key per token and sparse layer,
   5.2 KiB per token in all. `--kv-cache-dtype bf16` works too.
+* **Prefill attention.** Eight neighbouring rows mostly pick the same keys, so a tile
+  walks the union of their picks once and masks each key per row.
+* **Drafter.** One sparse-attention MoE layer with its own K/V, applied up to three
+  times; it shares the embedding and the output head. A verify writes GDP state
+  and conv history to a second bank, so no snapshot is copied; after a partial
+  acceptance the recorded projections of the accepted rows are replayed from the first.
+* **Images.** A 30-layer tower (patch 14, 2×2 merge, 2-D rotary positions); each image is
+  written as rows of `[IMG]` with a `[IMG_BREAK]` after each row and `[IMG_END]` after the last.
 * **Text prompts** start with `<s>`, as on Mistral's server, unless the request
   sets `add_special_tokens: false`.
 

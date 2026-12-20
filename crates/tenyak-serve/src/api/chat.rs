@@ -18,7 +18,7 @@ use tenyak_tokenizer::{ChatEncoder, ChatOptions, ImagePlaceholders, Message, Rea
 use crate::generate::{Finish, GenEvent, GenerateRequest, Timings};
 use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use crate::http::{Conn, Request, Response};
-use crate::images::{placeholders_for, ImageError, ImageRequest};
+use crate::images::{ImageError, ImageRequest};
 use crate::logprobs::TokenLogprob;
 use crate::stop::StopSpec;
 use crate::video::{placeholder_ids, VideoOptions};
@@ -72,15 +72,7 @@ impl Api {
         let tools = tools.iter().map(ToolDef::from_value).collect::<Result<Vec<_>, _>>()?;
         let spec = Spec { json, tools, choice, parallel: req.parallel_tool_calls.unwrap_or(true) };
         let fmt = self.tok.chat_format();
-        let toks = if fmt.caps().grammar_tool_tokens {
-            let (open_name, close_name) = fmt.tool_delimiters();
-            match (self.tok.special_token_id(open_name), self.tok.special_token_id(close_name)) {
-                (Some(open), Some(close)) => Some(ToolTokens { open, close }),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let toks = ToolTokens::for_tokenizer(&self.tok);
         let Some(lark) = build_lark(fmt, &spec, toks, thinking)? else {
             return Ok(None);
         };
@@ -201,7 +193,12 @@ impl Api {
             let m = Message::from_value(m).map_err(|e| error(400, "invalid_request_error", &format!("bad message: {e}")))?;
             messages.push(m);
         }
-        let (images, videos) = self.load_media(parsed)?;
+        let order = self
+            .tok
+            .chat_format()
+            .message_order(&messages)
+            .map_err(|e| error(400, "invalid_request_error", &format!("bad message: {e}")))?;
+        let (images, videos) = self.load_media(parsed, &order)?;
 
         let mut opts = ChatOptions::new();
         opts.tools = if parsed.tool_choice_is_none() { None } else { parsed.tools.clone() };
@@ -229,13 +226,13 @@ impl Api {
     }
 
     /// Fetch and process every image and video of the conversation, in the
-    /// order they appear (each kind separately: the chat template emits one
-    /// placeholder per part, in that order).
-    fn load_media(&self, parsed: &ChatRequest) -> Result<(Vec<ImageInput>, Vec<ProcessedVideo>), Response> {
+    /// order the chat template writes their messages (each kind separately: it
+    /// emits one placeholder per part, in that order).
+    fn load_media(&self, parsed: &ChatRequest, order: &[usize]) -> Result<(Vec<ImageInput>, Vec<ProcessedVideo>), Response> {
         let mut images = Vec::new();
         let mut videos = Vec::new();
         let req_opts = parsed.video_options().map_err(|e| error(400, "invalid_request_error", &e))?;
-        for m in &parsed.messages {
+        for m in order.iter().map(|&i| &parsed.messages[i]) {
             let Some(Value::Array(parts)) = m.get("content") else {
                 continue;
             };
@@ -296,6 +293,10 @@ impl Api {
         if !videos.is_empty() && video_token.is_none() {
             return Err(not_impl("video_token_id"));
         }
+        let caps = self.tok.chat_format().caps();
+        let layout = caps.image_placeholders;
+        let image_break = caps.image_break_token_name.and_then(|n| self.tok.special_token_id(n));
+        let image_end = caps.vision_end_token.and_then(|n| self.tok.special_token_id(n));
         let mut out = Vec::with_capacity(tokens.len());
         let mut media = Vec::new();
         let mut images = images.into_iter();
@@ -305,20 +306,25 @@ impl Api {
         while i < tokens.len() {
             let t = tokens[i];
             if Some(t) == image_token {
-                // one run (the template emits one pad) is one image
-                while i < tokens.len() && tokens[i] == t {
-                    i += 1;
-                }
                 let img = images.next().ok_or_else(|| {
                     error(400, "invalid_request_error", "the prompt has more image placeholders than images")
                 })?;
                 n_img += 1;
-                let count = match self.tok.chat_format().caps().image_placeholders {
-                    ImagePlaceholders::SpatialMerge => placeholders_for(img.grid, self.spatial_merge),
-                    ImagePlaceholders::GridCells => img.grid[1] as usize * img.grid[2] as usize,
-                };
-                out.extend(std::iter::repeat_n(t, count));
+                let expansion = layout
+                    .expand(img.grid, self.spatial_merge, t, image_break, image_end)
+                    .map_err(|e| error(400, "invalid_request_error", &e))?;
+                out.extend(expansion);
                 media.push(img);
+                if layout == ImagePlaceholders::MistralRows {
+                    // One placeholder token per image: adjacent images stay
+                    // separate even without text between them.
+                    i += 1;
+                } else {
+                    // one run (the template emits one pad) is one image
+                    while i < tokens.len() && tokens[i] == t {
+                        i += 1;
+                    }
+                }
                 continue;
             }
             if Some(t) == video_token {
@@ -408,7 +414,7 @@ impl Api {
                                 }
                             }
                         }
-                        Call { name: tc.name.clone(), arguments }
+                        Call { id: tc.id.clone(), name: tc.name.clone(), arguments }
                     })
                     .collect();
                 let mut content = p.content.unwrap_or_default();
@@ -435,9 +441,13 @@ impl Api {
             .iter()
             .enumerate()
             .map(|(i, c)| {
+                let id = match &c.id {
+                    Some(id) => id.clone(),
+                    None => format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
+                };
                 json!({
                     "index": i,
-                    "id": format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
+                    "id": id,
                     "type": "function",
                     "function": {"name": c.name, "arguments": c.arguments_json()},
                 })
@@ -459,9 +469,18 @@ impl Api {
         if close.is_none() {
             return 0;
         }
+        let tool_open = if fmt.caps().tool_ends_reasoning {
+            self.tok.special_token_id(fmt.tool_delimiters().0)
+        } else {
+            None
+        };
         let (mut n, mut inside) = (0usize, opened && fmt.opens_thinking_in_prompt());
         for &t in ids {
             if inside {
+                if Some(t) == tool_open {
+                    inside = false;
+                    continue;
+                }
                 n += 1;
                 inside = Some(t) != close;
             } else if Some(t) == open {
@@ -940,6 +959,8 @@ fn part_video_options(obj: &Map<String, Value>, base: VideoOptions) -> Result<Vi
 /// A tool call parsed out of a chat response.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Call {
+    /// The model's own call id when it supplied one (Mistral `[CALL_ID]`).
+    pub id: Option<String>,
     pub name: String,
     pub arguments: Map<String, Value>,
 }
@@ -1446,6 +1467,134 @@ mod tests {
             assert!(consumes(grammar(switches.clone()), &answer), "the JSON message alone: {switches}");
             assert_eq!(consumes(grammar(switches.clone()), &thought), thinking, "a thinking message first: {switches}");
         }
+    }
+
+    #[test]
+    fn mistral_image_placeholders_expand_row_wise_and_keep_adjacent_images_apart() {
+        let tok = crate::test_tok::mistral();
+        let api = test_api(tok.clone());
+        let img = tok.special_token_id("[IMG]").unwrap();
+        let brk = tok.special_token_id("[IMG_BREAK]").unwrap();
+        let end = tok.special_token_id("[IMG_END]").unwrap();
+        let prompt = vec![3, img, img, 4];
+        let images = vec![
+            // [1, 4, 2] patch grid -> 2 token rows x 1 token col
+            ImageInput { pixel_values: vec![0.0; 12], grid: [1, 4, 2] },
+            // [1, 2, 4] patch grid -> 1 token row x 2 token cols
+            ImageInput { pixel_values: vec![0.0; 12], grid: [1, 2, 4] },
+        ];
+        let (expanded, media) = api.expand_media(&prompt, images, Vec::new()).unwrap();
+        assert_eq!(media.len(), 2);
+        assert_eq!(
+            expanded,
+            vec![3, img, brk, img, end, img, img, end, 4],
+            "row-wise [IMG]/[IMG_BREAK]/[IMG_END] layout"
+        );
+        // More placeholders than images is refused.
+        assert!(api
+            .expand_media(&[img, img, img], vec![ImageInput { pixel_values: vec![0.0; 12], grid: [1, 2, 2] }], Vec::new())
+            .is_err());
+    }
+
+    #[test]
+    fn mistral_parse_chat_reasoning_tokens_stops_and_tool_ids() {
+        let tok = crate::test_tok::mistral();
+        let api = test_api(tok.clone());
+
+        let stops = api.stop_tokens(&[]);
+        assert!(stops.contains(&tok.special_token_id("</s>").unwrap()));
+
+        let ids = tok.encode(
+            "[THINK]plan[/THINK]Hi [TOOL_CALLS]get_weather[CALL_ID]abc123XYZ[ARGS]{\"city\":\"Paris\"}\
+             [TOOL_CALLS]add[ARGS]{\"a\":1}</s>",
+        );
+        let req = ChatRequest { thinking_opened: false, ..Default::default() };
+        let (content, reasoning, calls) =
+            api.parse_chat(ids.clone(), String::new(), String::new(), None, &req);
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "Hi ");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.as_deref(), Some("abc123XYZ"));
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+        assert_eq!(calls[1].id, None);
+        assert_eq!(calls[1].name, "add");
+        assert_eq!(calls[1].arguments["a"], 1);
+
+        let expected_rt = tok.encode("[THINK]plan[/THINK]").len();
+        assert_eq!(api.reasoning_tokens(&ids, false), expected_rt);
+
+        // [TOOL_CALLS] implicitly ends an unclosed reasoning block.
+        let ids2 = tok.encode("[THINK]plan[TOOL_CALLS]add[ARGS]{\"a\":1}</s>");
+        assert_eq!(api.reasoning_tokens(&ids2, false), tok.encode("[THINK]plan").len());
+        let (content2, reasoning2, calls2) =
+            api.parse_chat(ids2, String::new(), String::new(), None, &req);
+        assert_eq!(reasoning2, "plan");
+        assert_eq!(content2, "");
+        assert_eq!(calls2.len(), 1);
+
+        // A cut-off or malformed call is not dropped: the reply keeps its raw text.
+        for tail in ["[ARGS]{\"city\":\"Par", "[ARGS][1]", ""] {
+            let raw = format!("[TOOL_CALLS]get_weather{tail}");
+            let ids = tok.encode(&format!("[TOOL_CALLS]add[ARGS]{{\"a\":1}}{raw}"));
+            let (content, _, calls) = api.parse_chat(ids, raw.clone(), String::new(), None, &req);
+            assert_eq!((content, calls.len()), (raw, 0));
+        }
+    }
+
+    #[test]
+    fn mistral_request_fields_map_onto_reasoning_effort() {
+        let tok = crate::test_tok::mistral();
+        let api = test_api(tok.clone());
+        let rendered = |body: Value, defaults: ChatDefaults| -> String {
+            let parsed: ChatRequest = serde_json::from_value(body).unwrap();
+            let thinking = parsed.thinking(&defaults).unwrap();
+            let prompt = api.chat_prompt(&parsed, &thinking, true).unwrap();
+            tok.decode(&prompt.tokens)
+        };
+        let base = |extra: Value| {
+            let mut v = json!({"messages": [{"role": "user", "content": "hi"}]});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let none = ChatDefaults::default();
+        assert!(rendered(base(json!({})), none).contains(r#"{"reasoning_effort": "high"}"#));
+        for (asked, want) in [
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+            ("medium", "high"),
+            ("minimal", "low"),
+            ("off", "low"),
+            ("none", "low"),
+        ] {
+            let text = rendered(base(json!({"reasoning_effort": asked})), none);
+            assert!(
+                text.contains(&format!(r#"{{"reasoning_effort": "{want}"}}"#)),
+                "{asked}: {text}"
+            );
+        }
+        assert!(rendered(base(json!({"enable_thinking": false})), none)
+            .contains(r#"{"reasoning_effort": "low"}"#));
+        assert!(rendered(
+            base(json!({"reasoning": {"effort": "max"}})),
+            none
+        )
+        .contains(r#"{"reasoning_effort": "max"}"#));
+        assert!(rendered(
+            base(json!({"chat_template_kwargs": {"reasoning_effort": "low"}})),
+            none
+        )
+        .contains(r#"{"reasoning_effort": "low"}"#));
+        let low = ChatDefaults { reasoning_effort: Some(ReasoningEffort::Low), preserve_thinking: None };
+        assert!(rendered(base(json!({})), low).contains(r#"{"reasoning_effort": "low"}"#));
+        let off = ChatDefaults { reasoning_effort: Some(ReasoningEffort::Off), preserve_thinking: None };
+        assert!(rendered(base(json!({})), off).contains(r#"{"reasoning_effort": "low"}"#));
+        assert!(rendered(base(json!({"reasoning_effort": "max"})), off)
+            .contains(r#"{"reasoning_effort": "max"}"#));
+        assert!(chat(json!({"messages": [], "enable_thinking": false, "reasoning_effort": "high"}))
+            .thinking(&none)
+            .is_err());
     }
 
     #[test]

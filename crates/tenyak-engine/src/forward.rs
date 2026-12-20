@@ -178,7 +178,8 @@ impl Engine {
 
         let runner = match common_cfg.arch {
             ModelArch::NemoChonk => ModelRunner::Nemo(Box::new(crate::arch::nemochonk::runner::NemoRunner::build(
-                &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype,
+                &model_cfg, &store, max_tokens, slots, max_len, logits_rows, paged, kv_dtype, include_mtp,
+                &stream, &lt, &plan,
             )?)),
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
                 &model_cfg,
@@ -466,6 +467,20 @@ impl Engine {
         }
     }
 
+    pub(crate) fn split_nemo(&self) -> (&Runtime, &crate::arch::nemochonk::runner::NemoRunner) {
+        match &self.runner {
+            ModelRunner::Nemo(n) => (&self.rt, n),
+            _ => panic!("expected NemoChonk runner"),
+        }
+    }
+
+    pub(crate) fn split_nemo_mut(&mut self) -> (&mut Runtime, &mut crate::arch::nemochonk::runner::NemoRunner) {
+        match &mut self.runner {
+            ModelRunner::Nemo(n) => (&mut self.rt, n),
+            _ => panic!("expected NemoChonk runner"),
+        }
+    }
+
     pub fn as_inkling2(&self) -> &Inkling2Runner {
         match &self.runner {
             ModelRunner::Inkling2(i) => i,
@@ -492,7 +507,21 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
             ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
-            ModelRunner::Nemo(_) => Err("NemoChonk does not support vision yet".into()),
+            ModelRunner::Nemo(n) => n.enable_vision(&mut self.rt, max_patches),
+        }
+    }
+
+    /// Mistral row-wise image placeholders `(image, break, end, merge)` for a
+    /// NemoChonk checkpoint, else `None` (Qwen4/Inkling contiguous runs).
+    pub(crate) fn mistral_rows_layout(&self) -> Option<(u32, u32, u32, usize)> {
+        match &self.rt.model_cfg.vision {
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => Some((
+                v.image_token_id as u32,
+                v.image_break_token_id as u32,
+                v.image_end_token_id as u32,
+                v.spatial_merge_size,
+            )),
+            _ => None,
         }
     }
 
@@ -529,6 +558,22 @@ impl Engine {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.vision.as_mut(),
             ModelRunner::Inkling2(_) | ModelRunner::Nemo(_) => None,
+        }
+    }
+
+    /// NemoChonk's vision tower, if enabled.
+    pub fn nemo_vision(&self) -> Option<&crate::arch::nemochonk::vision::NemoVisionTower> {
+        match &self.runner {
+            ModelRunner::Nemo(n) => n.vision.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// NemoChonk's vision tower, mutable (verification).
+    pub fn nemo_vision_mut(&mut self) -> Option<&mut crate::arch::nemochonk::vision::NemoVisionTower> {
+        match &mut self.runner {
+            ModelRunner::Nemo(n) => n.vision.as_mut(),
+            _ => None,
         }
     }
 
@@ -769,7 +814,13 @@ impl Engine {
         let plan = &mut self.rt.memory_plan;
         let store = &self.rt.store;
         match &mut self.runner {
-            ModelRunner::Nemo(_) => Ok(()),
+            ModelRunner::Nemo(n) => {
+                let slots = n.state.slots;
+                let mut ctx = crate::coded::LateCtx {
+                    plan, store, trunk_bank: &n.state.sparse, drafter_bank: n.drafter.kv_bank(), slots,
+                };
+                n.coded.wait(&mut ctx)
+            }
             ModelRunner::Qwen4(q) => {
                 let slots = q.state.slots;
                 let mut ctx = crate::coded::LateCtx {
@@ -792,7 +843,7 @@ impl Engine {
         let coded = match &self.runner {
             ModelRunner::Qwen4(q) => &q.coded,
             ModelRunner::Inkling2(i) => &i.coded,
-            ModelRunner::Nemo(_) => return None,
+            ModelRunner::Nemo(n) => &n.coded,
         };
         coded.ready().then(|| (coded.len(), coded.ready_after_s.unwrap_or(0.0)))
     }
@@ -802,7 +853,7 @@ impl Engine {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.coded.phase(),
             ModelRunner::Inkling2(i) => i.coded.phase(),
-            ModelRunner::Nemo(_) => CodedPhase::Absent,
+            ModelRunner::Nemo(n) => n.coded.phase(),
         }
     }
 
@@ -1169,9 +1220,10 @@ impl Qwen4Runner {
         }
         if self.state.paged {
             let qsa_bank_head = self.drafter.kv_bank();
-            let banks: &[&crate::state::KvBank] = match qsa_bank_head {
-                Some(h) => &[&self.state.qsa, h],
-                None => &[&self.state.qsa],
+            let trunk_bank: &dyn crate::state::PositionalBank = &self.state.qsa;
+            let banks: &[&dyn crate::state::PositionalBank] = match qsa_bank_head {
+                Some(h) => &[trunk_bank, h],
+                None => &[trunk_bank],
             };
             for g in &groups {
                 rt.kv_ensure_banks(
@@ -1281,9 +1333,10 @@ impl Qwen4Runner {
         if self.state.paged && !done {
             let ends: Vec<(usize, usize)> = groups.iter().map(|g| (g.slot, self.state.seq_len[g.slot] + g.len)).collect();
             let qsa_bank_head = self.drafter.kv_bank();
-            let banks: &[&crate::state::KvBank] = match qsa_bank_head {
-                Some(h) => &[&self.state.qsa, h],
-                None => &[&self.state.qsa],
+            let trunk_bank: &dyn crate::state::PositionalBank = &self.state.qsa;
+            let banks: &[&dyn crate::state::PositionalBank] = match qsa_bank_head {
+                Some(h) => &[trunk_bank, h],
+                None => &[trunk_bank],
             };
             for (slot, end) in ends {
                 let len = end - self.state.seq_len[slot];

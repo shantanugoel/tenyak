@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
 use tenyak_cuda::nemochonk::{self, ResidualRead, ResidualWrite};
@@ -10,15 +11,20 @@ use tenyak_model::config::ArchConfig;
 use tenyak_model::nemochonk::{NemoConfig as C, NemoFfn, NemoMixer};
 use tenyak_model::{ModelConfig, ModelStore};
 
+use super::cuda;
 use super::{
     ffn::{FfnWeights, FfnWorkspace},
-    gdp::{GdpBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
+    mtp::{self, NemoMtp},
+    gdp::{self, GdpBanks, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
     head::{HeadWeights, HeadWorkspace},
     moe::{MoeWeights, MoeWorkspace},
     sparse::{SparseWeights, SparseWorkspace},
-    StatePlan, StatePool,
+    vision::NemoVisionTower,
+    SparsePlan, StatePlan, StatePool,
 };
+use crate::coded::{coded_mode, CodedLabel, CodedMode, CodedSource, CodedState};
 use crate::profile::Stage;
+use crate::state::PrefixState;
 use crate::runner::{DraftVocabPolicy, GraphKey, Group, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
 use crate::spec::ActiveDrafter;
 use crate::{Engine, KvDtype, ROW_INVARIANT_MAX_T};
@@ -94,7 +100,50 @@ struct Block {
     mixer_write: Write,
     shortcut: Option<Read>,
     ffn: Option<(Read, Write)>,
+    gdp: Option<GdpWeights>,
+    sparse: Option<SparseWeights>,
+    moe: Option<MoeWeights>,
+    ffn_w: Option<FfnWeights>,
     expert_table: Option<DeviceBuf>,
+}
+
+/// Plan from the store's tensor metadata without resolving device weights.
+pub(crate) fn plan_coded(store: &ModelStore, cfg: &C, mode: CodedMode) -> CodedState {
+    let mut sources = Vec::new();
+    if mode != CodedMode::Off {
+        let mut add = |name: &str, plain_decode: bool| {
+            if let Some(info) = store.tensor(name) {
+                if let [n, k] = info.shape.as_slice() {
+                    sources.push((
+                        CodedLabel { key: info.id, plain_decode },
+                        CodedSource::StoreRows {
+                            id: info.id,
+                            n: *n,
+                            k: *k,
+                            row_offset: 0,
+                        },
+                    ));
+                }
+            }
+        };
+        add("output.weight", true);
+        for block in &cfg.blocks {
+            let l = block.sublayer;
+            if block.mixer == NemoMixer::Gdp {
+                add(&format!("layers.{l}.attention.input.weight"), true);
+                add(&format!("layers.{l}.attention.wo.weight"), true);
+            }
+            if block.ffn == Some(NemoFfn::Moe) {
+                add(&format!("layers.{l}.moe_input.weight"), true);
+                add(&format!("layers.{l}.routed_expert_up_proj.weight"), true);
+            }
+        }
+        if cfg.mtp_layers > 0 {
+            add("mtp_layers.0.moe_input.weight", false);
+            add("mtp_layers.0.routed_expert_up_proj.weight", false);
+        }
+    }
+    CodedState::from_sources(sources, store, mode)
 }
 
 pub(crate) struct Workspace {
@@ -103,17 +152,20 @@ pub(crate) struct Workspace {
     ids: DeviceBuf,
     slots: DeviceBuf,
     positions: DeviceBuf,
+    banks: DeviceBuf,
+    groups: DeviceBuf,
     streams: DeviceBuf,
     input: DeviceBuf,
     shortcut: DeviceBuf,
     update: DeviceBuf,
-    hidden: DeviceBuf,
-    logits: DeviceBuf,
+    pub(crate) hidden: DeviceBuf,
+    pub(crate) logits: DeviceBuf,
     gdp: Option<(GdpWorkspace, GdpPrefillWorkspace)>,
-    sparse: Option<SparseWorkspace>,
-    ffn: Option<FfnWorkspace>,
-    moe: Option<MoeWorkspace>,
-    head: HeadWorkspace,
+    pub(crate) sparse: Option<SparseWorkspace>,
+    pub(crate) ffn: Option<FfnWorkspace>,
+    pub(crate) moe: Option<MoeWorkspace>,
+    pub(crate) head: HeadWorkspace,
+    record: Option<DeviceBuf>,
     bytes: usize,
 }
 
@@ -125,6 +177,8 @@ fn trunk_rows(cfg: &C, max_tokens: usize, logits_rows: usize) -> BufTable {
             BufRow::device("ids", max_tokens * 4),
             BufRow::device("slots", max_tokens * 4),
             BufRow::device("positions", max_tokens * 4),
+            BufRow::device("banks", max_tokens * 4),
+            BufRow::device("groups", (max_tokens + 1) * 4),
             BufRow::device("streams", max_tokens * C::STREAMS * h),
             BufRow::device("input", max_tokens * h),
             BufRow::device("shortcut", max_tokens * h),
@@ -135,11 +189,32 @@ fn trunk_rows(cfg: &C, max_tokens: usize, logits_rows: usize) -> BufTable {
     )
 }
 
+pub(crate) fn record_rows() -> usize {
+    ROW_INVARIANT_MAX_T
+}
+
+fn record_bytes(cfg: &C) -> usize {
+    let layers = cfg
+        .blocks
+        .iter()
+        .filter(|b| b.mixer == NemoMixer::Gdp)
+        .count();
+    layers * record_rows() * gdp::PROJECTION * 2
+}
+
+fn record_table(cfg: &C) -> BufTable {
+    BufTable::from_rows(
+        "nemochonk verify record",
+        [BufRow::device("record", record_bytes(cfg).max(4))],
+    )
+}
+
 pub(crate) fn workspace_tables(
     cfg: &C,
     max_tokens: usize,
     max_len: usize,
     logits_rows: usize,
+    with_record: bool,
 ) -> Vec<BufTable> {
     let mut tables = vec![
         trunk_rows(cfg, max_tokens, logits_rows),
@@ -180,11 +255,20 @@ pub(crate) fn workspace_tables(
                 .map(|i| BufRow::device_at("table", i, cfg.experts * 4 * size_of::<u64>())),
         ));
     }
+    if with_record && record_bytes(cfg) > 0 {
+        tables.push(record_table(cfg));
+    }
     tables
 }
 
 impl Workspace {
-    fn new(cfg: &C, max_tokens: usize, max_len: usize, logits_rows: usize) -> Result<Self, String> {
+    fn new(
+        cfg: &C,
+        max_tokens: usize,
+        max_len: usize,
+        logits_rows: usize,
+        with_record: bool,
+    ) -> Result<Self, String> {
         let table = trunk_rows(cfg, max_tokens, logits_rows);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut alloc = |name| cur.alloc_device(name, None).map_err(|e| e.to_string());
@@ -194,6 +278,8 @@ impl Workspace {
             ids: alloc("ids")?,
             slots: alloc("slots")?,
             positions: alloc("positions")?,
+            banks: alloc("banks")?,
+            groups: alloc("groups")?,
             streams: alloc("streams")?,
             input: alloc("input")?,
             shortcut: alloc("shortcut")?,
@@ -239,7 +325,18 @@ impl Workspace {
                 .then(|| MoeWorkspace::new(cfg, max_tokens))
                 .transpose()?,
             head: HeadWorkspace::new(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden)?,
-            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows)
+            record: (with_record && record_bytes(cfg) > 0)
+                .then(|| {
+                    let table = record_table(cfg);
+                    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                    let buf = cur
+                        .alloc_device("record", None)
+                        .map_err(|e| e.to_string())?;
+                    cur.finish().map_err(|e| e.to_string())?;
+                    Ok::<_, String>(buf)
+                })
+                .transpose()?,
+            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows, with_record)
                 .iter()
                 .map(|t| {
                     t.total(BufBacking::Device)
@@ -254,19 +351,100 @@ impl Workspace {
     pub(crate) fn device_bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Load the cuBLASLt kernels and CUDA modules the first prefill would
+    /// otherwise load lazily (~0.2 s).  The operands are workspace buffers no
+    /// request has used yet, and nothing reads the results.
+    fn warmup(
+        &self,
+        cfg: &C,
+        stream: &tenyak_cuda::Stream,
+        lt: &tenyak_cuda::Lt,
+    ) -> Result<(), String> {
+        let (Some((gdp, prefill)), Some(moe)) = (&self.gdp, &self.moe) else {
+            return Ok(());
+        };
+        let (rows, h) = (self.max_tokens, cfg.hidden);
+        let gdp_out = C::GDP_HEADS * C::GDP_V;
+        let stacked = moe.experts + moe.latent;
+        // The GDP prefill buffer stands in for every weight.  Tiny check models
+        // are narrower than these operands and need no warm-up.
+        let weight = prefill.expanded_ptr();
+        let widest = gdp::PROJECTION.max(gdp_out).max(stacked) * h * 2;
+        if gdp_out.max(moe.latent) > h || prefill.expanded_bytes() < widest {
+            return Ok(());
+        }
+        let at = |e| format!("NemoChonk warm-up: CUDA error {e}");
+        let (a, update) = (self.shortcut.as_ptr(), self.update.as_ptr());
+        for (out, n, k) in [
+            (gdp.projection_mut(), gdp::PROJECTION, h),
+            (update, h, gdp_out),
+            (update, h, moe.latent),
+        ] {
+            lt.gemm_bf16_raw(stream, a, weight, out, rows, n, k)
+                .map_err(at)?;
+        }
+        let router = moe.stacked_tmp.as_ptr() as *mut f32;
+        lt.gemm_bf16_f32(stream, a, weight, router, rows, stacked, h)
+            .map_err(at)?;
+        moe.warmup(stream)?;
+        nemochonk::residual(
+            stream,
+            self.streams.as_ptr(),
+            None,
+            ResidualRead {
+                logit: a as *const c_void,
+                weight: a as *const c_void,
+                output: self.input.as_ptr(),
+                mix_capture: ptr::null_mut(),
+            },
+            None,
+            1,
+            h,
+        )
+        .map_err(at)?;
+        stream.sync().map_err(at)
+    }
 }
 
 pub struct NemoRunner {
-    cfg: C,
+    pub(crate) cfg: C,
     blocks: Vec<Block>,
-    embed: usize,
+    pub(crate) embed: usize,
     readout: Read,
+    head: HeadWeights,
     expert_tables_ready: bool,
     pub(crate) capture_stream_tail: bool,
     last_rows: usize,
     pub(crate) state: StatePool,
     pub(crate) ws: Workspace,
     pub(crate) drafter: ActiveDrafter,
+    pub(crate) coded: CodedState,
+    pub(crate) vision: Option<NemoVisionTower>,
+    vision_config: Option<tenyak_model::NemoVisionConfig>,
+    pub(crate) image_token_id: Option<u64>,
+    pub(crate) vision_out: Option<DeviceBuf>,
+    /// Per slot, `(token index in the sequence's last chunk, image embedding
+    /// row)` for the `[IMG]` tokens of the last forward (consumed by the MTP
+    /// prefill sync before the next forward).
+    pub(crate) image_sync: Vec<Vec<(usize, usize)>>,
+}
+
+impl NemoRunner {
+    pub(crate) fn image_sync_for(&self, slot: usize) -> &[(usize, usize)] {
+        self.image_sync.get(slot).map_or(&[], |v| v.as_slice())
+    }
+}
+
+fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
+    let table = BufTable::from_rows(
+        "nemochonk vision_out",
+        [BufRow::device("vision_out", bytes.max(256))],
+    );
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = crate::vision::alloc(&mut cur, "vision_out", "nemochonk vision_out")?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 #[derive(Clone, Copy)]
@@ -274,13 +452,11 @@ struct Batch {
     start: usize,
     rows: usize,
     /// Contiguous prefill uses an explicit cache origin. Decode reads the
-    /// staged slot and position arrays, which may change on graph replay.
+    /// staged slot, position, bank and group arrays, which may change on
+    /// graph replay.
     origin: Option<(usize, usize)>,
     max_vis: usize,
-}
-
-fn cuda<T>(op: &str, r: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-    r.map_err(|e| format!("NemoChonk {op}: CUDA error {e}"))
+    ngroups: usize,
 }
 
 impl NemoRunner {
@@ -294,16 +470,59 @@ impl NemoRunner {
         logits_rows: usize,
         paged: bool,
         kv_dtype: KvDtype,
+        include_mtp: bool,
+        stream: &tenyak_cuda::Stream,
+        lt: &tenyak_cuda::Lt,
+        plan: &crate::memplan::MemoryPlan,
     ) -> Result<Self, String> {
         let ArchConfig::NemoChonk(cfg) = &model.arch else {
             unreachable!()
         };
+        let vision_config = match &model.vision {
+            Some(tenyak_model::VisionArchConfig::Nemo(v)) => Some(v.clone()),
+            Some(_) => return Err("NemoChonk runner received a non-NemoChonk vision_config".into()),
+            None => None,
+        };
+        let image_token_id = model.image_token_id;
         if max_tokens == 0 || logits_rows == 0 {
             return Err("NemoChonk needs nonzero row budgets".into());
         }
         let max_tokens = capacity(max_tokens);
-        let state = StatePool::build(cfg, &StatePlan::new(cfg, slots, max_len, paged, kv_dtype)?)?;
-        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows)?;
+        let mtp_built = include_mtp
+            && cfg.mtp_layers > 0
+            && store.tensor("mtp_linear.weight").is_some();
+        let granularity = if paged {
+            let g = tenyak_cuda::VmmRange::granularity();
+            if g == 0 {
+                return Err("kv_k: the CUDA virtual memory API is not available".into());
+            }
+            g
+        } else {
+            1
+        };
+        let state = StatePool::build(
+            cfg,
+            &StatePlan::with_granularity(cfg, slots, max_len, paged, kv_dtype, granularity)?,
+        )?;
+        let mtp_sparse = if mtp_built {
+            Some(SparsePlan::new(
+                slots,
+                max_len,
+                cfg.mtp_layers,
+                paged,
+                kv_dtype,
+                granularity,
+            )?)
+        } else {
+            None
+        };
+        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built)?;
+        ws.warmup(cfg, stream, lt)?;
+        let mut coded = plan_coded(store, cfg, coded_mode());
+        if !plan.effective().dense_coded {
+            coded.disable_silent();
+        }
+        coded.arm_slab_report();
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         for block in &cfg.blocks {
             let l = block.sublayer;
@@ -326,6 +545,30 @@ impl NemoRunner {
                 ))
             })
             .transpose()?;
+            let (gdp, sparse) = match block.mixer {
+                NemoMixer::Gdp => (Some(GdpWeights::resolve(store, l)?), None),
+                NemoMixer::Sparse => (
+                    None,
+                    Some(SparseWeights::resolve(
+                        store,
+                        &format!("layers.{l}.attention"),
+                    )?),
+                ),
+            };
+            let moe_w = is_moe
+                .then(|| MoeWeights::resolve(store, &format!("layers.{l}"), cfg))
+                .transpose()?;
+            let ffn_w = match block.ffn {
+                Some(NemoFfn::Dense(f)) => Some(FfnWeights::resolve(
+                    store,
+                    &format!("layers.{f}.ffn.ffn"),
+                )?),
+                Some(NemoFfn::Moe) => Some(FfnWeights::resolve(
+                    store,
+                    &format!("layers.{l}.shared_experts"),
+                )?),
+                None => None,
+            };
             blocks.push(Block {
                 mixer_read: Read::resolve(
                     store,
@@ -343,9 +586,13 @@ impl NemoRunner {
                     })
                     .transpose()?,
                 ffn,
+                gdp,
+                sparse,
+                moe: moe_w,
+                ffn_w,
                 expert_table: is_moe
                     .then(|| {
-                        cuda(
+                        cuda("", 
                             "expert table allocation",
                             DeviceBuf::new(cfg.experts * 4 * size_of::<u64>()),
                         )
@@ -353,36 +600,108 @@ impl NemoRunner {
                     .transpose()?,
             });
         }
+        let drafter = match mtp_sparse {
+            Some(plan) => ActiveDrafter::new(NemoMtp::new(
+                cfg,
+                store,
+                slots,
+                mtp::max_rows(max_tokens),
+                plan,
+                stream,
+            )?),
+            None => ActiveDrafter::default(),
+        };
+        if let Ok(info) = tenyak_cuda::device_info() {
+            let claimed = plan.layout.warm_claim_without_slab as usize
+                + coded.planned_bytes_dense();
+            let budget = info.total_mem.saturating_sub(claimed) as u64;
+            store.set_warm_budget(budget);
+        }
         Ok(Self {
             cfg: (**cfg).clone(),
             blocks,
             readout: Read::resolve(store, "wide_residual_readout.read_logit", "norm.weight")?,
+            head: HeadWeights::resolve(store)?,
             embed: id(store, "tok_embeddings.weight")?,
             state,
             ws,
-            drafter: ActiveDrafter::default(),
+            drafter,
+            coded,
             expert_tables_ready: false,
             capture_stream_tail: false,
             last_rows: 0,
+            vision: None,
+            vision_config,
+            image_token_id,
+            vision_out: None,
+            image_sync: vec![Vec::new(); slots],
         })
     }
 
+    pub(crate) fn enable_vision(
+        &mut self,
+        rt: &mut Runtime,
+        max_patches: usize,
+    ) -> Result<(), String> {
+        if max_patches == 0 {
+            return Err("enable_vision: max_patches must be > 0".into());
+        }
+        let vcfg = self
+            .vision_config
+            .clone()
+            .ok_or("the checkpoint has no NemoChonk vision_config")?;
+        if vcfg.text_hidden_size != self.cfg.hidden {
+            return Err(format!(
+                "vision text_hidden_size {} != text hidden_size {}",
+                vcfg.text_hidden_size, self.cfg.hidden
+            ));
+        }
+        let tower = NemoVisionTower::load_with_lt(
+            Arc::clone(&rt.store),
+            &vcfg,
+            max_patches,
+            rt.lt.clone(),
+        )?;
+        let out_bytes = max_patches
+            .div_ceil(vcfg.spatial_merge_size * vcfg.spatial_merge_size)
+            .max(1)
+            * self.cfg.hidden
+            * 2;
+        let vision_out = vision_out_row(out_bytes)?;
+        self.vision = Some(tower);
+        self.vision_out = Some(vision_out);
+        rt.drop_graphs();
+        Ok(())
+    }
+
+    /// Verify-forward cost in milliseconds at 8k context, measured on the real
+    /// checkpoint for 1, 2, 4, 8 and 16 rows (linear between those points).
     pub(crate) fn step_cost(&self, rows: usize) -> f64 {
-        1.0 + rows as f64 * 0.1
+        const ROWS: [usize; 5] = [1, 2, 4, 8, 16];
+        const MS: [f64; 5] = [36.292, 40.799, 45.695, 56.188, 72.754];
+        if rows <= ROWS[0] {
+            return MS[0];
+        }
+        for i in 1..ROWS.len() {
+            if rows <= ROWS[i] {
+                let frac = (rows - ROWS[i - 1]) as f64 / (ROWS[i] - ROWS[i - 1]) as f64;
+                return MS[i - 1] + frac * (MS[i] - MS[i - 1]);
+            }
+        }
+        let slope = (MS[4] - MS[3]) / (ROWS[4] - ROWS[3]) as f64;
+        MS[4] + (rows - ROWS[4]) as f64 * slope
     }
 
     pub(crate) fn draft_vocab_policy(&self) -> DraftVocabPolicy {
         DraftVocabPolicy {
-            draft_prefix: 0,
-            special_first: 0,
+            draft_prefix: mtp::DRAFT_PREFIX,
+            special_first: self.cfg.vocab as u32,
             unpadded_vocab: self.cfg.vocab,
         }
     }
 
-    /// Checkpoint identity for benchmark provenance. NemoChonk has no prefix
-    /// store yet, so this hashes the checkpoint rather than a stored snapshot:
-    /// config fields, block pattern, shard manifest, KV geometry and the
-    /// (currently empty) drafter and aux-bank tags.
+    /// What a stored prefix depends on: config fields, block pattern, shard
+    /// manifest, KV geometry, the drafter and its aux bank.
     pub(crate) fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
         let mut h = crate::fingerprint::base(rt.common_cfg.arch, &rt.model_cfg.quant, &rt.store.dir);
         let c = &self.cfg;
@@ -417,17 +736,174 @@ impl NemoRunner {
             h.update_u64(ffn.1);
         }
         crate::fingerprint::shard_manifest(&mut h, &rt.store.shards);
+        let (range_count, pieces) = if self.state.slots == 0 {
+            (0, None)
+        } else {
+            let sizes: Vec<usize> = self
+                .state
+                .pieces_at(0)
+                .into_iter()
+                .chain(self.drafter.prefix_pieces(0))
+                .map(|p| p.1)
+                .collect();
+            let aux = crate::runner::aux_ranges(&self.drafter, 0, 0, 0).len();
+            (
+                self.state.kv_ranges(0, 0).len() + self.state.idx_ranges(0, 0).len() + aux,
+                Some(sizes),
+            )
+        };
         crate::fingerprint::kv_geometry(
             &mut h,
-            self.state.plan.dtype,
-            self.state.plan.kv_row,
-            0,
-            self.state.per_token_bytes(),
-            None,
+            self.state.plan.sparse.dtype,
+            self.state.plan.sparse.kv_row,
+            range_count,
+            self.prefix_kv_token_bytes(),
+            pieces.as_deref(),
         );
-        h.update_u64(0); // no drafter yet
-        crate::fingerprint::aux_banks(&mut h, &[]);
+        if self.drafter.is::<NemoMtp>() {
+            h.update_u64(1);
+            h.update_u64(c.mtp_layers as u64);
+            h.update_u64(c.mtp_depth as u64);
+        } else {
+            h.update_u64(0);
+        }
+        crate::fingerprint::aux_banks(&mut h, &self.drafter.aux_layout());
         h.finish()
+    }
+
+    pub(crate) fn prefix_kv_token_bytes(&self) -> usize {
+        let mut per = PrefixState::kv_token_bytes(&self.state);
+        if let Some(mtp) = self.drafter.get::<NemoMtp>() {
+            per += mtp.state.kv_token_bytes();
+        }
+        per
+    }
+
+    pub(crate) fn gdp_layer_count(&self) -> usize {
+        self.cfg
+            .blocks
+            .iter()
+            .filter(|b| b.mixer == NemoMixer::Gdp)
+            .count()
+    }
+
+    fn advance_coded(&mut self, rt: &mut crate::runner::Runtime) {
+        self.coded.advance(&mut crate::coded::LateCtx {
+            plan: &mut rt.memory_plan,
+            store: &rt.store,
+            trunk_bank: &self.state.sparse,
+            drafter_bank: self.drafter.kv_bank(),
+            slots: self.state.slots,
+        });
+    }
+
+    pub(crate) fn has_record(&self) -> bool {
+        self.ws.record.is_some()
+    }
+
+    fn record_projection(&self, rt: &Runtime, gdp_index: usize, rows: usize) -> Result<(), String> {
+        let record = self
+            .ws
+            .record
+            .as_ref()
+            .ok_or("NemoChonk verify record is not allocated")?;
+        let ws = &self.ws.gdp.as_ref().ok_or("no GDP workspace")?.0;
+        if rows > record_rows() {
+            return Err(format!(
+                "NemoChonk verify record holds {} rows, got {rows}",
+                record_rows()
+            ));
+        }
+        let bytes = rows * gdp::PROJECTION * 2;
+        let per_layer = record_rows() * gdp::PROJECTION * 2;
+        let dst = unsafe {
+            (record.as_ptr() as *mut u8).add(gdp_index * per_layer) as *mut c_void
+        };
+        crate::state::copy_device_to_device(&rt.stream, dst, ws.projection_ptr(), bytes)
+    }
+
+    /// Upload the replay's slot, bank and group arrays once for a sequence;
+    /// every GDP layer's replay reads the same arrays.
+    pub(crate) fn upload_replay_rows(
+        &self,
+        rows: usize,
+        slot: usize,
+        input_bank: usize,
+    ) -> Result<(), String> {
+        let slots = vec![slot as i32; rows];
+        let banks = vec![input_bank as i32; rows];
+        let groups = [0i32, rows as i32];
+        self.ws
+            .slots
+            .copy_from_host(&slots)
+            .map_err(|e| e.to_string())?;
+        self.ws
+            .banks
+            .copy_from_host(&banks)
+            .map_err(|e| e.to_string())?;
+        self.ws
+            .groups
+            .copy_from_host(&groups)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Replay one GDP layer's conv and state kernels over accepted rows of its
+    /// recorded projection.
+    pub(crate) fn replay_gdp(
+        &self,
+        rt: &Runtime,
+        gdp_index: usize,
+        row_off: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let record = self
+            .ws
+            .record
+            .as_ref()
+            .ok_or("NemoChonk verify record is not allocated")?;
+        if rows > record_rows() || row_off + rows > record_rows() {
+            return Err(format!(
+                "NemoChonk replay rows {row_off}+{rows} outside record of {}",
+                record_rows()
+            ));
+        }
+        let per_layer = record_rows() * gdp::PROJECTION * 2;
+        let proj = unsafe {
+            (record.as_ptr() as *const u8)
+                .add(gdp_index * per_layer + row_off * gdp::PROJECTION * 2)
+                .cast::<c_void>()
+        };
+        let weights = self
+            .blocks
+            .iter()
+            .filter(|b| b.gdp.is_some())
+            .nth(gdp_index)
+            .and_then(|b| b.gdp.as_ref())
+            .ok_or("NemoChonk GDP layer index out of range")?;
+        let (workspace, _) = self.ws.gdp.as_ref().ok_or("no GDP workspace")?;
+        let state = GdpDecodeBanks {
+            conv: [
+                self.state.conv_base(gdp_index, 0),
+                self.state.conv_base(gdp_index, 1),
+            ],
+            state: [
+                self.state.gdp_base(gdp_index, 0),
+                self.state.gdp_base(gdp_index, 1),
+            ],
+        };
+        workspace.replay(
+            &rt.stream,
+            &rt.store,
+            weights,
+            state,
+            self.ws.slots.as_ptr().cast(),
+            self.ws.banks.as_ptr().cast(),
+            self.ws.groups.as_ptr().cast(),
+            1,
+            proj,
+            rows,
+        )
     }
 
     fn residual(
@@ -439,7 +915,7 @@ impl NemoRunner {
         second: Option<&Read>,
         output: *mut c_void,
     ) -> Result<(), String> {
-        cuda(
+        cuda("", 
             "residual",
             nemochonk::residual(
                 &rt.stream,
@@ -495,7 +971,7 @@ impl NemoRunner {
         let h = self.cfg.hidden;
         let t = batch.rows;
         let spec = &self.cfg.blocks[index];
-        let sub = spec.sublayer;
+        let block = &self.blocks[index];
         let input = self.ws.input.as_ptr();
         let update = self.ws.update.as_ptr();
         let slots = self
@@ -510,45 +986,82 @@ impl NemoRunner {
             .as_ptr()
             .wrapping_byte_add(batch.start * 4)
             .cast();
+        let banks = self
+            .ws
+            .banks
+            .as_ptr()
+            .wrapping_byte_add(batch.start * 4)
+            .cast();
+        let groups = self.ws.groups.as_ptr().cast();
         match spec.mixer {
             NemoMixer::Gdp => {
                 let (workspace, prefill) = self.ws.gdp.as_ref().unwrap();
-                let weights = GdpWeights::resolve(&rt.store, sub)?;
-                if let Some((slot, pos)) = batch.origin {
-                    let banks = [
-                        self.state.gdp_input(bank, slot),
-                        self.state.gdp_output(bank, slot),
-                    ];
+                let weights = block.gdp.as_ref().unwrap();
+                if let Some((slot, _)) = batch.origin {
+                    let live = self.state.live_bank(slot);
                     let state = GdpBanks {
-                        conv: self.state.conv(bank, slot),
-                        input: banks[pos % 2],
-                        output: banks[(pos + t) % 2],
+                        conv_in: self.state.conv_bank(bank, slot, live),
+                        conv_out: self.state.conv_bank(bank, slot, 1 - live),
+                        input: self.state.gdp_bank(bank, slot, live).cast(),
+                        output: self.state.gdp_bank(bank, slot, 1 - live).cast(),
                     };
                     workspace.prefill(
-                        s, &rt.lt, &weights, prefill, state, input, update, t, h, None,
+                        s,
+                        &rt.lt,
+                        &rt.store,
+                        weights,
+                        prefill,
+                        state,
+                        input,
+                        update,
+                        t,
+                        h,
+                        None,
                     )?;
                 } else {
-                    let state = GdpBanks {
-                        conv: self.state.conv(bank, 0),
-                        input: self.state.gdp_input(bank, 0),
-                        output: self.state.gdp_output(bank, 0),
+                    let state = GdpDecodeBanks {
+                        conv: [
+                            self.state.conv_base(bank, 0),
+                            self.state.conv_base(bank, 1),
+                        ],
+                        state: [
+                            self.state.gdp_base(bank, 0),
+                            self.state.gdp_base(bank, 1),
+                        ],
                     };
                     workspace.decode(
-                        s, &weights, state, slots, positions, input, update, t, h, None,
+                        s,
+                        &rt.store,
+                        weights,
+                        Some((rt.lt.as_ref(), &self.coded)),
+                        state,
+                        slots,
+                        banks,
+                        groups,
+                        batch.ngroups,
+                        input,
+                        update,
+                        t,
+                        h,
+                        None,
                     )?;
+                    if rt.recording {
+                        self.record_projection(rt, bank, t)?;
+                    }
                 }
                 rt.gmark(Stage::DeltaNet);
             }
             NemoMixer::Sparse => {
                 let ws = self.ws.sparse.as_ref().unwrap();
-                let weights = SparseWeights::resolve(&rt.store, sub)?;
+                let weights = block.sparse.as_ref().unwrap();
                 let state = self.state.sparse_state(bank, 0);
                 if let Some((slot, pos)) = batch.origin {
-                    ws.prefill(s, &weights, state, slot, input, update, pos, t)?;
+                    ws.prefill(s, &rt.store, weights, state, slot, input, update, pos, t)?;
                 } else {
                     ws.decode(
                         s,
-                        &weights,
+                        &rt.store,
+                        weights,
                         state,
                         input,
                         update,
@@ -573,9 +1086,9 @@ impl NemoRunner {
     }
 
     fn fill_expert_table(&self, rt: &Runtime, i: usize) -> Result<(), String> {
-        if let Some(table) = &self.blocks[i].expert_table {
-            let sub = self.cfg.blocks[i].sublayer;
-            MoeWorkspace::fill_table(&MoeWeights::resolve(&rt.store, sub, &self.cfg)?, table)?;
+        let block = &self.blocks[i];
+        if let (Some(table), Some(weights)) = (&block.expert_table, &block.moe) {
+            MoeWorkspace::fill_table(&rt.store, weights, table)?;
         }
         Ok(())
     }
@@ -595,7 +1108,6 @@ impl NemoRunner {
         let input = self.ws.input.as_ptr();
         let update = self.ws.update.as_ptr();
         let spec = &self.cfg.blocks[i];
-        let sub = spec.sublayer;
         let block = &self.blocks[i];
         self.mixer(rt, batch, i, bank)?;
         self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
@@ -609,16 +1121,27 @@ impl NemoRunner {
                 t * C::STREAMS * h,
             );
             self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
-            let (prefix, extra) = match spec.ffn.expect("FFN connection") {
-                NemoFfn::Dense(ffn) => (format!("layers.{ffn}.ffn.ffn"), ptr::null_mut()),
+            let extra = match spec.ffn.expect("FFN connection") {
+                NemoFfn::Dense(_) => ptr::null_mut(),
                 NemoFfn::Moe => {
                     let moe = self.ws.moe.as_ref().unwrap();
-                    let weights = MoeWeights::resolve(&rt.store, sub, &self.cfg)?;
+                    let weights = block.moe.as_ref().unwrap();
                     let table = block.expert_table.as_ref().unwrap();
                     if batch.origin.is_some() {
-                        moe.routed_prefill(s, &rt.lt, &weights, table, shortcut, t)?;
+                        moe.routed_prefill(s, &rt.lt, &rt.store, weights, table, shortcut, t)?;
                     } else {
-                        moe.routed_decode(s, &weights, table, shortcut, t)?;
+                        let coded_input = self.coded.get(weights.input);
+                        let coded_up = self.coded.get(weights.up).map(|cm| (rt.lt.as_ref(), cm));
+                        moe.routed_decode(
+                            s,
+                            &rt.store,
+                            weights,
+                            coded_input,
+                            coded_up,
+                            table,
+                            shortcut,
+                            t,
+                        )?;
                     }
                     if !self.capture_stream_tail {
                         rt.cap_f32(
@@ -654,18 +1177,15 @@ impl NemoRunner {
                             t * h,
                         );
                     }
-                    (
-                        format!("layers.{sub}.shared_experts"),
-                        moe.routed_out.as_ptr(),
-                    )
+                    moe.routed_out.as_ptr()
                 }
             };
-            let weights = FfnWeights::resolve(&rt.store, &prefix)?;
+            let weights = block.ffn_w.as_ref().unwrap();
             let ffn = self.ws.ffn.as_ref().unwrap();
             if batch.origin.is_some() {
-                ffn.prefill(s, &weights, input, update, t)?;
+                ffn.prefill(s, &rt.store, weights, input, update, t)?;
             } else {
-                ffn.decode(s, &weights, input, update, t)?;
+                ffn.decode(s, &rt.store, weights, input, update, t)?;
             }
             rt.gmark(Stage::Moe);
             let capture = if extra.is_null() {
@@ -693,18 +1213,28 @@ impl NemoRunner {
         Ok(())
     }
 
-    fn trunk(&self, rt: &Runtime, batch: Batch) -> Result<(), String> {
+    fn trunk(
+        &self,
+        rt: &Runtime,
+        batch: Batch,
+        splice: Option<(&[usize], *const c_void)>,
+    ) -> Result<(), String> {
         let s = &rt.stream;
         let h = self.cfg.hidden;
         let t = batch.rows;
         let ids = self.ws.ids.as_ptr().wrapping_byte_add(batch.start * 4);
         let input = self.ws.input.as_ptr();
-        cuda(
+        cuda("", 
             "embedding",
             ops::gather_rows(s, rt.store.device_ptr(self.embed)?, ids, input, t, h),
         )?;
+        if let Some((positions, embeds)) = splice {
+            unsafe {
+                crate::vision::splice_image_embeddings_device_ptr(s, embeds, positions, input, h)?;
+            }
+        }
         self.cap(rt, "embedding", input, t * h);
-        cuda(
+        cuda("", 
             "embedding streams",
             ops::repeat_streams(s, input, self.ws.streams.as_ptr(), t, h, C::STREAMS),
         )?;
@@ -746,11 +1276,13 @@ impl NemoRunner {
         Ok(())
     }
 
-    fn project(&self, rt: &Runtime, rows: usize) -> Result<(), String> {
+    fn project(&self, rt: &Runtime, rows: usize, decode: bool) -> Result<(), String> {
         self.ws.head.project(
             &rt.stream,
             &rt.lt,
-            &HeadWeights::resolve(&rt.store)?,
+            &rt.store,
+            &self.head,
+            decode.then(|| self.coded.get(self.head.weight)).flatten(),
             self.ws.hidden.as_ptr(),
             rows,
             self.ws.logits.as_ptr().cast(),
@@ -769,9 +1301,6 @@ impl NemoRunner {
         images: &[ImageInput],
     ) -> Result<Vec<f32>, String> {
         let t = tokens.len();
-        if !images.is_empty() {
-            return Err("NemoChonk does not support vision inputs yet".into());
-        }
         if t == 0 || t > self.ws.max_tokens {
             return Err(format!(
                 "{t} tokens outside NemoChonk workspace of 1..={}",
@@ -784,7 +1313,101 @@ impl NemoRunner {
         if tokens.iter().any(|&id| id as usize >= self.cfg.vocab) {
             return Err("NemoChonk token outside vocabulary".into());
         }
+        let h_embed = self.cfg.hidden;
+        for map in &mut self.image_sync {
+            map.clear();
+        }
+        let mut img_positions: Vec<usize> = Vec::new();
+        let mut embeds_ptr: *const c_void = ptr::null();
+        if !images.is_empty() {
+            if self.vision.is_none() {
+                return Err(
+                    "forward called with images but enable_vision() was never called".into(),
+                );
+            }
+            let image_token_id = self
+                .image_token_id
+                .ok_or("the checkpoint has no image_token_id")? as u32;
+            img_positions = tokens
+                .iter()
+                .enumerate()
+                .filter(|&(_, &tok)| tok == image_token_id)
+                .map(|(i, _)| i)
+                .collect();
+            let mut total_img_tokens = 0usize;
+            let mut total_patches = 0usize;
+            for img in images {
+                let rows = img.grid[1] as usize;
+                let cols = img.grid[2] as usize;
+                if img.grid[0] != 1
+                    || rows == 0
+                    || cols == 0
+                    || !rows.is_multiple_of(2)
+                    || !cols.is_multiple_of(2)
+                {
+                    return Err(format!(
+                        "NemoChonk vision image grid {:?} is not a single-frame even patch grid",
+                        img.grid
+                    ));
+                }
+                total_patches = total_patches
+                    .checked_add(rows * cols)
+                    .ok_or("NemoChonk vision image patch count overflows")?;
+                total_img_tokens += (rows / 2) * (cols / 2);
+            }
+            if img_positions.len() != total_img_tokens {
+                return Err(format!(
+                    "the prompt carries {} image placeholder tokens but the images produce {total_img_tokens} merged tokens",
+                    img_positions.len()
+                ));
+            }
+            let need = total_img_tokens.max(1) * h_embed * 2;
+            if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
+                self.vision_out = Some(vision_out_row(need)?);
+            }
+            let (vision_slot, out_slot) = (&mut self.vision, &mut self.vision_out);
+            let vision = vision_slot.as_mut().expect("checked above");
+            let vision_out = out_slot.as_mut().expect("allocated above");
+            let written = if total_patches <= vision.max_patches() {
+                vision.encode_into(&rt.stream, images, vision_out)?
+            } else {
+                let mut cursor = 0usize;
+                for img in images {
+                    let dst = unsafe {
+                        (vision_out.as_ptr() as *mut u8).add(cursor * h_embed * 2)
+                    } as *mut c_void;
+                    let cap_tokens = total_img_tokens - cursor;
+                    let written = vision.encode_into_ptr(
+                        &rt.stream,
+                        std::slice::from_ref(img),
+                        dst,
+                        cap_tokens,
+                    )?;
+                    cursor += written;
+                }
+                cursor
+            };
+            if written != total_img_tokens {
+                return Err(format!(
+                    "vision produced {written} tokens for {total_img_tokens} image placeholders"
+                ));
+            }
+            embeds_ptr = vision_out.as_ptr() as *const c_void;
+        }
         let groups = Engine::groups(t, slots)?;
+        if !img_positions.is_empty() {
+            let mut starts = vec![0usize; self.image_sync.len()];
+            for g in &groups {
+                if let Some(s) = starts.get_mut(g.slot) {
+                    *s = g.start;
+                }
+            }
+            for (ord, &p) in img_positions.iter().enumerate() {
+                let slot = slots[p];
+                let start = starts.get(slot).copied().unwrap_or(0);
+                self.image_sync[slot].push((p - start, ord));
+            }
+        }
         let mut positions = Vec::with_capacity(t);
         for g in &groups {
             let start = *self
@@ -801,26 +1424,48 @@ impl NemoRunner {
             positions.extend((start..start + g.len).map(|p| p as i32));
         }
         for g in &groups {
-            rt.kv_ensure_banks(
-                &[&self.state],
-                self.state.slots,
-                self.state.paged,
-                g.slot,
-                self.state.seq_len[g.slot] + g.len,
-            )?;
+            let end = self.state.seq_len[g.slot] + g.len;
+            let trunk: &dyn crate::kvpool::KvPages = &self.state;
+            match self.drafter.kv_bank() {
+                Some(h) => rt.kv_ensure_banks(
+                    &[trunk, h as &dyn crate::kvpool::KvPages],
+                    self.state.slots,
+                    self.state.paged,
+                    g.slot,
+                    end,
+                )?,
+                None => rt.kv_ensure_banks(
+                    &[trunk],
+                    self.state.slots,
+                    self.state.paged,
+                    g.slot,
+                    end,
+                )?,
+            }
         }
         rt.cap_slot = groups[0].slot;
-        let decode = t <= ROW_INVARIANT_MAX_T && groups.len() == t;
+        let decode = t <= ROW_INVARIANT_MAX_T;
         if !self.expert_tables_ready {
             for i in 0..self.blocks.len() {
                 self.fill_expert_table(rt, i)?;
             }
             self.expert_tables_ready = true;
         }
-        cuda("token upload", self.ws.ids.copy_from_host(tokens))?;
-        let slot_ids: Vec<_> = slots.iter().map(|&x| x as i32).collect();
-        cuda("slot upload", self.ws.slots.copy_from_host(&slot_ids))?;
-        cuda(
+        cuda("", "token upload", self.ws.ids.copy_from_host(tokens))?;
+        let slot_ids: Vec<i32> = slots.iter().map(|&x| x as i32).collect();
+        cuda("", "slot upload", self.ws.slots.copy_from_host(&slot_ids))?;
+        let bank_ids: Vec<i32> = slots
+            .iter()
+            .map(|&s| self.state.live_bank(s) as i32)
+            .collect();
+        cuda("", "bank upload", self.ws.banks.copy_from_host(&bank_ids))?;
+        let mut group_starts = Vec::with_capacity(groups.len() + 1);
+        group_starts.push(0i32);
+        for g in &groups {
+            group_starts.push((g.start + g.len) as i32);
+        }
+        cuda("", "group upload", self.ws.groups.copy_from_host(&group_starts))?;
+        cuda("", 
             "position upload",
             self.ws.positions.copy_from_host(&positions),
         )?;
@@ -832,40 +1477,85 @@ impl NemoRunner {
                 rows: t,
                 origin: None,
                 max_vis: visible,
+                ngroups: groups.len(),
             };
             let key = GraphKey {
                 t,
                 ngroups: groups.len(),
                 gdn_chunked: false,
                 nrows: rows.len(),
-                rec: false,
+                rec: rt.recording,
                 mrope: false,
                 context_bucket: visible,
             };
-            rt.graph_pass("NemoChonk", key, true, self.expert_tables_ready, |rt| {
-                self.trunk(rt, batch)?;
-                self.project(rt, rows.len())?;
+            let splice = (!img_positions.is_empty())
+                .then_some((img_positions.as_slice(), embeds_ptr));
+            rt.graph_pass(
+                "NemoChonk",
+                key,
+                images.is_empty(),
+                self.expert_tables_ready && self.coded.settled(),
+                |rt| {
+                self.trunk(rt, batch, splice)?;
+                self.project(rt, rows.len(), true)?;
+                Ok(false)
+            },
+            )?;
+        } else {
+            // The prefill path takes slot and position as host arguments, so
+            // it is never graphable; still go through graph_pass so its pass
+            // is counted as ungraphable in the graph statistics.
+            let key = GraphKey {
+                t,
+                ngroups: groups.len(),
+                gdn_chunked: false,
+                nrows: rows.len(),
+                rec: rt.recording,
+                mrope: false,
+                context_bucket: 0,
+            };
+            let img_positions_ref = &img_positions;
+            let embeds_base = embeds_ptr;
+            let hidden = self.cfg.hidden;
+            rt.graph_pass("NemoChonk", key, false, false, |rt| {
+                for &Group { slot, start, len } in &groups {
+                    let pos = positions[start] as usize;
+                    let before = img_positions_ref.partition_point(|&p| p < start);
+                    let local: Vec<usize> = img_positions_ref
+                        .iter()
+                        .filter(|&&p| p >= start && p < start + len)
+                        .map(|&p| p - start)
+                        .collect();
+                    let splice = if local.is_empty() {
+                        None
+                    } else {
+                        let emb = unsafe {
+                            crate::vision::at(embeds_base as *mut c_void, before * hidden * 2)
+                        } as *const c_void;
+                        Some((local.as_slice(), emb))
+                    };
+                    self.trunk(
+                        rt,
+                        Batch {
+                            start,
+                            rows: len,
+                            origin: Some((slot, pos)),
+                            max_vis: self.max_vis(pos + len),
+                            ngroups: 1,
+                        },
+                        splice,
+                    )?;
+                }
+                self.project(rt, rows.len(), false)?;
                 Ok(false)
             })?;
-        } else {
-            for &Group { slot, start, len } in &groups {
-                let pos = positions[start] as usize;
-                self.trunk(
-                    rt,
-                    Batch {
-                        start,
-                        rows: len,
-                        origin: (len > 1).then_some((slot, pos)),
-                        max_vis: self.max_vis(pos + len),
-                    },
-                )?;
-            }
-            self.project(rt, rows.len())?;
         }
-        cuda("forward sync", rt.stream.sync())?;
+        cuda("", "forward sync", rt.stream.sync())?;
         rt.store.release_expert_warmer();
+        self.advance_coded(rt);
         for g in &groups {
             self.state.seq_len[g.slot] += g.len;
+            self.state.flip_live_bank(g.slot);
             rt.last_rows[g.slot] = g.len;
             rt.last_off[g.slot] = g.start;
         }
@@ -889,8 +1579,8 @@ impl NemoRunner {
         out.clear();
         for batch in rows.chunks(EXTRA_LOGITS_ROWS) {
             self.ws.head.stage_rows(batch)?;
-            self.project(rt, batch.len())?;
-            cuda("prompt logits sync", rt.stream.sync())?;
+            self.project(rt, batch.len(), false)?;
+            cuda("", "prompt logits sync", rt.stream.sync())?;
             let f32s = rt.download_f32_logits_ptr(
                 self.ws.logits.as_ptr(),
                 batch.len() * self.cfg.vocab,

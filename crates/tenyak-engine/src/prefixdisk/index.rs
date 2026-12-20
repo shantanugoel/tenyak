@@ -265,6 +265,11 @@ impl DiskTier {
         let mut out = Vec::new();
         let mut evicted = Vec::new();
         while let Ok(fin) = self.done_rx.try_recv() {
+            // The writer publishes a completion only through this message;
+            // the spill stays `in_flight` until the receiver drains it, so
+            // `flush` cannot miss a message between the writer's send and
+            // its bookkeeping.
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
             out.push(self.record_finished(fin, protect, &mut evicted));
         }
         (out, evicted)
@@ -276,7 +281,10 @@ impl DiskTier {
         let (mut out, mut evicted) = self.poll(None);
         while self.in_flight.load(Ordering::Acquire) > 0 {
             match self.done_rx.recv() {
-                Ok(fin) => out.push(self.record_finished(fin, None, &mut evicted)),
+                Ok(fin) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    out.push(self.record_finished(fin, None, &mut evicted));
+                }
                 Err(_) => break,
             }
         }

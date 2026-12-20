@@ -310,6 +310,7 @@ impl Inkling2ImageProcessor {
 pub enum ImageProcessor {
     Qwen4(ImageProcConfig),
     Inkling2(Inkling2ImageProcConfig),
+    NemoChonk(crate::arch::nemochonk_imgproc::NemoChonkImageProcConfig),
 }
 
 impl ImageProcessor {
@@ -341,7 +342,16 @@ impl ImageProcessor {
                 );
                 Ok((Self::Inkling2(cfg), desc))
             }
-            _ => Err(format!("{} checkpoints do not support this operation", model.caps().name)),
+            tenyak_model::ModelArch::NemoChonk => {
+                let cfg = crate::arch::nemochonk_imgproc::NemoChonkImageProcConfig::from_model_dir(
+                    dir, max_patches,
+                )?;
+                let desc = format!(
+                    "PNG/JPEG, OpenCV INTER_AREA, patch {} (merge {}), max side {}",
+                    cfg.patch_size, cfg.spatial_merge_size, cfg.max_image_size
+                );
+                Ok((Self::NemoChonk(cfg), desc))
+            }
         }
     }
 
@@ -350,6 +360,7 @@ impl ImageProcessor {
         match self {
             Self::Qwen4(cfg) => crate::imageproc::process_image_with(bytes, cfg),
             Self::Inkling2(cfg) => process_image_with(bytes, cfg),
+            Self::NemoChonk(cfg) => crate::arch::nemochonk_imgproc::process_image_with(bytes, cfg),
         }
     }
 
