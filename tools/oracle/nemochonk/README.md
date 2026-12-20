@@ -93,3 +93,32 @@ about 100 KB). `make_chat_reference.py` adds the five image chats to
 `imgproccheck` checks the image fixture with `--nemochonk <dir>`, and the
 tokenizer `crosscheck` checks the image chats and the row-wise placeholder
 expansion.
+
+## Vision encoder reference
+
+`vision.py` writes a tiny random BF16 vision encoder (published tensor names
+and structure) with `fp32`/`served` goldens to
+`refdata/nemochonk/tiny-vision`, and runs the published 276 vision/projector
+tensors (loaded from shard 3 only) on three committed preprocessing-fixture
+images into `refdata/nemochonk/real-vision`:
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision.py \
+    --out refdata/nemochonk/tiny-vision
+tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision.py --real \
+    --model models/nemochonk-nano-95b-a7b \
+    --fixtures crates/tenyak-engine/tests/fixtures/nemochonk_imgproc \
+    --images small_5x3,odd_37x23,very_wide_120x1 \
+    --out refdata/nemochonk/real-vision
+```
+
+`vision_refcheck.py` lifts the Pixtral classes from
+`refdata/nemochonk/reference/vllm/model_executor/models/pixtral.py` and runs
+them on the CPU with the same checkpoint weights and golden input patches,
+printing per-tensor max abs / relative L2 / exact differences:
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision_refcheck.py \
+    --model models/nemochonk-nano-95b-a7b \
+    --golden refdata/nemochonk/real-vision
+```
