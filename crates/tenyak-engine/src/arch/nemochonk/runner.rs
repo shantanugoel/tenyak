@@ -477,12 +477,12 @@ impl Workspace {
         {
             let _ = nemochonk::residual(
                 stream,
-                self.streams.as_ptr() as *mut c_void,
+                self.streams.as_ptr(),
                 None,
                 ResidualRead {
                     logit: self.shortcut.as_ptr() as *const c_void,
                     weight: self.shortcut.as_ptr() as *const c_void,
-                    output: self.input.as_ptr() as *mut c_void,
+                    output: self.input.as_ptr(),
                     mix_capture: ptr::null_mut(),
                 },
                 None,
