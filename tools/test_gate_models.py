@@ -551,7 +551,8 @@ class GateModelsTest(unittest.TestCase):
                                                                      "models/inkling-2-mini"))
         self.assertEqual(mod.DFLASH, "models/dflash2")
         self.assertEqual(mod.CHAT, "bench/prompts")
-        self.assertEqual(mod.OPTIONAL, {"fp8": "models/qwen4-35b-a3b-fp8", "inkling": "models/inkling-2-mini"})
+        self.assertEqual(mod.OPTIONAL, {"fp8": "models/qwen4-35b-a3b-fp8", "inkling": "models/inkling-2-mini",
+                                        "nemochonk": "models/nemochonk-nano-95b-a7b"})
         self.assertEqual(list(mod.SETS), ["4x", "2x", "1x"])
         self.assertEqual(list(mod.INK_SETS), ["4x", "1x"])
         self.assertEqual(list(mod.DRAFTERS), ["plain", "mtp", "dflash"])
@@ -618,7 +619,7 @@ class GateModelsTest(unittest.TestCase):
         # and nemoheadcheck; the vision batch added visioncheck/visionfwd, the tiny
         # combined-model vision prefixcheck rows and the two tiny vision serve smokes
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 124, 4, 8])
+                         [11, 126, 4, 8])
         self.assertEqual(len(mod.MULTI_KEYS), 26)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -1707,19 +1708,14 @@ class GateModelsTest(unittest.TestCase):
         g.mixed = mixed
         got = g.measure("./target/release", "new")
         self.assertEqual([s[1] for s in seen if s[0] == "ctx"],
-                         ["8k new", "64k new", "probe 8k new", "probe 64k new",
-                          "nemochonk 8k new", "nemochonk 64k new", "nemochonk 4x8k new"])
-        self.assertEqual([s[1] for s in seen if s[0] == "boot"], ["new", "probe new", "nemochonk new"])
+                         ["8k new", "64k new", "probe 8k new", "probe 64k new"])
+        self.assertEqual([s[1] for s in seen if s[0] == "boot"], ["new", "probe new"])
         # ctx 8k, ctx 64k, mixed, boot -- and mixed runs before boot()'s coldcache
-        self.assertEqual([s[0] for s in seen],
-                         ["ctx", "ctx", "mixed", "boot"] * 2 + ["ctx", "ctx", "ctx", "mixed", "boot"])
-        self.assertEqual([s[2] for s in seen],
-                         ["models/qwen4-35b-a3b"] * 4 + ["models/qwen4-35b-a3b-probe"] * 4
-                         + ["models/nemochonk-nano-95b-a7b"] * 5)
-        self.assertEqual(len(got), 32)  # the primary's 10, the probe's 10 and NemoChonk's 12
+        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"] * 2)
+        self.assertEqual([s[2] for s in seen], ["models/qwen4-35b-a3b"] * 4 + ["models/qwen4-35b-a3b-probe"] * 4)
+        self.assertEqual(len(got), 20)  # the primary's 10 and the probe's 10
         self.assertEqual(got["probe_decode_8k_ms"], 2.0)
         self.assertEqual(got["probe_mixed_itl_p99_ms"], 7.0)
-        self.assertEqual(got["nemochonk_decode_4x8k_ms"], 2.0)
         self.assertNotIn("inkling_decode_8k_ms", got)  # the optional stages are not in this run
         self.assertNotIn("fp8_decode_8k_ms", got)
 
@@ -1895,7 +1891,7 @@ class GateModelsTest(unittest.TestCase):
             return {k: 8.0 for k in mod.CATALOG["presets"][mid]["mixed"]}
 
         g.mixed = mixed
-        g.stages = ["exact", "fp8", "inkling", "perf"]
+        g.stages = ["exact", "fp8", "inkling", "nemochonk", "perf"]
         got = g.measure("./target/release", "new")
         self.assertEqual([s[1] for s in seen if s[0] == "ctx"],
                          ["8k new", "64k new", "inkling 8k new", "inkling 64k new",
@@ -1913,20 +1909,14 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(got["inkling_decode_8k_ms"], 2.0)
         self.assertEqual(got["fp8_warm_first_s"], 5.0)
         self.assertEqual(got["nemochonk_decode_4x8k_ms"], 2.0)
-        # a run without the optional stages measures the primary and NemoChonk, unfiltered
+        # a run without the optional stages measures the primary alone, unfiltered
         seen.clear()
         g.stages = ["exact", "perf"]
         got = g.measure("./target/release", "new")
-        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot", "ctx", "ctx", "ctx", "mixed", "boot"])
+        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"])
         self.assertEqual(sorted(got), sorted(["prefill_8k_tps", "decode_8k_ms", "prefill_64k_tps", "decode_64k_ms",
                                               "cold_first_s", "cold_resident_s", "warm_first_s",
-                                              "mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms",
-                                              "nemochonk_prefill_8k_tps", "nemochonk_decode_8k_ms",
-                                              "nemochonk_prefill_64k_tps", "nemochonk_decode_64k_ms",
-                                              "nemochonk_prefill_4x8k_tps", "nemochonk_decode_4x8k_ms",
-                                              "nemochonk_cold_first_s", "nemochonk_cold_resident_s",
-                                              "nemochonk_warm_first_s", "nemochonk_mixed_itl_p99_ms",
-                                              "nemochonk_mixed_itl_mean_ms", "nemochonk_mixed_ttft_long_ms"]))
+                                              "mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms"]))
         self.assertEqual(got["decode_8k_ms"], 2.0)
         # a named metric of an optional checkpoint is measured on its own
         seen.clear()

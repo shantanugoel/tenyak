@@ -112,13 +112,13 @@ tokenizer = "refdata/nemochonk/tiny-vision-mtp"
 [tiny.nemochonk.not_applicable]
 "fast.tiny_stage" = "stagecheck's goldens are Qwen4's per-stage captures (embedding gather, HC mix, PLE, attention-side projections, router, LM head); NemoChonk is verified layer by layer by forwardcheck tiny NemoChonk and the GDP/whole-model checks."
 "sanitize.memcheck_stage" = "stagecheck's goldens are Qwen4's per-stage captures; NemoChonk's forwardcheck tiny NemoChonk and decode path are memchecked directly."
-"sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; NemoChonk is racechecked by detcheck tiny NemoChonk T=1, fp8 KV (forwardcheck tiny NemoChonk exceeds the 240 s racecheck timeout)."
+"sanitize.racecheck_stage" = "stagecheck is Qwen4's stage oracle; NemoChonk is racechecked by detcheck tiny NemoChonk (decode at T=1, prefill at T=20 and 100; forwardcheck tiny NemoChonk exceeds the 240 s racecheck timeout)."
 "fast.tiny_decode" = "decodecheck compares Qwen4's per-layer DeltaNet and router captures; NemoChonk has GDP and sparse-attention kernels, covered by forwardcheck tiny NemoChonk instead."
 "fast.tiny_logprob" = "logprobcheck needs a golden logprob fixture; the NemoChonk tiny checkpoints ship forward/decode and vision goldens plus a byte-level serving tokenizer, not a logprob golden."
 "sanitize.memcheck_decode" = "decodecheck's tiny fixture is Qwen4-specific; NemoChonk's decode path is memchecked through forwardcheck, schedcheck and forkcheck."
-"sanitize.racecheck_decode" = "decodecheck's tiny fixture is Qwen4-specific; NemoChonk is racechecked by detcheck tiny NemoChonk T=1, fp8 KV (forwardcheck tiny NemoChonk exceeds the 240 s racecheck timeout)."
+"sanitize.racecheck_decode" = "decodecheck's tiny fixture is Qwen4-specific; NemoChonk is racechecked by detcheck tiny NemoChonk (decode at T=1, prefill at T=20 and 100; forwardcheck tiny NemoChonk exceeds the 240 s racecheck timeout)."
 "sanitize.memcheck_logprob" = "logprobcheck needs a golden logprob fixture; the NemoChonk tiny checkpoints ship none."
-"sanitize.racecheck_forward" = "forwardcheck tiny NemoChonk exceeds the 240 s compute-sanitizer racecheck limit; NemoChonk is racechecked by detcheck tiny NemoChonk T=1, fp8 KV."
+"sanitize.racecheck_forward" = "forwardcheck tiny NemoChonk exceeds the 240 s compute-sanitizer racecheck limit; NemoChonk is racechecked by detcheck tiny NemoChonk (decode at T=1, prefill at T=20 and 100)."
 
 # real-checkpoint oracle directories
 [oracles.qwen]
@@ -219,7 +219,7 @@ tiny = "nemochonk"
 oracles = "nemochonk"
 prefix = "nemochonk_"
 primary = false
-optional = false
+optional = true
 quantized = true
 stages = ["unit", "fast", "cpu", "sanitize", "nemochonk", "perf"]
 exact_stage = "nemochonk"

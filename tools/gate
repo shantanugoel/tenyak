@@ -62,12 +62,14 @@ Stages
            responses accepted, corrupted ones rejected where they go wrong; Qwen4,
            and Inkling when it is present); the README headline table against
            bench/baseline.json and bench/headlines.toml (tools/readme-numbers --check)
-  sanitize compute-sanitizer over the tiny-model checks, one at a time (~11 min): memcheck
+  sanitize compute-sanitizer over the tiny-model checks, one at a time (~20 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
            schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck, plus tiny Inkling's and tiny NemoChonk's rows (forwardcheck / coded forwardcheck, schedcheck, forkcheck, batchcheck, pooled prefixcheck under fp8 KV, visioncheck and visionfwd); racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
-           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck (14 rows, two of them tiny Inkling's forwardcheck and inkdecodecheck); those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
+           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck, inkmoedcheck,
+           tiny Inkling's forwardcheck and inkdecodecheck and tiny NemoChonk's detcheck (decode
+           and prefill); qsaselcheck, inkattncheck and inkmoedcheck run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
@@ -1696,7 +1698,8 @@ SANITIZE_MEMCHECK += ["forwardcheck tiny NemoChonk", "forwardcheck tiny NemoChon
 SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
                       "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small",
                       "hccheck small-coded quick", "forwardcheck tiny Inkling", "inkdecodecheck tiny Inkling",
-                      "detcheck tiny NemoChonk T=1, fp8 KV"]
+                      "detcheck tiny NemoChonk T=1, fp8 KV", "detcheck tiny NemoChonk union T=20",
+                      "detcheck tiny NemoChonk union T=100"]
 
 
 def _killpg(pid):
@@ -2638,6 +2641,13 @@ class Gate:
             kv = {"kv_dtype": dt}
             check(f"prefixcheck tiny NemoChonk vision, {dt} KV", [f"{T}/prefixcheck", VN],
                   NEMO_VISION_PREFIX_PATTERN, engine=kv, detail_re=NEMO_DETAIL["prefix"])
+        # this fixture keeps 96 keys, so its prefill takes the tile-union attention (the default
+        # tiny model's 64 take the per-row kernel): 20 rows use the 32-row score tile, 100 the
+        # 64-row one and select for real.  Racechecked too.
+        for t in (20, 100):
+            check(f"detcheck tiny NemoChonk union T={t}",
+                  [f"{T}/detcheck", VN, "--t", str(t), "--runs", "2", "--control"],
+                  INK_REQUIRE["detcheck"], detail_re=INK_DETAIL["detcheck"])
         check("serve smoke tiny NemoChonk",
               ["python3", "tools/serve_e2e.py", "--smoke", "--vision", "--model", VN,
                "--tokenizer", TINY_NEMO_TABLE["tokenizer"], "--server", f"{T}/tenyak-serve"],

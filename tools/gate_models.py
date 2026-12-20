@@ -960,7 +960,8 @@ def matrix_rows(catalog):
                                "inkling": [_c("fast", f"detcheck tiny Inkling T={t}") for t in (1, 8, 16, 20, 400)]
                                + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]],
                                "nemochonk": [_c("fast", f"detcheck tiny NemoChonk T={t}, {dt} KV")
-                                             for t in (1, 400) for dt in ("fp8", "bf16")]}),
+                                             for t in (1, 400) for dt in ("fp8", "bf16")]
+                               + [_c("fast", f"detcheck tiny NemoChonk union T={t}") for t in (20, 100)]}),
         key="tiny")
     for dt in qdts:
         add(f"fast.tiny_kv.{dt}", f"fast · tiny {dt} KV (sched/prefix/fork/pool)",
