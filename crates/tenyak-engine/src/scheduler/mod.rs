@@ -441,6 +441,7 @@ impl Scheduler {
         let max_tokens = engine.max_tokens();
         let slots = engine.slots();
         let logits_rows = engine.logits_rows();
+        let arch = engine.arch();
         // the pooled KV cache: a slot maps ahead only within what admission
         // reserved for it (see `kv_grow`)
         for s in 0..slots {
@@ -494,7 +495,7 @@ impl Scheduler {
             kv_counts: KvCounts::default(),
             kv_floor: None,
             live_wait: false,
-            lookup_cfg: LookupCfg::from_env(),
+            lookup_cfg: LookupCfg::from_env(arch),
         })
         .and_then(|mut sc| {
             let k = sc.engine.spec_k();

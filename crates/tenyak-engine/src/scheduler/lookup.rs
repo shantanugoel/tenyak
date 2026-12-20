@@ -55,9 +55,14 @@ impl LookupCfg {
     /// in `docs/research/README.md`, "Prompt lookup inside the 16-row verify").
     pub const OFF: Self = Self { on: false, min: 6, k: crate::ROW_INVARIANT_MAX_T - 1, strong: 16, full_width: false };
 
-    /// [`Self::OFF`], on unless `TENYAK_LOOKUP` is unset or `0`.
-    pub fn from_env() -> Self {
-        Self { on: std::env::var("TENYAK_LOOKUP").map_or(Self::OFF.on, |v| v != "0"), ..Self::OFF }
+    /// [`Self::OFF`], switched by `TENYAK_LOOKUP` or, when that is unset, by the model's default.
+    pub fn from_env(arch: tenyak_model::ModelArch) -> Self {
+        Self::resolve(arch, std::env::var("TENYAK_LOOKUP").ok().as_deref())
+    }
+
+    pub(super) fn resolve(arch: tenyak_model::ModelArch, value: Option<&str>) -> Self {
+        let default = arch.caps().prompt_lookup == tenyak_model::PromptLookup::Default;
+        Self { on: value.map_or(default, |v| v != "0"), ..Self::OFF }
     }
 }
 

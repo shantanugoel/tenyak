@@ -544,6 +544,14 @@ pub enum ModelArch {
     NemoChonk,
 }
 
+/// Whether a model drafts from the request's own text (`TENYAK_LOOKUP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptLookup {
+    Unsupported,
+    OptIn,
+    Default,
+}
+
 /// A speculative drafter family a model can load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrafterKind {
@@ -574,7 +582,7 @@ pub struct ModelCaps {
     pub quant_methods: &'static [&'static str],
     /// The chat format a tokenizer for this architecture has.
     pub chat_format: ChatFormat,
-    pub prompt_lookup: bool,
+    pub prompt_lookup: PromptLookup,
     /// Whether the engine can fork a live sequence's state (`n > 1` choices
     /// and prefix snapshots).
     pub sequence_fork: bool,
@@ -649,7 +657,7 @@ impl ModelArch {
                 },
                 quant_methods: &["fp8"],
                 chat_format: ChatFormat::Qwen4,
-                prompt_lookup: true,
+                prompt_lookup: PromptLookup::OptIn,
                 sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: true,
@@ -673,7 +681,7 @@ impl ModelArch {
                 },
                 quant_methods: &["inkling2"],
                 chat_format: ChatFormat::Inkling2,
-                prompt_lookup: false,
+                prompt_lookup: PromptLookup::Unsupported,
                 sequence_fork: true,
                 coded_weights: true,
                 qsa_indexer: false,
@@ -697,7 +705,7 @@ impl ModelArch {
                 },
                 quant_methods: &[],
                 chat_format: ChatFormat::Mistral,
-                prompt_lookup: true,
+                prompt_lookup: PromptLookup::Default,
                 sequence_fork: true,
                 coded_weights: false,
                 qsa_indexer: true,
@@ -2374,7 +2382,7 @@ mod tests {
         assert_eq!(c.name, "Qwen4");
         assert_eq!(c.quant_methods, &["fp8"]);
         assert_eq!(c.chat_format, ChatFormat::Qwen4);
-        assert!(c.prompt_lookup);
+        assert_eq!(c.prompt_lookup, PromptLookup::OptIn);
         assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(c.qsa_indexer);
@@ -2397,7 +2405,7 @@ mod tests {
         assert_eq!(c.name, "Inkling2");
         assert_eq!(c.quant_methods, &["inkling2"]);
         assert_eq!(c.chat_format, ChatFormat::Inkling2);
-        assert!(!c.prompt_lookup, "Inkling lookup measured NO-GO in #134");
+        assert_eq!(c.prompt_lookup, PromptLookup::Unsupported, "Inkling lookup measured NO-GO in #134");
         assert!(c.supports_sequence_fork());
         assert!(c.coded_weights);
         assert!(!c.qsa_indexer);
