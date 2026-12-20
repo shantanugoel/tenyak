@@ -2339,7 +2339,7 @@ class Gate:
               [f"{T}/forwardcheck", TINY_NEMO_TABLE["paths"]["default"],
                TINY_NEMO_TABLE["goldens"]["served"],
                os.path.join(self.dir, "forwardcheck-inject-tiny-nemochonk-coded")],
-              r"(?s)" + CODED_RAN + r"(?=.*^NemoChonk whole tiny forwardcheck: PASS$)"
+              r"(?s)\A" + CODED_RAN + r"(?=.*^NemoChonk whole tiny forwardcheck: PASS$)"
               r"(?=.*^NemoChonk MTP tiny golden check: .*: PASS$)"
               r"(?=.*^NemoChonk GDP forwardcheck: PASS$)(?!.*^.*FAIL)",
               env=CF)
