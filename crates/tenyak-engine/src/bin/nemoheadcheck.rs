@@ -1,10 +1,13 @@
-//! CPU-reference check of the NemoChonk draft-head kernels: quantise, score,
-//! top-k (ties to lowest id) and exact rescore, with row independence and a
-//! deliberate-fault control.
+//! CPU-reference check of the NemoChonk draft-head and MXFP4 prefill expert
+//! kernels: quantise, score, top-k (ties to lowest id), exact rescore and the
+//! packed-e2m1 expert GEMM, with row independence and deliberate-fault controls.
 
 use std::ffi::c_void;
 
-use tenyak_cuda::nemochonk::{head_quantize, head_rescore, head_score, head_topk};
+use tenyak_cuda::nemochonk::{
+    expert_w1_mxfp4, expert_w2_mxfp4, head_quantize, head_rescore, head_score, head_topk,
+};
+use tenyak_cuda::nvfp4::{e2m1_value, e4m3_to_f32, f32_to_e4m3};
 use tenyak_cuda::testutil::to_bf16;
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
 
@@ -130,6 +133,383 @@ fn large_topk_case(stream: &Stream, cols: usize, rows: usize, one_pat: usize) ->
         }
     }
     ok
+}
+
+
+fn e8m0_from_amax(amax: f32) -> u8 {
+    let bits = (amax * (1.0 / 448.0)).to_bits();
+    let exponent = (bits >> 23) & 0xff;
+    let mantissa = bits & 0x7f_ffff;
+    let round_up = mantissa != 0 && (exponent != 0 || mantissa > 0x40_0000);
+    (exponent + u32::from(round_up)).min(254) as u8
+}
+
+fn inv_e8m0(e: u8) -> f32 {
+    if e == 0 {
+        0.0
+    } else {
+        f32::from_bits((254u32 - u32::from(e)) << 23)
+    }
+}
+
+fn scale_e8m0(e: u8) -> f32 {
+    if e == 0 {
+        0.0
+    } else {
+        f32::from_bits(u32::from(e) << 23)
+    }
+}
+
+fn quantize32(vals: &[f32]) -> ([u8; 32], u8) {
+    let mut amax = 0f32;
+    for &v in vals {
+        amax = amax.max(v.abs());
+    }
+    let e = e8m0_from_amax(amax);
+    let inv = inv_e8m0(e);
+    let mut q = [0u8; 32];
+    for i in 0..32 {
+        let v = (vals[i] * inv).clamp(-448.0, 448.0);
+        q[i] = f32_to_e4m3(v);
+    }
+    (q, e)
+}
+
+/// splitmix-style host generator, returning one of the exact E4M3 values.
+fn exact_e4m3(i: usize) -> u8 {
+    const POS: [u8; 8] = [0x00, 0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48];
+    let x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17);
+    let code = POS[(x as usize >> 8) & 7];
+    if (x >> 5) & 1 != 0 {
+        code | 0x80
+    } else {
+        code
+    }
+}
+
+fn check_expert_prefill(stream: &Stream) -> bool {
+    const E: usize = 4;
+    const TOK: usize = 8;
+    const K: usize = 768; // w1 input width, 24 MXFP8 blocks
+    const N1: usize = 256; // w1 output width; 2 weight-column blocks of 128
+    const N2: usize = 128; // w2 output width
+    const K32: usize = K / 32;
+    const K2: usize = N1; // w2 input width
+    const K32_2: usize = K2 / 32;
+    // Covers multiple token-row chunks (300 > RN=128), a zero-row expert, a
+    // short expert and a one-row expert, and both weight-column blocks of w1.
+    let counts = [300usize, 0, 4, 1];
+    let mut offsets = [0usize; E];
+    let mut pairs = 0usize;
+    for e in 0..E {
+        offsets[e] = pairs;
+        pairs += counts[e];
+    }
+    let pair_token: Vec<i32> = (0..pairs).map(|p| ((p * 7 + 3) % TOK) as i32).collect();
+    let counts_i32: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
+    let offsets_i32: Vec<i32> = offsets.iter().map(|&o| o as i32).collect();
+    let mut w1 = Vec::new();
+    let mut s1 = Vec::new();
+    let mut w2 = Vec::new();
+    let mut s2 = Vec::new();
+    let mut wbufs = Vec::new();
+    for e in 0..E {
+        let mut a = vec![0u8; N1 * (K / 2)];
+        for (i, b) in a.iter_mut().enumerate() {
+            let x = (i as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add((e as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
+            let lo = ((x >> 32) & 0xf) as u8;
+            let hi = ((x >> 36) & 0xf) as u8;
+            *b = lo | (hi << 4);
+        }
+        let mut as_ = vec![127u8; N1 * K32];
+        for (i, v) in as_.iter_mut().enumerate() {
+            *v = match (i + e) % 3 {
+                0 => 126,
+                1 => 127,
+                _ => 128,
+            };
+        }
+        let mut b = vec![0u8; N2 * (K2 / 2)];
+        for (i, byte) in b.iter_mut().enumerate() {
+            let x = (i as u64)
+                .wrapping_mul(0x94d0_49bb_1331_11eb)
+                .wrapping_add((e as u64 + 17) * 0xbf58_476d_1ce4_e5b9);
+            let lo = ((x >> 32) & 0xf) as u8;
+            let hi = ((x >> 36) & 0xf) as u8;
+            *byte = lo | (hi << 4);
+        }
+        let mut bs = vec![127u8; N2 * K32_2];
+        for (i, v) in bs.iter_mut().enumerate() {
+            *v = match (i + 2 * e) % 3 {
+                0 => 127,
+                1 => 128,
+                _ => 126,
+            };
+        }
+        let bw1 = DeviceBuf::new(a.len().max(256)).unwrap();
+        bw1.copy_from_host(&a).unwrap();
+        let bs1 = DeviceBuf::new(as_.len().max(256)).unwrap();
+        bs1.copy_from_host(&as_).unwrap();
+        let bw2 = DeviceBuf::new(b.len().max(256)).unwrap();
+        bw2.copy_from_host(&b).unwrap();
+        let bs2 = DeviceBuf::new(bs.len().max(256)).unwrap();
+        bs2.copy_from_host(&bs).unwrap();
+        w1.push(a);
+        s1.push(as_);
+        w2.push(b);
+        s2.push(bs);
+        wbufs.push((bw1, bs1, bw2, bs2));
+    }
+    let mut ptr_vals = Vec::with_capacity(E * 4);
+    for (bw1, bs1, bw2, bs2) in &wbufs {
+        ptr_vals.push(bw1.as_ptr() as usize as u64);
+        ptr_vals.push(bs1.as_ptr() as usize as u64);
+        ptr_vals.push(bw2.as_ptr() as usize as u64);
+        ptr_vals.push(bs2.as_ptr() as usize as u64);
+    }
+    let table = DeviceBuf::new(E * 4 * 8).unwrap();
+    table.copy_from_host(&ptr_vals).unwrap();
+
+    let xq_host: Vec<u8> = (0..TOK * K).map(exact_e4m3).collect();
+    let xs_host = vec![122u8; TOK * K32];
+    let xq = DeviceBuf::new(xq_host.len()).unwrap();
+    xq.copy_from_host(&xq_host).unwrap();
+    let xs = DeviceBuf::new(xs_host.len()).unwrap();
+    xs.copy_from_host(&xs_host).unwrap();
+    let offset_buf = DeviceBuf::new(E * 4).unwrap();
+    offset_buf.copy_from_host(&offsets_i32).unwrap();
+    let count_buf = DeviceBuf::new(E * 4).unwrap();
+    count_buf.copy_from_host(&counts_i32).unwrap();
+    let pair_buf = DeviceBuf::new(pairs * 4).unwrap();
+    pair_buf.copy_from_host(&pair_token).unwrap();
+
+    // ---- CPU reference for w1: rows -> clamped_relu2 -> MXFP8 quantise
+    let mut raw1 = vec![0f32; pairs * N1];
+    for e in 0..E {
+        for j in 0..counts[e] {
+            let p = offsets[e] + j;
+            let tok = pair_token[p] as usize;
+            for n in 0..N1 {
+                let mut acc = 0f32;
+                for kb in 0..K32 {
+                    let mut sum = 0f32;
+                    for x in 0..32 {
+                        let k = kb * 32 + x;
+                        let byte = w1[e][n * (K / 2) + k / 2];
+                        let code = if k % 2 == 0 { byte & 0xf } else { byte >> 4 };
+                        let w = e2m1_value(u32::from(code));
+                        let a = e4m3_to_f32(xq_host[tok * K + k]);
+                        sum += w * a;
+                    }
+                    let sc = scale_e8m0(s1[e][n * K32 + kb]) * scale_e8m0(xs_host[tok * K32 + kb]);
+                    acc += sum * sc;
+                }
+                raw1[p * N1 + n] = {
+                    let c = 16.0 * (acc / 16.0).tanh();
+                    let r = c.max(0.0);
+                    r * r
+                };
+            }
+        }
+    }
+    let mut q1_ref = vec![0u8; pairs * N1];
+    let mut sq1_ref = vec![0u8; pairs * K32_2]; // N1/32 blocks
+    for p in 0..pairs {
+        for b in 0..N1 / 32 {
+            let vals = &raw1[p * N1 + b * 32..p * N1 + (b + 1) * 32];
+            let (q, e) = quantize32(vals);
+            q1_ref[p * N1 + b * 32..p * N1 + (b + 1) * 32].copy_from_slice(&q);
+            sq1_ref[p * (N1 / 32) + b] = e;
+        }
+    }
+    let mid_q = DeviceBuf::new(pairs * N1).unwrap();
+    let mid_s = DeviceBuf::new(pairs * (N1 / 32)).unwrap();
+    expert_w1_mxfp4(
+        stream,
+        xq.as_ptr(),
+        xs.as_ptr(),
+        table.as_ptr(),
+        offset_buf.as_ptr() as *const i32,
+        count_buf.as_ptr() as *const i32,
+        pair_buf.as_ptr() as *const i32,
+        mid_q.as_ptr(),
+        mid_s.as_ptr(),
+        N1,
+        K,
+        E,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let mut q1_got = vec![0u8; pairs * N1];
+    mid_q.copy_to_host(&mut q1_got).unwrap();
+    let mut sq1_got = vec![0u8; pairs * (N1 / 32)];
+    mid_s.copy_to_host(&mut sq1_got).unwrap();
+    let mut qbad = 0usize;
+    let mut sbad = 0usize;
+    let (mut e2, mut n2) = (0f64, 0f64);
+    for p in 0..pairs {
+        for b in 0..N1 / 32 {
+            let eg = sq1_got[p * (N1 / 32) + b];
+            let er = sq1_ref[p * (N1 / 32) + b];
+            if eg != er {
+                sbad += 1;
+            }
+            let sg = scale_e8m0(eg);
+            let sr = scale_e8m0(er);
+            for i in 0..32 {
+                let idx = p * N1 + b * 32 + i;
+                if q1_got[idx] != q1_ref[idx] {
+                    qbad += 1;
+                }
+                let vg = f64::from(e4m3_to_f32(q1_got[idx]) * sg);
+                let vr = f64::from(e4m3_to_f32(q1_ref[idx]) * sr);
+                e2 += (vg - vr).powi(2);
+                n2 += vr.powi(2);
+            }
+        }
+    }
+    let rel = if n2 > 0.0 { (e2 / n2).sqrt() } else { e2.sqrt() };
+    let w1_ok = rel <= 2e-2;
+    println!(
+        "nemoheadcheck expert w1 (e2m1 expanded to e4m3 vs CPU ref): q bytes {qbad}/{} scales {sbad}/{} rel L2 {rel:.3e} <= 2e-2: {}",
+        pairs * N1,
+        pairs * (N1 / 32),
+        if w1_ok { "PASS" } else { "FAIL" }
+    );
+
+    // ---- CPU reference for w2 using the device w1 output as its input
+    let mut raw2 = vec![0f32; pairs * N2];
+    let mut mid_deq = vec![0f32; pairs * N1];
+    for p in 0..pairs {
+        for n in 0..N1 {
+            let e = sq1_got[p * (N1 / 32) + n / 32];
+            mid_deq[p * N1 + n] = e4m3_to_f32(q1_got[p * N1 + n]) * scale_e8m0(e);
+        }
+    }
+    for e in 0..E {
+        for j in 0..counts[e] {
+            let p = offsets[e] + j;
+            for n in 0..N2 {
+                let mut acc = 0f32;
+                for kb in 0..K32_2 {
+                    let mut sum = 0f32;
+                    for x in 0..32 {
+                        let k = kb * 32 + x;
+                        let byte = w2[e][n * (K2 / 2) + k / 2];
+                        let code = if k % 2 == 0 { byte & 0xf } else { byte >> 4 };
+                        let w = e2m1_value(u32::from(code));
+                        let a = mid_deq[p * N1 + k];
+                        sum += w * a;
+                    }
+                    // mid_deq already carries the activation block scale;
+                    // multiply only the weight block scale here.
+                    let sc = scale_e8m0(s2[e][n * K32_2 + kb]);
+                    acc += sum * sc;
+                }
+                raw2[p * N2 + n] = acc;
+            }
+        }
+    }
+    let out2 = DeviceBuf::new(pairs * N2 * 4).unwrap();
+    expert_w2_mxfp4(
+        stream,
+        mid_q.as_ptr(),
+        mid_s.as_ptr(),
+        table.as_ptr(),
+        offset_buf.as_ptr() as *const i32,
+        count_buf.as_ptr() as *const i32,
+        out2.as_ptr() as *mut f32,
+        N2,
+        N1,
+        E,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let mut got2 = vec![0f32; pairs * N2];
+    out2.copy_to_host(&mut got2).unwrap();
+    let rel2 = rel_l2(&got2, &raw2);
+    let w2_ok = rel2 <= 1e-5;
+    println!(
+        "nemoheadcheck expert w2 (e2m1 expanded to e4m3 vs CPU ref): rel L2 {rel2:.3e} <= 1e-5: {}",
+        if w2_ok { "PASS" } else { "FAIL" }
+    );
+
+    // ---- deliberate faults: flip one packed weight nibble in expert 0 w1,
+    // and one packed intermediate byte in w2's input.
+    let mut w1_bad = w1.clone();
+    for b in &mut w1_bad[0][..K / 2] {
+        *b ^= 0x88; // negate every weight of output row 0
+    }
+    let bw1_bad = DeviceBuf::new(w1_bad[0].len()).unwrap();
+    bw1_bad.copy_from_host(&w1_bad[0]).unwrap();
+    let mut ptr_bad = ptr_vals.clone();
+    ptr_bad[0] = bw1_bad.as_ptr() as usize as u64;
+    let table_bad = DeviceBuf::new(E * 4 * 8).unwrap();
+    table_bad.copy_from_host(&ptr_bad).unwrap();
+    let mid_q_bad = DeviceBuf::new(pairs * N1).unwrap();
+    let mid_s_bad = DeviceBuf::new(pairs * (N1 / 32)).unwrap();
+    expert_w1_mxfp4(
+        stream,
+        xq.as_ptr(),
+        xs.as_ptr(),
+        table_bad.as_ptr(),
+        offset_buf.as_ptr() as *const i32,
+        count_buf.as_ptr() as *const i32,
+        pair_buf.as_ptr() as *const i32,
+        mid_q_bad.as_ptr(),
+        mid_s_bad.as_ptr(),
+        N1,
+        K,
+        E,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let mut q1_bad = vec![0u8; pairs * N1];
+    mid_q_bad.copy_to_host(&mut q1_bad).unwrap();
+    let mut f1 = 0usize;
+    for i in 0..q1_got.len() {
+        if q1_got[i] != q1_bad[i] {
+            f1 += 1;
+        }
+    }
+    let caught1 = f1 > 0;
+    println!(
+        "nemoheadcheck expert deliberate fault (negated packed w1 row): {f1} output bytes differ: {}",
+        if caught1 { "DETECTED" } else { "MISSED" }
+    );
+
+    let mut q1_fault = q1_got.clone();
+    for i in 0..32 {
+        q1_fault[i] = 0x7e; // saturate the first block of pair 0 to the largest finite E4M3 value
+    }
+    let mid_q_fault = DeviceBuf::new(pairs * N1).unwrap();
+    mid_q_fault.copy_from_host(&q1_fault).unwrap();
+    let out2_fault = DeviceBuf::new(pairs * N2 * 4).unwrap();
+    expert_w2_mxfp4(
+        stream,
+        mid_q_fault.as_ptr(),
+        mid_s.as_ptr(),
+        table.as_ptr(),
+        offset_buf.as_ptr() as *const i32,
+        count_buf.as_ptr() as *const i32,
+        out2_fault.as_ptr() as *mut f32,
+        N2,
+        N1,
+        E,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let mut got2_fault = vec![0f32; pairs * N2];
+    out2_fault.copy_to_host(&mut got2_fault).unwrap();
+    let delta2 = rel_l2(&got2_fault, &got2);
+    let caught2 = delta2.is_finite() && delta2 > 1e-3;
+    println!(
+        "nemoheadcheck expert deliberate fault (flipped mid_q byte): rel L2 {delta2:.3e} > 1e-3: {}",
+        if caught2 { "DETECTED" } else { "MISSED" }
+    );
+    w1_ok && w2_ok && caught1 && caught2
 }
 
 fn main() {
@@ -586,6 +966,9 @@ fn main() {
         );
         ok &= caught;
     }
+
+    // New MXFP4 prefill expert kernel (packed e2m1 expanded to e4m3) against a CPU reference.
+    ok &= check_expert_prefill(&stream);
 
     println!("nemoheadcheck: {}", if ok { "PASS" } else { "FAIL" });
     if !ok {

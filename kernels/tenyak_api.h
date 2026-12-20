@@ -136,13 +136,12 @@ int ty_nemo_select_rows(const float *scores, const int *tmax, const int *positio
 
 /* ---- tenyak_nemochonk_mma.cu ---- */
 int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const void *table,
-                            const int *tile_expert, const int *tile_start,
-                            const int *tile_count, const int *pair_token, void *out_q,
-                            void *out_s, int N, int K, int max_tiles, void *stream);
+                            const int *expert_offset, const int *expert_count,
+                            const int *pair_token, void *out_q, void *out_s, int N, int K,
+                            int experts, void *stream);
 int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *table,
-                            const int *tile_expert, const int *tile_start,
-                            const int *tile_count, float *out, int N, int K, int max_tiles,
-                            void *stream);
+                            const int *expert_offset, const int *expert_count, float *out,
+                            int N, int K, int experts, void *stream);
 int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, const void *ws,
                                void *out, int M, int N, int K, void *stream);
 
