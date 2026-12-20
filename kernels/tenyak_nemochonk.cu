@@ -274,10 +274,11 @@ __device__ __forceinline__ float residual_mix(const bf16 *x, const float (&read)
 
 // One row owns its three streams. Write first so both readers see the same
 // bf16 residual, including when the next reads are mixer and MoE shortcut.
-template <bool Write, bool Read2>
+template <bool Write, bool Read2, int H = 0>
 __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16 *retention_logit,
                              const bf16 *update, const bf16 *extra, ResidualRead first,
                              ResidualRead second, int h) {
+    static_assert(H == 0 || H % ResidualThreads == 0);
     constexpr int Warps = ResidualThreads / 32;
     __shared__ float sums[2][Warps];
     extern __shared__ __align__(16) unsigned char dyn[];
@@ -286,39 +287,65 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
     const size_t row = (size_t)blockIdx.x * h;
     bf16 *x = streams + row * Streams;
     const int tid = threadIdx.x;
+    __shared__ float s_a[Streams], s_b[Streams], s_write[Streams], s_retain[Streams];
+    if (tid < Streams) {
+        const int s = tid;
+        s_a[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(first.logit[s]))));
+        if constexpr (Read2) s_b[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(second.logit[s]))));
+        if constexpr (Write) {
+            s_write[s] = 2.f * sigmoid(ty_to_f(write_logit[s]));
+            s_retain[s] = fmaf(sigmoid(-ty_to_f(retention_logit[s])), -.1f, 1.f);
+        }
+    }
+    __syncthreads();
     float a[Streams], b[Streams], write[Streams], retain[Streams];
     #pragma unroll
     for (int s = 0; s < Streams; ++s) {
-        a[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(first.logit[s]))));
-        if constexpr (Read2) b[s] = ty_to_f(ty_to_b(sigmoid(ty_to_f(second.logit[s]))));
+        a[s] = s_a[s];
+        if constexpr (Read2) b[s] = s_b[s];
         if constexpr (Write) {
-            write[s] = 2.f * sigmoid(ty_to_f(write_logit[s]));
-            retain[s] = fmaf(sigmoid(-ty_to_f(retention_logit[s])), -.1f, 1.f);
+            write[s] = s_write[s];
+            retain[s] = s_retain[s];
         }
     }
     float sum_a = 0.f, sum_b = 0.f;
-    for (int i = tid; i < h; i += ResidualThreads) {
+    auto body = [&](int i) {
+        bf16 xv[Streams];
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) xv[s] = x[s * h + i];
         if constexpr (Write) {
             float u = ty_to_f(update[row + i]);
             if (extra) u += ty_to_f(extra[row + i]);
-            #pragma unroll
+#pragma unroll
             for (int s = 0; s < Streams; ++s) {
-                bf16 &v = x[s * h + i];
-                v = ty_to_b(fmaf(u, write[s], ty_to_f(v) * retain[s]));
+                xv[s] = ty_to_b(fmaf(u, write[s], ty_to_f(xv[s]) * retain[s]));
+                x[s * h + i] = xv[s];
             }
         }
-        const float av = residual_mix(x + i, a, h);
+        float av = 0.f;
+#pragma unroll
+        for (int s = 0; s < Streams; ++s)
+            av = __fadd_rn(av, __fmul_rn(a[s], ty_to_f(xv[s])));
         if (first.mix) first.mix[row + i] = av;
         const bf16 ar = ty_to_b(av);
         sa[i] = ar;
         sum_a = fmaf(ty_to_f(ar), ty_to_f(ar), sum_a);
         if constexpr (Read2) {
-            const float bv = residual_mix(x + i, b, h);
+            float bv = 0.f;
+#pragma unroll
+            for (int s = 0; s < Streams; ++s)
+                bv = __fadd_rn(bv, __fmul_rn(b[s], ty_to_f(xv[s])));
             if (second.mix) second.mix[row + i] = bv;
             const bf16 br = ty_to_b(bv);
             sb[i] = br;
             sum_b = fmaf(ty_to_f(br), ty_to_f(br), sum_b);
         }
+    };
+    if constexpr (H > 0) {
+#pragma unroll
+        for (int i = 0; i < H; i += ResidualThreads) body(i + tid);
+    } else {
+        for (int i = tid; i < h; i += ResidualThreads) body(i);
     }
     sum_a = ty_warp_sum(sum_a);
     if constexpr (Read2) sum_b = ty_warp_sum(sum_b);
@@ -337,10 +364,21 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
     }
     const float ra = rsqrtf(sum_a / h + 1e-5f);
     const float rb = Read2 ? rsqrtf(sum_b / h + 1e-5f) : 0.f;
-    for (int i = tid; i < h; i += ResidualThreads) {
-        first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
-        if constexpr (Read2) {
-            second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
+    if constexpr (H > 0) {
+#pragma unroll
+        for (int k = 0; k < H; k += ResidualThreads) {
+            const int i = k + tid;
+            first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
+            if constexpr (Read2) {
+                second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
+            }
+        }
+    } else {
+        for (int i = tid; i < h; i += ResidualThreads) {
+            first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
+            if constexpr (Read2) {
+                second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
+            }
         }
     }
 }
@@ -428,17 +466,26 @@ extern "C" int ty_nemo_residual(void *streams, const void *write_logit, const vo
     const ResidualRead first = {(const bf16 *)read_logit, (const bf16 *)weight, (bf16 *)out, mix};
     const ResidualRead second = {(const bf16 *)read2_logit, (const bf16 *)weight2, (bf16 *)out2, mix2};
     const auto s = (cudaStream_t)stream;
-    auto launch = [&](auto kernel, size_t smem) {
-        kernel<<<rows, ResidualThreads, smem, s>>>((bf16 *)streams, (const bf16 *)write_logit,
-            (const bf16 *)retention_logit, (const bf16 *)update, (const bf16 *)extra, first, second, h);
-    };
     const size_t smem1 = (size_t)h * sizeof(bf16);
-    if (update) {
-        if (out2) launch(nemo_residual<true, true>, 2 * smem1);
-        else launch(nemo_residual<true, false>, smem1);
+    auto go = [&](auto kernel) {
+        kernel<<<rows, ResidualThreads, out2 ? 2 * smem1 : smem1, s>>>(
+            (bf16 *)streams, (const bf16 *)write_logit, (const bf16 *)retention_logit,
+            (const bf16 *)update, (const bf16 *)extra, first, second, h);
+    };
+    if (h == 3072) {
+        if (update) {
+            if (out2) go(nemo_residual<true, true, 3072>);
+            else go(nemo_residual<true, false, 3072>);
+        } else {
+            if (out2) go(nemo_residual<false, true, 3072>);
+            else go(nemo_residual<false, false, 3072>);
+        }
+    } else if (update) {
+        if (out2) go(nemo_residual<true, true>);
+        else go(nemo_residual<true, false>);
     } else {
-        if (out2) launch(nemo_residual<false, true>, 2 * smem1);
-        else launch(nemo_residual<false, false>, smem1);
+        if (out2) go(nemo_residual<false, true>);
+        else go(nemo_residual<false, false>);
     }
     return (int)cudaGetLastError();
 }
@@ -1065,6 +1112,87 @@ __global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_add_norm(
         outrow[i] = ty_to_b(ty_to_f(xn) * ty_to_f(weight[i]));
     }
 }
+__device__ __forceinline__ uint32_t nemo_ordered_u32(float v) {
+    const uint32_t u = __float_as_uint(v);
+    const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+    return u ^ mask;
+}
+
+__device__ __forceinline__ unsigned long long nemo_warp_max64(unsigned long long v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+// Same sigmoid+bias top-k and weight arithmetic as the shared router kernel,
+// with the candidate scores and keys computed once instead of per pick and
+// one barrier per pick.  Decode only (E <= 512, top_k <= 32).
+__global__ __launch_bounds__(128) void k_nemo_router_topk(
+    const float *__restrict__ logits, const float *__restrict__ bias,
+    float *__restrict__ weights, int *__restrict__ indices, int E, int top_k,
+    float route_scale) {
+    __shared__ float sv[32];
+    __shared__ unsigned long long wm[2][8];
+    __shared__ float red[33];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nw = blockDim.x >> 5;
+    const float *lr = logits + (size_t)t * E;
+    unsigned long long key[4];
+    bool used[4];
+    int nl = 0;
+    for (int e = tid; e < E; e += 128) {
+        const float sg = 1.0f / (1.0f + expf(-lr[e]));
+        const float score = (bias != nullptr) ? (sg + bias[e]) : sg;
+        key[nl] = ((unsigned long long)nemo_ordered_u32(score) << 32) |
+                  (unsigned long long)(unsigned)(~e);
+        used[nl] = false;
+        ++nl;
+    }
+    for (int k = 0; k < top_k; ++k) {
+        unsigned long long best = 0ull;
+        for (int i = 0; i < nl; ++i)
+            if (!used[i] && key[i] > best) best = key[i];
+        best = nemo_warp_max64(best);
+        const int buf = k & 1;
+        if (lane == 0) wm[buf][warp] = best;
+        __syncthreads();
+        unsigned long long bm = 0ull;
+        for (int w = 0; w < nw; ++w)
+            if (wm[buf][w] > bm) bm = wm[buf][w];
+        for (int i = 0; i < nl; ++i)
+            if (key[i] == bm) used[i] = true;
+        if (tid == 0) {
+            const int sel = ~(int)(unsigned)(bm & 0xffffffffu);
+            indices[(size_t)t * top_k + k] = sel;
+            sv[k] = 1.0f / (1.0f + expf(-lr[sel]));
+        }
+    }
+    __syncthreads();
+    float ssum = 0.0f;
+    for (int k = tid; k < top_k; k += 128) ssum += sv[k];
+    ssum = ty_warp_sum(ssum);
+    __syncthreads();
+    if (lane == 0) red[warp] = ssum;
+    __syncthreads();
+    if (warp == 0) {
+        float x = (lane < nw) ? red[lane] : 0.0f;
+        x = ty_warp_sum(x);
+        if (lane == 0) red[32] = x;
+    }
+    __syncthreads();
+    const float total = red[32];
+    __syncthreads();
+    const float denom = total + 1e-20f;
+    for (int k = tid; k < top_k; k += 128) {
+        weights[(size_t)t * top_k + k] = route_scale * sv[k] / denom;
+    }
+}
+
 } // namespace
 
 extern "C" int ty_nemo_mtp_norm(const void *x, const void *weight, void *out, int rows,
@@ -1131,6 +1259,16 @@ extern "C" int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const v
         break;
 #undef TY_NEMO_LINEAR_CASE
     }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_router_topk(const float *logits, const float *bias, float *weights,
+                                   int *indices, int T, int E, int top_k, float route_scale,
+                                   void *stream) {
+    if (T <= 0) return 0;
+    if (E <= 0 || E > 512 || top_k <= 0 || top_k > E || top_k > 32) return -1;
+    k_nemo_router_topk<<<T, 128, 0, (cudaStream_t)stream>>>(logits, bias, weights, indices, E,
+                                                            top_k, route_scale);
     return (int)cudaGetLastError();
 }
 

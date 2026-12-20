@@ -779,7 +779,7 @@ fn layer_core(
         LayerMode::Fill { slot, pos0 } => {
             checkpoint(
                 "prepare",
-                sparse.prepare(
+                sparse.prepare_fill(
                     s,
                     &rt.store,
                     sparse_weights,
@@ -805,7 +805,7 @@ fn layer_core(
             mtp.slots.copy_from_host(&sl).map_err(|e| e.to_string())?;
             checkpoint(
                 "prepare",
-                sparse.prepare(
+                sparse.prepare_fill(
                     s,
                     &rt.store,
                     sparse_weights,

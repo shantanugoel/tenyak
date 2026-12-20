@@ -355,13 +355,66 @@ impl SparseWorkspace {
                 rows,
             ),
         )?;
+        self.cache_write(stream, state, rows, slot0, pos0, slots, positions)
+    }
+
+    /// Cache fill only: K/V and the indexer row for rows whose query never runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_fill(
+        &self,
+        stream: &Stream,
+        store: &ModelStore,
+        weights: &SparseWeights,
+        state: SparseStateView,
+        input: *const c_void,
+        rows: usize,
+        slot0: i32,
+        pos0: i32,
+        slots: *const i32,
+        positions: *const i32,
+        prefill: bool,
+    ) -> Result<(), String> {
+        assert!(rows >= 1 && rows <= self.capacity);
+        let h = self.hidden;
+        self.quantize(stream, input, rows, h)?;
+        let k = self.k.as_ptr();
+        let v = self.v.as_ptr();
+        self.fp8_linear(stream, store, weights.wk, weights.wk_s, k, rows, 256, h, prefill)?;
+        self.fp8_linear(stream, store, weights.wv, weights.wv_s, v, rows, 256, h, prefill)?;
+        let w = |id| Self::w(store, id);
+        self.indexer_key_projection(stream, store, weights, input, rows)?;
+        Self::cuda(
+            "indexer prep k",
+            nemochonk::indexer_prep_k(
+                stream,
+                self.kw_lin.as_ptr(),
+                w(weights.k_norm)?,
+                w(weights.k_norm_b)?,
+                self.index_rows.as_ptr(),
+                rows,
+            ),
+        )?;
+        self.cache_write(stream, state, rows, slot0, pos0, slots, positions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_write(
+        &self,
+        stream: &Stream,
+        state: SparseStateView,
+        rows: usize,
+        slot0: i32,
+        pos0: i32,
+        slots: *const i32,
+        positions: *const i32,
+    ) -> Result<(), String> {
         let fp8_kv = state.dtype == crate::KvDtype::Fp8;
         Self::cuda(
             "cache write",
             nemochonk::sparse_cache_write(
                 stream,
-                k,
-                v,
+                self.k.as_ptr(),
+                self.v.as_ptr(),
                 self.index_rows.as_ptr(),
                 state.kv,
                 state.k,
@@ -376,8 +429,7 @@ impl SparseWorkspace {
                 state.index_slot_bytes,
                 fp8_kv,
             ),
-        )?;
-        Ok(())
+        )
     }
 
     /// Score and select for a contiguous prefill chunk in row batches: the

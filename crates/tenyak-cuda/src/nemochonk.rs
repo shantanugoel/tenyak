@@ -123,6 +123,17 @@ extern "C" {
         hidden: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_router_topk(
+        logits: *const f32,
+        bias: *const f32,
+        weights: *mut f32,
+        indices: *mut i32,
+        T: c_int,
+        E: c_int,
+        top_k: c_int,
+        route_scale: f32,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_stacked_decode_coded(
         x: *const c_void,
         cw: *const c_void,
@@ -362,6 +373,14 @@ extern "C" {
         k_norm_b: *const c_void,
         q_fp8: *mut c_void,
         scaled_w: *mut c_void,
+        index_rows: *mut c_void,
+        rows: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_indexer_prep_k(
+        kw_lin: *const c_void,
+        k_norm_w: *const c_void,
+        k_norm_b: *const c_void,
         index_rows: *mut c_void,
         rows: c_int,
         stream: *mut c_void,
@@ -730,6 +749,34 @@ pub fn stacked_decode(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub fn router_topk(
+    stream: &Stream,
+    logits: *const f32,
+    bias: *const f32,
+    weights: *mut f32,
+    indices: *mut i32,
+    t: usize,
+    e: usize,
+    top_k: usize,
+    route_scale: f32,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_router_topk(
+            logits,
+            bias,
+            weights,
+            indices,
+            t as c_int,
+            e as c_int,
+            top_k as c_int,
+            route_scale,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
 pub fn stacked_decode_coded(
     stream: &Stream,
     x: *const c_void,
@@ -1056,6 +1103,27 @@ pub fn indexer_prep(
             k_norm_b,
             q_fp8,
             scaled_w,
+            index_rows,
+            rows as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn indexer_prep_k(
+    stream: &Stream,
+    kw_lin: *const c_void,
+    k_norm_w: *const c_void,
+    k_norm_b: *const c_void,
+    index_rows: *mut c_void,
+    rows: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_indexer_prep_k(
+            kw_lin,
+            k_norm_w,
+            k_norm_b,
             index_rows,
             rows as c_int,
             stream.as_ptr(),

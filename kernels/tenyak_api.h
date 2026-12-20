@@ -75,6 +75,8 @@ int ty_nemo_fp8_linear_decode(const void *xq, const void *xs, const void *wq, co
                               void *out, int rows, int n, int k, void *stream);
 int ty_nemo_stacked_decode(const void *x, const void *w, float *router, void *latent, int rows,
                            int experts, int latent_n, int hidden, void *stream);
+int ty_nemo_router_topk(const float *logits, const float *bias, float *weights, int *indices,
+                        int T, int E, int top_k, float route_scale, void *stream);
 int ty_nemo_stacked_split(const float *tmp, float *router, void *latent, int rows, int experts,
                           int latent_n, void *stream);
 int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair_token, int *list,
@@ -121,6 +123,8 @@ int ty_nemo_layer_norm(const void *x, const void *weight, const void *bias, void
 int ty_nemo_indexer_prep(const void *q_lin, const void *kw_lin, const void *k_norm_w,
                          const void *k_norm_b, void *q_fp8, void *scaled_w,
                          void *index_rows, int rows, void *stream);
+int ty_nemo_indexer_prep_k(const void *kw_lin, const void *k_norm_w, const void *k_norm_b,
+                           void *index_rows, int rows, void *stream);
 int ty_nemo_sparse_cache_write(const void *k, const void *v, const void *index_rows, void *kv,
                                void *k_bank, void *v_bank, void *indexer, const int *slots,
                                const int *positions, int rows, int slot0, int pos0,

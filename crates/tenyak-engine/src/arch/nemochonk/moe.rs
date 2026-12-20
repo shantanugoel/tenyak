@@ -359,6 +359,22 @@ impl MoeWorkspace {
         wts: *mut f32,
         rows: usize,
     ) -> Result<(), String> {
+        if rows <= crate::ROW_INVARIANT_MAX_T && self.experts <= 512 && self.topk <= 32 {
+            return Self::cuda(
+                "route",
+                nemochonk::router_topk(
+                    stream,
+                    router_logits,
+                    bias,
+                    wts,
+                    ids,
+                    rows,
+                    self.experts,
+                    self.topk,
+                    ROUTED_SCALE,
+                ),
+            );
+        }
         Self::cuda(
             "route",
             inkling2::router_topk(
