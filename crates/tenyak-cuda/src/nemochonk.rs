@@ -342,6 +342,7 @@ extern "C" {
         rows: c_int,
         idx_width: c_int,
         fp8_kv: c_int,
+        union_ws: *mut c_void,
         out: *mut c_void,
         stream: *mut c_void,
     ) -> c_int;
@@ -1281,6 +1282,7 @@ pub fn attention_prefill(
     rows: usize,
     idx_width: usize,
     fp8_kv: bool,
+    union_ws: *mut c_void,
     out: *mut c_void,
 ) -> CudaResult<()> {
     let rc = unsafe {
@@ -1295,6 +1297,7 @@ pub fn attention_prefill(
             rows as c_int,
             idx_width as c_int,
             fp8_kv as c_int,
+            union_ws,
             out,
             stream.as_ptr(),
         )

@@ -5,12 +5,12 @@
 use std::ffi::c_void;
 
 use tenyak_cuda::nemochonk::{
-    expert_w1_mxfp4, expert_w2_mxfp4, fp8_prefill_gemm, head_quantize, head_rescore, head_score,
-    head_topk,
+    attention_prefill, expert_w1_mxfp4, expert_w2_mxfp4, fp8_prefill_gemm, head_quantize,
+    head_rescore, head_score, head_topk,
 };
 use tenyak_cuda::nvfp4::{e2m1_value, e4m3_to_f32, f32_to_e4m3};
 use tenyak_cuda::testutil::to_bf16;
-use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
+use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
 const H: usize = 128;
 const VOCAB: usize = 300;
@@ -615,6 +615,262 @@ fn check_dense_prefill(stream: &Stream) -> bool {
     ok
 }
 
+/// Sparse attention prefill (tile-union kernel) against a CPU reference on
+/// small shapes, with a deliberate selection fault.
+fn check_sparse_attention(stream: &Stream) -> bool {
+    const ROWS: usize = 10;
+    const IDXW: usize = 64;
+    const CTX: usize = 160;
+    const D: usize = 256;
+    const HEADS: usize = 16;
+    const BOUND: f64 = 1.0 / 128.0;
+    let mut seed = 0x1234_5678u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut selected = vec![-1i32; ROWS * IDXW];
+    for r in 0..ROWS {
+        if r < 4 {
+            let vis = 5 * (r + 1);
+            for i in 0..vis {
+                selected[r * IDXW + i] = i as i32;
+            }
+        } else {
+            let mut seen = [false; CTX];
+            let mut v = Vec::new();
+            while v.len() < IDXW {
+                let p = (next() as usize) % CTX;
+                if !seen[p] {
+                    seen[p] = true;
+                    v.push(p as i32);
+                }
+            }
+            v.sort_unstable();
+            selected[r * IDXW..(r + 1) * IDXW].copy_from_slice(&v);
+        }
+    }
+    let q_raw: Vec<f32> = (0..ROWS * HEADS * D)
+        .map(|_| (next() as f32 / u32::MAX as f32) * 2.0 - 1.0)
+        .collect();
+    let q_bits = to_bf16(&q_raw);
+    let q_f: Vec<f32> = q_bits.iter().map(|&b| bf16_to_f32(b)).collect();
+    let mut kv_host = vec![0u8; CTX * 528];
+    for r in 0..CTX {
+        for j in 0..512 {
+            let x = (next() as f32 / u32::MAX as f32) * 4.0 - 2.0;
+            kv_host[r * 528 + j] = f32_to_e4m3(x);
+        }
+        for j in 0..4 {
+            let s = 0.25 + (next() as f32 / u32::MAX as f32) * 0.75;
+            kv_host[r * 528 + 512 + j * 4..r * 528 + 512 + j * 4 + 4]
+                .copy_from_slice(&s.to_le_bytes());
+        }
+    }
+    let kb_raw: Vec<f32> = (0..CTX * D)
+        .map(|_| (next() as f32 / u32::MAX as f32) * 2.0 - 1.0)
+        .collect();
+    let vb_raw: Vec<f32> = (0..CTX * D)
+        .map(|_| (next() as f32 / u32::MAX as f32) * 2.0 - 1.0)
+        .collect();
+    let kb_bits = to_bf16(&kb_raw);
+    let vb_bits = to_bf16(&vb_raw);
+
+    let bf16_round = |x: f32| bf16_to_f32(f32_to_bf16(x));
+    let reference = |sel: &[i32], fp8: bool| -> Vec<f32> {
+        let mut out = vec![0f32; ROWS * HEADS * D];
+        let kv_f32 = |row: usize| -> ([f32; D], [f32; D]) {
+            if fp8 {
+                let base = &kv_host[row * 528..];
+                let ks = [
+                    f32::from_le_bytes(base[512..516].try_into().unwrap()),
+                    f32::from_le_bytes(base[516..520].try_into().unwrap()),
+                ];
+                let vs = [
+                    f32::from_le_bytes(base[520..524].try_into().unwrap()),
+                    f32::from_le_bytes(base[524..528].try_into().unwrap()),
+                ];
+                let mut k = [0f32; D];
+                let mut v = [0f32; D];
+                for d in 0..D {
+                    k[d] = bf16_round(e4m3_to_f32(base[d]) * ks[d / 128]);
+                    v[d] = bf16_round(e4m3_to_f32(base[256 + d]) * vs[d / 128]);
+                }
+                (k, v)
+            } else {
+                let mut k = [0f32; D];
+                let mut v = [0f32; D];
+                for d in 0..D {
+                    k[d] = bf16_to_f32(kb_bits[row * D + d]);
+                    v[d] = bf16_to_f32(vb_bits[row * D + d]);
+                }
+                (k, v)
+            }
+        };
+        for r in 0..ROWS {
+            let keys: Vec<(usize, [f32; D], [f32; D])> = sel[r * IDXW..(r + 1) * IDXW]
+                .iter()
+                .filter(|&&p| p >= 0)
+                .map(|&p| {
+                    let (k, v) = kv_f32(p as usize);
+                    (p as usize, k, v)
+                })
+                .collect();
+            for h in 0..HEADS {
+                let qrow = &q_f[(r * HEADS + h) * D..(r * HEADS + h + 1) * D];
+                let scores: Vec<f64> = keys
+                    .iter()
+                    .map(|(_, k, _)| {
+                        let dot: f64 = qrow
+                            .iter()
+                            .zip(k)
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum();
+                        dot / 16.0
+                    })
+                    .collect();
+                let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let p: Vec<f64> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let l: f64 = p.iter().sum();
+                let pb: Vec<f32> = p
+                    .iter()
+                    .map(|&x| bf16_to_f32(f32_to_bf16(x as f32)))
+                    .collect();
+                for d in 0..D {
+                    let mut o = 0f64;
+                    for (i, (_, _, v)) in keys.iter().enumerate() {
+                        o += f64::from(pb[i]) * f64::from(v[d]);
+                    }
+                    let val = if l > 0.0 { (o / l) as f32 } else { 0.0 };
+                    out[(r * HEADS + h) * D + d] = bf16_to_f32(f32_to_bf16(val));
+                }
+            }
+        }
+        out
+    };
+    let rel = |got: &[f32], want: &[f32], range: std::ops::Range<usize>| -> f64 {
+        let (mut e, mut n) = (0f64, 0f64);
+        for i in range {
+            let d = f64::from(got[i]) - f64::from(want[i]);
+            e += d * d;
+            n += f64::from(want[i]) * f64::from(want[i]);
+        }
+        if n > 0.0 { (e / n).sqrt() } else { e.sqrt() }
+    };
+
+    let qbuf = DeviceBuf::new(ROWS * HEADS * D * 2).unwrap();
+    qbuf.copy_from_host(&q_bits).unwrap();
+    let kvbuf = DeviceBuf::new(kv_host.len()).unwrap();
+    kvbuf.copy_from_host(&kv_host).unwrap();
+    let kbuf = DeviceBuf::new(kb_bits.len() * 2).unwrap();
+    kbuf.copy_from_host(&kb_bits).unwrap();
+    let vbuf = DeviceBuf::new(vb_bits.len() * 2).unwrap();
+    vbuf.copy_from_host(&vb_bits).unwrap();
+    let selbuf = DeviceBuf::new(selected.len() * 4).unwrap();
+    selbuf.copy_from_host(&selected).unwrap();
+    let groups = ROWS.div_ceil(8);
+    let union_bytes = groups * (8 * IDXW * 4 + 4);
+    let union_ws = DeviceBuf::new(union_bytes).unwrap();
+    let outbuf = DeviceBuf::new(ROWS * HEADS * D * 2).unwrap();
+    let mut ok = true;
+    let mut fp8_got = vec![0f32; ROWS * HEADS * D];
+    for fp8 in [true, false] {
+        let (kv_ptr, kb_ptr, vb_ptr, slot_bytes): (
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            i64,
+        ) = if fp8 {
+            (
+                kvbuf.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                (CTX * 528) as i64,
+            )
+        } else {
+            (
+                std::ptr::null(),
+                kbuf.as_ptr(),
+                vbuf.as_ptr(),
+                (CTX * 512) as i64,
+            )
+        };
+        attention_prefill(
+            stream,
+            qbuf.as_ptr(),
+            kv_ptr,
+            kb_ptr,
+            vb_ptr,
+            slot_bytes as usize,
+            0,
+            selbuf.as_ptr().cast(),
+            ROWS,
+            IDXW,
+            fp8,
+            union_ws.as_ptr(),
+            outbuf.as_ptr(),
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let mut got_bits = vec![0u16; ROWS * HEADS * D];
+        outbuf.copy_to_host(&mut got_bits).unwrap();
+        let got: Vec<f32> = got_bits.iter().map(|&b| bf16_to_f32(b)).collect();
+        let want = reference(&selected, fp8);
+        let err = rel(&got, &want, 0..got.len());
+        let pass = err.is_finite() && err <= BOUND;
+        println!(
+            "nemoheadcheck sparse attention prefill ({} KV vs CPU ref): rel L2 {err:.3e} <= {BOUND:.1e}: {}",
+            if fp8 { "fp8" } else { "bf16" },
+            if pass { "PASS" } else { "FAIL" }
+        );
+        ok &= pass;
+        if fp8 {
+            fp8_got = got;
+        }
+    }
+
+    // Deliberate fault: replace one selected position of the last row with a
+    // visible position it did not select; that row's output must move.
+    let mut bad = selected.clone();
+    let row = ROWS - 1;
+    let first = bad[row * IDXW];
+    let mut replacement = 0i32;
+    while bad[row * IDXW..(row + 1) * IDXW].contains(&replacement) {
+        replacement += 1;
+    }
+    bad[row * IDXW] = replacement;
+    selbuf.copy_from_host(&bad).unwrap();
+    attention_prefill(
+        stream,
+        qbuf.as_ptr(),
+        kvbuf.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        CTX * 528,
+        0,
+        selbuf.as_ptr().cast(),
+        ROWS,
+        IDXW,
+        true,
+        union_ws.as_ptr(),
+        outbuf.as_ptr(),
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let mut bad_bits = vec![0u16; ROWS * HEADS * D];
+    outbuf.copy_to_host(&mut bad_bits).unwrap();
+    let bad_f: Vec<f32> = bad_bits.iter().map(|&b| bf16_to_f32(b)).collect();
+    let range = row * HEADS * D..(row + 1) * HEADS * D;
+    let delta = rel(&bad_f, &fp8_got, range);
+    let caught = delta.is_finite() && delta > BOUND;
+    println!(
+        "nemoheadcheck sparse attention deliberate fault (row {row} selected {first} -> {replacement}): rel L2 {delta:.3e} > {BOUND:.1e}: {}",
+        if caught { "DETECTED" } else { "MISSED" }
+    );
+    ok &= caught;
+    ok
+}
+
 fn main() {
     knobs::scan();
     let stream = Stream::new().unwrap();
@@ -1074,6 +1330,8 @@ fn main() {
     ok &= check_expert_prefill(&stream);
     // Dense MXFP8 prefill GEMM tiles against a CPU reference, both dispatch branches.
     ok &= check_dense_prefill(&stream);
+    // Sparse attention prefill tile-union kernel against a CPU reference.
+    ok &= check_sparse_attention(&stream);
 
     println!("nemoheadcheck: {}", if ok { "PASS" } else { "FAIL" });
     if !ok {

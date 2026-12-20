@@ -83,6 +83,7 @@ pub(crate) struct SparseWorkspace {
     pub(crate) scores: DeviceBuf,
     pub(crate) tmax: DeviceBuf,
     pub(crate) selected: DeviceBuf,
+    pub(crate) union_ws: DeviceBuf,
     pub(crate) positions: DeviceBuf,
     pub(crate) decode_partial: DeviceBuf,
     pub(crate) decode_ml: DeviceBuf,
@@ -104,6 +105,8 @@ impl SparseWorkspace {
         let batch_rows = (score_bytes / per_row).clamp(1, capacity).max(capacity.min(16));
         let decode_rows = capacity.min(16);
         let decode_chunks = topk.div_ceil(64).max(1);
+        let union_groups = capacity.div_ceil(8);
+        let union_bytes = union_groups * (8 * topk * 4 + 4);
         BufTable::from_rows(
             "nemochonk sparse",
             [
@@ -122,6 +125,7 @@ impl SparseWorkspace {
                 BufRow::device("scores", batch_rows * max_len * 4),
                 BufRow::device("tmax", batch_rows * ntile_max * 4),
                 BufRow::device("selected", capacity * topk * 4),
+                BufRow::device("union_ws", union_bytes),
                 BufRow::device("positions", capacity.max(decode_rows) * 4),
                 BufRow::device("decode_partial", decode_rows * decode_chunks * 16 * 256 * 4),
                 BufRow::device("decode_ml", decode_rows * decode_chunks * 16 * 2 * 4),
@@ -158,6 +162,7 @@ impl SparseWorkspace {
         let scores = alloc!("scores");
         let tmax = alloc!("tmax");
         let selected = alloc!("selected");
+        let union_ws = alloc!("union_ws");
         let positions = alloc!("positions");
         let decode_partial = alloc!("decode_partial");
         let decode_ml = alloc!("decode_ml");
@@ -186,6 +191,7 @@ impl SparseWorkspace {
             scores,
             tmax,
             selected,
+            union_ws,
             positions,
             decode_partial,
             decode_ml,
@@ -597,6 +603,7 @@ impl SparseWorkspace {
                 rows,
                 self.topk,
                 fp8,
+                self.union_ws.as_ptr(),
                 self.attn.as_ptr(),
             ),
         )?;

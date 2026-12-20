@@ -153,7 +153,7 @@ int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *
 int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                               const void *v_bank, long long kv_slot_bytes, int slot,
                               const int *selected, int rows, int idx_width, int fp8_kv,
-                              void *out, void *stream);
+                              void *union_ws, void *out, void *stream);
 int ty_nemo_attention_decode(const void *q, const void *kv, const void *k_bank,
                              const void *v_bank, long long kv_slot_bytes, const int *slots,
                              const int *selected, int rows, int idx_width, int topk, int fp8_kv,
