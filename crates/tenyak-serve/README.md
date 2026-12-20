@@ -60,7 +60,7 @@ cargo test  --release -p tenyak-serve
 | `--drafter-dir DIR` | found | the DFlash2 checkpoint (`<model>/dflash2` or `<model>/../dflash2` when omitted); implies `--drafter dflash2` unless `--drafter` says otherwise |
 | `--spec-k N` | the drafter's own | draft length, 0..=7: the MTP head drafts 2, DFlash2 and DSpark their block; `0` turns speculation off |
 | `--print-options` | | print the engine's spec as JSON and exit before any weight opens |
-| `--row-budget N` | 16384 | rows one scheduler step may feed |
+| `--row-budget N` | 16384 (32768 for NemoChonk) | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
 | `--default-max-tokens N` | the rest of the context | when a request does not say |
 | `--max-max-tokens N` | none | above this a request is refused, not clamped |
