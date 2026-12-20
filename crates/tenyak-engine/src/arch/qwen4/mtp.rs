@@ -331,6 +331,7 @@ impl DrafterOps for MtpHead {
             max_k: logits_rows.saturating_sub(1).min(SPEC_MAX_K),
             needs_post_sync: true,
             has_kv_bank: true,
+            planned_single: false,
         }
     }
 

@@ -681,7 +681,7 @@ impl NemoRunner {
     /// checkpoint for 1, 2, 4, 8 and 16 rows (linear between those points).
     pub(crate) fn step_cost(&self, rows: usize) -> f64 {
         const ROWS: [usize; 5] = [1, 2, 4, 8, 16];
-        const MS: [f64; 5] = [41.831, 46.193, 51.037, 60.589, 74.643];
+        const MS: [f64; 5] = [36.292, 40.799, 45.695, 56.188, 72.754];
         if rows <= ROWS[0] {
             return MS[0];
         }

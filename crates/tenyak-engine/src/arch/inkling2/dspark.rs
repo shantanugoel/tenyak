@@ -2367,6 +2367,7 @@ impl DrafterOps for DsparkDrafter {
             max_k: self.gamma().min(logits_rows.saturating_sub(1)),
             needs_post_sync: false,
             has_kv_bank: self.full_kv().is_some(),
+            planned_single: false,
         }
     }
 

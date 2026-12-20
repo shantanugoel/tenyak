@@ -33,6 +33,11 @@ pub(crate) fn max_rows(max_tokens: usize) -> usize {
 /// scheduler's 5% fallback threshold for three of the four).
 pub(crate) const DRAFT_PREFIX: usize = 131_072;
 
+/// The 4-bit draft head's top-token probability overstates how often the trunk
+/// agrees with it (measured 0.83-0.86 at depth 1, 0.63-0.70 deeper); scale the
+/// confidence before the shared planner weighs it.
+const CONF_CALIB: f64 = 0.6;
+
 /// Candidate rows the low-bit head copy sends to the exact BF16 rescore, and
 /// the partial-top-k fan-out of that screen.
 pub(crate) const HEAD_CAND: usize = 64;
@@ -392,6 +397,7 @@ impl DrafterOps for NemoMtp {
             max_k: self.depth.min(logits_rows.saturating_sub(1)).min(SPEC_MAX_K),
             needs_post_sync: true,
             has_kv_bank: true,
+            planned_single: true,
         }
     }
 
@@ -473,12 +479,36 @@ impl DraftDriver for NemoMtpDriver {
             return Ok(OneDraft { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp: true });
         }
         let t = Instant::now();
-        let out = e.nemo_draft_core(&[(slot, token, k)], cols, 1.0, None)?;
+        let out = e.nemo_draft_core(&[(slot, token, k)], cols, 1.0, None, false)?;
         e.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-        let (drafts, _) = out.into_iter().next().expect("one draft result");
+        let (drafts, chain) = out.into_iter().next().expect("one draft result");
         Ok(OneDraft {
             drafts,
-            chain: None,
+            chain: Some(chain),
+            draft_s: t.elapsed().as_secs_f64(),
+            mtp: true,
+        })
+    }
+
+    fn draft_one_planned(
+        &self,
+        e: &mut Engine,
+        slot: usize,
+        token: u32,
+        k: usize,
+        cols: usize,
+        calib: f64,
+    ) -> Result<OneDraft, String> {
+        e.ensure_nemo_mtp()?;
+        if k == 0 {
+            return Ok(OneDraft { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp: true });
+        }
+        let t = Instant::now();
+        let out = e.nemo_draft_core(&[(slot, token, k)], cols, calib, None, true)?;
+        let (drafts, chain) = out.into_iter().next().expect("one draft result");
+        Ok(OneDraft {
+            drafts,
+            chain: Some(chain),
             draft_s: t.elapsed().as_secs_f64(),
             mtp: true,
         })
@@ -501,7 +531,7 @@ impl DraftDriver for NemoMtpDriver {
             .iter()
             .map(|&j| (slots[j], anchors[j], kmax[j]))
             .collect();
-        let out = e.nemo_draft_core(&items, cols, calib, Some((cap, n)))?;
+        let out = e.nemo_draft_core(&items, cols, calib, Some((cap, n)), false)?;
         for (&j, (d, c)) in ready.iter().zip(out) {
             drafts[j] = d;
             chains[j] = c;
@@ -1124,6 +1154,7 @@ impl Engine {
         cols: usize,
         calib: f64,
         adaptive: Option<(usize, usize)>,
+        planned: bool,
     ) -> Result<Vec<(Vec<u32>, Vec<f64>)>, String> {
         let n_items = items.len();
         if n_items == 0 {
@@ -1135,6 +1166,7 @@ impl Engine {
                 ROW_INVARIANT_MAX_T
             ));
         }
+        let calib = calib * CONF_CALIB;
         let mut drafts = vec![Vec::<u32>::new(); n_items];
         let mut chains = vec![Vec::<f64>::new(); n_items];
         let mut last_row = vec![0usize; n_items];
@@ -1143,7 +1175,7 @@ impl Engine {
         if max_k == 0 {
             return Ok(drafts.into_iter().zip(chains).collect());
         }
-        let device_chain = n_items == 1 && adaptive.is_none();
+        let device_chain = n_items == 1 && adaptive.is_none() && !planned;
         let dev = if device_chain {
             let (slot, anchor, k) = items[0];
             let k = k.min(depth_limit);
@@ -1226,7 +1258,7 @@ impl Engine {
                         max_vis: len + depth,
                     },
                     unsafe { (mtp.draft_ids.as_ptr() as *mut i32).add(depth) },
-                    mtp.head_prob.as_ptr() as *mut f32,
+                    unsafe { (mtp.head_prob.as_ptr() as *mut f32).add(depth) },
                 )
             } else {
                 let (rt, n) = self.split_nemo();
@@ -1300,7 +1332,7 @@ impl Engine {
                 mtp.head_tok
                     .copy_to_host(&mut toks_out[..rows])
                     .map_err(|e| e.to_string())?;
-                let probs_out = if adaptive.is_some() {
+                let probs_out = if adaptive.is_some() || planned {
                     let mut p = vec![0f32; rows];
                     mtp.head_prob
                         .copy_to_host(&mut p[..rows])
@@ -1316,7 +1348,7 @@ impl Engine {
                 let mtp = n.drafter.get_mut::<NemoMtp>().ok_or("this checkpoint has no MTP drafter")?;
                 for (r, &item) in active.iter().enumerate() {
                     let tok = toks_out[r] as u32;
-                    let conf = if adaptive.is_some() { probs_out[r] } else { 1.0 };
+                    let conf = if adaptive.is_some() || planned { probs_out[r] } else { 1.0 };
                     drafts[item].push(tok);
                     let p = ((conf as f64) * calib).min(1.0);
                     let chain = if depth == 0 {
@@ -1332,6 +1364,18 @@ impl Engine {
                     mtp.filled[slot] = mtp.filled[slot].max(pos + 1);
                 }
             }
+            if planned {
+                let chain = chains[0].clone();
+                let plan = {
+                    let cost = |r: usize| self.step_cost(r);
+                    crate::scheduler::plan_rows(&[chain], max_k + 1, cost)[0]
+                };
+                if plan < drafts[0].len() {
+                    drafts[0].truncate(plan);
+                    chains[0].truncate(plan);
+                    break;
+                }
+            }
         }
         if device_chain {
             let (slot, _, len) = dev.unwrap();
@@ -1342,13 +1386,23 @@ impl Engine {
             mtp.draft_ids
                 .copy_to_host(&mut toks[..k])
                 .map_err(|e| e.to_string())?;
+            let mut probs = vec![0f32; k];
+            mtp.head_prob
+                .copy_to_host(&mut probs[..k])
+                .map_err(|e| e.to_string())?;
             let (_, n) = self.split_nemo_mut();
             let mtp = n.mtp_mut()?;
             let last = len - 1 + (k - 1);
             mtp.rows[slot] = mtp.rows[slot].max(last + 1);
             mtp.filled[slot] = mtp.filled[slot].max(last + 1);
             let drafts: Vec<u32> = toks.into_iter().map(|x| x as u32).collect();
-            return Ok(vec![(drafts, vec![1.0f64; k])]);
+            let mut chains = Vec::with_capacity(k);
+            let mut chain = 1.0f64;
+            for p in probs {
+                chain *= ((p as f64) * calib).min(1.0);
+                chains.push(chain);
+            }
+            return Ok(vec![(drafts, chains)]);
         }
         Ok(drafts.into_iter().zip(chains).collect())
     }

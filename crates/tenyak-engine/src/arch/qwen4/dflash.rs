@@ -733,6 +733,7 @@ impl DrafterOps for DflashDraft {
             max_k: self.block.min(logits_rows).saturating_sub(1),
             needs_post_sync: false,
             has_kv_bank: false,
+            planned_single: false,
         }
     }
 

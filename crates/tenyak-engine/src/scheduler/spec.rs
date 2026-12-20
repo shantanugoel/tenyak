@@ -124,7 +124,7 @@ fn spec_calib() -> f64 {
 /// planner adds draft rows best-first while one more row raises the
 /// expected tokens per millisecond under `cost(rows)`, up to `cap` rows in
 /// all.  Returns the draft count per sequence.
-fn plan_rows(chains: &[Vec<f64>], cap: usize, cost: impl Fn(usize) -> f64) -> Vec<usize> {
+pub(crate) fn plan_rows(chains: &[Vec<f64>], cap: usize, cost: impl Fn(usize) -> f64) -> Vec<usize> {
     let n = chains.len();
     let mut ks = vec![0usize; n];
     let mut rows = n;
@@ -305,15 +305,20 @@ impl Scheduler {
     /// One speculative step for `live[i]` (see [`Scheduler::set_speculative`]).
     pub(super) fn spec_step(&mut self, i: usize, report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos();
+        let caps = self.engine.drafter_caps();
+        let explicit = self.engine.spec_k_explicit().is_some();
+        let adaptive = !explicit && caps.planned_single;
         let left = {
             let seq = &self.live[i];
             seq.max_new_tokens - seq.generated.len()
         };
-        let k = self.spec_k.min(left - 1);
         let policy = self.engine.draft_vocab_policy();
         let cols = self.live[i].draft_cols(&policy, false);
         let slot = self.live[i].slot;
         let token = *self.live[i].generated.last().expect("decoder has a token");
+        let room = self.engine.max_len().saturating_sub(self.engine.seq_len(slot));
+        let k_cap = if adaptive { caps.max_k } else { self.spec_k };
+        let k = k_cap.min(left - 1).min(room.saturating_sub(2));
 
         // ---- prompt lookup: a draft from this request's own history ---------
         let cfg = self.lookup_cfg;
@@ -331,7 +336,12 @@ impl Scheduler {
             }
         }
         // ---- the model's draft ------------------------------------------------
-        let model = self.engine.drafter_draft_one(slot, token, k, cols)?;
+        let model = if adaptive {
+            self.engine
+                .drafter_draft_one_planned(slot, token, k, cols, spec_calib())?
+        } else {
+            self.engine.drafter_draft_one(slot, token, k, cols)?
+        };
         // ---- which one to verify ---------------------------------------------
         let mut drafts = model.drafts.clone();
         let mut head_valid = drafts.len();

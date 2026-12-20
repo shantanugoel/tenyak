@@ -133,6 +133,7 @@ use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 
 use fork::ForkGroup;
 use spec::{spec_multi_on, spec_multi_rows};
+pub(crate) use spec::plan_rows;
 #[cfg(test)]
 pub(crate) use spec::lookup_rows;
 use vision_plan::{adjust_for_runs, placeholder_runs, MistralRows};
