@@ -1,8 +1,8 @@
 {
   "commit": "96bff14af1135931ffebf76a86ec74c050ca2cb3",
   "dirty": false,
-  "recorded": "2026-12-18T21:47:13",
-  "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
+  "recorded": "2026-12-20T20:42:09",
+  "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini) or nemochonk_ (models/nemochonk-nano-95b-a7b), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
   "metrics": {
     "cold_first_s": {
       "value": 2.4244,
@@ -297,6 +297,96 @@
       "higher_is_better": true,
       "tol_pct": 3.0,
       "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e"
+    },
+    "nemochonk_cold_first_s": {
+      "value": 8.6507,
+      "higher_is_better": false,
+      "tol_pct": 12.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_cold_resident_s": {
+      "value": 8.7,
+      "higher_is_better": false,
+      "tol_pct": 12.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_decode_4x8k_ms": {
+      "value": 12.221,
+      "higher_is_better": false,
+      "tol_pct": 2.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_decode_64k_ms": {
+      "value": 36.172,
+      "higher_is_better": false,
+      "tol_pct": 2.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_decode_8k_ms": {
+      "value": 35.582,
+      "higher_is_better": false,
+      "tol_pct": 2.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_mixed_itl_mean_ms": {
+      "value": 296.1,
+      "higher_is_better": false,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_mixed_itl_p99_ms": {
+      "value": 587.7,
+      "higher_is_better": false,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_mixed_ttft_long_ms": {
+      "value": 38398.6,
+      "higher_is_better": false,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_multi_1x_mtp_tps": {
+      "value": 40.81,
+      "higher_is_better": true,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_multi_1x_plain_tps": {
+      "value": 28.76,
+      "higher_is_better": true,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_multi_4x_mtp_tps": {
+      "value": 90.35,
+      "higher_is_better": true,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_multi_4x_plain_tps": {
+      "value": 79.95,
+      "higher_is_better": true,
+      "tol_pct": 3.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_prefill_64k_tps": {
+      "value": 3710.1,
+      "higher_is_better": true,
+      "tol_pct": 2.5,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_prefill_8k_tps": {
+      "value": 3921.7,
+      "higher_is_better": true,
+      "tol_pct": 2.5,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
+    },
+    "nemochonk_warm_first_s": {
+      "value": 1.6875,
+      "higher_is_better": false,
+      "tol_pct": 15.0,
+      "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163"
     },
     "prefill_64k_tps": {
       "value": 5295.4,

@@ -3602,7 +3602,7 @@ class Gate:
         if rc != 0 or "=== pass 2 ===" not in out:  # a failed run (a steady-state failure exits 2), never pass 1's numbers
             return None, None
         p2 = out.split("=== pass 2 ===")[-1]
-        pf = re.search(r"prefill 1 x \d+ tokens: .*\(([0-9.]+) tok/s overall", p2)
+        pf = re.search(r"prefill \d+ x \d+ tokens: .*\(([0-9.]+) tok/s overall", p2)
         dc = re.search(r"decode 256 steps .* ([0-9.]+) ms/token", p2)
         return (float(pf.group(1)) if pf else None), (float(dc.group(1)) if dc else None)
 
