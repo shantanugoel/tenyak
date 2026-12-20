@@ -88,8 +88,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         # every non-gate display is rendered
         for name, e in cfg["nongate"].items():
             self.assertIn(e["display"], readme, name)
-        self.assertIn("14.4 / 21.8 GiB", readme)
-        self.assertIn("9.2 / 11.2 GiB", readme)
+        self.assertIn("13.0 / 20.9 GiB", readme)
+        self.assertIn("9.6 / 9.9 GiB", readme)
         self.assertIn("**0.21 s** (cold: 13.3 s)", readme)
         recorded = json.load(open(os.path.join(REAL_ROOT, "bench/baseline.json")))["recorded"].split("T")[0]
         self.assertIn(f"_Baseline `96bff14af` recorded {recorded}; per-metric commits:", readme)
@@ -118,27 +118,27 @@ class ReadmeNumbersTest(unittest.TestCase):
         # missing anchor
         r = self.tree("missing")
         t = self.read(r, "bench/headlines.toml").replace(
-            'anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"', 'anchor = "| NOPE | 640k |"', 1)
+            'anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"', 'anchor = "| NOPE | 640k |"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("missing anchor", r, "not found"))
         # duplicated anchor
         r = self.tree("duplicate")
         t = self.read(r, "bench/headlines.toml").replace(
-            'anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"', 'anchor = "**recommended max**"', 1)
+            'anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"', 'anchor = "**recommended max**"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("duplicated anchor", r, "occurs"))
         # value absent from the anchored line
         r = self.tree("absent")
         t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "14.43"\ndisplay = "14.4"',
+            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "13.02"\ndisplay = "13.0"',
             '[nongate.headroom_qwen_fp8_bf16]\nvalue = "99.99"\ndisplay = "100.0"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("value absent", r, "absent from the anchored line"))
         # value does not round to display
         r = self.tree("rounding")
         t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "14.43"\ndisplay = "14.4"',
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "14.43"\ndisplay = "14.5"', 1)
+            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "13.02"\ndisplay = "13.0"',
+            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "13.02"\ndisplay = "13.1"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("wrong display", r, "rounds to"))
         # non-gate name collides with a baseline key
@@ -163,7 +163,7 @@ measured = "x"
         root = self.tree()
         path = "docs/bench/qwen4-35b-a3b.md"
         text = self.read(root, path)
-        anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"
+        anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"
         line = next(l for l in text.splitlines() if anchor in l)
         self.write(root, path, text.replace(line, f"{RN.START}\n{line}\n{RN.END}", 1))
         cfg, baseline = RN.load(root)

@@ -206,7 +206,7 @@ class KnobPolicyTest(unittest.TestCase):
 
     def test_engine_version_is_the_authority(self):
         mod = gate_module()
-        self.assertEqual(mod.engine_version(REAL_ROOT), (0, 10, 0))
+        self.assertEqual(mod.engine_version(REAL_ROOT), (0, 11, 0))
         root = self.root(engine_version="0.10.0", name="v010")
         self.assertEqual(mod.engine_version(root), (0, 10, 0))
         # a version that is not x.y.z is an error, never a silently truncated tuple
