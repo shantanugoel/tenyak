@@ -702,7 +702,7 @@ impl ModelArch {
                 coded_weights: false,
                 qsa_indexer: true,
                 drafters: NEMO_DRAFTERS,
-                vision: false,
+                vision: true,
                 video: false,
                 mrope: false,
                 default_kv_dtype: KvDtype::Fp8,
@@ -1029,6 +1029,116 @@ impl Inkling2VisionConfig {
     pub fn intermediate_size(&self) -> usize {
         self.intermediate_size
             .unwrap_or((self.hidden_size as f64 * self.mlp_ratio) as usize)
+    }
+}
+
+/// NemoChonk's Pixtral vision encoder and projector (`params.json`
+/// `vision_encoder`), with the text hidden size from `params.json` `dim`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NemoVisionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub num_channels: usize,
+    pub image_size: usize,
+    pub max_image_size: usize,
+    pub rope_theta: f64,
+    pub image_token_id: u64,
+    pub image_break_token_id: u64,
+    pub image_end_token_id: u64,
+    pub mm_projector_id: String,
+    pub add_pre_mm_projector_layer_norm: bool,
+    pub adapter_bias: bool,
+    pub projector_gelu_tanh_approximate: bool,
+    #[serde(default)]
+    pub text_hidden_size: usize,
+}
+
+impl NemoVisionConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.mm_projector_id != "patch_merge" {
+            return Err(format!(
+                "NemoChonk vision mm_projector_id {:?} is not supported (expected patch_merge)",
+                self.mm_projector_id
+            ));
+        }
+        if !self.add_pre_mm_projector_layer_norm {
+            return Err("NemoChonk vision requires add_pre_mm_projector_layer_norm".into());
+        }
+        if self.adapter_bias {
+            return Err("NemoChonk vision adapter_bias=true is not supported".into());
+        }
+        if !self.projector_gelu_tanh_approximate {
+            return Err("NemoChonk vision requires projector_gelu_tanh_approximate".into());
+        }
+        if self.spatial_merge_size != 2 {
+            return Err(format!(
+                "NemoChonk vision supports spatial_merge_size 2 (got {})",
+                self.spatial_merge_size
+            ));
+        }
+        if self.num_channels != 3 {
+            return Err(format!(
+                "NemoChonk vision supports 3 channels (got {})",
+                self.num_channels
+            ));
+        }
+        if self.hidden_size == 0
+            || self.intermediate_size == 0
+            || self.num_hidden_layers == 0
+            || self.num_attention_heads == 0
+        {
+            return Err("NemoChonk vision dimensions must all be > 0".into());
+        }
+        if !self.hidden_size.is_multiple_of(self.num_attention_heads) {
+            return Err(format!(
+                "NemoChonk vision hidden_size {} is not divisible by {} heads",
+                self.hidden_size, self.num_attention_heads
+            ));
+        }
+        let head_dim = self.hidden_size / self.num_attention_heads;
+        if !matches!(head_dim, 32 | 64 | 72 | 128) {
+            return Err(format!(
+                "NemoChonk vision head_dim {head_dim} unsupported (expected 32, 64, 72, or 128)"
+            ));
+        }
+        if !head_dim.is_multiple_of(4) {
+            return Err(format!(
+                "NemoChonk vision head_dim {head_dim} must be divisible by 4 for 2D RoPE"
+            ));
+        }
+        if self.patch_size == 0
+            || self.image_size == 0
+            || self.max_image_size == 0
+            || self.text_hidden_size == 0
+        {
+            return Err("NemoChonk vision sizes must all be > 0".into());
+        }
+        if !self.image_size.is_multiple_of(self.patch_size) {
+            return Err(format!(
+                "NemoChonk vision image_size {} is not a multiple of patch_size {}",
+                self.image_size, self.patch_size
+            ));
+        }
+        if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
+            return Err(format!("NemoChonk vision rope_theta {} is invalid", self.rope_theta));
+        }
+        Ok(())
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.hidden_size / self.num_attention_heads.max(1)
+    }
+
+    pub fn patch_elems(&self) -> usize {
+        self.num_channels * self.patch_size * self.patch_size
+    }
+
+    pub fn max_grid_side(&self) -> usize {
+        self.image_size / self.patch_size.max(1)
     }
 }
 
@@ -1389,6 +1499,7 @@ pub enum ArchConfig {
 pub enum VisionArchConfig {
     Qwen4(VisionConfig),
     Inkling2(Inkling2VisionConfig),
+    Nemo(NemoVisionConfig),
 }
 
 impl VisionArchConfig {
@@ -1396,6 +1507,7 @@ impl VisionArchConfig {
         match self {
             Self::Qwen4(v) => v.spatial_merge_size,
             Self::Inkling2(v) => v.adapter_merge_size,
+            Self::Nemo(v) => v.spatial_merge_size,
         }
     }
 }

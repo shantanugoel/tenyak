@@ -6,7 +6,7 @@ pub use layout::NemoInventory;
 
 use serde_json::{json, Value};
 
-use crate::config::{ArchConfig, CommonTextConfig, ModelArch, ModelConfig, QuantScheme};
+use crate::config::{ArchConfig, CommonTextConfig, ModelArch, ModelConfig, QuantScheme, VisionArchConfig};
 use tenyak_cuda::kernels::KvDtype;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +323,20 @@ impl NemoConfig {
                     .into(),
             ));
         }
+        let (vision, image_token_id) = if p["vision_encoder"].is_null() {
+            (None, None)
+        } else {
+            let mut vc: crate::config::NemoVisionConfig =
+                serde_json::from_value(p["vision_encoder"].clone())
+                    .map_err(|e| fail(format!("vision_encoder: {e}")))?;
+            vc.text_hidden_size = cfg.hidden;
+            vc.validate().map_err(fail)?;
+            if vc.num_hidden_layers != cfg.vision_layers {
+                return Err(fail("NemoChonk vision_encoder layer count mismatch".into()));
+            }
+            let token = vc.image_token_id;
+            (Some(VisionArchConfig::Nemo(vc)), Some(token))
+        };
         Ok(ModelConfig {
             common: CommonTextConfig {
                 arch: ModelArch::NemoChonk,
@@ -337,9 +351,9 @@ impl NemoConfig {
             },
             arch: ArchConfig::NemoChonk(Box::new(cfg)),
             quant: QuantScheme::NemoChonk,
-            vision: None,
+            vision,
             mtp: None,
-            image_token_id: None,
+            image_token_id,
             video_token_id: None,
         })
     }

@@ -12,3 +12,4 @@ pub(crate) mod sparse;
 pub(crate) mod mtp;
 pub(crate) mod runner;
 pub(crate) mod verify;
+pub(crate) mod vision;

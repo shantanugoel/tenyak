@@ -802,6 +802,8 @@ int ty_vision_scatter_cls_and_patches(const void *class_emb, const void *cls_pos
                                       int num_images, int num_patches, int dim, void *stream);
 int ty_vision_gather_patches(const void *src, const void *patch_index, void *out, int num_patches,
                              int dim, void *stream);
+int ty_vision_nemo_merge(const void *src, void *dst, int rows, int cols, int hidden,
+                         int patch_major, void *stream);
 int ty_vision_attn(const void *q, const void *k, const void *v, const void *cu_seqlens, void *out,
                    int tokens, int heads, int dim, int num_segments, int max_seg_len, int q_col,
                    int q_row, int k_col, int k_row, int v_col, int v_row, float scale, int variant,

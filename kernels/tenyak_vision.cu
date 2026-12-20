@@ -440,6 +440,58 @@ extern "C" int ty_vision_gather_patches(const void *src,
     return 0;
 }
 
+// ----------------------------------------------------- NemoChonk patch merger
+//
+// Pixtral's PatchMerger views each image's raster patches as an (rows, cols)
+// grid and unfolds each 2x2 block in channel-major order: the output row is
+// [p0[d], p1[d], p2[d], p3[d]] per feature d (feature outer, block patch
+// raster inner), NOT the patch-major concatenation [p0[0..H], p1[0..H], ...].
+// `patch_major` selects the wrong layout for visioncheck's negative control.
+__global__ void k_vision_nemo_merge(const bf16 *__restrict__ src,
+                                    bf16 *__restrict__ dst, int rows, int cols,
+                                    int hidden, int patch_major) {
+    const int blocks_w = cols / 2;
+    const int m = blockIdx.x;
+    const int br = m / blocks_w;
+    const int bc = m - br * blocks_w;
+    const size_t p0 = (size_t)(2 * br) * (size_t)cols + (size_t)(2 * bc);
+    const size_t p1 = p0 + 1;
+    const size_t p2 = p0 + (size_t)cols;
+    const size_t p3 = p2 + 1;
+    const bf16 *r0 = src + p0 * (size_t)hidden;
+    const bf16 *r1 = src + p1 * (size_t)hidden;
+    const bf16 *r2 = src + p2 * (size_t)hidden;
+    const bf16 *r3 = src + p3 * (size_t)hidden;
+    bf16 *o = dst + (size_t)m * (size_t)hidden * 4;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        if (patch_major) {
+            o[(size_t)0 * hidden + d] = r0[d];
+            o[(size_t)1 * hidden + d] = r1[d];
+            o[(size_t)2 * hidden + d] = r2[d];
+            o[(size_t)3 * hidden + d] = r3[d];
+        } else {
+            o[(size_t)4 * d + 0] = r0[d];
+            o[(size_t)4 * d + 1] = r1[d];
+            o[(size_t)4 * d + 2] = r2[d];
+            o[(size_t)4 * d + 3] = r3[d];
+        }
+    }
+}
+
+extern "C" int ty_vision_nemo_merge(const void *src, void *dst, int rows,
+                                    int cols, int hidden, int patch_major,
+                                    void *stream) {
+    if (rows <= 0 || cols <= 0 || hidden <= 0) return 0;
+    if ((rows & 1) != 0 || (cols & 1) != 0) return -1;
+    int blocks = (rows / 2) * (cols / 2);
+    int threads = hidden < 256 ? ((hidden + 31) / 32) * 32 : 256;
+    if (threads < 32) threads = 32;
+    k_vision_nemo_merge<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)src, (bf16 *)dst, rows, cols, hidden, patch_major);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 // ------------------------------------------------------------- attention
 //
 // Non-causal, full attention **within one temporal frame** (upstream's
@@ -1044,7 +1096,16 @@ static void launch_vision_attn(bool mma_ok, dim3 grid, const void *q,
                                int q_col, int q_row, int k_col, int k_row,
                                int v_col, int v_row, float scale,
                                void *stream) {
-    if (mma_ok) {
+    if constexpr (HD == 128) {
+        // The FMA kernel's static shared memory (tiles + fp32 scores) exceeds
+        // the 48 KiB static limit at HD=128; NemoChonk's alignment makes the
+        // tensor-core kernel always usable, so only that instantiation exists.
+        (void)mma_ok;
+        k_vision_attn_mma<HD><<<grid, VTHREADS, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)q, (const bf16 *)k, (const bf16 *)v,
+            (const int *)cu_seqlens, (bf16 *)out, heads, q_col, q_row, k_col,
+            k_row, v_col, v_row, scale);
+    } else if (mma_ok) {
         k_vision_attn_mma<HD><<<grid, VTHREADS, 0, (cudaStream_t)stream>>>(
             (const bf16 *)q, (const bf16 *)k, (const bf16 *)v,
             (const int *)cu_seqlens, (bf16 *)out, heads, q_col, q_row, k_col,
@@ -1064,9 +1125,9 @@ extern "C" int ty_vision_attn(const void *q, const void *k, const void *v,
                                int max_seg_len, int q_col, int q_row,
                                int k_col, int k_row, int v_col, int v_row,
                                float scale, int variant, void *stream) {
-    if (dim != 72 && dim != 64 && dim != 32) {
+    if (dim != 72 && dim != 64 && dim != 32 && dim != 128) {
         fprintf(stderr,
-                "[tenyak] vision attn: head_dim %d unsupported (expected 72, 64, or 32)\n",
+                "[tenyak] vision attn: head_dim %d unsupported (expected 72, 64, 32, or 128)\n",
                 dim);
         return -1;
     }
@@ -1112,6 +1173,11 @@ extern "C" int ty_vision_attn(const void *q, const void *k, const void *v,
             launch_vision_attn<32>(mma_ok, grid, q, k, v, cu_seqlens, out, heads,
                                    q_col, q_row, k_col, k_row, v_col, v_row,
                                    scale, stream);
+            break;
+        case 128:
+            launch_vision_attn<128>(mma_ok, grid, q, k, v, cu_seqlens, out, heads,
+                                    q_col, q_row, k_col, k_row, v_col, v_row,
+                                    scale, stream);
             break;
     }
     TY_CHECK(cudaGetLastError());

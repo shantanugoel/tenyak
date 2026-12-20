@@ -96,6 +96,15 @@ extern "C" {
         dim: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_vision_nemo_merge(
+        src: *const c_void,
+        dst: *mut c_void,
+        rows: c_int,
+        cols: c_int,
+        hidden: c_int,
+        patch_major: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_vision_attn(
         q: *const c_void,
         k: *const c_void,
@@ -366,6 +375,31 @@ pub fn gather_patches(
             out,
             num_patches as c_int,
             dim as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+/// NemoChonk/Pixtral 2x2 patch merger input: each 2x2 block's four raster
+/// patches interleaved feature-major `[p0[d], p1[d], p2[d], p3[d]]`.
+/// `patch_major` selects the wrong layout for the negative control.
+pub fn nemo_merge_patches(
+    stream: &Stream,
+    src: *const c_void,
+    dst: *mut c_void,
+    rows: usize,
+    cols: usize,
+    hidden: usize,
+    patch_major: bool,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_vision_nemo_merge(
+            src,
+            dst,
+            rows as c_int,
+            cols as c_int,
+            hidden as c_int,
+            patch_major as c_int,
             stream.as_ptr(),
         )
     })

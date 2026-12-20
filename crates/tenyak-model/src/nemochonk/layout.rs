@@ -348,11 +348,15 @@ pub(crate) fn adapt(
             unknown.join(", ")
         ));
     }
+    // Keep the vision/projector tensors in the store (unabsorbed) so the
+    // vision tower can load them lazily; the fused trunk tensors drop their
+    // source rows as before.
+    let absorbed: Vec<bool> = layout.used.clone();
     let (output, conversions) = (layout.output, layout.conversions);
     replace_with_fused(
         infos,
         index,
-        vec![true; inv.source_tensors],
+        absorbed,
         output,
         "NemoChonk tensors",
     )?;

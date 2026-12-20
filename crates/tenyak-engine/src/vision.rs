@@ -464,8 +464,30 @@ fn rope_tables(cfg: &TowerConfig, positions: &[(i32, i32)]) -> (Vec<f32>, Vec<f3
 }
 
 /// `p + bytes`, as a device pointer.
-unsafe fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
+pub(crate) unsafe fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
     (p as *mut u8).add(bytes) as *mut c_void
+}
+
+/// Require one BF16 tensor with exactly the expected shape, returning its id.
+pub(crate) fn require_bf16(
+    store: &ModelStore,
+    name: &str,
+    want: &[usize],
+) -> Result<usize, String> {
+    let t = store.require(name)?;
+    if t.dtype != Dtype::BF16 {
+        return Err(format!(
+            "{name}: dtype {:?} is not supported (expected BF16)",
+            t.dtype
+        ));
+    }
+    if t.shape != want {
+        return Err(format!(
+            "{name}: shape {:?} does not match expected {want:?}",
+            t.shape
+        ));
+    }
+    Ok(t.id)
 }
 
 // ------------------------------------------------------------- workspace
@@ -512,7 +534,7 @@ pub(crate) struct VisionWorkspace {
 const FLOOR: usize = 256;
 
 /// Allocate the next device row, keeping the owner's error context.
-fn alloc(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
+pub(crate) fn alloc(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
     cur.alloc_device(name, None).map_err(|e| match e {
         BufAllocError::Cuda { row, code } => {
             format!("alloc {what} ({} bytes): {code}", row.spec.bytes)

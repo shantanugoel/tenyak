@@ -49,7 +49,7 @@ fn driver(arch: ModelArch) -> &'static Driver {
         ModelArch::NemoChonk => &Driver {
             forward: Some(forwardcheck::run_nemochonk),
             multimodal: None,
-            vision: None,
+            vision: Some(visioncheck::run_nemo),
             graph: Some(&GraphCheck {
                 name: "nemochonk",
                 row_boundary: &[Ungraphable, Ungraphable, Ungraphable, Ungraphable, Ungraphable],

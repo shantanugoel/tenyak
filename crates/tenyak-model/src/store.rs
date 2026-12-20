@@ -166,6 +166,9 @@ pub struct StorePolicy {
     /// Additional safetensors files in the checkpoint directory to mmap and
     /// expose as `(filename, tensor_name_prefix)`.
     pub extra_files: Vec<(String, String)>,
+    /// Tensor name prefixes the background warmer skips: promoted on demand
+    /// only (NemoChonk's vision tower, so text-only requests do not pay).
+    pub lazy_markers: Vec<&'static str>,
     nemochonk: Option<NemoConfig>,
 }
 
@@ -175,11 +178,31 @@ impl StorePolicy {
         Self::from_caps(ModelArch::Qwen4Moe.caps().store, true)
     }
 
+    /// No layout adaptation and no streaming: every tensor in the directory as
+    /// named (used by the vision checks on a vision-only checkpoint).
+    pub fn identity() -> Self {
+        Self {
+            host_stream_prefixes: Vec::new(),
+            sliceable_markers: Vec::new(),
+            fuse_per_expert: false,
+            fuse_inkling_attn: false,
+            extra_files: Vec::new(),
+            lazy_markers: Vec::new(),
+            nemochonk: None,
+        }
+    }
+
     /// Derive a [`StorePolicy`] from a parsed [`ModelConfig`].
     pub fn from_config(cfg: &ModelConfig, include_mtp: bool) -> Self {
         let mut policy = Self::from_caps(cfg.caps().store, include_mtp);
         if let crate::ArchConfig::NemoChonk(nemo) = &cfg.arch {
             policy.nemochonk = Some((**nemo).clone());
+            policy.lazy_markers = vec![
+                "vision_encoder.",
+                "patch_merger.",
+                "pre_mm_projector_norm.",
+                "vision_language_adapter.",
+            ];
         }
         policy
     }
@@ -190,6 +213,7 @@ impl StorePolicy {
             sliceable_markers: caps.sliceable_markers.to_vec(),
             fuse_per_expert: caps.layout == LayoutAdapter::FusePerExpert,
             fuse_inkling_attn: caps.layout == LayoutAdapter::FuseInklingAttn,
+            lazy_markers: Vec::new(),
             nemochonk: None,
             extra_files: caps
                 .mtp_file
@@ -220,6 +244,10 @@ impl StorePolicy {
 
     pub fn is_sliceable(&self, name: &str) -> bool {
         self.sliceable_markers.iter().any(|m| name.contains(m))
+    }
+
+    pub fn is_lazy(&self, name: &str) -> bool {
+        self.lazy_markers.iter().any(|m| name.starts_with(m))
     }
 }
 
@@ -479,7 +507,9 @@ pub fn visit_residency(
 ) -> ResidencyTotals {
     let mut t = ResidencyTotals::default();
     let should_warm = |i: &TensorInfo| -> bool {
-        !policy.is_host_stream(&i.name) && (include_mtp || !is_mtp_name(&i.name))
+        !policy.is_host_stream(&i.name)
+            && !policy.is_lazy(&i.name)
+            && (include_mtp || !is_mtp_name(&i.name))
     };
     for i in infos {
         if !should_warm(i) || is_companion[i.id] {
@@ -1498,6 +1528,7 @@ impl ModelStore {
     /// toward [`ModelStore::all_resident`].
     pub fn should_warm(&self, info: &TensorInfo) -> bool {
         !self.policy.is_host_stream(&info.name)
+            && !self.policy.is_lazy(&info.name)
             && (self.include_mtp || !is_mtp_name(&info.name))
     }
 
