@@ -76,12 +76,13 @@ comes after 38.4 s ([method](README.md#mixed-load-latency-105)).
 ## Verified maximum context (4 slots)
 
 `tools/maxctx` long runs ([method](README.md#verified-maximum-context)): one long
-real-text prompt beside three streaming chats, drafter, vision and prefix store on.
+real-text prompt beside three streaming chats, drafter, vision and prefix store on. The v0.11.0 release runs
+(2026-12-21, `767864f4`); the first runs on `44986445` gave 23.28 and 15.90 GiB.
 
 | KV | `--max-len` | start (GiB) | min (GiB / phase) | coding | prompt tokens / wall (s) |
 |---|---:|---:|---:|---|---:|
-| fp8 (default) | 1M (model max) | 116.48 | **23.28** / long | dense | 728,083 / 542 |
-| bf16 | 768k (786,432) | 115.17 | **15.90** / settle | dense | 554,128 / 385 |
+| fp8 (default) | 1M (model max) | 115.64 | **22.92** / long | dense | 728,083 / 537 |
+| bf16 | 768k (786,432) | 116.42 | **16.01** / long | dense | 554,128 / 381 |
 
 The vision weights load with the first image, so a server that has seen one has
 about 3 GiB less than this table shows.

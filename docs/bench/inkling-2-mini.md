@@ -269,6 +269,17 @@ these rows are historical records.
 | bf16 | 512k (524,288) | 501ee7e | 115.66 | **11.56** / long | 2,847,910,028 | n/a | 367,141 / 386 |
 | fp8 | 896k (917,504) | 501ee7e | 115.55 | **11.90** / long | 2,643,007,628 | n/a | 646,291 / 973 |
 
+### v0.11.0 release runs (2026-12-21)
+
+Two `tools/maxctx` long runs on the release tree (`767864f4`, main after #263), 4 slots. Both were
+recommended and above the 8 GiB floor; they started about 0.9 GiB lower than the v0.10.0 runs. The 1M fp8
+minimum, 8.63 GiB, is the closest of any preset to the floor.
+
+| KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | prompt tokens / wall (s) |
+|---|---:|---|---:|---:|---:|---|---:|
+| bf16 | 512k (524,288) | 767864f4 | 116.56 | **10.83** / long | 3,025,356,940 | dense | 367,141 / 383 |
+| fp8 | 1M (model max) | 767864f4 | 116.45 | **8.63** / long | 2,848,594,060 | dense | 740,902 / 1,215 |
+
 ### v0.10.0 release runs (2026-12-18/19)
 
 Two `tools/maxctx` long runs on the release tree (`f209326c`, same tree as main `5a43f409`), 4 slots. Both

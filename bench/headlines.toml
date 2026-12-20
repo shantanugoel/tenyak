@@ -169,40 +169,40 @@ source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 1M (model ma
 measured = "c2cb4621"
 
 [nongate.headroom_qwen_fp8_bf16]
-value = "14.43"
-display = "14.4"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**" }
-measured = "a32d9028"
+value = "13.02"
+display = "13.0"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**" }
+measured = "767864f4"
 
 [nongate.headroom_qwen_fp8_fp8]
-value = "21.79"
-display = "21.8"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | f209326c | 117.36 | **21.79**" }
-measured = "f209326c"
+value = "20.91"
+display = "20.9"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| FP8 | fp8 | 1M (model max) | 767864f4 | 116.56 | **20.91**" }
+measured = "767864f4"
 
 [nongate.headroom_qwen_bf16_bf16]
-value = "9.18"
-display = "9.2"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | f209326c | 117.44 | **9.18**" }
-measured = "f209326c"
-
-[nongate.headroom_qwen_bf16_fp8]
-value = "11.16"
-display = "11.2"
-source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | f209326c | 117.36 | **11.16**" }
-measured = "f209326c"
-
-[nongate.headroom_inkling_bf16]
-value = "11.88"
-display = "11.9"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | f209326c | 117.45 | **11.88**" }
-measured = "f209326c"
-
-[nongate.headroom_inkling_fp8]
 value = "9.56"
 display = "9.6"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 1M (model max) | f209326c | 117.28 | **9.56**" }
-measured = "f209326c"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | bf16 | 320k (327,680) | 767864f4 | 116.34 | **9.56**" }
+measured = "767864f4"
+
+[nongate.headroom_qwen_bf16_fp8]
+value = "9.93"
+display = "9.9"
+source = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "| BF16 | fp8 | 576k (589,824) | 767864f4 | 116.48 | **9.93**" }
+measured = "767864f4"
+
+[nongate.headroom_inkling_bf16]
+value = "10.83"
+display = "10.8"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| bf16 | 512k (524,288) | 767864f4 | 116.56 | **10.83**" }
+measured = "767864f4"
+
+[nongate.headroom_inkling_fp8]
+value = "8.63"
+display = "8.6"
+source = { path = "docs/bench/inkling-2-mini.md", anchor = "| fp8 | 1M (model max) | 767864f4 | 116.45 | **8.63**" }
+measured = "767864f4"
 
 [nongate.qwen_ttft_fp8_cached]
 value = "0.21"
@@ -257,26 +257,26 @@ prompt_set = "32-token chat"
 [nongate.max_context_nemochonk_bf16]
 value = "768k"
 display = "768k"
-source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| bf16 | 768k (786,432) | 115.17 | **15.90** / settle | dense | 554,128 / 385 |" }
-measured = "a25146e5"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| bf16 | 768k (786,432) | 116.42 | **16.01** / long | dense | 554,128 / 381 |" }
+measured = "767864f4"
 
 [nongate.max_context_nemochonk_fp8]
 value = "1M"
 display = "1M"
-source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| fp8 (default) | 1M (model max) | 116.48 | **23.28** / long | dense | 728,083 / 542 |" }
-measured = "a25146e5"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| fp8 (default) | 1M (model max) | 115.64 | **22.92** / long | dense | 728,083 / 537 |" }
+measured = "767864f4"
 
 [nongate.headroom_nemochonk_bf16]
-value = "15.90"
-display = "15.9"
-source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| bf16 | 768k (786,432) | 115.17 | **15.90** / settle | dense | 554,128 / 385 |" }
-measured = "a25146e5"
+value = "16.01"
+display = "16.0"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| bf16 | 768k (786,432) | 116.42 | **16.01**" }
+measured = "767864f4"
 
 [nongate.headroom_nemochonk_fp8]
-value = "23.28"
-display = "23.3"
-source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| fp8 (default) | 1M (model max) | 116.48 | **23.28** / long | dense | 728,083 / 542 |" }
-measured = "a25146e5"
+value = "22.92"
+display = "22.9"
+source = { path = "docs/bench/nemochonk-nano-95b-a7b.md", anchor = "| fp8 (default) | 1M (model max) | 115.64 | **22.92**" }
+measured = "767864f4"
 
 [nongate.nemochonk_ttft_cached]
 value = "0.31"

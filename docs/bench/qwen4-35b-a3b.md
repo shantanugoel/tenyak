@@ -308,6 +308,19 @@ the 8 GiB floor (#110).
 |---|---|---:|---|---:|---:|---:|---|---:|
 | FP8 | bf16 | 640k (655,360) | a32d9028 | 117.09 | **14.43** / long | 2,637,936,968 | dense+hc | 455,879 / 236 |
 
+### v0.11.0 release runs (2026-12-21)
+
+Four `tools/maxctx` long runs on the release tree (`767864f4`, main after #263), 4 slots, vision and disk on,
+DFlash2. All four were recommended and above the 8 GiB floor. They started 0.8–1.1 GiB lower than the v0.10.0 runs,
+which accounts for most of the lower minima. BF16/bf16 320k kept dense but not HC this time.
+
+| checkpoint | KV | `--max-len` | SHA | start (GiB) | min (GiB / phase) | `R_boot` (B) | coding | prompt tokens / wall (s) |
+|---|---|---:|---|---:|---:|---:|---|---:|
+| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02** / long | 3,521,452,360 | dense+hc | 455,879 / 247 |
+| FP8 | fp8 | 1M (model max) | 767864f4 | 116.56 | **20.91** / long | 3,289,923,912 | dense+hc | 737,215 / 325 |
+| BF16 | bf16 | 320k (327,680) | 767864f4 | 116.34 | **9.56** / long | 3,413,754,696 | dense | 229,212 / 157 |
+| BF16 | fp8 | 576k (589,824) | 767864f4 | 116.48 | **9.93** / long | 3,596,404,552 | dense+hc | 410,362 / 292 |
+
 ### v0.10.0 release runs (2026-12-18/19)
 
 Four `tools/maxctx` long runs on the release tree (`f209326c`, same tree as main `5a43f409`), 4 slots, vision and disk on,
