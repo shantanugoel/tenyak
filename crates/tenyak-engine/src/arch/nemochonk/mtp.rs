@@ -549,13 +549,15 @@ enum LayerMode<'a> {
     },
 }
 
-/// Run the shared MTP layer input path (`mtp_norm_e`, `mtp_norm_h`,
-/// `mtp_linear`, `attention_norm`) and either fill only the KV/indexer rows
-/// (`Fill`) or run the whole sparse+MoE layer (`Full`).
+/// The image embedding row of the chunk's token `rel`, from its sorted splice map.
 fn image_embed_row(map: &[(usize, usize)], rel: usize) -> Option<usize> {
     map.binary_search_by_key(&rel, |&(r, _)| r).ok().map(|i| map[i].1)
 }
 
+/// Run the shared MTP layer input path (`mtp_norm_e`, `mtp_norm_h`,
+/// `mtp_linear`, `attention_norm`) and either fill only the KV/indexer rows
+/// (`Fill`) or run the whole sparse+MoE layer (`Full`).
+/// `splices` replaces token embeddings: `(row, image embedding row)`.
 #[allow(clippy::too_many_arguments)]
 fn layer_core(
     rt: &crate::runner::Runtime,

@@ -1528,6 +1528,15 @@ impl VisionArchConfig {
             Self::Nemo(v) => v.spatial_merge_size,
         }
     }
+
+    /// Patches the tower allocates for unless told otherwise.  NemoChonk's own
+    /// preprocessing keeps photos at up to 110x110 patches, so it gets them all.
+    pub fn default_max_patches(&self) -> usize {
+        match self {
+            Self::Qwen4(_) | Self::Inkling2(_) => 4096,
+            Self::Nemo(v) => v.max_grid_side() * v.max_grid_side(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1538,8 +1547,6 @@ pub struct ModelConfig {
     pub mtp: Option<Inkling2MtpConfig>,
     pub quant: QuantScheme,
     pub image_token_id: Option<u64>,
-    pub image_break_token_id: Option<u64>,
-    pub image_end_token_id: Option<u64>,
     pub video_token_id: Option<u64>,
 }
 
@@ -1827,8 +1834,6 @@ impl ModelConfig {
             mtp,
             quant,
             image_token_id,
-            image_break_token_id: None,
-            image_end_token_id: None,
             video_token_id,
         })
     }

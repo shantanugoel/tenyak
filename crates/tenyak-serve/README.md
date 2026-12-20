@@ -85,7 +85,7 @@ cargo test  --release -p tenyak-serve
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
 | `--no-vision` / `--vision` | on when the checkpoint has a tower | build the vision tower |
-| `--vision-max-patches N` | 4096 | patches the tower allocates for; a larger image or frame pair is scaled down to fit |
+| `--vision-max-patches N` | 4096 (NemoChonk: 12100, its largest image) | patches the tower allocates for; a larger image or frame pair is scaled down to fit |
 | `--no-video` | | refuse video parts even with the tower built |
 | `--video-fps X`, `--video-max-frames N`, `--video-frame-tokens N` | 2, 768, 768 | frame sampling and the per-frame-pair token cap |
 | `--no-remote-media` | | do not fetch `http(s)` media URLs |
@@ -934,9 +934,7 @@ With `--vision` the server picks the checkpoint's processor: `QwenImageProcessor
 (`preprocessor_config.json` pixel bounds, patch/merge sizes, mean/std),
 `InklingImageProcessor` (`Inkling2ImageProcessor`), or `NemoChonkImageProcessor`
 (Mistral Common's resize, CLIP normalisation and patch packing, with the
-`vision_encoder` geometry from `params.json`). The processor cap
-`--vision-max-patches` applies to Qwen and Inkling; NemoChonk refuses an image
-whose patch grid exceeds it rather than scaling it down. Servers sniff the
+`vision_encoder` geometry from `params.json`). Servers sniff the
 bytes rather than trusting the media type, decode PNG or JPEG
 (`tenyak_engine::imageproc` / `tenyak_engine::jpeg`), apply EXIF orientation
 (JPEG `APP1`, PNG `eXIf`),

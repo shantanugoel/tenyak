@@ -160,7 +160,7 @@ tenyak-serve --model M --drafter mtp
 | option | default | what it does |
 |---|---|---|
 | `--no-vision` | | skip the vision tower (saves ~1 GB); media parts are refused |
-| `--vision-max-patches N` | 4096 | larger images and frames are scaled down to fit |
+| `--vision-max-patches N` | 4096 (NemoChonk: 12100) | larger images and frames are scaled down to fit |
 | `--no-video` | | refuse video parts |
 | `--video-fps X` / `--video-max-frames N` | 2 / 768 | frame sampling |
 | `--video-frame-tokens N` | 768 | tokens per frame pair, at most |

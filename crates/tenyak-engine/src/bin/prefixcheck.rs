@@ -978,6 +978,13 @@ fn main() {
     } else {
         PrefixConfig::default()
     };
+    // the break/end markers of NemoChonk's image rows
+    let image_rows = match &cfg.vision {
+        Some(tenyak_model::VisionArchConfig::Nemo(v)) => {
+            Some([v.image_break_token_id, v.image_end_token_id])
+        }
+        _ => None,
+    };
     // text: avoid image/video/eos special markers in synthetic tiny-model text
     let text = |seed: usize, len: usize| -> Vec<u32> {
         if tiny {
@@ -991,8 +998,7 @@ fn main() {
                     let special = |v: u32| {
                         image_token == Some(v as u64)
                             || video_token == Some(v as u64)
-                            || cfg.image_break_token_id == Some(v as u64)
-                            || cfg.image_end_token_id == Some(v as u64)
+                            || image_rows.is_some_and(|r| r.contains(&(v as u64)))
                             || eos_tokens.contains(&v)
                     };
                     if (t as usize) < vocab && !special(t) {

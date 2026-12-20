@@ -323,9 +323,9 @@ impl NemoConfig {
                     .into(),
             ));
         }
-        let (vision, image_token_id, image_break_token_id, image_end_token_id) =
+        let (vision, image_token_id) =
             if p["vision_encoder"].is_null() {
-                (None, None, None, None)
+                (None, None)
             } else {
                 let mut vc: crate::config::NemoVisionConfig =
                     serde_json::from_value(p["vision_encoder"].clone())
@@ -335,12 +335,8 @@ impl NemoConfig {
                 if vc.num_hidden_layers != cfg.vision_layers {
                     return Err(fail("NemoChonk vision_encoder layer count mismatch".into()));
                 }
-                let ids = (
-                    Some(vc.image_token_id),
-                    Some(vc.image_break_token_id),
-                    Some(vc.image_end_token_id),
-                );
-                (Some(VisionArchConfig::Nemo(vc)), ids.0, ids.1, ids.2)
+                let image_token_id = vc.image_token_id;
+                (Some(VisionArchConfig::Nemo(vc)), Some(image_token_id))
             };
         Ok(ModelConfig {
             common: CommonTextConfig {
@@ -359,8 +355,6 @@ impl NemoConfig {
             vision,
             mtp: None,
             image_token_id,
-            image_break_token_id,
-            image_end_token_id,
             video_token_id: None,
         })
     }

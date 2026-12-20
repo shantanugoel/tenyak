@@ -116,12 +116,30 @@ impl NemoChonkImageProcConfig {
     }
 
     /// `ImageEncoder._image_to_num_tokens`: `(width_tokens, height_tokens)` in
-    /// merged-token cells.
+    /// merged-token cells.  An image over `max_patches` gets a smaller
+    /// `max_image_size`, one cell at a time, until its grid fits.
     pub fn token_grid(&self, width: u32, height: u32) -> Result<(u32, u32), String> {
+        let cell = self.cell_size();
+        let limit = self.max_patches.map_or(u64::MAX, |p| p as u64);
+        let merge = self.spatial_merge_size as u64 * self.spatial_merge_size as u64;
+        let mut side = self.max_image_size.min(width.max(height).max(cell));
+        loop {
+            let (w, h) = self.token_grid_within(width, height, side)?;
+            if w as u64 * h as u64 * merge <= limit {
+                return Ok((w, h));
+            }
+            if side <= cell {
+                return Err(format!("no image fits the vision tower's {limit} patches"));
+            }
+            side = side.saturating_sub(cell).max(cell);
+        }
+    }
+
+    fn token_grid_within(&self, width: u32, height: u32, side: u32) -> Result<(u32, u32), String> {
         if width == 0 || height == 0 {
             return Err("image has a zero dimension".to_string());
         }
-        let max_side = self.max_image_size as f64;
+        let max_side = side as f64;
         let ratio = (height as f64 / max_side).max(width as f64 / max_side);
         let (w, h) = if ratio > 1.0 {
             let w = round_half_even(width as f64 / ratio).max(1);
@@ -312,14 +330,6 @@ pub fn process_rgb(
     let (dst_w, dst_h) = cfg.resized_size(rgb.width, rgb.height)?;
     let grid = cfg.patch_grid(rgb.width, rgb.height)?;
     let patches = cfg.rows_for(grid);
-    if let Some(limit) = cfg.max_patches {
-        if patches > limit {
-            return Err(format!(
-                "image grid {}x{} ({patches} patches) exceeds the vision tower's {limit} patches",
-                grid[1], grid[2]
-            ));
-        }
-    }
     let src: Vec<f32> = rgb.data.iter().map(|&v| v as f32).collect();
     let resized = resize_area_rgb_f32(&src, rgb.width, rgb.height, dst_w, dst_h);
 
@@ -408,13 +418,18 @@ mod tests {
     }
 
     #[test]
-    fn max_patches_guard_is_enforced() {
-        let cfg = NemoChonkImageProcConfig {
-            max_patches: Some(3),
-            ..Default::default()
+    fn images_over_max_patches_are_scaled_down() {
+        let grid = |max_patches, w, h| {
+            NemoChonkImageProcConfig { max_patches, ..Default::default() }.patch_grid(w, h)
         };
-        let img = RgbImage::new(28, 28, vec![0u8; 28 * 28 * 3]).unwrap();
-        let err = process_rgb(&img, &cfg).unwrap_err();
-        assert!(err.contains("exceeds the vision tower"), "{err}");
+        // the largest image of the reference, and a limit it just fits
+        assert_eq!(grid(None, 4032, 3024).unwrap(), [1, 84, 110]);
+        assert_eq!(grid(Some(84 * 110), 4032, 3024).unwrap(), [1, 84, 110]);
+        // over the limit: smaller, same shape, close to the limit
+        assert_eq!(grid(Some(4096), 4032, 3024).unwrap(), [1, 54, 72]);
+        // under the limit: untouched
+        assert_eq!(grid(Some(4096), 640, 480).unwrap(), grid(None, 640, 480).unwrap());
+        assert_eq!(grid(Some(4), 5000, 1).unwrap(), [1, 2, 2]);
+        assert!(grid(Some(3), 28, 28).unwrap_err().contains("no image fits"));
     }
 }

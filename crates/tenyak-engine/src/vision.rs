@@ -721,12 +721,7 @@ pub fn splice_image_embeddings_device(
             embeds.bytes()
         ));
     }
-    if positions.iter().any(|&p| (p + 1) * hidden * 2 > dst.bytes()) {
-        let p = positions
-            .iter()
-            .find(|&&p| (p + 1) * hidden * 2 > dst.bytes())
-            .copied()
-            .unwrap();
+    if let Some(p) = positions.iter().find(|&&p| (p + 1) * hidden * 2 > dst.bytes()) {
         return Err(format!("splice: position {p} is outside the embedding buffer"));
     }
     unsafe { splice_image_embeddings_device_ptr(stream, embeds.as_ptr(), positions, dst.as_ptr(), hidden) }
