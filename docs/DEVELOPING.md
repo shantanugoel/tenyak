@@ -634,7 +634,7 @@ growth from rel ~1e-5).
 | `tools/oracle/tiny-model*`, `tools/oracle/tiny-inkling2`, `tools/oracle/goldens/` | tiny test models and their HF goldens | yes |
 | `tools/oracle/requirements.lock` | the oracle venv's exact packages | yes |
 | `refdata/` | third-party prompts (`prompts/`), real-checkpoint goldens (`oracle/`, `mm/`), image corpora, tokenizer references, upstream modeling code, the oracle venv | no (~6 GB) |
-| `refdata/nemochonk/` | NemoChonk's tiny MTP model (`tiny-mtp/`; `tiny/` is kept for older references), the vision-tower tiny model (`tiny-vision/`), their combined trunk+MTP+vision serving fixture with a byte-level tokenizer (`tiny-vision-mtp/`), and the values captured from Mistral's fork on the real weights (`real/`, `real2/`); made by [`tools/oracle/nemochonk`](../tools/oracle/nemochonk/README.md); the gate's `fast` stage needs `tiny-mtp/`, `tiny-vision/` and `tiny-vision-mtp/` | no |
+| `refdata/nemochonk/` | NemoChonk's tiny MTP model (`tiny-mtp/`), the vision-tower tiny model (`tiny-vision/`), their combined trunk+MTP+vision serving fixture with a byte-level tokenizer (`tiny-vision-mtp/`), and the values captured from Mistral's fork on the real weights (`real/`, `real2/`); made by [`tools/oracle/nemochonk`](../tools/oracle/nemochonk/README.md); the gate's `fast` stage needs `tiny-mtp/`, `tiny-vision/` and `tiny-vision-mtp/` | no |
 | `refdata/imgproc-work/inkling2/` | Inkling image-processor goldens the `--lib` test compares bit for bit (see below) | no (~7.4 MB) |
 | `tmp/` | scratch: logs, locks, gate runs, profiles | no |
 

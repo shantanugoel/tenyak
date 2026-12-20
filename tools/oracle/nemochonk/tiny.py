@@ -2,7 +2,7 @@
 
 Usage::
 
-    refdata/venv-oracle/bin/python -m tools.oracle.nemochonk.tiny --out refdata/nemochonk/tiny
+    refdata/venv-oracle/bin/python -m tools.oracle.nemochonk.tiny
     refdata/venv-oracle/bin/python -m tools.oracle.nemochonk.tiny --check
 
 The checkpoint mimics the published Mistral consolidated layout (``params.json``
@@ -2326,7 +2326,7 @@ def run_check() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", default="refdata/nemochonk/tiny", help="output checkpoint/golden directory")
+    parser.add_argument("--out", default="refdata/nemochonk/tiny-mtp", help="output checkpoint/golden directory")
     parser.add_argument("--seed", type=int, default=TINY_SEED)
     parser.add_argument("--check", action="store_true", help="run self-checks and exit")
     args = parser.parse_args(argv)

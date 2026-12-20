@@ -4,31 +4,18 @@
 
 Run these commands from the repository root with the oracle's PyTorch and
 safetensors environment. The generator writes the tiny consolidated checkpoint
-and forward goldens under `refdata/nemochonk/tiny`.
+and forward goldens under `refdata/nemochonk/tiny-mtp`: `mtp.safetensors` holds
+the drafter values (prefill over the prompt, three draft steps per decode
+position, and a 1-of-3 partial-acceptance round with the cache state after
+rollback and the next round).
 
 ```bash
 tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py
 tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py --check
 tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/load_reference.py \
-    refdata/nemochonk/tiny tmp/nemo-tiny-reference
-tools/gpu --exclusive target/release/storecheck refdata/nemochonk/tiny \
+    refdata/nemochonk/tiny-mtp tmp/nemo-tiny-reference
+tools/gpu --exclusive target/release/storecheck refdata/nemochonk/tiny-mtp \
     --reference tmp/nemo-tiny-reference
-```
-
-The MTP-extended oracle writes to `refdata/nemochonk/tiny-mtp` (do not overwrite
-`refdata/nemochonk/tiny`). Its checkpoint shard and the trunk `forward`/`decode`
-goldens are byte-identical to `refdata/nemochonk/tiny`; `mtp.safetensors` holds
-the drafter values: prefill over the prompt, three draft steps per decode
-position, and a 1-of-3 partial-acceptance round with the cache state after
-rollback and the next round.
-
-```bash
-tools/quiet refdata/venv-oracle/bin/python tools/oracle/nemochonk/tiny.py \
-    --out refdata/nemochonk/tiny-mtp
-sha256sum refdata/nemochonk/tiny/consolidated-00001-of-00001.safetensors \
-    refdata/nemochonk/tiny-mtp/consolidated-00001-of-00001.safetensors \
-    refdata/nemochonk/tiny/goldens/{fp32,served}/{forward,decode}.safetensors \
-    refdata/nemochonk/tiny-mtp/goldens/{fp32,served}/{forward,decode}.safetensors
 ```
 
 The CPU-only real-weight MTP check validates every `mtp_*` tensor name, shape,
