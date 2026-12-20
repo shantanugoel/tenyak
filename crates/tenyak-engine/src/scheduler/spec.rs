@@ -306,8 +306,6 @@ impl Scheduler {
     /// One speculative step for `live[i]` (see [`Scheduler::set_speculative`]).
     pub(super) fn spec_step(&mut self, i: usize, report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos();
-        let caps = self.engine.drafter_caps();
-        let adaptive = self.spec_planned;
         let left = {
             let seq = &self.live[i];
             seq.max_new_tokens - seq.generated.len()
@@ -316,9 +314,8 @@ impl Scheduler {
         let cols = self.live[i].draft_cols(&policy, false);
         let slot = self.live[i].slot;
         let token = *self.live[i].generated.last().expect("decoder has a token");
-        let room = self.engine.max_len().saturating_sub(self.engine.seq_len(slot));
-        let k_cap = if adaptive { caps.max_k } else { self.spec_k };
-        let k = k_cap.min(left - 1).min(room.saturating_sub(2));
+        let k_cap = if self.spec_planned { self.engine.drafter_caps().max_k } else { self.spec_k };
+        let k = k_cap.min(left - 1);
 
         // ---- prompt lookup: a draft from this request's own history ---------
         let cfg = self.lookup_cfg;
@@ -336,9 +333,8 @@ impl Scheduler {
             }
         }
         // ---- the model's draft ------------------------------------------------
-        let model = if adaptive {
-            self.engine
-                .drafter_draft_one_planned(slot, token, k, cols, spec_calib())?
+        let model = if self.spec_planned {
+            self.engine.drafter_draft_one_planned(slot, token, k, cols, spec_calib())?
         } else {
             self.engine.drafter_draft_one(slot, token, k, cols)?
         };

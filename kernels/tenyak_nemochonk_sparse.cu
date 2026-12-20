@@ -295,22 +295,13 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
         }
         __syncthreads();
         if (tid < nc) {
-            if constexpr (BK <= 64) {
+            constexpr int Unroll = BK <= 64 ? BK : 8;
+#pragma unroll Unroll
+            for (int c = 0; c < BK; ++c) {
+                const float wv = ty_to_f(sw[tid][c]);
 #pragma unroll
-                for (int c = 0; c < BK; ++c) {
-                    const float wv = ty_to_f(sw[tid][c]);
-#pragma unroll
-                    for (int r = 0; r < MR; ++r)
-                        sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
-                }
-            } else {
-#pragma unroll 8
-                for (int c = 0; c < BK; ++c) {
-                    const float wv = ty_to_f(sw[tid][c]);
-#pragma unroll
-                    for (int r = 0; r < MR; ++r)
-                        sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
-                }
+                for (int r = 0; r < MR; ++r)
+                    sum[r] = fmaf(ty_to_f(sx[r][c]), wv, sum[r]);
             }
         }
         __syncthreads();
@@ -320,93 +311,12 @@ __global__ __launch_bounds__(Threads) void k_nemo_bf16_linear_serial(
             out[(size_t)(m0 + r) * N + n0 + tid] = ty_to_b(sum[r]);
     }
 }
-// One block per row: four warps quantise q per (row, head) and one warp does
-// the k LayerNorm -> bf16 -> FP8 row.
-__global__ __launch_bounds__(160) void k_nemo_indexer_prep(
-    const bf16 *__restrict__ q_lin, const bf16 *__restrict__ kw_lin,
-    const bf16 *__restrict__ k_norm_w, const bf16 *__restrict__ k_norm_b,
-    uint8_t *__restrict__ q_fp8, float *__restrict__ scaled_w,
-    uint8_t *__restrict__ index_rows) {
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const bf16 *kw = kw_lin + (size_t)r * 132;
-    if (warp < IdxHeads) {
-        const bf16 *qr = q_lin + (size_t)r * (IdxHeads * IdxD) + warp * IdxD;
-        const uint2 raw = *reinterpret_cast<const uint2 *>(qr + lane * 4);
-        const __nv_bfloat162 *p = reinterpret_cast<const __nv_bfloat162 *>(&raw);
-        float v[4];
-        const float2 a = __bfloat1622float2(p[0]);
-        const float2 b = __bfloat1622float2(p[1]);
-        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
-        float amax = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(v[i]));
-        amax = warp_max(amax);
-        const uint32_t sb = pow2_scale_bits(amax);
-        const float scale = __uint_as_float(sb);
-        const float inv = inv_scale_of(sb);
-        const uint32_t out = e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
-        uint8_t *dst = q_fp8 + (size_t)r * (IdxHeads * IdxD) + warp * IdxD + lane * 4;
-        *reinterpret_cast<uint32_t *>(dst) = out;
-        if (lane == 0) {
-            const float wraw = ty_to_f(kw[IdxD + warp]);
-            scaled_w[(size_t)r * IdxHeads + warp] = wraw * scale * WeightScale;
-        }
-    } else if (warp == IdxHeads) {
-        float vals[8];
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) vals[i] = ty_to_f(kw[i * 16 + lane]);
-        } else {
-            for (int i = 0; i < 8; ++i) vals[i] = 0.f;
-        }
-        float sum = 0.f;
-        if (lane < 16)
-            for (int i = 0; i < 8; ++i) sum = __fadd_rn(sum, vals[i]);
-        const float total = reduce_v4u4_lane(sum, lane);
-        const float mean = __fdiv_rn(total, (float)IdxD);
-        float var = 0.f;
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) {
-                const float d = __fsub_rn(vals[i], mean);
-                var = __fadd_rn(var, __fmul_rn(d, d));
-            }
-        }
-        const float vsum = reduce_v4u4_lane(var, lane);
-        const float inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(vsum, (float)IdxD), 1e-6f)));
-        float y[8];
-        float amax = 0.f;
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) {
-                const int idx = i * 16 + lane;
-                const float d = __fsub_rn(vals[i], mean);
-                const float n = __fmul_rn(__fmul_rn(d, inv), ty_to_f(k_norm_w[idx]));
-                y[i] = bf16_round(__fadd_rn(n, ty_to_f(k_norm_b[idx])));
-                amax = fmaxf(amax, fabsf(y[i]));
-            }
-        }
-        amax = warp_max(amax);
-        const uint32_t sb = pow2_scale_bits(amax);
-        const float invs = inv_scale_of(sb);
-        uint8_t *row = index_rows + (size_t)r * IndexRow;
-        if (lane < 16) {
-            for (int i = 0; i < 8; ++i) {
-                const int idx = i * 16 + lane;
-                const float qv = fminf(fmaxf(y[i] * invs, -448.f), 448.f);
-                row[idx] = (uint8_t)__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3);
-            }
-            if (lane == 0) *reinterpret_cast<float *>(row + IdxD) = __uint_as_float(sb);
-        }
-    }
-}
 
-// Fill-only: the k half of indexer_prep (LayerNorm -> bf16 -> FP8 row), no query.
-__global__ __launch_bounds__(32) void k_nemo_indexer_prep_k(
-    const bf16 *__restrict__ kw_lin, const bf16 *__restrict__ k_norm_w,
-    const bf16 *__restrict__ k_norm_b, uint8_t *__restrict__ index_rows) {
-    const int r = blockIdx.x;
-    const int lane = threadIdx.x;
-    const bf16 *kw = kw_lin + (size_t)r * 132;
+// The k LayerNorm -> bf16 -> FP8 indexer row, done by one warp.
+__device__ __forceinline__ void indexer_key_row(const bf16 *__restrict__ kw,
+                                                const bf16 *__restrict__ k_norm_w,
+                                                const bf16 *__restrict__ k_norm_b,
+                                                uint8_t *__restrict__ row, int lane) {
     float vals[8];
     if (lane < 16) {
         for (int i = 0; i < 8; ++i) vals[i] = ty_to_f(kw[i * 16 + lane]);
@@ -441,7 +351,6 @@ __global__ __launch_bounds__(32) void k_nemo_indexer_prep_k(
     amax = warp_max(amax);
     const uint32_t sb = pow2_scale_bits(amax);
     const float invs = inv_scale_of(sb);
-    uint8_t *row = index_rows + (size_t)r * IndexRow;
     if (lane < 16) {
         for (int i = 0; i < 8; ++i) {
             const int idx = i * 16 + lane;
@@ -450,6 +359,52 @@ __global__ __launch_bounds__(32) void k_nemo_indexer_prep_k(
         }
         if (lane == 0) *reinterpret_cast<float *>(row + IdxD) = __uint_as_float(sb);
     }
+}
+
+// One block per row: four warps quantise q per (row, head) and one warp does
+// the k LayerNorm -> bf16 -> FP8 row.
+__global__ __launch_bounds__(160) void k_nemo_indexer_prep(
+    const bf16 *__restrict__ q_lin, const bf16 *__restrict__ kw_lin,
+    const bf16 *__restrict__ k_norm_w, const bf16 *__restrict__ k_norm_b,
+    uint8_t *__restrict__ q_fp8, float *__restrict__ scaled_w,
+    uint8_t *__restrict__ index_rows) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const bf16 *kw = kw_lin + (size_t)r * 132;
+    if (warp < IdxHeads) {
+        const bf16 *qr = q_lin + (size_t)r * (IdxHeads * IdxD) + warp * IdxD;
+        const uint2 raw = *reinterpret_cast<const uint2 *>(qr + lane * 4);
+        const __nv_bfloat162 *p = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+        float v[4];
+        const float2 a = __bfloat1622float2(p[0]);
+        const float2 b = __bfloat1622float2(p[1]);
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(v[i]));
+        amax = warp_max(amax);
+        const uint32_t sb = pow2_scale_bits(amax);
+        const float scale = __uint_as_float(sb);
+        const float inv = inv_scale_of(sb);
+        const uint32_t out = e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+        uint8_t *dst = q_fp8 + (size_t)r * (IdxHeads * IdxD) + warp * IdxD + lane * 4;
+        *reinterpret_cast<uint32_t *>(dst) = out;
+        if (lane == 0) {
+            const float wraw = ty_to_f(kw[IdxD + warp]);
+            scaled_w[(size_t)r * IdxHeads + warp] = wraw * scale * WeightScale;
+        }
+    } else if (warp == IdxHeads) {
+        indexer_key_row(kw, k_norm_w, k_norm_b, index_rows + (size_t)r * IndexRow, lane);
+    }
+}
+
+// Fill-only: the k row of indexer_prep, for rows whose query never runs.
+__global__ __launch_bounds__(32) void k_nemo_indexer_prep_k(
+    const bf16 *__restrict__ kw_lin, const bf16 *__restrict__ k_norm_w,
+    const bf16 *__restrict__ k_norm_b, uint8_t *__restrict__ index_rows) {
+    const size_t r = blockIdx.x;
+    indexer_key_row(kw_lin + r * 132, k_norm_w, k_norm_b, index_rows + r * IndexRow, threadIdx.x);
 }
 
 // One block (128 threads) per row: FP8 KV row uses four warps, one per

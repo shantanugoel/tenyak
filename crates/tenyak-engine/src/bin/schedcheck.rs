@@ -323,7 +323,10 @@ fn main() {
             let mut eng = Some(checkkit::build(checkkit::options(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine"));
             let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
                 let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
-                sc.set_speculative(spec as usize);
+                // the drafter's default depth, fixed or planned per step
+                if !spec {
+                    sc.set_speculative(0);
+                }
                 assert_eq!(sc.speculative() > 0, spec, "{} speculation was not enabled", caps.name);
                 let hooks: Option<Box<dyn RequestHooks>> = if sampled {
                     Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15, temp: 1.5 }))

@@ -322,19 +322,13 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
                 x[s * h + i] = xv[s];
             }
         }
-        float av = 0.f;
-#pragma unroll
-        for (int s = 0; s < Streams; ++s)
-            av = __fadd_rn(av, __fmul_rn(a[s], ty_to_f(xv[s])));
+        const float av = residual_mix(xv, a, 1);
         if (first.mix) first.mix[row + i] = av;
         const bf16 ar = ty_to_b(av);
         sa[i] = ar;
         sum_a = fmaf(ty_to_f(ar), ty_to_f(ar), sum_a);
         if constexpr (Read2) {
-            float bv = 0.f;
-#pragma unroll
-            for (int s = 0; s < Streams; ++s)
-                bv = __fadd_rn(bv, __fmul_rn(b[s], ty_to_f(xv[s])));
+            const float bv = residual_mix(xv, b, 1);
             if (second.mix) second.mix[row + i] = bv;
             const bf16 br = ty_to_b(bv);
             sb[i] = br;
@@ -364,22 +358,16 @@ __global__ void nemo_residual(bf16 *streams, const bf16 *write_logit, const bf16
     }
     const float ra = rsqrtf(sum_a / h + 1e-5f);
     const float rb = Read2 ? rsqrtf(sum_b / h + 1e-5f) : 0.f;
+    auto norm = [&](int i) {
+        first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
+        if constexpr (Read2)
+            second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
+    };
     if constexpr (H > 0) {
 #pragma unroll
-        for (int k = 0; k < H; k += ResidualThreads) {
-            const int i = k + tid;
-            first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
-            if constexpr (Read2) {
-                second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
-            }
-        }
+        for (int i = 0; i < H; i += ResidualThreads) norm(i + tid);
     } else {
-        for (int i = tid; i < h; i += ResidualThreads) {
-            first.out[row + i] = ty_to_b(ty_to_f(sa[i]) * ra * ty_to_f(first.weight[i]));
-            if constexpr (Read2) {
-                second.out[row + i] = ty_to_b(ty_to_f(sb[i]) * rb * ty_to_f(second.weight[i]));
-            }
-        }
+        for (int i = tid; i < h; i += ResidualThreads) norm(i);
     }
 }
 
@@ -1112,11 +1100,6 @@ __global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_add_norm(
         outrow[i] = ty_to_b(ty_to_f(xn) * ty_to_f(weight[i]));
     }
 }
-__device__ __forceinline__ uint32_t nemo_ordered_u32(float v) {
-    const uint32_t u = __float_as_uint(v);
-    const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
-    return u ^ mask;
-}
 
 __device__ __forceinline__ unsigned long long nemo_warp_max64(unsigned long long v) {
 #pragma unroll
@@ -1148,7 +1131,7 @@ __global__ __launch_bounds__(128) void k_nemo_router_topk(
     for (int e = tid; e < E; e += 128) {
         const float sg = 1.0f / (1.0f + expf(-lr[e]));
         const float score = (bias != nullptr) ? (sg + bias[e]) : sg;
-        key[nl] = ((unsigned long long)nemo_ordered_u32(score) << 32) |
+        key[nl] = ((unsigned long long)nemo::sortable_key(score) << 32) |
                   (unsigned long long)(unsigned)(~e);
         used[nl] = false;
         ++nl;
