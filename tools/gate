@@ -827,7 +827,13 @@ def _project(c):
     need(isinstance(ti.get("tokenizer"), str) and ti["tokenizer"], "tiny.inkling.tokenizer",
          "the gate's tiny Inkling recipes need it")
     need("default" in tn["paths"], "tiny.nemochonk.paths.default", "the gate's tiny recipes need it")
+    need("vision" in tn["paths"], "tiny.nemochonk.paths.vision", "the gate's tiny vision recipes need it")
+    need("vision_tower" in tn["paths"], "tiny.nemochonk.paths.vision_tower", "the gate's tiny vision recipes need it")
     need("served" in tn["goldens"], "tiny.nemochonk.goldens.served", "the gate's tiny recipes need it")
+    need("vision" in tn["goldens"], "tiny.nemochonk.goldens.vision", "the gate's tiny vision recipes need it")
+    need("vision_fp32" in tn["goldens"], "tiny.nemochonk.goldens.vision_fp32", "the gate's tiny vision recipes need it")
+    need(isinstance(tn.get("tokenizer"), str) and tn["tokenizer"], "tiny.nemochonk.tokenizer",
+         "the gate's tiny NemoChonk serve smoke needs it")
     oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
     oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc", "forward_fp32", "forward_bf16"))
 
@@ -1191,13 +1197,23 @@ INK_TINY_LOGPROB_PATTERN = need_lines_no(
     rf"^ok   CONTROL: allowed to take the hit, it resumes and the reused rows have no logprobs: cached [1-9]\d*, [1-9]\d* positions without logprobs$",
     end=r"^logprobcheck: PASS$",
     forbid=(r"^FAIL",))
-SERVE_SMOKE_PATTERN = need_lines_no(
+SERVE_SMOKE_LINES = (
     r"^ok   smoke: tenyak-serve ready",
+    r"^ok   smoke: /v1/models reports the model and max_model_len: status 200, ",
     r"^ok   smoke: streamed chat \[DONE\]",
     r"^ok   smoke: streamed chat has chunks and a finish_reason",
     r"^ok   smoke: usage\.completion_tokens >= 1",
     r"^ok   smoke: /metrics parses strictly and counts the request",
     r"^ok   smoke: SIGTERM exits 0",
+)
+SERVE_SMOKE_PATTERN = need_lines_no(
+    *SERVE_SMOKE_LINES,
+    end=r"^serve_e2e smoke: PASS$",
+    forbid=(r"^FAIL",))
+SERVE_SMOKE_VISION_PATTERN = need_lines_no(
+    *SERVE_SMOKE_LINES,
+    r"^ok   smoke: image chat accepted: status 200, prompt_tokens [1-9]\d{2,}, completion_tokens [1-9]\d*$",
+    r"^ok   smoke: streamed image chat \[DONE\]: status 200, [1-9]\d* chunks, finish_reasons \[.*\], completion_tokens [1-9]\d*$",
     end=r"^serve_e2e smoke: PASS$",
     forbid=(r"^FAIL",))
 
@@ -1222,7 +1238,7 @@ NEMO_SCHED_INV_PATTERN = need_lines_no(
     r"^invariants: all sections passed$",
     end=r"^schedcheck: PASS$",
     forbid=(r"^FAIL",))
-NEMO_PREFIX_PATTERN = need_lines_no(
+NEMO_PREFIX_LINES = (
     r"^cancelled mid-prefill after [1-9]\d* of \d+ tokens \(resumed at \d+\): slot holds [1-9]\d* tokens, equal to the fed prompt prefix$",
     r"^first prompt: prompt \d+ tokens, miss$",
     r"^same prompt again: prompt \d+ tokens, resumed at \d+ \(prompt tail\), 12 logits rows bit-identical to the cold run split there$",
@@ -1253,7 +1269,35 @@ NEMO_PREFIX_PATTERN = need_lines_no(
     r"^MTP k=3: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
     r"^MTP k=1 sampled: 4 hits, MTP head in step after 4 \(0 with a stale row\)$",
     r"^MTP k=1 sampled: 5 of 5 requests \(after hits\) identical to plain decoding \(\d+ speculative steps, \d+ drafts accepted\)$",
+)
+NEMO_PREFIX_PATTERN = need_lines_no(
+    *NEMO_PREFIX_LINES,
     end=r"^prefixcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_VISION_PREFIX_PATTERN = need_lines_no(
+    *NEMO_PREFIX_LINES,
+    r"^image A: common prefix \d+ of \d+, resumed at \d+ \(first placeholder at \d+\), bit-identical to the cold run$",
+    r"^image B, same text: common prefix \d+ of \d+, resumed at \d+ \(first placeholder at \d+\), bit-identical to the cold run$",
+    r"^image with MTP k=3: output identical to plain decoding \(\d+ speculative steps, draft tokens accepted \d+ of \d+, logits rows identical\)$",
+    end=r"^prefixcheck: PASS$",
+    forbid=(r"^FAIL",))
+NEMO_VISIONCHECK_PATTERN = need_lines_no(
+    r"^nemochonk vision tower: 2 layers, hidden 128, heads 4, head_dim 32, patch 14, merge 2, cases ",
+    r"^checked 200 fields in 6 case\(s\) against the fp32 goldens; 0 failed$",
+    r"^device output \(encode_into / encode_into_ptr\) on \w+: identical to encode\(\)$",
+    r"^  patch-major merge \([^)]+\): rejected \(ok\), worst ",
+    r"^  swapped h/w RoPE \([^)]+\): rejected \(ok\), worst ",
+    r"^  cross-image attention \(batch_pair\): rejected \(ok\), worst ",
+    end=r"^visioncheck \(nemochonk\): PASS$",
+    forbid=(r"^.*FAIL",))
+NEMO_VISIONFWD_PATTERN = need_lines_no(
+    r"^nemochonk visionfwd: case batch_pair, 2 image\(s\), 12 tokens \(4 \[IMG\]\), hidden 128$",
+    r"^rows changed: 4 expected; 0 placeholders left untouched, 0 text rows modified$",
+    r"^image rows matching the tower's output bit for bit: 4 of 4 \(worst abs diff 0\.000e0\)$",
+    r"^placeholder-count mismatch rejected: ",
+    r"^forward with images and no tower rejected: ",
+    r"^max image: grid \[1, 110, 110\], 12100 patches, 3085 prompt tokens, 3025 \[IMG\] tokens: forward ok$",
+    end=r"^PASS$",
     forbid=(r"^FAIL",))
 NEMO_FAULTS_PATTERN = need_lines_no(
     r"^faults: sizes: snapshot [1-9]\d* B, row64 [1-9]\d* B, store1 [1-9]\d* B, store2 [1-9]\d* B, long \d+, pool5 [1-9]\d* B, disk [1-9]\d* B$",
@@ -1289,7 +1333,9 @@ NEMO_DETAIL = {"sched": r"^(scheduler: .*)$", "sched_inv": r"^(invariants: seed 
                "prefix": r"^(\d+ hits checked against cold references)$",
                "faults": r"^(faults: all 7 sections passed)$",
                "fork": r"^(n=6 on 4 slots, prefix cache on: .*)$",
-               "batch": r"^(batchcheck: PASS .*)$"}
+               "batch": r"^(batchcheck: PASS .*)$",
+               "vision": r"^(checked \d+ fields in \d+ case\(s\) against the fp32 goldens; 0 failed)$",
+               "visionfwd": r"^(image rows matching the tower's output bit for bit: \d+ of \d+.*)$"}
 
 # ---- required files, and the test that fails without each ------------------
 # `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
@@ -1350,7 +1396,9 @@ NEEDS = {
              _P["TINY_INKLING_TABLE"]["goldens"]["fp32"], _P["TINY_INKLING_TABLE"]["goldens"]["bf16"],
              _P["TINY_INKLING_TABLE"]["goldens"]["decode_fp32"],
              _P["TINY_INKLING_TABLE"]["goldens"]["decode_bf16"],
-             TINY_NEMO_TABLE["paths"]["default"], TINY_NEMO_TABLE["goldens"]["served"]],
+             TINY_NEMO_TABLE["paths"]["default"], TINY_NEMO_TABLE["goldens"]["served"],
+             TINY_NEMO_TABLE["paths"]["vision"], TINY_NEMO_TABLE["paths"]["vision_tower"],
+             TINY_NEMO_TABLE["goldens"]["vision"], TINY_NEMO_TABLE["goldens"]["vision_fp32"]],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL, NEMO_MODEL],
     "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
                 _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
@@ -2398,6 +2446,27 @@ class Gate:
             check(f"batchcheck tiny NemoChonk, {dt} KV",
                   [f"{T}/batchcheck", N, "--lens", "5,1,7,3", "--control", "--isolation"],
                   BATCH_INK_PATTERN, engine=kv, detail_re=NEMO_DETAIL["batch"])
+        # NemoChonk's vision tower and token-side splice against the tiny vision goldens,
+        # and the combined tiny trunk+MTP+vision model through prefixcheck and serve smoke
+        VN, VG = TINY_NEMO_TABLE["paths"]["vision"], TINY_NEMO_TABLE["paths"]["vision_tower"]
+        VGG, VGF = TINY_NEMO_TABLE["goldens"]["vision"], TINY_NEMO_TABLE["goldens"]["vision_fp32"]
+        check("visioncheck tiny NemoChonk", [f"{T}/visioncheck", VG, VGG, "--neg-control"],
+              NEMO_VISIONCHECK_PATTERN, detail_re=NEMO_DETAIL["vision"])
+        check("visionfwd tiny NemoChonk",
+              [f"{T}/visionfwd", VN, VGF, "--case", "batch_pair", "--max-image"],
+              NEMO_VISIONFWD_PATTERN, detail_re=NEMO_DETAIL["visionfwd"])
+        for dt in ("fp8", "bf16"):
+            kv = {"kv_dtype": dt}
+            check(f"prefixcheck tiny NemoChonk vision, {dt} KV", [f"{T}/prefixcheck", VN],
+                  NEMO_VISION_PREFIX_PATTERN, engine=kv, detail_re=NEMO_DETAIL["prefix"])
+        check("serve smoke tiny NemoChonk",
+              ["python3", "tools/serve_e2e.py", "--smoke", "--vision", "--model", VN,
+               "--tokenizer", TINY_NEMO_TABLE["tokenizer"], "--server", f"{T}/tenyak-serve"],
+              SERVE_SMOKE_VISION_PATTERN, detail_re=r"^(serve_e2e smoke: PASS)$")
+        check("serve smoke tiny NemoChonk, no drafter",
+              ["python3", "tools/serve_e2e.py", "--smoke", "--vision", "--drafter", "off", "--model", VN,
+               "--tokenizer", TINY_NEMO_TABLE["tokenizer"], "--server", f"{T}/tenyak-serve"],
+              SERVE_SMOKE_VISION_PATTERN, detail_re=r"^(serve_e2e smoke: PASS)$")
         ink("schedcheck tiny Inkling", "schedcheck", [f"{T}/schedcheck", I])
         ink("schedcheck tiny Inkling invariants", "schedcheck_inv", [f"{T}/schedcheck", I, "--invariants"])
         ink("prefixcheck tiny Inkling", "prefixcheck", [f"{T}/prefixcheck", I])

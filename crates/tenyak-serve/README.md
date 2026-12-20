@@ -930,29 +930,34 @@ pub trait ImageProcessor: Send + Sync {
 `ImageRequest` is the base64-decoded file bytes plus the media type from the
 data URL; `ImageInput` is the engine's pre-processed `pixel_values` in
 `(channel, temporal, patch_h, patch_w)` order plus the `(t, h, w)` patch grid.
-With `--vision` the server uses `QwenImageProcessor`, which reads the
-checkpoint's `preprocessor_config.json` (pixel bounds, patch/merge sizes,
-mean/std) and caps the pixel budget at `--vision-max-patches`. It sniffs the
-bytes rather than trusting the media type, decodes PNG or JPEG
-(`tenyak_engine::imageproc` / `tenyak_engine::jpeg`), applies EXIF orientation
+With `--vision` the server picks the checkpoint's processor: `QwenImageProcessor`
+(`preprocessor_config.json` pixel bounds, patch/merge sizes, mean/std),
+`InklingImageProcessor` (`Inkling2ImageProcessor`), or `NemoChonkImageProcessor`
+(Mistral Common's resize, CLIP normalisation and patch packing, with the
+`vision_encoder` geometry from `params.json`). The processor cap
+`--vision-max-patches` applies to Qwen and Inkling; NemoChonk refuses an image
+whose patch grid exceeds it rather than scaling it down. Servers sniff the
+bytes rather than trusting the media type, decode PNG or JPEG
+(`tenyak_engine::imageproc` / `tenyak_engine::jpeg`), apply EXIF orientation
 (JPEG `APP1`, PNG `eXIf`),
-refuses anything over Pillow's 178,956,970-pixel bomb limit before allocating
-(and a PNG whose deflate stream inflates past what the image needs), decodes one
-image at a time, and resizes and normalises exactly like upstream's processor: `pixel_values` are
-bit-identical to HF's (the JPEG decoder is a port of libjpeg-turbo, bit-exact
-against Pillow on 223 files including progressive, restart-marker, grayscale,
-every chroma subsampling and every EXIF orientation). GIF, WebP and anything
-else are refused with a 400. Without `--vision` it is `NoImageProcessor`, which
-answers `ImageError::NotConfigured`; the server turns that into a 501.
+refuse anything over Pillow's 178,956,970-pixel bomb limit before allocating
+(and a PNG whose deflate stream inflates past what the image needs), decode one
+image at a time, and resize and normalise exactly like upstream's processor: `pixel_values` are
+bit-identical to HF's on Qwen4 and Inkling (the JPEG decoder is a port of
+libjpeg-turbo, bit-exact against Pillow on 223 files including progressive,
+restart-marker, grayscale, every chroma subsampling and every EXIF orientation)
+and to Mistral Common's fixtures on NemoChonk. GIF, WebP and anything else are
+refused with a 400. Without `--vision` it is `NoImageProcessor`, which answers
+`ImageError::NotConfigured`; the server turns that into a 501.
 
 Another processor can be plugged in by implementing the trait (or wrapping a
 closure in `FnImageProcessor`) and passing it to `Api::new` in
 `src/bin/tenyak-serve.rs`. Nothing else moves: the server decodes the data URL,
-calls the processor, expands the prompt's single `<|image_pad|>` placeholder into one
-placeholder per merged patch token, and hands the images to
-`Scheduler::submit_with` in prompt order.  The engine re-derives the merged
-token count and rejects a mismatch, so a wrong grid fails loudly instead of
-mis-splicing.
+calls the processor, expands each image placeholder into its merged patch
+tokens (for Mistral, row-wise `[IMG]` cells with `[IMG_BREAK]`/`[IMG_END]`
+terminators), and hands the images to `Scheduler::submit_with` in prompt order.
+The engine re-derives the merged token count and rejects a mismatch, so a wrong
+grid fails loudly instead of mis-splicing.
 
 ## What is not here
 

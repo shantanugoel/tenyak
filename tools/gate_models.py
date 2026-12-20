@@ -818,6 +818,9 @@ def matrix_rows(catalog):
                                "inkling": [_c("fast", "forwardcheck tiny Inkling")],
                                "nemochonk": [_c("fast", "forwardcheck tiny NemoChonk"),
                                              _c("fast", "forwardcheck tiny NemoChonk, coded")]}), key="tiny")
+    add("fast.tiny_vision", "fast · tiny visioncheck / visionfwd",
+        scoped(key="tiny", ev={"nemochonk": [_c("fast", "visioncheck tiny NemoChonk"),
+                                             _c("fast", "visionfwd tiny NemoChonk")]}), key="tiny")
     add("fast.tiny_decode", "fast · tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded"),
                                         _c("fast", "decodecheck uncapped"),
@@ -840,7 +843,9 @@ def matrix_rows(catalog):
                                            _c("fast", "prefixcheck tiny Inkling pooled KV")],
                                "nemochonk": [_c("fast", f"prefixcheck tiny NemoChonk{pool}, {dt} KV")
                                              for dt in ("fp8", "bf16")
-                                             for pool in ("", " pooled")]}), key="tiny")
+                                             for pool in ("", " pooled")]
+                               + [_c("fast", f"prefixcheck tiny NemoChonk vision, {dt} KV")
+                                  for dt in ("fp8", "bf16")]}), key="tiny")
     add("fast.tiny_prefix_faults", "fast · tiny prefixcheck --faults",
         scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny faults")],
                                "inkling": [_c("fast", "prefixcheck tiny Inkling faults")],
@@ -866,9 +871,11 @@ def matrix_rows(catalog):
     add("fast.tiny_logprob", "fast · tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")],
                                "inkling": [_c("fast", "logprobcheck tiny Inkling")]}), key="tiny")
-    add("fast.tiny_serve", "fast · tiny serve_e2e (Inkling: smoke; the full serve_e2e runs on tiny Qwen)",
+    add("fast.tiny_serve", "fast · tiny serve_e2e (Inkling/NemoChonk: smoke; the full serve_e2e runs on tiny Qwen)",
         scoped(key="tiny", ev={"qwen": [_c("fast", "serve_e2e tiny")],
-                               "inkling": [_c("fast", "serve smoke tiny Inkling")]}), key="tiny")
+                               "inkling": [_c("fast", "serve smoke tiny Inkling")],
+                               "nemochonk": [_c("fast", "serve smoke tiny NemoChonk"),
+                                             _c("fast", "serve smoke tiny NemoChonk, no drafter")]}), key="tiny")
     add("fast.tiny_graph", "fast · tiny graphcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "graphcheck tiny")],
                                "inkling": [_c("fast", "graphcheck tiny Inkling")]

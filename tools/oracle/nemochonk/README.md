@@ -113,6 +113,22 @@ tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/vision.py -
     --out refdata/nemochonk/real-vision
 ```
 
+The tiny vision fixture has no trunk, and the tiny MTP fixture has no vision
+tensors. `make_tiny_vision_mtp.py` combines them into
+`refdata/nemochonk/tiny-vision-mtp` for the server and prefix-cache checks: the
+693 trunk+MTP tensors from `tiny-mtp`, the 24 vision/projector tensors from
+`tiny-vision`, vision parameters from `tiny-vision`, and the two vocab-sized
+weights (`tok_embeddings.weight`, `output.weight`) padded from 256 to 294 rows
+so the vocabulary can hold the 38 special tokens plus all 256 Tekken byte
+tokens (the BPE loader requires every byte). Its synthetic `tekken.json` keeps
+the real special-token ranks (`</s>` 2, `[IMG]` 10, `[IMG_BREAK]` 12,
+`[IMG_END]` 13) and single-byte mergeable tokens for ASCII text.
+
+```bash
+tools/quiet refdata/venv-oracle/bin/python -P tools/oracle/nemochonk/make_tiny_vision_mtp.py \
+    --out refdata/nemochonk/tiny-vision-mtp
+```
+
 `vision_refcheck.py` lifts the Pixtral classes from
 `refdata/nemochonk/reference/vllm/model_executor/models/pixtral.py` and runs
 them on the CPU with the same checkpoint weights and golden input patches,

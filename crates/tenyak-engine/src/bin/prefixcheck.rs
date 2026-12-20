@@ -177,6 +177,9 @@ struct Ctx {
     pcfg: PrefixConfig,
     image_token: Option<u64>,
     sampled: bool,
+    /// Ids a synthetic tiny-model reply must never sample: EOS would end the
+    /// request early and an image placeholder would end every prefix match.
+    ban: Rc<Vec<usize>>,
 }
 
 impl Ctx {
@@ -197,7 +200,12 @@ impl Ctx {
         self.eng = Some(sc.into_engine());
     }
     fn hooks(&self, out: &Rc<RefCell<Out>>) -> Box<dyn RequestHooks> {
-        Box::new(Rec { out: out.clone(), seed: self.sampled.then_some(0x9E3779B97F4A7C15) })
+        let rec = Rec { out: out.clone(), seed: self.sampled.then_some(0x9E3779B97F4A7C15) };
+        if self.ban.is_empty() {
+            Box::new(rec)
+        } else {
+            Box::new(MaskRec { rec, ban: self.ban.clone() })
+        }
     }
 
     /// Submit `r` and run it to the end on `sc`.
@@ -1015,7 +1023,17 @@ fn main() {
     let has_dspark = eng.drafter_caps().name == "dspark";
     let has_aux = eng.has_prefix_aux();
     let has_spec = has_head || has_dspark;
-    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
+    let mut ban: Vec<usize> = if tiny {
+        let mut v: Vec<usize> = eos_tokens.iter().map(|&t| t as usize).collect();
+        v.extend(image_token.map(|t| t as usize));
+        v.extend(video_token.map(|t| t as usize));
+        v
+    } else {
+        Vec::new()
+    };
+    ban.sort_unstable();
+    ban.dedup();
+    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false, ban: Rc::new(ban) };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
         println!("FAIL {msg}");

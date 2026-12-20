@@ -4,8 +4,8 @@
 as shipped: MXFP4 experts, MXFP8 attention and FFN, BF16 for the rest, 52.8 GiB
 resident. Chat and text completions with plain decoding and its built-in MTP
 drafter (depth 1-3), the prefix cache (snapshots, RAM and O_DIRECT stores,
-reply snapshots, `n > 1` forks and pooled KV), and 1M context. The checkpoint
-has a vision tower; it is not supported yet.
+reply snapshots, `n > 1` forks and pooled KV), 1M context and image input
+through the checkpoint's Pixtral vision tower and patch merger.
 
 Measured 2026-12-19 at `2d23f686`, FP8 KV, under `tools/gpu --exclusive`. Method and
 hardware: [README](README.md). These are not gate baselines yet. The

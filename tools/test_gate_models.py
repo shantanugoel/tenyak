@@ -501,8 +501,8 @@ class GateModelsTest(unittest.TestCase):
             self.assertIn(p, mod.NEEDS["inkling"])
             if p.startswith("refdata/oracle/"):
                 self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
-        # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [32, 16, 5, 16, 11, 7, 10, 22, 10])
+        # the preflight's fixtures and the builders' item counts are pinned
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [32, 20, 5, 20, 11, 7, 10, 22, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
@@ -516,7 +516,9 @@ class GateModelsTest(unittest.TestCase):
             "tools/oracle/tiny-inkling2-tokenizer",
             "tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode",
             "tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode",
-            "refdata/nemochonk/tiny-mtp", "refdata/nemochonk/tiny-mtp/goldens/served"]))
+            "refdata/nemochonk/tiny-mtp", "refdata/nemochonk/tiny-mtp/goldens/served",
+            "refdata/nemochonk/tiny-vision-mtp", "refdata/nemochonk/tiny-vision",
+            "refdata/nemochonk/tiny-vision/goldens", "refdata/nemochonk/tiny-vision/goldens/fp32"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
@@ -530,9 +532,10 @@ class GateModelsTest(unittest.TestCase):
         # #190 the tiny Inkling batchcheck row; batch 2 added the tiny NemoChonk rows
         # (sched, prefix incl. pooled/faults, fork, kvpool, graph, rowinv, detcheck, batch
         # at fp8 and bf16 KV), forwardcheck coded with its zero-trailer negative control,
-        # and nemoheadcheck
+        # and nemoheadcheck; the vision batch added visioncheck/visionfwd, the tiny
+        # combined-model vision prefixcheck rows and the two tiny vision serve smokes
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [11, 118, 4, 8])
+                         [11, 124, 4, 8])
         self.assertEqual(len(mod.MULTI_KEYS), 24)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])
@@ -2945,7 +2948,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(cells["sanitize.memcheck_stage"]["cells"]["qwen_bf16"], gm.NOT_RUN)
         self.assertEqual(cells["sanitize.racecheck_stage"]["cells"]["inkling"], gm.NA)
         notes = m["manifest_na"]
-        self.assertEqual(len(notes), 13)
+        self.assertEqual(len(notes), 12)
         md = "\n".join(gm.matrix_markdown(m))
         self.assertIn("not applicable (bench/models.toml): fast · tiny stagecheck (shared by arch) / Inkling:", md)
         self.assertIn("not applicable (bench/models.toml): sanitize · memcheck tiny stagecheck (shared by arch) / Inkling:", md)
@@ -2986,6 +2989,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertIsNotNone(re.search(mod.INK_TINY_LOGPROB_PATTERN, logprob_excerpt, re.M))
         smoke_excerpt = (
             "ok   smoke: tenyak-serve ready: after 1.0s\n"
+            "ok   smoke: /v1/models reports the model and max_model_len: status 200, {\"data\": [{\"max_model_len\": 512}]}\n"
             "ok   smoke: streamed chat [DONE]: 5 chunks\n"
             "ok   smoke: streamed chat has chunks and a finish_reason: status 200, finish_reasons [None, 'length']\n"
             "ok   smoke: usage.completion_tokens >= 1: completion_tokens 8\n"
@@ -3010,9 +3014,12 @@ class GateModelsTest(unittest.TestCase):
         tn = c["tiny"]["nemochonk"]
         self.assertEqual(sorted(tn["not_applicable"]), sorted([
             "fast.tiny_stage", "sanitize.memcheck_stage", "sanitize.racecheck_stage",
-            "fast.tiny_decode", "fast.tiny_logprob", "fast.tiny_serve",
+            "fast.tiny_decode", "fast.tiny_logprob",
             "sanitize.memcheck_decode", "sanitize.racecheck_decode", "sanitize.memcheck_logprob",
             "sanitize.racecheck_forward"]))
+        self.assertEqual(tn["paths"]["vision"], "refdata/nemochonk/tiny-vision-mtp")
+        self.assertEqual(tn["paths"]["vision_tower"], "refdata/nemochonk/tiny-vision")
+        self.assertEqual(tn["tokenizer"], "refdata/nemochonk/tiny-vision-mtp")
 
     def test_synthetic_all_pass_covers_the_167_cells(self):
         """With synthetic PASS evidence for every row the matrix covers, the

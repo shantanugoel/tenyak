@@ -81,7 +81,7 @@ MODEL_TABLE = {
     "nemochonk-nano-95b-a7b": {
         "key": "nemochonk",
         "can_disable_thinking": False,
-        "vision": False,
+        "vision": True,
         "video": False,
         "speculative": True,
         "max_len": 16384,
@@ -168,9 +168,13 @@ def smoke(args):
     os.makedirs("tmp/logs", exist_ok=True)
     log_path = "tmp/logs/serve-smoke-stderr.log"
     log = open(log_path, "w")
-    cmd = [args.server, "--model", args.model, "--tokenizer", args.tokenizer, "--no-vision", "--slots", "1",
-           "--max-len", "512", "--row-budget", "32", "--prefill-chunk", "16", "--max-max-tokens", "64",
-           "--listen", f"127.0.0.1:{port}"]
+    want_len = 1024 if args.vision else 512
+    cmd = [args.server, "--model", args.model, "--tokenizer", args.tokenizer,
+           *([] if args.vision else ["--no-vision"]), "--slots", "1",
+           "--max-len", str(want_len), "--row-budget", "1024" if args.vision else "32",
+           "--prefill-chunk", "16", "--max-max-tokens", "64", "--listen", f"127.0.0.1:{port}"]
+    if args.drafter:
+        cmd += ["--drafter", args.drafter]
     srv = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     code = None
     try:
@@ -192,6 +196,10 @@ def smoke(args):
             detail = f"server did not come up: {(tail[-1] if tail else f'rc={srv.poll()}')}"
         check("smoke: tenyak-serve ready", ready, detail)
         if ready:
+            s, models = call(base, "/v1/models", key=None)
+            check("smoke: /v1/models reports the model and max_model_len",
+                  s == 200 and models["data"][0].get("id") and models["data"][0].get("max_model_len") == want_len,
+                  f"status {s}, {json.dumps(models)[:160] if isinstance(models, dict) else str(models)[:160]}")
             body = {"messages": [{"role": "user", "content": "Say hello."}], "temperature": 0,
                     "max_tokens": 8, "stream": True}
             chunks = None
@@ -222,6 +230,37 @@ def smoke(args):
                       f"status {s}, requests {n:g}, {len(m)} samples")
             except Exception as x:
                 check("smoke: /metrics parses strictly and counts the request", False, str(x)[:120])
+            if args.vision:
+                b64 = base64.b64encode(open(os.path.join(ROOT, "refdata/test-image.png"), "rb").read()).decode()
+                part = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}
+                messages = [{"role": "user", "content": [part, {"type": "text", "text": "Describe this image."}]}]
+                try:
+                    s, r = call(base, "/v1/chat/completions",
+                                {"messages": messages, "temperature": 0, "max_tokens": 8}, key=None)
+                    u = r.get("usage", {}) if isinstance(r, dict) else {}
+                    ok = (s == 200 and u.get("prompt_tokens", 0) > 400 and u.get("completion_tokens", 0) >= 1
+                          and r["choices"][0].get("finish_reason") in ("stop", "length"))
+                    check("smoke: image chat accepted", ok,
+                          f"status {s}, prompt_tokens {u.get('prompt_tokens')}, "
+                          f"completion_tokens {u.get('completion_tokens')}")
+                except Exception as x:
+                    check("smoke: image chat accepted", False, str(x)[:120])
+                try:
+                    s, chunks = call(base, "/v1/chat/completions",
+                                     {"messages": messages, "temperature": 0, "max_tokens": 8, "stream": True},
+                                     key=None, stream=True)
+                    fins = [c["choices"][0].get("finish_reason") for c in chunks
+                            if isinstance(c, dict) and c.get("choices") and c["choices"][0].get("finish_reason")]
+                    usages = [c.get("usage") for c in chunks
+                              if isinstance(c, dict) and isinstance(c.get("usage"), dict)]
+                    comp = max((u.get("completion_tokens", 0) for u in usages), default=0)
+                    check("smoke: streamed image chat [DONE]",
+                          s == 200 and isinstance(chunks, list) and len(chunks) >= 1
+                          and any(f in ("stop", "length") for f in fins) and comp >= 1,
+                          f"status {s}, {len(chunks) if isinstance(chunks, list) else '?'} chunks, "
+                          f"finish_reasons {fins}, completion_tokens {comp}")
+                except Exception as x:
+                    check("smoke: streamed image chat [DONE]", False, str(x)[:120])
         try:
             srv.terminate()
             code = srv.wait(60)
@@ -252,7 +291,9 @@ def main():
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--server", default="./target/release/tenyak-serve")
     ap.add_argument("--tokenizer", default=None, help="tokenizer directory (the Inkling smoke row)")
-    ap.add_argument("--smoke", action="store_true", help="tiny Inkling serve smoke: one streamed chat, /metrics, clean exit")
+    ap.add_argument("--smoke", action="store_true", help="tiny serve smoke: one streamed chat, /metrics, clean exit")
+    ap.add_argument("--vision", action="store_true", help="with --smoke: leave the vision tower on and send an image chat")
+    ap.add_argument("--drafter", default=None, help="value passed to tenyak-serve's --drafter (e.g. off)")
     ap.add_argument("--tiny", action="store_true", help="against tools/oracle/tiny-model-mtp: timings, /metrics, the grammar mask")
     ap.add_argument("--store-bench", action="store_true",
                     help="real checkpoint: 8 chats round robin, --slots 4 with and without --prefix-cache-gb, and --slots 8")
@@ -268,6 +309,8 @@ def main():
     log = open("tmp/logs/serve-e2e-stderr.log", "w")
     model = args.model or ("tools/oracle/tiny-model-mtp" if args.tiny else "models/qwen4-35b-a3b")
     profile = model_profile(model)
+    if args.drafter == "off":
+        profile = {**profile, "speculative": False}
     if args.tiny:
         cmd = [args.server, "--model", model, "--tokenizer", "tools/oracle/tiny-qwen4-tokenizer",
                "--no-vision", "--slots", "2", "--max-len", "512", "--row-budget", "32", "--prefill-chunk", "16",
@@ -277,6 +320,8 @@ def main():
         cmd = [args.server, "--model", model, "--listen", f"127.0.0.1:{port}",
                "--max-len", str(profile["max_len"]), "--api-key", KEY, "--allowed-local-media-path", os.path.join(ROOT, "refdata/video"),
                "--no-remote-media"]
+        if args.drafter:
+            cmd += ["--drafter", args.drafter]
     srv = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
         t0 = time.time()
@@ -841,6 +886,90 @@ def run_nemochonk(base, profile):
                   and (ms.get("content") or "") == "" and (sc or "") == "" and sr == rtext,
                   f"{s}/{s2} stop={stop!r} finish={fin}/{sfin} reasoning_len={len(rtext)}<{len(reason)} "
                   f"content={ms.get('content')!r}/{sc!r} stream_eq={sr == rtext}")
+
+    # ---- image input: base64, one and several, streaming, follow-up -------------
+    if profile["vision"]:
+        b64 = base64.b64encode(open(os.path.join(ROOT, "refdata/test-image.png"), "rb").read()).decode()
+        part = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}
+        def image_msgs(parts, text):
+            return [{"role": "user", "content": list(parts) + [{"type": "text", "text": text}]}]
+        def answer_len(r, s):
+            if s != 200:
+                return 0
+            m = r["choices"][0]["message"]
+            return len(m.get("reasoning_content") or "") + len(m.get("content") or "")
+        one = image_msgs([part], "Describe this image in one sentence.")
+        s, r = call(base, "/v1/chat/completions",
+                    {"messages": one, "max_tokens": 64, "temperature": 0, **low})
+        m = r["choices"][0]["message"] if s == 200 else {}
+        u = r.get("usage", {}) if s == 200 else {}
+        s_tok, tok = call(base, "/tokenize", {"messages": one, **low})
+        one_ok = (s == 200 and s_tok == 200 and answer_len(r, s) > 0
+                  and u.get("prompt_tokens") == tok.get("count") and u.get("prompt_tokens", 0) > 400)
+        check("nemo image chat, base64 one image: answered, prompt tokens match /tokenize (image rows expanded)",
+              one_ok, f"{s}/{s_tok} prompt {u.get('prompt_tokens')} vs tokenize {tok.get('count')} "
+              f"answer {answer_len(r, s)} chars finish {r['choices'][0].get('finish_reason') if s == 200 else '?'}")
+        s2, ch = call(base, "/v1/chat/completions",
+                      {"messages": one, "max_tokens": 64, "temperature": 0, "stream": True, **low}, stream=True)
+        sc = joined(ch, "content") if s2 == 200 else None
+        sr = joined(ch, "reasoning_content") if s2 == 200 else None
+        sfin = [c["choices"][0].get("finish_reason") for c in ch
+                if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+        check("nemo image chat streaming equals non-streaming (content, reasoning, finish_reason)",
+              s == s2 == 200 and sc == (m.get("content") or "") and sr == (m.get("reasoning_content") or "")
+              and sfin == [r["choices"][0].get("finish_reason")],
+              f"{s}/{s2} content {len(sc or '')} vs {len(m.get('content') or '')}; "
+              f"reasoning {len(sr or '')} vs {len(m.get('reasoning_content') or '')}; finish {sfin}")
+
+        two = image_msgs([part, part], "Compare the two images.")
+        s3, r3 = call(base, "/v1/chat/completions",
+                      {"messages": two, "max_tokens": 64, "temperature": 0, **low})
+        u3 = r3.get("usage", {}) if s3 == 200 else {}
+        s_tok3, tok3 = call(base, "/tokenize", {"messages": two, **low})
+        check("nemo image chat, several images: answered, prompt tokens match /tokenize (both images expanded)",
+              s3 == 200 and s_tok3 == 200 and answer_len(r3, s3) > 0
+              and u3.get("prompt_tokens") == tok3.get("count")
+              and u3.get("prompt_tokens", 0) > 2 * 400 and u3.get("prompt_tokens", 0) > u.get("prompt_tokens", 0),
+              f"{s3}/{s_tok3} prompt {u3.get('prompt_tokens')} vs tokenize {tok3.get('count')} "
+              f"(one image {u.get('prompt_tokens')}) answer {answer_len(r3, s3)} chars")
+        s4, ch4 = call(base, "/v1/chat/completions",
+                       {"messages": two, "max_tokens": 64, "temperature": 0, "stream": True, **low}, stream=True)
+        sc4 = joined(ch4, "content") if s4 == 200 else None
+        sr4 = joined(ch4, "reasoning_content") if s4 == 200 else None
+        sfin4 = [c["choices"][0].get("finish_reason") for c in ch4
+                 if s4 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+        m3 = r3["choices"][0]["message"] if s3 == 200 else {}
+        check("nemo several-images chat streaming equals non-streaming",
+              s3 == s4 == 200 and sc4 == (m3.get("content") or "") and sr4 == (m3.get("reasoning_content") or "")
+              and sfin4 == [r3["choices"][0].get("finish_reason")],
+              f"{s3}/{s4} content {len(sc4 or '')} vs {len(m3.get('content') or '')}; "
+              f"reasoning {len(sr4 or '')} vs {len(m3.get('reasoning_content') or '')}; finish {sfin4}")
+
+        if one_ok:
+            # The default --prefix-min-split (2048) only snapshots a message boundary
+            # that far into the prompt; a system prompt past it puts a cache point
+            # before the image span, so the follow-up turn must hit there.
+            sys_text = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()[:14000]
+            first = [{"role": "system", "content": sys_text}] + one
+            s0, r0 = call(base, "/v1/chat/completions",
+                          {"messages": first, "max_tokens": 32, "temperature": 0, **low})
+            m0 = r0["choices"][0]["message"] if s0 == 200 else {}
+            s_tok0, tok0 = call(base, "/tokenize", {"messages": first, **low})
+            follow = first + [{"role": "assistant", "content": m0.get("content") or "",
+                               "reasoning_content": m0.get("reasoning_content")},
+                              {"role": "user", "content": "What colours are in it?"}]
+            s5, r5 = call(base, "/v1/chat/completions",
+                          {"messages": follow, "max_tokens": 32, "temperature": 0, **low})
+            u5 = r5.get("usage", {}) if s5 == 200 else {}
+            cached5 = u5.get("prompt_tokens_details", {}).get("cached_tokens", -1)
+            check("nemo image follow-up turn: prefix-cache hit at the boundary before the image span, answered",
+                  s0 == 200 and s5 == 200 and s_tok0 == 200
+                  and r0.get("usage", {}).get("prompt_tokens") == tok0.get("count")
+                  and tok0.get("count", 0) > 2048
+                  and cached5 > 0 and cached5 < u5.get("prompt_tokens", 0) and answer_len(r5, s5) > 0,
+                  f"{s0}/{s5} prompt {r0.get('usage', {}).get('prompt_tokens') if s0 == 200 else '?'} "
+                  f"(tokenize {tok0.get('count')}), follow-up {u5.get('prompt_tokens')} cached {cached5} "
+                  f"answer {answer_len(r5, s5)} chars")
 
 
 # ---- structured outputs -----------------------------------------------------------
