@@ -9,6 +9,7 @@ use tenyak_cuda::{dflash, nemochonk, ops, DeviceBuf, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
+use super::cuda;
 use super::ffn::FfnWeights;
 use super::head::HeadWeights;
 use super::moe::{MoeWeights, MoeWorkspace};
@@ -331,11 +332,8 @@ impl NemoMtp {
                 self.head_vocab
             ));
         }
-        let cuda = |op: &'static str, r: tenyak_cuda::CudaResult<()>| {
-            r.map_err(|e| format!("NemoChonk MTP head {op}: CUDA error {e}"))
-        };
         let w = store.device_ptr(self.head_weight)?;
-        cuda(
+        cuda("MTP head ", 
             "score",
             nemochonk::head_score(
                 stream,
@@ -348,7 +346,7 @@ impl NemoMtp {
                 self.h,
             ),
         )?;
-        cuda(
+        cuda("MTP head ", 
             "topk",
             nemochonk::head_topk(
                 stream,
@@ -365,7 +363,7 @@ impl NemoMtp {
                 cols,
             ),
         )?;
-        cuda(
+        cuda("MTP head ", 
             "rescore",
             nemochonk::head_rescore(
                 stream,
@@ -545,10 +543,6 @@ impl DraftDriver for NemoMtpDriver {
     }
 }
 
-fn cuda<T>(op: &'static str, r: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-    r.map_err(|e| format!("NemoChonk MTP {op}: CUDA error {e}"))
-}
-
 fn checkpoint<T>(op: &'static str, r: Result<T, String>) -> Result<T, String> {
     r.map_err(|e| format!("NemoChonk MTP {op}: {e}"))
 }
@@ -631,7 +625,7 @@ fn layer_core(
     };
     let w = |id: usize| rt.store.device_ptr(id);
     // emb = embed(token)
-    cuda(
+    cuda("MTP ", 
         "embed",
         ops::gather_rows(
             s,
@@ -661,7 +655,7 @@ fn layer_core(
             copy_device_to_device(s, dst, src, h * 2)?;
         }
     }
-    cuda(
+    cuda("MTP ", 
         "norm e",
         nemochonk::mtp_norm(
             s,
@@ -673,7 +667,7 @@ fn layer_core(
             eps,
         ),
     )?;
-    cuda(
+    cuda("MTP ", 
         "norm h",
         nemochonk::mtp_norm(
             s,
@@ -685,7 +679,7 @@ fn layer_core(
             eps,
         ),
     )?;
-    cuda(
+    cuda("MTP ", 
         "concat e",
         dflash::tap_copy(
             s,
@@ -697,7 +691,7 @@ fn layer_core(
             0,
         ),
     )?;
-    cuda(
+    cuda("MTP ", 
         "concat h",
         dflash::tap_copy(
             s,
@@ -709,7 +703,7 @@ fn layer_core(
             1,
         ),
     )?;
-    cuda(
+    cuda("MTP ", 
         "linear quant",
         nemochonk::mxfp8_quant(
             s,
@@ -721,7 +715,7 @@ fn layer_core(
         ),
     )?;
     if !prefill {
-        cuda(
+        cuda("MTP ", 
             "linear decode",
             nemochonk::fp8_linear_decode(
                 s,
@@ -736,7 +730,7 @@ fn layer_core(
             ),
         )?;
     } else {
-        cuda(
+        cuda("MTP ", 
             "linear prefill",
             nemochonk::fp8_prefill_gemm(
                 s,
@@ -751,7 +745,7 @@ fn layer_core(
             ),
         )?;
     }
-    cuda(
+    cuda("MTP ", 
         "attention norm",
         nemochonk::mtp_norm(
             s,
@@ -891,7 +885,7 @@ fn layer_core(
             )?;
         }
     }
-    cuda(
+    cuda("MTP ", 
         "ffn norm",
         nemochonk::mtp_add_norm(
             s,
@@ -905,7 +899,7 @@ fn layer_core(
             eps,
         ),
     )?;
-    cuda(
+    cuda("MTP ", 
         "shortcut norm",
         nemochonk::mtp_norm(
             s,
@@ -969,7 +963,7 @@ fn layer_core(
             ),
         )?;
     }
-    cuda(
+    cuda("MTP ", 
         "ffn out",
         ops::add(
             s,
@@ -979,7 +973,7 @@ fn layer_core(
             rows * h,
         ),
     )?;
-    cuda(
+    cuda("MTP ", 
         "final norm",
         nemochonk::mtp_add_norm(
             s,

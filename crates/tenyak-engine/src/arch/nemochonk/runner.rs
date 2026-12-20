@@ -11,6 +11,7 @@ use tenyak_model::config::ArchConfig;
 use tenyak_model::nemochonk::{NemoConfig as C, NemoFfn, NemoMixer};
 use tenyak_model::{ModelConfig, ModelStore};
 
+use super::cuda;
 use super::{
     ffn::{FfnWeights, FfnWorkspace},
     mtp::{self, NemoMtp},
@@ -458,10 +459,6 @@ struct Batch {
     ngroups: usize,
 }
 
-fn cuda<T>(op: &str, r: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-    r.map_err(|e| format!("NemoChonk {op}: CUDA error {e}"))
-}
-
 impl NemoRunner {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
@@ -595,7 +592,7 @@ impl NemoRunner {
                 ffn_w,
                 expert_table: is_moe
                     .then(|| {
-                        cuda(
+                        cuda("", 
                             "expert table allocation",
                             DeviceBuf::new(cfg.experts * 4 * size_of::<u64>()),
                         )
@@ -920,7 +917,7 @@ impl NemoRunner {
         second: Option<&Read>,
         output: *mut c_void,
     ) -> Result<(), String> {
-        cuda(
+        cuda("", 
             "residual",
             nemochonk::residual(
                 &rt.stream,
@@ -1229,7 +1226,7 @@ impl NemoRunner {
         let t = batch.rows;
         let ids = self.ws.ids.as_ptr().wrapping_byte_add(batch.start * 4);
         let input = self.ws.input.as_ptr();
-        cuda(
+        cuda("", 
             "embedding",
             ops::gather_rows(s, rt.store.device_ptr(self.embed)?, ids, input, t, h),
         )?;
@@ -1239,7 +1236,7 @@ impl NemoRunner {
             }
         }
         self.cap(rt, "embedding", input, t * h);
-        cuda(
+        cuda("", 
             "embedding streams",
             ops::repeat_streams(s, input, self.ws.streams.as_ptr(), t, h, C::STREAMS),
         )?;
@@ -1456,21 +1453,21 @@ impl NemoRunner {
             }
             self.expert_tables_ready = true;
         }
-        cuda("token upload", self.ws.ids.copy_from_host(tokens))?;
+        cuda("", "token upload", self.ws.ids.copy_from_host(tokens))?;
         let slot_ids: Vec<i32> = slots.iter().map(|&x| x as i32).collect();
-        cuda("slot upload", self.ws.slots.copy_from_host(&slot_ids))?;
+        cuda("", "slot upload", self.ws.slots.copy_from_host(&slot_ids))?;
         let bank_ids: Vec<i32> = slots
             .iter()
             .map(|&s| self.state.live_bank(s) as i32)
             .collect();
-        cuda("bank upload", self.ws.banks.copy_from_host(&bank_ids))?;
+        cuda("", "bank upload", self.ws.banks.copy_from_host(&bank_ids))?;
         let mut group_starts = Vec::with_capacity(groups.len() + 1);
         group_starts.push(0i32);
         for g in &groups {
             group_starts.push((g.start + g.len) as i32);
         }
-        cuda("group upload", self.ws.groups.copy_from_host(&group_starts))?;
-        cuda(
+        cuda("", "group upload", self.ws.groups.copy_from_host(&group_starts))?;
+        cuda("", 
             "position upload",
             self.ws.positions.copy_from_host(&positions),
         )?;
@@ -1555,7 +1552,7 @@ impl NemoRunner {
                 Ok(false)
             })?;
         }
-        cuda("forward sync", rt.stream.sync())?;
+        cuda("", "forward sync", rt.stream.sync())?;
         rt.store.release_expert_warmer();
         self.advance_coded(rt);
         for g in &groups {
@@ -1585,7 +1582,7 @@ impl NemoRunner {
         for batch in rows.chunks(EXTRA_LOGITS_ROWS) {
             self.ws.head.stage_rows(batch)?;
             self.project(rt, batch.len(), false)?;
-            cuda("prompt logits sync", rt.stream.sync())?;
+            cuda("", "prompt logits sync", rt.stream.sync())?;
             let f32s = rt.download_f32_logits_ptr(
                 self.ws.logits.as_ptr(),
                 batch.len() * self.cfg.vocab,

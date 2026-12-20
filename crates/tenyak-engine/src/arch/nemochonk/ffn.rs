@@ -7,6 +7,8 @@ use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{nemochonk, DeviceBuf, Stream};
 use tenyak_model::ModelStore;
 
+use super::cuda;
+
 #[derive(Clone, Copy)]
 pub(crate) struct FfnWeights {
     pub(crate) w1: usize,
@@ -79,10 +81,6 @@ impl FfnWorkspace {
         })
     }
 
-    fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-        result.map_err(|e| format!("NemoChonk FFN {op}: CUDA error {e}"))
-    }
-
     fn check(&self, weights: &FfnWeights, rows: usize, max_rows: usize) {
         assert!(self.capacity >= max_rows);
         assert!(rows >= 1 && rows <= max_rows);
@@ -106,11 +104,11 @@ impl FfnWorkspace {
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity.min(crate::ROW_INVARIANT_MAX_T));
         let (hidden, inter) = (weights.hidden, weights.inter);
-        Self::cuda(
+        cuda("FFN ", 
             "decode quantize",
             nemochonk::mxfp8_quant(stream, input, self.q_in.as_ptr(), self.s_in.as_ptr(), rows, hidden),
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "decode w1",
             nemochonk::fp8_linear_decode(
                 stream,
@@ -124,7 +122,7 @@ impl FfnWorkspace {
                 hidden,
             ),
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "decode activation",
             nemochonk::act_quant(
                 stream,
@@ -135,7 +133,7 @@ impl FfnWorkspace {
                 inter,
             ),
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "decode w2",
             nemochonk::fp8_linear_decode(
                 stream,
@@ -162,7 +160,7 @@ impl FfnWorkspace {
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity);
         let (hidden, inter) = (weights.hidden, weights.inter);
-        Self::cuda(
+        cuda("FFN ", 
             "prefill quantize",
             nemochonk::mxfp8_quant(stream, input, self.q_in.as_ptr(), self.s_in.as_ptr(), rows, hidden),
         )?;
@@ -188,7 +186,7 @@ impl FfnWorkspace {
             hidden,
             "w1",
         )?;
-        Self::cuda(
+        cuda("FFN ", 
             "prefill activation",
             nemochonk::act_quant(
                 stream,

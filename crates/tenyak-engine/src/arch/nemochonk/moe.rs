@@ -11,6 +11,8 @@ use tenyak_cuda::{inkling2, inkling2_mma, kernels, nemochonk, DeviceBuf, Lt, Str
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
+use super::cuda;
+
 const DECODE_BM: usize = 16;
 const PREFILL_BM: usize = 128;
 const ROUTED_SCALE: f32 = 3.16;
@@ -201,10 +203,6 @@ impl MoeWorkspace {
         })
     }
 
-    fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-        result.map_err(|e| format!("NemoChonk MoE {op}: CUDA error {e}"))
-    }
-
     fn w(store: &ModelStore, id: usize) -> Result<*mut c_void, String> {
         store.device_ptr(id)
     }
@@ -262,7 +260,7 @@ impl MoeWorkspace {
         );
         if let Some(cm) = coded {
             if cm.n == self.experts + self.latent && cm.k == self.hidden {
-                Self::cuda(
+                cuda("MoE ", 
                     "router/latent decode coded",
                     nemochonk::stacked_decode_coded(
                         stream,
@@ -283,7 +281,7 @@ impl MoeWorkspace {
                 return Ok(());
             }
         }
-        Self::cuda(
+        cuda("MoE ", 
             "router/latent decode",
             nemochonk::stacked_decode(
                 stream,
@@ -322,7 +320,7 @@ impl MoeWorkspace {
             self.hidden,
         )
         .map_err(|e| format!("NemoChonk MoE prefill router GEMM: CUDA error {e}"))?;
-        Self::cuda(
+        cuda("MoE ", 
             "stacked split",
             nemochonk::stacked_split(
                 stream,
@@ -360,7 +358,7 @@ impl MoeWorkspace {
         rows: usize,
     ) -> Result<(), String> {
         if rows <= crate::ROW_INVARIANT_MAX_T && self.experts <= 512 && self.topk <= 32 {
-            return Self::cuda(
+            return cuda("MoE ", 
                 "route",
                 nemochonk::router_topk(
                     stream,
@@ -375,7 +373,7 @@ impl MoeWorkspace {
                 ),
             );
         }
-        Self::cuda(
+        cuda("MoE ", 
             "route",
             inkling2::router_topk(
                 stream,
@@ -411,7 +409,7 @@ impl MoeWorkspace {
             self.capacity.min(crate::ROW_INVARIANT_MAX_T),
         );
         let p = rows * self.topk;
-        Self::cuda(
+        cuda("MoE ", 
             "expert decode quantize",
             nemochonk::mxfp8_quant(
                 stream,
@@ -422,7 +420,7 @@ impl MoeWorkspace {
                 self.latent,
             ),
         )?;
-        Self::cuda(
+        cuda("MoE ", 
             "expert group",
             nemochonk::decode_group(
                 stream,
@@ -436,7 +434,7 @@ impl MoeWorkspace {
                 self.experts,
             ),
         )?;
-        Self::cuda(
+        cuda("MoE ", 
             "expert decode w1",
             nemochonk::experts_decode_w1(
                 stream,
@@ -455,7 +453,7 @@ impl MoeWorkspace {
                 p,
             ),
         )?;
-        Self::cuda(
+        cuda("MoE ", 
             "expert decode w2",
             nemochonk::experts_decode_w2(
                 stream,
@@ -472,7 +470,7 @@ impl MoeWorkspace {
             ),
         )?;
         let norm_w = Self::w(store, weights.routed_norm)?;
-        Self::cuda(
+        cuda("MoE ", 
             "combine/norm",
             nemochonk::moe_combine_norm(
                 stream,
@@ -539,7 +537,7 @@ impl MoeWorkspace {
         rows: usize,
     ) -> Result<(), String> {
         self.check(weights, rows, self.capacity);
-        Self::cuda(
+        cuda("MoE ", 
             "expert prefill quantize",
             nemochonk::mxfp8_quant(
                 stream,
@@ -551,7 +549,7 @@ impl MoeWorkspace {
             ),
         )?;
         self.sort_prefill(stream, ids, rows)?;
-        Self::cuda(
+        cuda("MoE ", 
             "expert prefill w1",
             nemochonk::expert_w1_mxfp4(
                 stream,
@@ -568,7 +566,7 @@ impl MoeWorkspace {
                 self.experts,
             ),
         )?;
-        Self::cuda(
+        cuda("MoE ", 
             "expert prefill w2",
             nemochonk::expert_w2_mxfp4(
                 stream,
@@ -584,7 +582,7 @@ impl MoeWorkspace {
             ),
         )?;
         let norm_w = Self::w(store, weights.routed_norm)?;
-        Self::cuda(
+        cuda("MoE ", 
             "combine/norm",
             nemochonk::moe_combine_norm(
                 stream,
@@ -630,7 +628,7 @@ impl MoeWorkspace {
                 )
                 .map_err(|e| format!("NemoChonk MoE up decode: CUDA error {e}"));
         }
-        Self::cuda(
+        cuda("MoE ", 
             "up decode",
             kernels::skinny_gemm(
                 stream,

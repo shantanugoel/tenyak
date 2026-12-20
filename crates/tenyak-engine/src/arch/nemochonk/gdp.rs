@@ -9,6 +9,8 @@ use tenyak_cuda::{kernels, nemochonk, DeviceBuf, Lt, Stream};
 use crate::coded::CodedState;
 use tenyak_model::{nemochonk::NemoConfig as C, ModelStore};
 
+use super::cuda;
+
 const GATE: usize = C::GDP_HEADS * C::GDP_V;
 const CHUNK_STEPS: usize = 32;
 pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
@@ -133,10 +135,6 @@ impl GdpCapture<'_> {
     }
 }
 
-fn cuda<T>(op: &'static str, result: tenyak_cuda::CudaResult<T>) -> Result<T, String> {
-    result.map_err(|e| format!("NemoChonk GDP {op}: CUDA error {e}"))
-}
-
 impl GdpWorkspace {
     pub(crate) fn specs(capacity: usize) -> BufTable {
         let bf16 = |rows, width| rows * width * size_of::<u16>();
@@ -197,7 +195,7 @@ impl GdpWorkspace {
     ) -> Result<(), String> {
         assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
         let w = |id| store.device_ptr(id);
-        cuda(
+        cuda("GDP ", 
             "replay",
             nemochonk::gdp_decode(
                 stream,
@@ -259,7 +257,7 @@ impl GdpWorkspace {
                         .map_err(|e| format!("NemoChonk GDP {op}: CUDA error {e}"));
                 }
             }
-            cuda(op, kernels::skinny_gemm(stream, x, raw, y, rows, n, k))
+            cuda("GDP ", op, kernels::skinny_gemm(stream, x, raw, y, rows, n, k))
         };
         gemm(
             weights.input,
@@ -270,7 +268,7 @@ impl GdpWorkspace {
             "input projection",
         )?;
         let (g, beta) = GdpCapture::pointers(capture);
-        cuda(
+        cuda("GDP ", 
             "decode",
             nemochonk::gdp_decode(
                 stream,
@@ -322,7 +320,7 @@ impl GdpWorkspace {
     ) -> Result<(), String> {
         assert!((1..=self.capacity).contains(&rows));
         let w = |id| store.device_ptr(id);
-        cuda(
+        cuda("GDP ", 
             "prefill input projection",
             lt.gemm_bf16_raw(
                 stream,
@@ -338,7 +336,7 @@ impl GdpWorkspace {
         let chunk_bytes =
             kernels::gdn_chunk_workspace_bytes_ex(rows * C::GDP_UPDATES, C::GDP_HEADS, CHUNK_STEPS);
         assert!(chunk_bytes <= workspace.chunk.bytes());
-        cuda(
+        cuda("GDP ", 
             "prefill",
             nemochonk::gdp_prefill(
                 stream,
@@ -361,7 +359,7 @@ impl GdpWorkspace {
                 rows,
             ),
         )?;
-        cuda(
+        cuda("GDP ", 
             "prefill output projection",
             lt.gemm_bf16_raw(
                 stream,
