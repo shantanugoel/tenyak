@@ -697,7 +697,7 @@ impl ModelArch {
                 },
                 quant_methods: &[],
                 chat_format: ChatFormat::Mistral,
-                prompt_lookup: false,
+                prompt_lookup: true,
                 sequence_fork: true,
                 coded_weights: false,
                 qsa_indexer: true,

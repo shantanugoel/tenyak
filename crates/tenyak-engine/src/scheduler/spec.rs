@@ -680,6 +680,7 @@ mod tests {
     #[test]
     fn lookup_supported_follows_the_capability_table() {
         assert!(lookup_supported(tenyak_model::ModelArch::Qwen4Moe));
+        assert!(lookup_supported(tenyak_model::ModelArch::NemoChonk));
         assert!(!lookup_supported(tenyak_model::ModelArch::Inkling2Loop));
         assert_eq!(
             lookup_supported(tenyak_model::ModelArch::Qwen4Moe),
