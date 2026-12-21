@@ -437,6 +437,8 @@ pub struct MemoryPlan {
     pub snapshot: MemorySnapshot,
     pub policy: MarginPolicy,
     pub effective_peak_bytes: u64,
+    /// Whether the NemoChonk optional INT8 head screen workspace was kept.
+    nemo_screen: bool,
 }
 
 impl MemoryPlan {
@@ -447,7 +449,35 @@ impl MemoryPlan {
         snapshot: &MemorySnapshot,
         policy: &MarginPolicy,
     ) -> Result<Self, PlanError> {
-        let mut layout = layout::build_layout(inputs)?;
+        let screen_supported = inputs.arch == PlanArch::NemoChonk
+            && inputs
+                .nemo
+                .as_ref()
+                .is_some_and(|c| crate::arch::nemochonk::head::ScreenWorkspace::supported(c.hidden, c.vocab));
+        if !screen_supported {
+            return Self::build_inner(inputs, snapshot, policy, false);
+        }
+        let with = Self::build_inner(inputs, snapshot, policy, true)?;
+        if with.projections.required_refusal.is_some() {
+            return Self::build_inner(inputs, snapshot, policy, false);
+        }
+        let without = Self::build_inner(inputs, snapshot, policy, false)?;
+        if without.projections.required_refusal.is_some()
+            || with.effective() == without.effective()
+        {
+            Ok(with)
+        } else {
+            Ok(without)
+        }
+    }
+
+    fn build_inner(
+        inputs: &PlanInputs,
+        snapshot: &MemorySnapshot,
+        policy: &MarginPolicy,
+        nemo_screen: bool,
+    ) -> Result<Self, PlanError> {
+        let mut layout = layout::build_layout(inputs, nemo_screen)?;
         crate::memplan::plan::validate_phases(&layout.ledger, &layout.phases)
             .map_err(PlanError::Invalid)?;
         let rows = std::mem::take(&mut layout.ledger.rows);
@@ -491,9 +521,14 @@ impl MemoryPlan {
             snapshot: *snapshot,
             policy: *policy,
             effective_peak_bytes: 0,
+            nemo_screen,
         };
         plan.project(inputs, snapshot, policy)?;
         Ok(plan)
+    }
+
+    pub fn nemo_screen(&self) -> bool {
+        self.nemo_screen
     }
 
     pub fn phases(&self) -> &[Phase; 4] {

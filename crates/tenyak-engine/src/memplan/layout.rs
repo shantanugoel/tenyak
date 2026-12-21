@@ -179,7 +179,7 @@ impl LayoutFacts {
 }
 
 /// Build the pure layout for the model described by `inputs`.
-pub fn build_layout(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
+pub fn build_layout(inputs: &PlanInputs, nemo_screen: bool) -> Result<LayoutFacts, PlanError> {
     if inputs.slots > 1_000_000
         || inputs.max_len > 1 << 30
         || inputs.max_tokens > 1 << 30
@@ -192,7 +192,7 @@ pub fn build_layout(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     match inputs.arch {
         PlanArch::Qwen4Moe => build_qwen(inputs),
         PlanArch::Inkling2Loop => build_inkling(inputs),
-        PlanArch::NemoChonk => build_nemochonk(inputs),
+        PlanArch::NemoChonk => build_nemochonk(inputs, nemo_screen),
     }
 }
 
@@ -1770,7 +1770,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     })
 }
 
-fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
+fn build_nemochonk(inputs: &PlanInputs, screen: bool) -> Result<LayoutFacts, PlanError> {
     let invalid = PlanError::Invalid;
     let cfg = inputs.nemo.as_ref().ok_or_else(|| invalid("NemoChonk plan needs model geometry".into()))?;
     if inputs.slots == 0 || !(1..=cfg.max_context).contains(&inputs.max_len) {
@@ -1827,7 +1827,7 @@ fn build_nemochonk(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     use crate::arch::nemochonk::runner::{capacity, workspace_tables};
     let with_record = mtp_built;
     let max_tokens = capacity(inputs.max_tokens).max(1);
-    for table in workspace_tables(cfg, max_tokens, inputs.max_len, inputs.logits_rows.max(1), with_record) {
+    for table in workspace_tables(cfg, max_tokens, inputs.max_len, inputs.logits_rows.max(1), with_record, screen) {
         base.extend(ledger.add_table(table.owner(), &table, Lifetime::Boot, RowKind::Required, false)
             .map_err(invalid)?);
     }

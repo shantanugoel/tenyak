@@ -1056,7 +1056,7 @@ fn invariant_kv_unit(model_dir: &Path) -> Result<u64, String> {
     let granularity = tenyak_cuda::VmmRange::granularity() as u64;
     let req = spec.plan_request(granularity, GranularitySource::Driver);
     let (_, inputs) = open_and_collect(model_dir, spec.model(), &req)?;
-    let layout = build_layout(&inputs).map_err(|e| e.to_string())?;
+    let layout = build_layout(&inputs, false).map_err(|e| e.to_string())?;
     Ok(layout.kv_slot.expect("pooled KV plan").bytes_at(1))
 }
 

@@ -30,35 +30,38 @@ impl HeadWeights {
     }
 }
 
-pub(crate) struct HeadWorkspace {
+/// Optional certified INT8 output-head screen workspace.  Allocated only when
+/// the memory planner keeps the screen; the ordinary head works without it.
+pub(crate) struct ScreenWorkspace {
     max_rows: usize,
     hidden: usize,
     vocab: usize,
     screen_rows: usize,
-    indices: DeviceBuf,
-    gathered: DeviceBuf,
-    screen_q: DeviceBuf,
-    screen_scale: DeviceBuf,
-    screen_err: DeviceBuf,
-    screen_u: DeviceBuf,
-    screen_l1: DeviceBuf,
-    screen_block_max: DeviceBuf,
-    screen_threshold: DeviceBuf,
-    screen_counts: DeviceBuf,
-    screen_cands: DeviceBuf,
-    screen_ready: Cell<bool>,
+    q: DeviceBuf,
+    scale: DeviceBuf,
+    err: DeviceBuf,
+    u: DeviceBuf,
+    l1: DeviceBuf,
+    block_max: DeviceBuf,
+    threshold: DeviceBuf,
+    counts: DeviceBuf,
+    cands: DeviceBuf,
+    ready: Cell<bool>,
 }
 
-impl HeadWorkspace {
+impl ScreenWorkspace {
+    pub(crate) fn supported(hidden: usize, vocab: usize) -> bool {
+        vocab >= 3072 && hidden >= 16 && hidden.is_multiple_of(16)
+    }
+
     pub(crate) fn specs(max_rows: usize, hidden: usize, vocab: usize) -> BufTable {
         assert!(max_rows >= 1 && hidden.is_multiple_of(8) && vocab >= 1);
+        assert!(Self::supported(hidden, vocab));
         let screen_rows = max_rows.min(SCREEN_ROWS_MAX);
         let nblocks = vocab.div_ceil(8).max(1);
         BufTable::from_rows(
-            "nemochonk head",
+            "nemochonk head screen",
             [
-                BufRow::device("indices", max_rows * 4),
-                BufRow::device("gathered", max_rows * hidden * 2),
                 BufRow::device("screen_q", vocab * hidden),
                 BufRow::device("screen_scale", vocab * 4),
                 BufRow::device("screen_err", vocab * 4),
@@ -80,49 +83,41 @@ impl HeadWorkspace {
                 cur.alloc_device($name, None).map_err(|e| e.to_string())?
             };
         }
-        let indices = alloc!("indices");
-        let gathered = alloc!("gathered");
-        let screen_q = alloc!("screen_q");
-        let screen_scale = alloc!("screen_scale");
-        let screen_err = alloc!("screen_err");
-        let screen_u = alloc!("screen_u");
-        let screen_l1 = alloc!("screen_l1");
-        let screen_block_max = alloc!("screen_block_max");
-        let screen_threshold = alloc!("screen_threshold");
-        let screen_counts = alloc!("screen_counts");
-        let screen_cands = alloc!("screen_cands");
+        let q = alloc!("screen_q");
+        let scale = alloc!("screen_scale");
+        let err = alloc!("screen_err");
+        let u = alloc!("screen_u");
+        let l1 = alloc!("screen_l1");
+        let block_max = alloc!("screen_block_max");
+        let threshold = alloc!("screen_threshold");
+        let counts = alloc!("screen_counts");
+        let cands = alloc!("screen_cands");
         cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             max_rows,
             hidden,
             vocab,
             screen_rows: max_rows.min(SCREEN_ROWS_MAX),
-            indices,
-            gathered,
-            screen_q,
-            screen_scale,
-            screen_err,
-            screen_u,
-            screen_l1,
-            screen_block_max,
-            screen_threshold,
-            screen_counts,
-            screen_cands,
-            screen_ready: Cell::new(false),
+            q,
+            scale,
+            err,
+            u,
+            l1,
+            block_max,
+            threshold,
+            counts,
+            cands,
+            ready: Cell::new(false),
         })
     }
 
-    fn screen_eligible(&self, rows: usize) -> bool {
-        self.vocab >= 3072
-            && self.hidden >= 16
-            && self.hidden.is_multiple_of(16)
-            && rows >= 1
-            && rows <= self.screen_rows
+    fn eligible(&self, rows: usize) -> bool {
+        rows >= 1 && rows <= self.screen_rows && rows <= self.max_rows
     }
 
-    /// Run the certified screen and exact rescore.  `Ok(true)` means `out`
-    /// holds the partial logits row (exact survivors, -inf elsewhere) and
-    /// greedy selection is certified; `Ok(false)` asks for the full head.
+    /// Run the certified screen and exact rescore. `Ok(true)` means `out`
+    /// holds the exact survivors and -inf elsewhere; `Ok(false)` asks for the
+    /// ordinary full head.
     fn try_screen(
         &self,
         stream: &Stream,
@@ -131,41 +126,34 @@ impl HeadWorkspace {
         out: *mut f32,
         rows: usize,
     ) -> Result<bool, String> {
-        if !self.screen_eligible(rows) {
+        if !self.eligible(rows) {
             return Ok(false);
         }
-        if !self.screen_ready.get() {
+        if !self.ready.get() {
             nemochonk::head_screen_quantize(
                 stream,
                 w,
-                self.screen_q.as_ptr(),
-                self.screen_scale.as_ptr().cast::<f32>(),
-                self.screen_err.as_ptr().cast::<f32>(),
+                self.q.as_ptr(),
+                self.scale.as_ptr().cast::<f32>(),
+                self.err.as_ptr().cast::<f32>(),
                 self.vocab,
                 self.hidden,
             )
             .map_err(|e| format!("NemoChonk head screen quantize: CUDA error {e}"))?;
-            self.screen_ready.set(true);
+            self.ready.set(true);
         }
         let nblocks = self.vocab.div_ceil(8).max(1);
-        nemochonk::head_screen_l1(
-            stream,
-            x,
-            self.screen_l1.as_ptr().cast::<f32>(),
-            rows,
-            self.hidden,
-        )
-        .map_err(|e| format!("NemoChonk head screen l1: CUDA error {e}"))?;
+        nemochonk::head_screen_l1(stream, x, self.l1.as_ptr().cast::<f32>(), rows, self.hidden)
+            .map_err(|e| format!("NemoChonk head screen l1: CUDA error {e}"))?;
         nemochonk::head_screen_score(
             stream,
             x,
-
-            self.screen_q.as_ptr(),
-            self.screen_scale.as_ptr().cast::<f32>(),
-            self.screen_err.as_ptr().cast::<f32>(),
-            self.screen_l1.as_ptr().cast::<f32>(),
-            self.screen_u.as_ptr().cast::<f32>(),
-            self.screen_block_max.as_ptr().cast::<f32>(),
+            self.q.as_ptr(),
+            self.scale.as_ptr().cast::<f32>(),
+            self.err.as_ptr().cast::<f32>(),
+            self.l1.as_ptr().cast::<f32>(),
+            self.u.as_ptr().cast::<f32>(),
+            self.block_max.as_ptr().cast::<f32>(),
             rows,
             self.hidden,
             self.vocab,
@@ -174,19 +162,19 @@ impl HeadWorkspace {
         .map_err(|e| format!("NemoChonk head screen score: CUDA error {e}"))?;
         nemochonk::head_screen_threshold(
             stream,
-            self.screen_block_max.as_ptr().cast::<f32>(),
-            self.screen_threshold.as_ptr().cast::<f32>(),
-            self.screen_counts.as_ptr().cast::<i32>(),
+            self.block_max.as_ptr().cast::<f32>(),
+            self.threshold.as_ptr().cast::<f32>(),
+            self.counts.as_ptr().cast::<i32>(),
             rows,
             nblocks,
         )
         .map_err(|e| format!("NemoChonk head screen threshold: CUDA error {e}"))?;
         nemochonk::head_screen_select(
             stream,
-            self.screen_u.as_ptr().cast::<f32>(),
-            self.screen_threshold.as_ptr().cast::<f32>(),
-            self.screen_cands.as_ptr().cast::<i32>(),
-            self.screen_counts.as_ptr().cast::<i32>(),
+            self.u.as_ptr().cast::<f32>(),
+            self.threshold.as_ptr().cast::<f32>(),
+            self.cands.as_ptr().cast::<i32>(),
+            self.counts.as_ptr().cast::<i32>(),
             rows,
             self.vocab,
             SCREEN_CAP,
@@ -196,7 +184,7 @@ impl HeadWorkspace {
             .sync()
             .map_err(|e| format!("NemoChonk head screen sync: CUDA error {e}"))?;
         let mut counts = vec![0i32; rows];
-        self.screen_counts
+        self.counts
             .copy_to_host(&mut counts)
             .map_err(|e| format!("NemoChonk head screen counts: CUDA error {e}"))?;
         let mut max_count = 0usize;
@@ -213,8 +201,8 @@ impl HeadWorkspace {
             stream,
             x,
             w,
-            self.screen_cands.as_ptr().cast::<i32>(),
-            self.screen_counts.as_ptr().cast::<i32>(),
+            self.cands.as_ptr().cast::<i32>(),
+            self.counts.as_ptr().cast::<i32>(),
             out,
             rows,
             self.vocab,
@@ -224,6 +212,44 @@ impl HeadWorkspace {
         )
         .map_err(|e| format!("NemoChonk head screen rescore: CUDA error {e}"))?;
         Ok(true)
+    }
+}
+
+pub(crate) struct HeadWorkspace {
+    max_rows: usize,
+    hidden: usize,
+    indices: DeviceBuf,
+    gathered: DeviceBuf,
+    screen: Option<ScreenWorkspace>,
+}
+
+impl HeadWorkspace {
+    pub(crate) fn specs(max_rows: usize, hidden: usize, vocab: usize) -> BufTable {
+        assert!(max_rows >= 1 && hidden.is_multiple_of(8) && vocab >= 1);
+        BufTable::from_rows(
+            "nemochonk head",
+            [
+                BufRow::device("indices", max_rows * 4),
+                BufRow::device("gathered", max_rows * hidden * 2),
+            ],
+        )
+    }
+
+    pub(crate) fn new(
+        max_rows: usize,
+        hidden: usize,
+        vocab: usize,
+        screen: bool,
+    ) -> Result<Self, String> {
+        let table = Self::specs(max_rows, hidden, vocab);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let indices = cur.alloc_device("indices", None).map_err(|e| e.to_string())?;
+        let gathered = cur.alloc_device("gathered", None).map_err(|e| e.to_string())?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let screen = (screen && ScreenWorkspace::supported(hidden, vocab))
+            .then(|| ScreenWorkspace::new(max_rows, hidden, vocab))
+            .transpose()?;
+        Ok(Self { max_rows, hidden, indices, gathered, screen })
     }
 
     pub(crate) fn stage_rows(&self, rows: &[usize]) -> Result<(), String> {
@@ -262,11 +288,12 @@ impl HeadWorkspace {
         let w = store
             .device_ptr(weights.weight)
             .map_err(|e| format!("NemoChonk head weight: {e}"))?;
-        if greedy
-            && count <= crate::ROW_INVARIANT_MAX_T
-            && self.try_screen(stream, w, self.gathered.as_ptr(), out, count)?
-        {
-            return Ok(());
+        if greedy && count <= crate::ROW_INVARIANT_MAX_T {
+            if let Some(screen) = &self.screen {
+                if screen.try_screen(stream, w, self.gathered.as_ptr(), out, count)? {
+                    return Ok(());
+                }
+            }
         }
         if count <= crate::ROW_INVARIANT_MAX_T {
             if let Some(cm) = coded {

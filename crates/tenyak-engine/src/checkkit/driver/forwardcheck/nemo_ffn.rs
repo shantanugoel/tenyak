@@ -103,7 +103,7 @@ impl TinyFixture {
         let lt = Lt::new(32).unwrap();
         let ffn = FfnWorkspace::new(rows, hidden, inter_cap).unwrap();
         let moe = MoeWorkspace::new(cfg, rows).unwrap();
-        let head = HeadWorkspace::new(head_rows, hidden, vocab).unwrap();
+        let head = HeadWorkspace::new(head_rows, hidden, vocab, false).unwrap();
         let max_k = hidden.max(cfg.expert_hidden);
         let quant_q = DeviceBuf::new(rows * max_k).unwrap();
         let quant_s = DeviceBuf::new(rows * (max_k / 32)).unwrap();

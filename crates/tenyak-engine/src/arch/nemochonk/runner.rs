@@ -16,7 +16,7 @@ use super::{
     ffn::{FfnWeights, FfnWorkspace},
     mtp::{self, NemoMtp},
     gdp::{self, GdpBanks, GdpDecodeBanks, GdpPrefillWorkspace, GdpWeights, GdpWorkspace},
-    head::{HeadWeights, HeadWorkspace},
+    head::{HeadWeights, HeadWorkspace, ScreenWorkspace},
     moe::{MoeWeights, MoeWorkspace},
     sparse::{SparseWeights, SparseWorkspace},
     vision::NemoVisionTower,
@@ -216,11 +216,19 @@ pub(crate) fn workspace_tables(
     max_len: usize,
     logits_rows: usize,
     with_record: bool,
+    screen: bool,
 ) -> Vec<BufTable> {
     let mut tables = vec![
         trunk_rows(cfg, max_tokens, logits_rows),
         HeadWorkspace::specs(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden, cfg.vocab),
     ];
+    if screen && ScreenWorkspace::supported(cfg.hidden, cfg.vocab) {
+        tables.push(ScreenWorkspace::specs(
+            logits_rows.max(EXTRA_LOGITS_ROWS),
+            cfg.hidden,
+            cfg.vocab,
+        ));
+    }
     if cfg.blocks.iter().any(|b| b.mixer == NemoMixer::Gdp) {
         tables.extend([
             GdpWorkspace::specs(max_tokens),
@@ -269,6 +277,7 @@ impl Workspace {
         max_len: usize,
         logits_rows: usize,
         with_record: bool,
+        screen: bool,
     ) -> Result<Self, String> {
         let table = trunk_rows(cfg, max_tokens, logits_rows);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
@@ -325,7 +334,12 @@ impl Workspace {
                 .any(|b| b.ffn == Some(NemoFfn::Moe))
                 .then(|| MoeWorkspace::new(cfg, max_tokens))
                 .transpose()?,
-            head: HeadWorkspace::new(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden, cfg.vocab)?,
+            head: HeadWorkspace::new(
+                logits_rows.max(EXTRA_LOGITS_ROWS),
+                cfg.hidden,
+                cfg.vocab,
+                screen,
+            )?,
             record: (with_record && record_bytes(cfg) > 0)
                 .then(|| {
                     let table = record_table(cfg);
@@ -337,7 +351,7 @@ impl Workspace {
                     Ok::<_, String>(buf)
                 })
                 .transpose()?,
-            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows, with_record)
+            bytes: workspace_tables(cfg, max_tokens, max_len, logits_rows, with_record, screen)
                 .iter()
                 .map(|t| {
                     t.total(BufBacking::Device)
@@ -526,7 +540,8 @@ impl NemoRunner {
         } else {
             None
         };
-        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built)?;
+        let screen = plan.nemo_screen();
+        let ws = Workspace::new(cfg, max_tokens, max_len, logits_rows, mtp_built, screen)?;
         ws.warmup(cfg, stream, lt)?;
         let mut coded = plan_coded(store, cfg, coded_mode());
         if !plan.effective().dense_coded {
