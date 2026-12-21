@@ -1280,8 +1280,16 @@ impl Engine {
                     },
                     unsafe { (mtp.draft_ids.as_ptr() as *mut i32).add(depth) },
                     unsafe { (mtp.head_prob.as_ptr() as *mut f32).add(depth) },
-                    unsafe { (mtp.head_alt_tok.as_ptr() as *mut i32).add(depth) },
-                    unsafe { (mtp.head_alt_prob.as_ptr() as *mut f32).add(depth) },
+                    if depth == 0 {
+                        unsafe { (mtp.head_alt_tok.as_ptr() as *mut i32).add(depth) }
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    if depth == 0 {
+                        unsafe { (mtp.head_alt_prob.as_ptr() as *mut f32).add(depth) }
+                    } else {
+                        std::ptr::null_mut()
+                    },
                 )
             } else {
                 let (rt, n) = self.split_nemo();
@@ -1338,8 +1346,16 @@ impl Engine {
                     },
                     mtp.head_tok.as_ptr() as *mut i32,
                     mtp.head_prob.as_ptr() as *mut f32,
-                    mtp.head_alt_tok.as_ptr() as *mut i32,
-                    mtp.head_alt_prob.as_ptr() as *mut f32,
+                    if n_items == 1 && depth == 0 {
+                        mtp.head_alt_tok.as_ptr() as *mut i32
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    if n_items == 1 && depth == 0 {
+                        mtp.head_alt_prob.as_ptr() as *mut f32
+                    } else {
+                        std::ptr::null_mut()
+                    },
                 )
             };
             {
@@ -1366,7 +1382,7 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                let (alt_toks, alt_probs) = {
+                let (alt_toks, alt_probs) = if n_items == 1 && depth == 0 {
                     let mut at = vec![-1i32; rows];
                     let mut ap = vec![0f32; rows];
                     mtp.head_alt_tok
@@ -1376,6 +1392,8 @@ impl Engine {
                         .copy_to_host(&mut ap[..rows])
                         .map_err(|e| e.to_string())?;
                     (at, ap)
+                } else {
+                    (Vec::new(), Vec::new())
                 };
                 (toks_out, probs_out, alt_toks, alt_probs)
             };
@@ -1385,7 +1403,12 @@ impl Engine {
                 for (r, &item) in active.iter().enumerate() {
                     let tok = toks_out[r] as u32;
                     let conf = if adaptive.is_some() || planned { probs_out[r] } else { 1.0 };
-                    if depth == 0 && alt_toks[r] >= 0 && alt_toks[r] as u32 != tok {
+                    if depth == 0
+                        && n_items == 1
+                        && !alt_toks.is_empty()
+                        && alt_toks[r] >= 0
+                        && alt_toks[r] as u32 != tok
+                    {
                         alts[item] = Some((alt_toks[r] as u32, alt_probs[r] as f64));
                     }
                     drafts[item].push(tok);

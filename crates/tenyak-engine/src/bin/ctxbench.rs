@@ -249,7 +249,6 @@ fn main() {
         }
     };
 
-    engine.set_greedy_screen(true);
     let mut passes: Vec<Pass> = Vec::new();
     for pass in 0..repeat {
         println!("\n=== pass {} ===", pass + 1);
@@ -307,7 +306,7 @@ fn main() {
                 }
             }
             let t0 = Instant::now();
-            logits = engine.forward_batch(&toks, &ids).expect("prefill chunk");
+            logits = engine.forward_batch_greedy(&toks, &ids).expect("prefill chunk");
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             if done == 0 {
                 first_chunk_ms = ms;
@@ -381,7 +380,7 @@ fn main() {
         }
         for _ in 0..decode {
             logits = engine
-                .forward_batch(&next, &(0..slots).collect::<Vec<_>>())
+                .forward_batch_greedy(&next, &(0..slots).collect::<Vec<_>>())
                 .expect("decode");
             for s in 0..slots {
                 if logits.is_empty() {

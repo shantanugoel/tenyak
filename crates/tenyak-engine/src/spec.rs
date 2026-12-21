@@ -296,7 +296,7 @@ pub struct OneDraft {
     pub chain: Option<Vec<f64>>,
     /// An alternative first draft token and its probability, when the drafter
     /// exposes a second candidate (NemoChonk MTP head).
-    pub alt: Option<(u32, f64)>,
+    pub(crate) alt: Option<(u32, f64)>,
     /// Seconds the draft took.
     pub draft_s: f64,
     /// The MTP head drafted (and its rows must be kept in step).
@@ -689,12 +689,14 @@ impl Engine {
     /// verify of `rows` rows at `slot`, or `None` when tree verify is not
     /// eligible (non-Nemo, paged KV, boundary straddle, or too many rows).
     /// Long contexts pay more per verify row, so they ask for a higher gate.
-    pub fn tree_verify_alt_min(&self, slot: usize, rows: usize) -> Option<f64> {
+    pub(crate) fn tree_verify_alt_min(&self, slot: usize, rows: usize) -> Option<f64> {
         match &self.runner {
             crate::runner::ModelRunner::Nemo(n) => {
                 let base = n.state.seq_len.get(slot).copied().unwrap_or(usize::MAX);
                 let ok = !n.state.paged
                     && (3..=crate::ROW_INVARIANT_MAX_T).contains(&rows)
+                    && rows <= n.ws.max_tokens
+                    && rows <= self.logits_rows()
                     && base.checked_add(rows).is_some_and(|end| {
                         end <= n.state.max_len
                             && (end <= n.cfg.index_topk || base >= n.cfg.index_topk)
@@ -719,9 +721,11 @@ impl Engine {
         slot: usize,
         base: usize,
         mtp: bool,
+        draft_s: f64,
         model_drafts: &[u32],
         mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
+        let t_verify = std::time::Instant::now();
         self.rt.recording = true;
         let forward = match &mut self.runner {
             crate::runner::ModelRunner::Nemo(n) => n.forward_tree_verify(&mut self.rt, tree, slot, base),
@@ -729,22 +733,30 @@ impl Engine {
         };
         self.rt.recording = false;
         let mut logits = forward?;
+        let verify_s = t_verify.elapsed().as_secs_f64();
         let v = self.unpadded_vocab_size();
         let accept = tree.accept(|row| {
             let row_slice = &mut logits[row * v..(row + 1) * v];
             pick(row, row_slice)
         });
-        if accept.stopped {
+        if accept.stopped && !self.rt.spec_settle {
+            if let Some(tm) = self.rt.spec_timing.as_mut() {
+                tm.draft_s += draft_s;
+                tm.verify_s += verify_s;
+                tm.steps += 1;
+            }
             return Ok(SpecStep {
                 accepted: accept.accepted(),
                 tokens: accept.emitted,
                 verified_rows: tree.len(),
             });
         }
+        let t_roll = std::time::Instant::now();
         {
             let (rt, n) = self.split_nemo_mut();
             n.settle_tree_verify(rt, tree, slot, base, &accept.path)?;
         }
+        let mut head_rewinds = 0usize;
         if mtp {
             let accepted_inputs: Vec<u32> = accept
                 .path
@@ -762,10 +774,15 @@ impl Engine {
                 let (_, n) = self.split_nemo_mut();
                 if let Ok(m) = n.mtp_mut() {
                     if m.rows[slot] > keep {
+                        head_rewinds = (m.rows[slot] <= base + accept.accepted()) as usize;
                         m.rows[slot] = keep;
                     }
                 }
             }
+        }
+        let rollback_s = t_roll.elapsed().as_secs_f64();
+        let t_sync = std::time::Instant::now();
+        if mtp {
             let winning_inputs: Vec<u32> = accept
                 .path
                 .iter()
@@ -776,6 +793,16 @@ impl Engine {
                 .last()
                 .ok_or("tree verification produced no tokens")?;
             self.drafter_sync_multi(&[(slot, &winning_inputs, next)])?;
+        }
+        let sync_s = t_sync.elapsed().as_secs_f64();
+        if let Some(tm) = self.rt.spec_timing.as_mut() {
+            tm.draft_s += draft_s;
+            tm.verify_s += verify_s;
+            tm.rollback_s += rollback_s;
+            tm.sync_s += sync_s;
+            tm.rollbacks += 1;
+            tm.head_rewinds += head_rewinds;
+            tm.steps += 1;
         }
         Ok(SpecStep {
             accepted: accept.accepted(),

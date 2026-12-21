@@ -105,10 +105,6 @@ impl DraftTree {
         self.tokens.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
-    }
-
     /// Number of primary draft rows in a root-sibling tree (`len - 2`).
     pub fn primary_len(&self) -> usize {
         self.tokens.len().saturating_sub(2)
@@ -130,11 +126,13 @@ impl DraftTree {
     }
 
     /// Parent row of `row`, `None` for the root.
+    #[cfg(test)]
     pub fn parent(&self, row: usize) -> Option<usize> {
         self.parent[row]
     }
 
     /// Logical depth of `row` below the anchor.
+    #[cfg(test)]
     pub fn depth(&self, row: usize) -> usize {
         self.depth[row] as usize
     }
@@ -144,23 +142,21 @@ impl DraftTree {
         self.ancestors[row]
     }
 
-    /// Child rows of `row` in insertion order.
-    pub fn children(&self, row: usize) -> &[usize] {
-        &self.children[row]
-    }
-
     /// Physical cache positions `base + row` for rows written as temporary
     /// verify entries.
+    #[cfg(test)]
     pub fn physical_positions(&self, base: usize) -> Vec<usize> {
         (0..self.len()).map(|r| base + r).collect()
     }
 
     /// Logical sequence positions `base + depth[row]`.
+    #[cfg(test)]
     pub fn logical_positions(&self, base: usize) -> Vec<usize> {
         self.depth.iter().map(|&d| base + d as usize).collect()
     }
 
     /// Row indices on the ancestor chain from the root to `row`, inclusive.
+    #[cfg(test)]
     pub fn path_to(&self, row: usize) -> Vec<usize> {
         let mut path = Vec::new();
         let mut cur = Some(row);

@@ -170,26 +170,6 @@ fn spec_trace() -> bool {
     *T.get_or_init(|| knobs::ns::flag(Ns::Debug, "spec-trace"))
 }
 
-fn tree_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("TY_TREE").ok().as_deref(),
-            Some("0") | Some("off") | Some("false")
-        )
-    })
-}
-
-fn tree_alt_override() -> Option<f64> {
-    static MIN: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("TY_TREE_ALT_MIN")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|v| v.clamp(0.0, 1.0))
-    })
-}
-
 /// Speculative-decoding totals over every request (see
 /// [`Scheduler::spec_counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -209,6 +189,9 @@ pub struct SpecCounts {
     /// Most rows a single-sequence step with a lookup draft verified (a
     /// maximum, not a sum: the check that the wide verify really ran).
     pub lookup_max_rows: u64,
+    /// Single-sequence tree verify steps attempted and alternate-root wins.
+    pub tree_steps: u64,
+    pub tree_alt_accepted: u64,
 }
 
 /// The longest lookup draft the bounds allow: the configured `k`, one less than
@@ -391,14 +374,18 @@ impl Scheduler {
         }
         let greedy = self.live[i].hooks.is_none() && !self.live[i].prompt_logits;
         let base = self.engine.seq_len(slot);
-        let tree = if greedy && tree_enabled() && !used_lookup && model.mtp && !drafts.is_empty() {
+        let tree = if greedy
+            && knobs::ns::flag(Ns::Debug, "spec-tree")
+            && !used_lookup
+            && model.mtp
+            && !drafts.is_empty()
+        {
             model.alt.and_then(|(alt, p2)| {
                 if alt == drafts[0] {
                     return None;
                 }
                 let t = crate::spec_tree::DraftTree::root_sibling(token, &drafts, alt).ok()?;
-                let min = tree_alt_override()
-                    .or_else(|| self.engine.tree_verify_alt_min(slot, t.len()))?;
+                let min = self.engine.tree_verify_alt_min(slot, t.len())?;
                 (p2 >= min).then_some(t)
             })
         } else {
@@ -411,26 +398,31 @@ impl Scheduler {
             emitted.push(tok);
             (tok, done)
         };
-        let saved_greedy = self.engine.greedy_screen();
-        self.engine.set_greedy_screen(greedy);
-        let v = if let Some(tree) = tree {
-            self.engine.spec_verify_tree_one(
-                &tree,
-                slot,
-                base,
-                model.mtp,
-                &model.drafts,
-                pick,
-            )
-        } else {
-            self.engine
-                .spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick)
-        };
-        self.engine.set_greedy_screen(saved_greedy);
+        let v = self.engine.with_greedy_screen(greedy, |eng| {
+            if let Some(tree) = &tree {
+                eng.spec_verify_tree_one(
+                    tree,
+                    slot,
+                    base,
+                    model.mtp,
+                    model.draft_s,
+                    &model.drafts,
+                    pick,
+                )
+            } else {
+                eng.spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick)
+            }
+        });
         let step = v?;
         self.spec_steps += 1;
         self.spec_accepted += step.accepted as u64;
         let drafted = step.verified_rows - 1;
+        if let Some(tree) = &tree {
+            self.spec_counts.tree_steps += 1;
+            if step.accepted > 0 && step.tokens.first() == Some(&tree.token(tree.alt_row())) {
+                self.spec_counts.tree_alt_accepted += 1;
+            }
+        }
         if drafted > 0 {
             self.spec_counts.drafts += 1;
             self.spec_counts.draft_tokens += drafted as u64;
@@ -622,14 +614,13 @@ impl Scheduler {
             .all(|&i| self.live[i].hooks.is_none() && !self.live[i].prompt_logits);
         let live = &mut self.live;
         let mut emitted: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let saved_greedy = self.engine.greedy_screen();
-        self.engine.set_greedy_screen(greedy);
-        let v = self.engine.spec_verify_multi(&seqs, |j, row| {
-            let (tok, done) = live[idx[j]].commit(row, eos, &policy);
-            emitted[j].push(tok);
-            (tok, done)
+        let v = self.engine.with_greedy_screen(greedy, |eng| {
+            eng.spec_verify_multi(&seqs, |j, row| {
+                let (tok, done) = live[idx[j]].commit(row, eos, &policy);
+                emitted[j].push(tok);
+                (tok, done)
+            })
         });
-        self.engine.set_greedy_screen(saved_greedy);
         let steps = v?;
         let drafted: usize = seqs.iter().map(|q| q.drafts.len()).sum();
         let accepted: usize = steps.iter().map(|s| s.accepted).sum();

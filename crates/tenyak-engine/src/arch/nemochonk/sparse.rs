@@ -754,7 +754,7 @@ impl SparseWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decode(
+    fn decode_impl(
         &self,
         stream: &Stream,
         store: &ModelStore,
@@ -765,7 +765,9 @@ impl SparseWorkspace {
         rows: usize,
         slots: *const i32,
         positions: *const i32,
+        base: usize,
         max_vis: usize,
+        tree: bool,
     ) -> Result<(), String> {
         self.prepare(
             stream,
@@ -780,7 +782,11 @@ impl SparseWorkspace {
             positions,
             false,
         )?;
-        self.select_decode(stream, state, rows, slots, positions, max_vis)?;
+        if tree {
+            self.select_decode_tree(stream, state, rows, slots, positions, base, max_vis)?;
+        } else {
+            self.select_decode(stream, state, rows, slots, positions, max_vis)?;
+        }
         self.attention_decode(stream, state, rows, slots)?;
         self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
         self.fp8_linear(
@@ -796,9 +802,28 @@ impl SparseWorkspace {
         )
     }
 
-    /// Decode tree verification (short context only): rows are packed in
-    /// physical order, written at positions `base + row`, and each row selects
-    /// only its ancestors via the uploaded masks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode(
+        &self,
+        stream: &Stream,
+        store: &ModelStore,
+        weights: &SparseWeights,
+        state: SparseStateView,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: usize,
+        slots: *const i32,
+        positions: *const i32,
+        max_vis: usize,
+    ) -> Result<(), String> {
+        self.decode_impl(
+            stream, store, weights, state, input, output, rows, slots, positions, 0, max_vis,
+            false,
+        )
+    }
+
+    /// Decode tree verification: rows are written at physical positions
+    /// `base + row` and each row selects only its ancestor mask.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_tree(
         &self,
@@ -814,32 +839,16 @@ impl SparseWorkspace {
         base: usize,
         max_vis: usize,
     ) -> Result<(), String> {
-        self.prepare(
-            stream,
-            store,
-            weights,
-            state,
-            input,
-            rows,
-            0,
-            0,
-            slots,
-            positions,
-            false,
-        )?;
-        self.select_decode_tree(stream, state, rows, slots, positions, base, max_vis)?;
-        self.attention_decode(stream, state, rows, slots)?;
-        self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
-        self.fp8_linear(
-            stream,
-            store,
-            weights.wo,
-            weights.wo_s,
-            output,
-            rows,
-            self.hidden,
-            SELECTED_Q,
-            false,
+        if base + rows > self.topk && base < self.topk {
+            return Err(format!(
+                "tree verify base {base} is inside the top-k boundary {}",
+                self.topk
+            ));
+        }
+        self.decode_impl(
+            stream, store, weights, state, input, output, rows, slots, positions, base, max_vis,
+            true,
         )
     }
+
 }

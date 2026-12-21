@@ -1627,6 +1627,15 @@ impl NemoRunner {
         if !(3..=ROW_INVARIANT_MAX_T).contains(&t) {
             return Err(format!("NemoChonk tree verify rows {t} outside 3..={ROW_INVARIANT_MAX_T}"));
         }
+        if self.state.paged {
+            return Err("NemoChonk tree verify does not support a paged KV cache".into());
+        }
+        if t > self.ws.max_tokens {
+            return Err(format!(
+                "NemoChonk tree verify rows {t} exceed token workspace {}",
+                self.ws.max_tokens
+            ));
+        }
         if base + t > self.state.max_len {
             return Err(format!("NemoChonk tree verify exceeds context {}", self.state.max_len));
         }
@@ -1649,6 +1658,10 @@ impl NemoRunner {
                 self.fill_expert_table(rt, i)?;
             }
             self.expert_tables_ready = true;
+        }
+        rt.cap_slot = slot;
+        for map in &mut self.image_sync {
+            map.clear();
         }
         let positions: Vec<i32> = (0..t).map(|r| (base + r) as i32).collect();
         let masks: Vec<i32> = (0..t).map(|r| tree.ancestors(r) as i32).collect();
@@ -1722,7 +1735,18 @@ impl NemoRunner {
             .as_ref()
             .ok_or("NemoChonk tree settle: verify record is missing")?;
         let per_layer = record_rows() * gdp::PROJECTION * 2;
+        let (workspace, _) = self
+            .ws
+            .gdp
+            .as_ref()
+            .ok_or("NemoChonk tree settle: no GDP workspace")?;
+        self.upload_replay_rows(rows, slot, input_bank)?;
+        let contiguous = path.iter().enumerate().all(|(i, &r)| i == r);
         for layer in 0..layers {
+            if contiguous {
+                self.replay_gdp(rt, layer, 0, rows)?;
+                continue;
+            }
             for (dst_row, &src_row) in path.iter().enumerate() {
                 let src = unsafe {
                     (record.as_ptr() as *const u8)
@@ -1730,7 +1754,7 @@ impl NemoRunner {
                         .cast::<c_void>()
                 };
                 let dst = unsafe {
-                    (self.ws.gdp.as_ref().unwrap().0.projection_mut() as *mut u8)
+                    (workspace.projection_mut() as *mut u8)
                         .add(dst_row * gdp::PROJECTION * 2)
                         .cast::<c_void>()
                 };
@@ -1741,14 +1765,12 @@ impl NemoRunner {
                     gdp::PROJECTION * 2,
                 )?;
             }
-            self.upload_replay_rows(rows, slot, input_bank)?;
             let weights = self
                 .blocks
                 .iter()
                 .filter_map(|b| b.gdp.as_ref())
                 .nth(layer)
                 .ok_or("NemoChonk tree settle: GDP layer index out of range")?;
-            let (workspace, _) = self.ws.gdp.as_ref().ok_or("NemoChonk tree settle: no GDP workspace")?;
             let state = GdpDecodeBanks {
                 conv: [
                     self.state.conv_base(layer, 0),
@@ -1772,78 +1794,27 @@ impl NemoRunner {
                 rows,
             )?;
         }
-        // Compact any non-contiguous accepted KV/indexer rows (alternate path).
         let sparse_layers = self.cfg.attention_layers().count();
         for layer in 0..sparse_layers {
-            let view = self.state.sparse_state(layer, 0);
-            let slot_kv = view.kv_slot_bytes;
-            let slot_idx = view.index_slot_bytes;
-            for (dst_pos, &src_row) in path.iter().enumerate() {
-                if src_row == dst_pos {
-                    continue;
-                }
-                let src_pos = base + src_row;
-                let dst_pos_abs = base + dst_pos;
-                unsafe {
-                    if !view.kv.is_null() {
-                        let src = (view.kv as *const u8)
-                            .add(slot * slot_kv + src_pos * view.kv_row);
-                        let dst = (view.kv as *mut u8)
-                            .add(slot * slot_kv + dst_pos_abs * view.kv_row);
-                        crate::state::copy_device_to_device(
-                            &rt.stream,
-                            dst.cast(),
-                            src.cast(),
-                            view.kv_row,
-                        )?;
-                    } else {
-                        let sk = (view.k as *const u8)
-                            .add(slot * slot_kv + src_pos * view.kv_row);
-                        let dk = (view.k as *mut u8)
-                            .add(slot * slot_kv + dst_pos_abs * view.kv_row);
-                        let sv = (view.v as *const u8)
-                            .add(slot * slot_kv + src_pos * view.kv_row);
-                        let dv = (view.v as *mut u8)
-                            .add(slot * slot_kv + dst_pos_abs * view.kv_row);
-                        crate::state::copy_device_to_device(
-                            &rt.stream,
-                            dk.cast(),
-                            sk.cast(),
-                            view.kv_row,
-                        )?;
-                        crate::state::copy_device_to_device(
-                            &rt.stream,
-                            dv.cast(),
-                            sv.cast(),
-                            view.kv_row,
-                        )?;
-                    }
-                    let src = (view.indexer as *const u8)
-                        .add(slot * slot_idx + src_pos * view.index_row);
-                    let dst = (view.indexer as *mut u8)
-                        .add(slot * slot_idx + dst_pos_abs * view.index_row);
-                    crate::state::copy_device_to_device(
+            for (dst_local, &src_local) in path.iter().enumerate() {
+                if src_local != dst_local {
+                    self.state.copy_sparse_row(
                         &rt.stream,
-                        dst.cast(),
-                        src.cast(),
-                        view.index_row,
+                        layer,
+                        slot,
+                        base + dst_local,
+                        base + src_local,
                     )?;
                 }
             }
         }
-        // Compact winning trunk hidden rows to 0..rows for MTP sync.
         let h = self.cfg.hidden;
         for (dst_row, &src_row) in path.iter().enumerate() {
-            if src_row == dst_row {
-                continue;
+            if src_row != dst_row {
+                let src = unsafe { (self.ws.hidden.as_ptr() as *const u8).add(src_row * h * 2) };
+                let dst = unsafe { (self.ws.hidden.as_ptr() as *mut u8).add(dst_row * h * 2) };
+                crate::state::copy_device_to_device(&rt.stream, dst.cast(), src.cast(), h * 2)?;
             }
-            let src = unsafe {
-                (self.ws.hidden.as_ptr() as *const u8).add(src_row * h * 2)
-            };
-            let dst = unsafe {
-                (self.ws.hidden.as_ptr() as *mut u8).add(dst_row * h * 2)
-            };
-            crate::state::copy_device_to_device(&rt.stream, dst.cast(), src.cast(), h * 2)?;
         }
         self.state.seq_len[slot] = base + rows;
         rt.last_rows[slot] = rows;

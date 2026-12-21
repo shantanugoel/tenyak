@@ -1378,15 +1378,17 @@ impl Scheduler {
         images: &[ImageInput],
         report: &mut StepReport,
     ) -> Result<(), String> {
+        // A parent that still owes fork choices may hand this row to a child
+        // with sampling hooks, so keep full logits for it.
+        let fork_due: Vec<u64> = self.groups.iter().filter(|g| g.point.is_none()).map(|g| g.parent).collect();
         let greedy = !self.dry_run
             && plan.iter().all(|&(i, _, _)| {
                 let seq = &self.live[i];
-                seq.hooks.is_none() && !seq.prompt_logits
+                seq.hooks.is_none() && !seq.prompt_logits && !fork_due.contains(&seq.id)
             });
-        let saved_greedy = self.engine.greedy_screen();
-        self.engine.set_greedy_screen(greedy);
-        let fwd = self.engine.forward_batch_with_images(tokens, slots, images);
-        self.engine.set_greedy_screen(saved_greedy);
+        let fwd = self.engine.with_greedy_screen(greedy, |e| {
+            e.forward_batch_with_images(tokens, slots, images)
+        });
         let mut logits = fwd?;
         // Keep every sequence's MTP head in step with the trunk (the fill
         // runs before the next forward).  Image rows go through the head too:
@@ -1443,7 +1445,6 @@ impl Scheduler {
         }
         // `n > 1`: the parents whose prompt ends with this call fork once it
         // has run; their row is kept before their own sampler touches it
-        let fork_due: Vec<u64> = self.groups.iter().filter(|g| g.point.is_none()).map(|g| g.parent).collect();
         let mut forks: Vec<(usize, Vec<f32>, f32, usize, usize)> = Vec::new();
         let mut call_off = 0usize;
         for (k, &(i, rows, sample)) in plan.iter().enumerate() {

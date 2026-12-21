@@ -621,6 +621,71 @@ impl StatePool {
         self.sparse.rows(slot)
     }
 
+    /// Copy one sparse layer's KV and indexer row from `src_pos` to `dst_pos`
+    /// in `slot`, preserving the encoded bytes (no requantization).
+    pub(crate) fn copy_sparse_row(
+        &self,
+        stream: &tenyak_cuda::Stream,
+        layer: usize,
+        slot: usize,
+        dst_pos: usize,
+        src_pos: usize,
+    ) -> Result<(), String> {
+        let v = self.sparse_state(layer, 0);
+        let slot_kv = slot
+            .checked_mul(v.kv_slot_bytes)
+            .ok_or("sparse row copy: slot offset overflow")?;
+        let slot_idx = slot
+            .checked_mul(v.index_slot_bytes)
+            .ok_or("sparse row copy: index slot offset overflow")?;
+        let kv_off = |pos: usize| -> Result<usize, String> {
+            slot_kv
+                .checked_add(pos.checked_mul(v.kv_row).ok_or("sparse row copy: kv offset overflow")?)
+                .ok_or_else(|| "sparse row copy: kv offset overflow".into())
+        };
+        let idx_off = |pos: usize| -> Result<usize, String> {
+            slot_idx
+                .checked_add(pos.checked_mul(v.index_row).ok_or("sparse row copy: index offset overflow")?)
+                .ok_or_else(|| "sparse row copy: index offset overflow".into())
+        };
+        let s_off = kv_off(src_pos)?;
+        let d_off = kv_off(dst_pos)?;
+        unsafe {
+            if !v.kv.is_null() {
+                crate::state::copy_device_to_device(
+                    stream,
+                    (v.kv as *mut u8).add(d_off).cast(),
+                    (v.kv as *const u8).add(s_off).cast(),
+                    v.kv_row,
+                )?;
+            } else if !v.k.is_null() && !v.v.is_null() {
+                crate::state::copy_device_to_device(
+                    stream,
+                    (v.k as *mut u8).add(d_off).cast(),
+                    (v.k as *const u8).add(s_off).cast(),
+                    v.kv_row,
+                )?;
+                crate::state::copy_device_to_device(
+                    stream,
+                    (v.v as *mut u8).add(d_off).cast(),
+                    (v.v as *const u8).add(s_off).cast(),
+                    v.kv_row,
+                )?;
+            } else {
+                return Err("sparse row copy: missing KV bank".into());
+            }
+            let si = idx_off(src_pos)?;
+            let di = idx_off(dst_pos)?;
+            crate::state::copy_device_to_device(
+                stream,
+                (v.indexer as *mut u8).add(di).cast(),
+                (v.indexer as *const u8).add(si).cast(),
+                v.index_row,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn sparse_state(&self, sparse_index: usize, slot: usize) -> SparseStateView {
         self.sparse.sparse_state(sparse_index, slot)
     }

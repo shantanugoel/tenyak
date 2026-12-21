@@ -858,14 +858,24 @@ impl Engine {
         }
     }
 
-    /// Enable the exact greedy-only head screen (NemoChonk).  Callers that
-    /// consume full logits for sampling, logprobs or grammars leave it off.
-    pub fn set_greedy_screen(&mut self, on: bool) {
+    /// Run `f` with the exact greedy-only head screen set to `on`, restoring
+    /// the previous setting afterwards.  Crate-internal: ordinary forwards
+    /// must keep full logits unless the caller explicitly opts in.
+    pub(crate) fn with_greedy_screen<T>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.rt.greedy_screen;
         self.rt.greedy_screen = on;
+        let out = f(self);
+        self.rt.greedy_screen = saved;
+        out
     }
 
-    pub fn greedy_screen(&self) -> bool {
-        self.rt.greedy_screen
+    /// Greedy batch forward with the exact greedy head screen enabled.
+    pub fn forward_batch_greedy(
+        &mut self,
+        tokens: &[u32],
+        slots: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        self.with_greedy_screen(true, |e| e.forward_batch(tokens, slots))
     }
 
     /// Greedy next token.

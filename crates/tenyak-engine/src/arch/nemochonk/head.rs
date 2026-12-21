@@ -40,14 +40,12 @@ pub(crate) struct HeadWorkspace {
     screen_q: DeviceBuf,
     screen_scale: DeviceBuf,
     screen_err: DeviceBuf,
-    screen_l: DeviceBuf,
     screen_u: DeviceBuf,
     screen_l1: DeviceBuf,
     screen_block_max: DeviceBuf,
     screen_threshold: DeviceBuf,
     screen_counts: DeviceBuf,
     screen_cands: DeviceBuf,
-    screen_clog: DeviceBuf,
     screen_ready: Cell<bool>,
 }
 
@@ -64,14 +62,12 @@ impl HeadWorkspace {
                 BufRow::device("screen_q", vocab * hidden),
                 BufRow::device("screen_scale", vocab * 4),
                 BufRow::device("screen_err", vocab * 4),
-                BufRow::device("screen_l", screen_rows * vocab * 4),
                 BufRow::device("screen_u", screen_rows * vocab * 4),
                 BufRow::device("screen_l1", screen_rows * 4),
                 BufRow::device("screen_block_max", screen_rows * nblocks * 4),
                 BufRow::device("screen_threshold", screen_rows * 4),
                 BufRow::device("screen_counts", screen_rows * 4),
                 BufRow::device("screen_cands", screen_rows * SCREEN_CAP * 4),
-                BufRow::device("screen_clog", screen_rows * SCREEN_CAP * 4),
             ],
         )
     }
@@ -89,14 +85,12 @@ impl HeadWorkspace {
         let screen_q = alloc!("screen_q");
         let screen_scale = alloc!("screen_scale");
         let screen_err = alloc!("screen_err");
-        let screen_l = alloc!("screen_l");
         let screen_u = alloc!("screen_u");
         let screen_l1 = alloc!("screen_l1");
         let screen_block_max = alloc!("screen_block_max");
         let screen_threshold = alloc!("screen_threshold");
         let screen_counts = alloc!("screen_counts");
         let screen_cands = alloc!("screen_cands");
-        let screen_clog = alloc!("screen_clog");
         cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             max_rows,
@@ -108,14 +102,12 @@ impl HeadWorkspace {
             screen_q,
             screen_scale,
             screen_err,
-            screen_l,
             screen_u,
             screen_l1,
             screen_block_max,
             screen_threshold,
             screen_counts,
             screen_cands,
-            screen_clog,
             screen_ready: Cell::new(false),
         })
     }
@@ -172,7 +164,6 @@ impl HeadWorkspace {
             self.screen_scale.as_ptr().cast::<f32>(),
             self.screen_err.as_ptr().cast::<f32>(),
             self.screen_l1.as_ptr().cast::<f32>(),
-            self.screen_l.as_ptr().cast::<f32>(),
             self.screen_u.as_ptr().cast::<f32>(),
             self.screen_block_max.as_ptr().cast::<f32>(),
             rows,
@@ -216,13 +207,15 @@ impl HeadWorkspace {
             }
             max_count = max_count.max(cu);
         }
+        nemochonk::head_screen_fill(stream, out, rows * self.vocab)
+            .map_err(|e| format!("NemoChonk head screen fill: CUDA error {e}"))?;
         nemochonk::head_screen_rescore(
             stream,
             x,
             w,
             self.screen_cands.as_ptr().cast::<i32>(),
             self.screen_counts.as_ptr().cast::<i32>(),
-            self.screen_clog.as_ptr().cast::<f32>(),
+            out,
             rows,
             self.vocab,
             self.hidden,
@@ -230,20 +223,6 @@ impl HeadWorkspace {
             max_count,
         )
         .map_err(|e| format!("NemoChonk head screen rescore: CUDA error {e}"))?;
-        nemochonk::head_screen_fill(stream, out, rows * self.vocab)
-            .map_err(|e| format!("NemoChonk head screen fill: CUDA error {e}"))?;
-        nemochonk::head_screen_scatter(
-            stream,
-            self.screen_cands.as_ptr().cast::<i32>(),
-            self.screen_clog.as_ptr().cast::<f32>(),
-            self.screen_counts.as_ptr().cast::<i32>(),
-            out,
-            rows,
-            self.vocab,
-            SCREEN_CAP,
-            max_count,
-        )
-        .map_err(|e| format!("NemoChonk head screen scatter: CUDA error {e}"))?;
         Ok(true)
     }
 

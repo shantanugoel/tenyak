@@ -67,106 +67,6 @@ constexpr int Tile = DecodeWarps * ValuesPerWarp;
 constexpr int KeyPerLane = Dk / 32;
 static_assert(KeyPerLane == 4 && Dv % Tile == 0);
 
-__global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
-    const bf16 *projection, const bf16 *qkv, const bf16 *a_log, const bf16 *dt_bias,
-    const int *slots, const int *banks, const int *group_starts, float *state_bank0,
-    float *state_bank1, bf16 *recurrent, float *g_capture, float *beta_capture) {
-    const int hv = blockIdx.x;
-    const int g = blockIdx.y;
-    const int tile = blockIdx.z;
-    const int start = group_starts[g], end = group_starts[g + 1];
-    if (start >= end) return;
-    const int slot = slots[start];
-    const int bank = banks[start];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int d = lane * KeyPerLane;
-    const int v0 = tile * Tile + warp * ValuesPerWarp;
-    const size_t state_base = (((size_t)slot * Heads + hv) * Dv + v0) * Dk + d;
-    float *state_in = (bank ? state_bank1 : state_bank0) + state_base;
-    float *state_out = (bank ? state_bank0 : state_bank1) + state_base;
-
-    __shared__ float directions[1 + Updates][Dk];
-    __shared__ float beta[Updates], decay;
-    float state[ValuesPerWarp][KeyPerLane];
-    #pragma unroll
-    for (int v = 0; v < ValuesPerWarp; ++v) {
-        const float4 s = *reinterpret_cast<const float4 *>(state_in + v * Dk);
-        state[v][0] = s.x;
-        state[v][1] = s.y;
-        state[v][2] = s.z;
-        state[v][3] = s.w;
-    }
-    for (int row = start; row < end; ++row) {
-        const bf16 *qkv_row = qkv + (size_t)row * Conv;
-        const bf16 *proj_row = projection + (size_t)row * Projection + Conv + Gate;
-        const bf16 *direction =
-            warp == 0 ? qkv_row + hv * Dk : qkv_row + Q + (hv * Updates + warp - 1) * Dk;
-        float x[KeyPerLane], square = 0.f;
-        #pragma unroll
-        for (int i = 0; i < KeyPerLane; ++i) {
-            x[i] = ty_to_f(direction[d + i]);
-            square = fmaf(x[i], x[i], square);
-        }
-        float scale = rsqrtf(ty_warp_sum(square) + 1e-6f);
-        if (warp == 0) scale *= rsqrtf((float)Dk);
-        #pragma unroll
-        for (int i = 0; i < KeyPerLane; ++i) directions[warp][d + i] = x[i] * scale;
-        if (threadIdx.x == 0) {
-            const float gv = log_decay(ty_to_f(proj_row[hv]), a_log[hv], dt_bias[hv]);
-            decay = expf(gv);
-            if (g_capture && tile == 0) g_capture[(size_t)row * Heads + hv] = gv;
-        }
-        if (threadIdx.x < Updates) {
-            const int u = threadIdx.x;
-            beta[u] = sigmoid(ty_to_f(proj_row[Heads + hv * Updates + u]));
-            if (beta_capture && tile == 0)
-                beta_capture[((size_t)row * Heads + hv) * Updates + u] = beta[u];
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int v = 0; v < ValuesPerWarp; ++v) {
-            #pragma unroll
-            for (int i = 0; i < KeyPerLane; ++i) state[v][i] *= decay;
-        }
-        #pragma unroll
-        for (int u = 0; u < Updates; ++u) {
-            #pragma unroll
-            for (int v = 0; v < ValuesPerWarp; ++v) {
-                float accum = 0.f;
-                #pragma unroll
-                for (int i = 0; i < KeyPerLane; ++i) {
-                    accum = fmaf(state[v][i], directions[1 + u][d + i], accum);
-                }
-                const float pred = ty_warp_sum(accum);
-                const float value = ty_to_f(qkv_row[Q + K + (hv * Updates + u) * Dv + v0 + v]);
-                const float delta = (value - pred) * beta[u];
-                #pragma unroll
-                for (int i = 0; i < KeyPerLane; ++i) {
-                    state[v][i] = fmaf(delta, directions[1 + u][d + i], state[v][i]);
-                }
-            }
-        }
-        #pragma unroll
-        for (int v = 0; v < ValuesPerWarp; ++v) {
-            float dot = 0.f;
-            #pragma unroll
-            for (int i = 0; i < KeyPerLane; ++i) dot = fmaf(state[v][i], directions[0][d + i], dot);
-            dot = ty_warp_sum(dot);
-            if (lane == 0) recurrent[((size_t)row * Heads + hv) * Dv + v0 + v] = ty_to_b(dot);
-        }
-        __syncthreads();
-    }
-    #pragma unroll
-    for (int v = 0; v < ValuesPerWarp; ++v) {
-        *reinterpret_cast<float4 *>(state_out + v * Dk) =
-            make_float4(state[v][0], state[v][1], state[v][2], state[v][3]);
-    }
-}
-
-// Tree verification GDP: one root anchor (row 0), a contiguous primary chain
-// rows 1..primary_len, and one root sibling at alt_row.  Both leaves start
-// from the state/history after the root; replay settles the accepted path.
 __device__ __forceinline__ void gdp_state_step(
     const bf16 *qkv_row, const bf16 *proj_row, const bf16 *a_log, const bf16 *dt_bias,
     float state[ValuesPerWarp][KeyPerLane], float (*directions)[Dk], float &decay, float *beta,
@@ -232,6 +132,51 @@ __device__ __forceinline__ void gdp_state_step(
     __syncthreads();
 }
 
+__global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
+    const bf16 *projection, const bf16 *qkv, const bf16 *a_log, const bf16 *dt_bias,
+    const int *slots, const int *banks, const int *group_starts, float *state_bank0,
+    float *state_bank1, bf16 *recurrent, float *g_capture, float *beta_capture) {
+    const int hv = blockIdx.x;
+    const int g = blockIdx.y;
+    const int tile = blockIdx.z;
+    const int start = group_starts[g], end = group_starts[g + 1];
+    if (start >= end) return;
+    const int slot = slots[start];
+    const int bank = banks[start];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int d = lane * KeyPerLane;
+    const int v0 = tile * Tile + warp * ValuesPerWarp;
+    const size_t state_base = (((size_t)slot * Heads + hv) * Dv + v0) * Dk + d;
+    float *state_in = (bank ? state_bank1 : state_bank0) + state_base;
+    float *state_out = (bank ? state_bank0 : state_bank1) + state_base;
+
+    __shared__ float directions[1 + Updates][Dk];
+    __shared__ float beta[Updates], decay;
+    float state[ValuesPerWarp][KeyPerLane];
+    #pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v) {
+        const float4 s = *reinterpret_cast<const float4 *>(state_in + v * Dk);
+        state[v][0] = s.x;
+        state[v][1] = s.y;
+        state[v][2] = s.z;
+        state[v][3] = s.w;
+    }
+    for (int row = start; row < end; ++row) {
+        const bf16 *qkv_row = qkv + (size_t)row * Conv;
+        const bf16 *proj_row = projection + (size_t)row * Projection + Conv + Gate;
+        gdp_state_step(qkv_row, proj_row, a_log, dt_bias, state, directions, decay, beta,
+                       recurrent, hv, warp, lane, d, v0, g_capture, beta_capture, row, tile);
+    }
+    #pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v) {
+        *reinterpret_cast<float4 *>(state_out + v * Dk) =
+            make_float4(state[v][0], state[v][1], state[v][2], state[v][3]);
+    }
+}
+
+// Tree verification GDP: one root anchor (row 0), a contiguous primary chain
+// rows 1..primary_len, and one root sibling at alt_row.  Both leaves start
+// from the state/history after the root; replay settles the accepted path.
 __global__ void gdp_decode_conv_tree(const bf16 *projection, const bf16 *weight,
                                      const int *slots, const int *banks, void *conv_bank0,
                                      void *conv_bank1, bf16 *qkv, int primary_len, int alt_row) {
@@ -2122,7 +2067,8 @@ void k_nemo_head_finalize(const int *__restrict__ cand_i, const float *__restric
     }
     float sec = -INFINITY;
     int sec_id = -1;
-    {
+    const bool want_alt = out_alt_tok != nullptr || out_alt_prob != nullptr;
+    if (want_alt) {
         const int ids[2] = {id0, id1};
         const float vs[2] = {ex0, ex1};
 #pragma unroll
@@ -2135,14 +2081,14 @@ void k_nemo_head_finalize(const int *__restrict__ cand_i, const float *__restric
                 sec_id = id;
             }
         }
-    }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, sec, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, sec_id, o);
-        if (oi >= 0 && (sec_id < 0 || ov > sec || (ov == sec && oi < sec_id))) {
-            sec = ov;
-            sec_id = oi;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, sec, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, sec_id, o);
+            if (oi >= 0 && (sec_id < 0 || ov > sec || (ov == sec && oi < sec_id))) {
+                sec = ov;
+                sec_id = oi;
+            }
         }
     }
     float ma = sm_m[row];

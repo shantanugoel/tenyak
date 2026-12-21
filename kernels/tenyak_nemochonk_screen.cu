@@ -22,7 +22,6 @@ constexpr int ScreenRowsMax = 16;
 constexpr int WarpsPerBlock = 8;
 constexpr int Threads = WarpsPerBlock * 32;
 // Must match `head::SCREEN_CAP` in Rust.
-constexpr int ScreenCap = 4096;
 
 __device__ __forceinline__ float warp_max_f32(float v) {
 #pragma unroll
@@ -43,7 +42,11 @@ __global__ __launch_bounds__(256) void k_nemo_screen_quantize(
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     float amax = 0.f;
-    for (int j = tid; j < hidden; j += 256) amax = fmaxf(amax, fabsf(ty_to_f(wr[j])));
+    for (int j = tid; j < hidden; j += 256) {
+        const float v = ty_to_f(wr[j]);
+        if (!isfinite(v)) amax = CUDART_INF_F;
+        else amax = fmaxf(amax, fabsf(v));
+    }
     amax = warp_max_f32(amax);
     __shared__ float red[WarpsPerBlock];
     if (lane == 0) red[warp] = amax;
@@ -55,6 +58,14 @@ __global__ __launch_bounds__(256) void k_nemo_screen_quantize(
     }
     __syncthreads();
     const float am = red[0];
+    if (!isfinite(am)) {
+        for (int j = tid; j < hidden; j += 256) qr[j] = 0;
+        if (tid == 0) {
+            scale[row] = 0.f;
+            err[row] = CUDART_INF_F;
+        }
+        return;
+    }
     const float sc = am / 127.f;
     const double sd = (double)sc;
     float local_err = 0.f;
@@ -109,7 +120,7 @@ __global__ __launch_bounds__(256) void k_nemo_screen_l1(const bf16 *__restrict__
 __global__ __launch_bounds__(256) void k_nemo_screen_score(
     const bf16 *__restrict__ x, const int8_t *__restrict__ q,
     const float *__restrict__ scale, const float *__restrict__ err,
-    const float *__restrict__ l1, float *__restrict__ lo_out, float *__restrict__ hi_out,
+    const float *__restrict__ l1, float *__restrict__ hi_out,
     float *__restrict__ block_max, int rows, int hidden, int vocab, int nblocks) {
     __shared__ float sL[WarpsPerBlock][ScreenRowsMax];
     const int tid = threadIdx.x;
@@ -159,7 +170,9 @@ __global__ __launch_bounds__(256) void k_nemo_screen_score(
             const float er = err[r];
             const float am = scale[r] * 127.f;
             float lo, hi;
-            if (!(l1v >= 0.f) || !isfinite(l1v) || !isfinite(c) || !isfinite(er) || !isfinite(am)) {
+            const float abs_bound = (am + er) * l1v;
+            if (!(l1v >= 0.f) || !isfinite(l1v) || !isfinite(c) || !isfinite(er) ||
+                !isfinite(am) || !isfinite(abs_bound) || abs_bound > 1.0e30f) {
                 lo = -CUDART_INF_F;
                 hi = CUDART_INF_F;
             } else {
@@ -171,7 +184,6 @@ __global__ __launch_bounds__(256) void k_nemo_screen_score(
                 lo = c - pad;
                 hi = c + pad;
             }
-            lo_out[(size_t)m * vocab + r] = lo;
             hi_out[(size_t)m * vocab + r] = hi;
             sL[warp][m] = lo;
         }
@@ -230,7 +242,7 @@ __global__ __launch_bounds__(256) void k_nemo_screen_select(
 // so each rescued logit is bit-identical to the full head's f32 output.
 __global__ __launch_bounds__(256) void k_nemo_screen_rescore(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w,
-    const int *__restrict__ cands, const int *__restrict__ counts, float *__restrict__ clog,
+    const int *__restrict__ cands, const int *__restrict__ counts, float *__restrict__ out,
     int rows, int vocab, int hidden, int cap, int max_count) {
     const int m = blockIdx.y;
     if (m >= rows) return;
@@ -249,25 +261,12 @@ __global__ __launch_bounds__(256) void k_nemo_screen_rescore(
         acc = dot8(acc, wv, xv);
     }
     acc = ty_warp_sum(acc);
-    if (lane == 0) clog[(size_t)m * cap + slot] = acc;
+    if (lane == 0) out[(size_t)m * vocab + r] = acc;
 }
 
 __global__ __launch_bounds__(256) void k_nemo_screen_fill(float *__restrict__ out, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = -CUDART_INF_F;
-}
-
-__global__ __launch_bounds__(256) void k_nemo_screen_scatter(
-    const int *__restrict__ cands, const float *__restrict__ clog,
-    const int *__restrict__ counts, float *__restrict__ out, int rows, int vocab, int cap,
-    int max_count) {
-    const int m = blockIdx.y;
-    if (m >= rows) return;
-    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-    const int cnt = min(counts[m], cap);
-    if (slot >= cnt || slot >= max_count) return;
-    const int r = cands[(size_t)m * cap + slot];
-    out[(size_t)m * vocab + r] = clog[(size_t)m * cap + slot];
 }
 
 }  // namespace
@@ -288,17 +287,17 @@ extern "C" int ty_nemo_head_screen_l1(const void *x, float *l1, int rows, int hi
 }
 
 extern "C" int ty_nemo_head_screen_score(const void *x, const void *q, const float *scale,
-                                         const float *err, const float *l1, float *lo_out,
-                                         float *hi_out, float *block_max, int rows, int hidden,
-                                         int vocab, int nblocks, void *stream) {
+                                         const float *err, const float *l1, float *hi_out,
+                                         float *block_max, int rows, int hidden, int vocab,
+                                         int nblocks, void *stream) {
     if (rows <= 0 || rows > ScreenRowsMax || hidden <= 0 || (hidden % 16) != 0 || vocab <= 0 ||
         nblocks <= 0)
         return -1;
     const int blocks = (vocab + WarpsPerBlock - 1) / WarpsPerBlock;
     if (blocks != nblocks) return -1;
     k_nemo_screen_score<<<nblocks, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const int8_t *)q, scale, err, l1, lo_out, hi_out, block_max, rows,
-        hidden, vocab, nblocks);
+        (const bf16 *)x, (const int8_t *)q, scale, err, l1, hi_out, block_max, rows, hidden,
+        vocab, nblocks);
     return (int)cudaGetLastError();
 }
 
@@ -320,14 +319,14 @@ extern "C" int ty_nemo_head_screen_select(const float *hi_out, const float *thre
 }
 
 extern "C" int ty_nemo_head_screen_rescore(const void *x, const void *w, const int *cands,
-                                           const int *counts, float *clog, int rows, int vocab,
+                                           const int *counts, float *out, int rows, int vocab,
                                            int hidden, int cap, int max_count, void *stream) {
     if (rows <= 0 || rows > ScreenRowsMax || vocab <= 0 || hidden <= 0 || (hidden % 8) != 0 ||
         cap <= 0 || max_count <= 0)
         return -1;
     const dim3 grid((max_count + WarpsPerBlock - 1) / WarpsPerBlock, rows);
     k_nemo_screen_rescore<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, cands, counts, clog, rows, vocab, hidden, cap,
+        (const bf16 *)x, (const bf16 *)w, cands, counts, out, rows, vocab, hidden, cap,
         max_count);
     return (int)cudaGetLastError();
 }
@@ -337,15 +336,5 @@ extern "C" int ty_nemo_head_screen_fill(float *out, int n, void *stream) {
     if (n == 0) return 0;
     const unsigned blocks = (unsigned)(((size_t)n + 255) / 256);
     k_nemo_screen_fill<<<blocks, 256, 0, (cudaStream_t)stream>>>(out, (size_t)n);
-    return (int)cudaGetLastError();
-}
-
-extern "C" int ty_nemo_head_screen_scatter(const int *cands, const float *clog,
-                                           const int *counts, float *out, int rows, int vocab,
-                                           int cap, int max_count, void *stream) {
-    if (rows <= 0 || rows > ScreenRowsMax || vocab <= 0 || cap <= 0 || max_count <= 0) return -1;
-    const dim3 grid((max_count + 255) / 256, rows);
-    k_nemo_screen_scatter<<<grid, 256, 0, (cudaStream_t)stream>>>(cands, clog, counts, out, rows,
-                                                                 vocab, cap, max_count);
     return (int)cudaGetLastError();
 }

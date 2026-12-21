@@ -164,8 +164,8 @@ int ty_nemo_head_screen_quantize(const void *w, void *q, float *scale, float *er
                                  int hidden, void *stream);
 int ty_nemo_head_screen_l1(const void *x, float *l1, int rows, int hidden, void *stream);
 int ty_nemo_head_screen_score(const void *x, const void *q, const float *scale, const float *err,
-                              const float *l1, float *lo_out, float *hi_out, float *block_max,
-                              int rows, int hidden, int vocab, int nblocks, void *stream);
+                              const float *l1, float *hi_out, float *block_max, int rows,
+                              int hidden, int vocab, int nblocks, void *stream);
 int ty_nemo_head_screen_threshold(const float *block_max, float *threshold, int *counts, int rows,
                                   int nblocks, void *stream);
 int ty_nemo_head_screen_select(const float *hi_out, const float *threshold, int *cands,
@@ -174,8 +174,6 @@ int ty_nemo_head_screen_rescore(const void *x, const void *w, const int *cands, 
                                 float *clog, int rows, int vocab, int hidden, int cap,
                                 int max_count, void *stream);
 int ty_nemo_head_screen_fill(float *out, int n, void *stream);
-int ty_nemo_head_screen_scatter(const int *cands, const float *clog, const int *counts, float *out,
-                                int rows, int vocab, int cap, int max_count, void *stream);
 
 /* ---- tenyak_nemochonk_sparse_mma.cu ---- */
 int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *index_layer,

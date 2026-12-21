@@ -502,7 +502,6 @@ extern "C" {
         scale: *const f32,
         err: *const f32,
         l1: *const f32,
-        lo_out: *mut f32,
         hi_out: *mut f32,
         block_max: *mut f32,
         rows: c_int,
@@ -534,7 +533,7 @@ extern "C" {
         w: *const c_void,
         cands: *const c_int,
         counts: *const c_int,
-        clog: *mut f32,
+        out: *mut f32,
         rows: c_int,
         vocab: c_int,
         hidden: c_int,
@@ -543,17 +542,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_head_screen_fill(out: *mut f32, n: c_int, stream: *mut c_void) -> c_int;
-    fn ty_nemo_head_screen_scatter(
-        cands: *const c_int,
-        clog: *const f32,
-        counts: *const c_int,
-        out: *mut f32,
-        rows: c_int,
-        vocab: c_int,
-        cap: c_int,
-        max_count: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
 }
 
 /// Groups of consecutive rows of one slot. GDP states are `[slots, 24, 64, 128]`
@@ -1758,7 +1746,6 @@ pub fn head_screen_score(
     scale: *const f32,
     err: *const f32,
     l1: *const f32,
-    lo_out: *mut f32,
     hi_out: *mut f32,
     block_max: *mut f32,
     rows: usize,
@@ -1773,7 +1760,6 @@ pub fn head_screen_score(
             scale,
             err,
             l1,
-            lo_out,
             hi_out,
             block_max,
             rows as c_int,
@@ -1864,31 +1850,4 @@ pub fn head_screen_rescore(
 
 pub fn head_screen_fill(stream: &Stream, out: *mut f32, n: usize) -> CudaResult<()> {
     check(unsafe { ty_nemo_head_screen_fill(out, n as c_int, stream.as_ptr()) })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn head_screen_scatter(
-    stream: &Stream,
-    cands: *const i32,
-    clog: *const f32,
-    counts: *const i32,
-    out: *mut f32,
-    rows: usize,
-    vocab: usize,
-    cap: usize,
-    max_count: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_nemo_head_screen_scatter(
-            cands,
-            clog,
-            counts,
-            out,
-            rows as c_int,
-            vocab as c_int,
-            cap as c_int,
-            max_count as c_int,
-            stream.as_ptr(),
-        )
-    })
 }
