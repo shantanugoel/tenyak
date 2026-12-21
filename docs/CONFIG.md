@@ -243,6 +243,7 @@ Debug and check switches are entries of `TENYAK_DEBUG` / `TENYAK_CHECK` (tables 
 | `qsa-timing` | flag | cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_CHECK=graph-max-t=0` | cuda/qsa | no |
 | `slice-log` | flag | log every sliced expert promotion | model/store | no |
 | `spec-trace` | flag | log every speculative step's plan and acceptance | engine/scheduler | no |
+| `spec-tree` | flag | verify a single-stream NemoChonk root-sibling MTP tree (experimental) | engine/scheduler | no |
 | `trace` | flag | capture and download a tensor at every stage of the forward (the trace path syncs; `TENYAK_DEBUG=profile` does not) | engine/core | no |
 
 ### TENYAK_CHECK keys
