@@ -27,6 +27,11 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 
 | idea | outcome | pointer |
 |---|---|---|
+| Certified INT8 `lm_head` screen + exact rescore (greedy) | **adopted**: greedy-only screen over 262k rows; plain 1x 35.53 → 34.10 ms/token, 4x 80.3 → 82.6 tok/s, MTP 1x 40.9 → 42.3 tok/s, 4x 90.4 → 92.5 tok/s; 1x/4x saved refs and MTP==plain identical, tiny/real forwardcheck PASS; adds 0.79 GiB workspace (quantise once on first screen use; full-head fallback on overflow/non-finite) | `010fde0a` |
+| Certified 6-bit `lm_head` screen (block 128) | **rejected** (measured): slower than INT8 on GB10 despite 25% fewer screen bytes (plain 1x 35.46 vs 34.10 ms) — 96-byte block staging/`__syncwarp` and larger rescue set cost more than the byte saving | this branch |
+| 2-bit draft-only head | **rejected** (measured): draft read halves but acceptance collapses (1x write: 125 accepted drafts/129 steps at 4-bit → 80/174 at 2-bit; 42.3 → 36.9 tok/s; output still exact) | this branch |
+| Device-side MTP chain for the planned single-stream path | **rejected** (measured): removing per-depth host syncs loses early planner stops and runs the full depth (1x 42.3 → 41.6 tok/s); fixed-k device chain 41.1–41.3 tok/s | this branch |
+| Prompt lookup minimum match 6 → 4 | **rejected** (measured): more weak drafts; 1x write 42.3 → 42.0, agent-edit-rs 51.4 → 51.0, 4x 92.5 → 90.9 tok/s | this branch |
 | QSA flash-decoding attention + query-tiled indexer scoring | **adopted**: decode at 64k 76.7 → 50.8 ms; attention 37×, indexer 3.3× faster | e79af84, cd25381 |
 | Narrow (16-row) MoE decode tile instead of BM=64 | **adopted**: MoE 15.4 → 13.96 ms/token | 4f5b04e |
 | Fused small-T MoE GEMV, shared expert folded in | **adopted**: 15 → 4 launches/layer, 39.2 → 36.3 ms at 8k | caa918c |
@@ -81,6 +86,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 
 | idea | outcome | pointer |
 |---|---|---|
+| Dense FP8 prefill tile 256×64 at N≥2048, or 128×128 at N=12288 | **rejected** (measured): 8k prefill 4,110 → 4,020 / 4,062 tok/s; the existing N≥8192 threshold is best | this branch |
 | Tile-union tensor-core QSA attention, 16-row logical tile | **adopted**: 506 → 160 ms per 4096-row call; R=16 beats R=8 (9.45 vs 14.8 ms/layer) | ed8961e, 0e31e63; old: `kernels/tenyak_qsa_tc.cu` |
 | TC attention: each warp packs the entries its tokens selected | **adopted**: 11.0 → 9.45 ms per layer per 8192-row chunk | 0e31e63; old: `kernels/tenyak_qsa_tc.cu` |
 | FMA attention: half as many warps per block as D/32 | **adopted**: 254 ms per 2048-token chunk vs 404 (8 warps) and 309 (2 warps) at D=256 | e79af84; old: `kernels/tenyak_qsa.cu` |
