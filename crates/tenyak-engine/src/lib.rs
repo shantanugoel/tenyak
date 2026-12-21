@@ -34,6 +34,7 @@ pub mod runner;
 pub mod scheduler;
 pub(crate) mod slots;
 pub mod spec;
+pub mod spec_tree;
 pub mod state;
 pub(crate) mod util;
 pub mod vision;
