@@ -170,6 +170,9 @@ pub struct Runtime {
     pub(crate) restore_fault_calls: Cell<u32>,
     pub(crate) spec_timing: Option<SpecTiming>,
     pub(crate) recording: bool,
+    /// Greedy-only head path: certified screen instead of full logits for the
+    /// rows it can certify.  Set by the scheduler/benches; off otherwise.
+    pub(crate) greedy_screen: bool,
     pub spec_settle: bool,
     pub last_rows: Vec<usize>,
     pub last_off: Vec<usize>,

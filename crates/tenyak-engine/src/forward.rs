@@ -263,6 +263,7 @@ impl Engine {
             restore_fault_calls: Cell::new(0),
             spec_timing: None,
             recording: false,
+            greedy_screen: false,
             spec_settle: false,
             last_rows: vec![0; slots],
             last_off: vec![0; slots],
@@ -855,6 +856,16 @@ impl Engine {
             ModelRunner::Inkling2(i) => i.coded.phase(),
             ModelRunner::Nemo(n) => n.coded.phase(),
         }
+    }
+
+    /// Enable the exact greedy-only head screen (NemoChonk).  Callers that
+    /// consume full logits for sampling, logprobs or grammars leave it off.
+    pub fn set_greedy_screen(&mut self, on: bool) {
+        self.rt.greedy_screen = on;
+    }
+
+    pub fn greedy_screen(&self) -> bool {
+        self.rt.greedy_screen
     }
 
     /// Greedy next token.

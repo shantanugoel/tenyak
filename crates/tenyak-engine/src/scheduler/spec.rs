@@ -369,6 +369,7 @@ impl Scheduler {
                 used_lookup = true;
             }
         }
+        let greedy = self.live[i].hooks.is_none() && !self.live[i].prompt_logits;
         let seq = &mut self.live[i];
         let mut emitted: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
         let pick = |_: usize, row: &mut [f32]| {
@@ -376,9 +377,13 @@ impl Scheduler {
             emitted.push(tok);
             (tok, done)
         };
-        let step = self
+        let saved_greedy = self.engine.greedy_screen();
+        self.engine.set_greedy_screen(greedy);
+        let v = self
             .engine
-            .spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick)?;
+            .spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick);
+        self.engine.set_greedy_screen(saved_greedy);
+        let step = v?;
         self.spec_steps += 1;
         self.spec_accepted += step.accepted as u64;
         let drafted = step.verified_rows - 1;
@@ -568,13 +573,20 @@ impl Scheduler {
         } else {
             0.0
         };
+        let greedy = idx
+            .iter()
+            .all(|&i| self.live[i].hooks.is_none() && !self.live[i].prompt_logits);
         let live = &mut self.live;
         let mut emitted: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let steps = self.engine.spec_verify_multi(&seqs, |j, row| {
+        let saved_greedy = self.engine.greedy_screen();
+        self.engine.set_greedy_screen(greedy);
+        let v = self.engine.spec_verify_multi(&seqs, |j, row| {
             let (tok, done) = live[idx[j]].commit(row, eos, &policy);
             emitted[j].push(tok);
             (tok, done)
-        })?;
+        });
+        self.engine.set_greedy_screen(saved_greedy);
+        let steps = v?;
         let drafted: usize = seqs.iter().map(|q| q.drafts.len()).sum();
         let accepted: usize = steps.iter().map(|s| s.accepted).sum();
         if trace {

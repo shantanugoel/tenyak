@@ -160,6 +160,7 @@ impl NemoRunner {
             hidden,
             rows,
             self.ws.logits.as_ptr().cast(),
+            false,
         )?;
         cuda("", "replay tail sync", rt.stream.sync())?;
         let mut logits = vec![0f32; rows * self.cfg.vocab];

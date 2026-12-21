@@ -249,6 +249,7 @@ fn main() {
         }
     };
 
+    engine.set_greedy_screen(true);
     let mut passes: Vec<Pass> = Vec::new();
     for pass in 0..repeat {
         println!("\n=== pass {} ===", pass + 1);

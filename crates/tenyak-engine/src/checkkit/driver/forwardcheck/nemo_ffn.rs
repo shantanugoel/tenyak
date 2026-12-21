@@ -103,7 +103,7 @@ impl TinyFixture {
         let lt = Lt::new(32).unwrap();
         let ffn = FfnWorkspace::new(rows, hidden, inter_cap).unwrap();
         let moe = MoeWorkspace::new(cfg, rows).unwrap();
-        let head = HeadWorkspace::new(head_rows, hidden).unwrap();
+        let head = HeadWorkspace::new(head_rows, hidden, vocab).unwrap();
         let max_k = hidden.max(cfg.expert_hidden);
         let quant_q = DeviceBuf::new(rows * max_k).unwrap();
         let quant_s = DeviceBuf::new(rows * (max_k / 32)).unwrap();
@@ -538,6 +538,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
             fx.input.as_ptr(),
             order.len(),
             fx.logits.as_ptr() as *mut f32,
+            false,
         )
         .unwrap();
     fx.stream.sync().unwrap();
@@ -560,6 +561,7 @@ pub(in crate::checkkit::driver) fn run_tiny(cfg: &C, store: &ModelStore, dir: &P
                 fx.input.as_ptr(),
                 order.len(),
                 fx.logits.as_ptr() as *mut f32,
+                false,
             )
             .unwrap();
         fx.stream.sync().unwrap();
@@ -841,6 +843,7 @@ fn ffn_negative_controls(
             fx.input.as_ptr(),
             order.len(),
             fx.logits.as_ptr() as *mut f32,
+            false,
         )
         .unwrap();
     fx.stream.sync().unwrap();
@@ -945,6 +948,7 @@ fn decode_row_invariance(
             fx.input.as_ptr(),
             one.len(),
             fx.logits.as_ptr() as *mut f32,
+            false,
         )
         .unwrap();
     fx.stream.sync().unwrap();
@@ -961,6 +965,7 @@ fn decode_row_invariance(
             fx.input.as_ptr(),
             four.len(),
             fx.logits.as_ptr() as *mut f32,
+            false,
         )
         .unwrap();
     fx.stream.sync().unwrap();
@@ -1548,6 +1553,7 @@ fn check_real_capture(cfg: &C, store: &ModelStore, capture: &Path) -> bool {
                 fx.input.as_ptr(),
                 order.len(),
                 fx.logits.as_ptr() as *mut f32,
+                false,
             )
             .unwrap();
         fx.stream.sync().unwrap();

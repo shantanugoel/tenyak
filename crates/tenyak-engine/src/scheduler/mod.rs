@@ -1378,7 +1378,16 @@ impl Scheduler {
         images: &[ImageInput],
         report: &mut StepReport,
     ) -> Result<(), String> {
-        let mut logits = self.engine.forward_batch_with_images(tokens, slots, images)?;
+        let greedy = !self.dry_run
+            && plan.iter().all(|&(i, _, _)| {
+                let seq = &self.live[i];
+                seq.hooks.is_none() && !seq.prompt_logits
+            });
+        let saved_greedy = self.engine.greedy_screen();
+        self.engine.set_greedy_screen(greedy);
+        let fwd = self.engine.forward_batch_with_images(tokens, slots, images);
+        self.engine.set_greedy_screen(saved_greedy);
+        let mut logits = fwd?;
         // Keep every sequence's MTP head in step with the trunk (the fill
         // runs before the next forward).  Image rows go through the head too:
         // their embeddings are read from this forward's spliced input, so

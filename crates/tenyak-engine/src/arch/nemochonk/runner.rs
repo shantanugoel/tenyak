@@ -218,7 +218,7 @@ pub(crate) fn workspace_tables(
 ) -> Vec<BufTable> {
     let mut tables = vec![
         trunk_rows(cfg, max_tokens, logits_rows),
-        HeadWorkspace::specs(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden),
+        HeadWorkspace::specs(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden, cfg.vocab),
     ];
     if cfg.blocks.iter().any(|b| b.mixer == NemoMixer::Gdp) {
         tables.extend([
@@ -324,7 +324,7 @@ impl Workspace {
                 .any(|b| b.ffn == Some(NemoFfn::Moe))
                 .then(|| MoeWorkspace::new(cfg, max_tokens))
                 .transpose()?,
-            head: HeadWorkspace::new(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden)?,
+            head: HeadWorkspace::new(logits_rows.max(EXTRA_LOGITS_ROWS), cfg.hidden, cfg.vocab)?,
             record: (with_record && record_bytes(cfg) > 0)
                 .then(|| {
                     let table = record_table(cfg);
@@ -1276,7 +1276,7 @@ impl NemoRunner {
         Ok(())
     }
 
-    fn project(&self, rt: &Runtime, rows: usize, decode: bool) -> Result<(), String> {
+    fn project(&self, rt: &Runtime, rows: usize, decode: bool, greedy: bool) -> Result<(), String> {
         self.ws.head.project(
             &rt.stream,
             &rt.lt,
@@ -1286,6 +1286,7 @@ impl NemoRunner {
             self.ws.hidden.as_ptr(),
             rows,
             self.ws.logits.as_ptr().cast(),
+            greedy,
         )?;
         rt.gmark(Stage::LmHead);
         rt.cap_f32("logits", self.ws.logits.as_ptr(), rows * self.cfg.vocab);
@@ -1496,11 +1497,13 @@ impl NemoRunner {
                 images.is_empty(),
                 self.expert_tables_ready && self.coded.settled(),
                 |rt| {
-                self.trunk(rt, batch, splice)?;
-                self.project(rt, rows.len(), true)?;
-                Ok(false)
-            },
+                    self.trunk(rt, batch, splice)?;
+                    Ok(false)
+                },
             )?;
+            // The head is outside the graph so the greedy screen path never
+            // mixes captured and eager head launches under one graph key.
+            self.project(rt, rows.len(), true, rt.greedy_screen)?;
         } else {
             // The prefill path takes slot and position as host arguments, so
             // it is never graphable; still go through graph_pass so its pass
@@ -1546,7 +1549,7 @@ impl NemoRunner {
                         splice,
                     )?;
                 }
-                self.project(rt, rows.len(), false)?;
+                self.project(rt, rows.len(), false, rt.greedy_screen)?;
                 Ok(false)
             })?;
         }
@@ -1579,7 +1582,7 @@ impl NemoRunner {
         out.clear();
         for batch in rows.chunks(EXTRA_LOGITS_ROWS) {
             self.ws.head.stage_rows(batch)?;
-            self.project(rt, batch.len(), false)?;
+            self.project(rt, batch.len(), false, false)?;
             cuda("", "prompt logits sync", rt.stream.sync())?;
             let f32s = rt.download_f32_logits_ptr(
                 self.ws.logits.as_ptr(),
