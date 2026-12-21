@@ -1559,6 +1559,14 @@ extern "C" int ty_gdn_chunk_pat(const void *q_raw, const void *k_raw, const void
                                 void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
                                 int Dk, int Dv, int chunk_size, int q_period, int q_phase,
                                 int out_period, int out_phase, void *stream) {
+    if (q_period < 0 || out_period < 0) return -3;
+    if (q_period > 0 && (q_phase < 0 || q_phase >= q_period)) return -3;
+    if (out_period > 0 && (out_phase < 0 || out_phase >= out_period)) return -3;
+    const int C = chunk_size;
+    const bool inv = (C == 64 || C == 32 || C == 16) &&
+                     C * C * (int)sizeof(float) <= C * Dk * (int)sizeof(bf16);
+    const bool c2 = inv && Dv % 32 == 0 && Dk % 8 == 0 && (C == 16 || C == 32 || C == 64);
+    if (!c2) return -3;
     return ty_gdn_chunk_impl(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
                              workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, chunk_size, -1, -1,
                              nullptr, stream, q_period, q_phase, out_period, out_phase);

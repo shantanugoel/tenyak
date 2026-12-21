@@ -100,20 +100,7 @@ __device__ __forceinline__ float2 fp8x2_to_f32(uint16_t raw) {
     return __half22float2(*reinterpret_cast<const __half2 *>(&h));
 }
 
-__device__ __forceinline__ float dot16_fp8(const uint4 &x, const uint4 &w) {
-    const uint4 xv = x, wv = w;
-    const uint16_t *xp = reinterpret_cast<const uint16_t *>(&xv);
-    const uint16_t *wp = reinterpret_cast<const uint16_t *>(&wv);
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float2 fx = fp8x2_to_f32(xp[i]);
-        const float2 fw = fp8x2_to_f32(wp[i]);
-        s = fmaf(fx.x, fw.x, s);
-        s = fmaf(fx.y, fw.y, s);
-    }
-    return s;
-}
+
 
 // 32 E2M1 codes (16 packed bytes, even in the low nibble) against 32 E4M3 values.
 __device__ __forceinline__ float dot32_mxfp4_fp8(const uint4 &x0, const uint4 &x1,
