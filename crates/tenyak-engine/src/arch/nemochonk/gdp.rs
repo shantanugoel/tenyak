@@ -303,6 +303,88 @@ impl GdpWorkspace {
         )
     }
 
+    /// Tree verification decode: row 0 is the root anchor, rows `1..=primary_len`
+    /// the primary chain and `alt_row` the root's alternate child.  The
+    /// persistent banks are left for replay of the accepted path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_tree(
+        &self,
+        stream: &Stream,
+        store: &ModelStore,
+        weights: &GdpWeights,
+        coded: Option<(&Lt, &CodedState)>,
+        state: GdpDecodeBanks,
+        slots: *const i32,
+        banks: *const i32,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        primary_len: usize,
+        alt_row: usize,
+        capture: Option<GdpCapture<'_>>,
+    ) -> Result<(), String> {
+        assert!((1..=self.capacity.min(crate::ROW_INVARIANT_MAX_T)).contains(&rows));
+        let w = |id| store.device_ptr(id);
+        let gemm = |id: usize,
+                    x: *const c_void,
+                    y: *mut c_void,
+                    n: usize,
+                    k: usize,
+                    op: &'static str|
+         -> Result<(), String> {
+            let raw = w(id)?;
+            if let Some((lt, coded)) = coded {
+                if let Some(cm) = coded.get(id) {
+                    return lt
+                        .gemm_w(stream, x, W::Coded { raw, c: cm }, y, rows, n, k)
+                        .map_err(|e| format!("NemoChonk GDP {op}: CUDA error {e}"));
+                }
+            }
+            cuda("GDP ", op, kernels::skinny_gemm(stream, x, raw, y, rows, n, k))
+        };
+        gemm(
+            weights.input,
+            input,
+            self.projection.as_ptr(),
+            PROJECTION,
+            hidden,
+            "input projection",
+        )?;
+        let (g, beta) = GdpCapture::pointers(capture);
+        cuda("GDP ", 
+            "decode tree",
+            nemochonk::gdp_decode_tree(
+                stream,
+                self.projection.as_ptr(),
+                w(weights.conv)?,
+                w(weights.a_log)?,
+                w(weights.dt_bias)?,
+                w(weights.norm)?,
+                slots,
+                banks,
+                state.conv,
+                state.state,
+                self.qkv.as_ptr(),
+                self.recurrent.as_ptr(),
+                self.normed.as_ptr(),
+                g,
+                beta,
+                rows,
+                primary_len,
+                alt_row,
+            ),
+        )?;
+        gemm(
+            weights.output,
+            self.normed.as_ptr(),
+            output,
+            hidden,
+            GATE,
+            "output projection",
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill(
         &self,

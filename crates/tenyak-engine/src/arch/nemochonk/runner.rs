@@ -27,6 +27,7 @@ use crate::profile::Stage;
 use crate::state::PrefixState;
 use crate::runner::{DraftVocabPolicy, GraphKey, Group, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
 use crate::spec::ActiveDrafter;
+use crate::spec_tree::DraftTree;
 use crate::{Engine, KvDtype, ROW_INVARIANT_MAX_T};
 
 #[path = "replay.rs"]
@@ -457,6 +458,15 @@ struct Batch {
     origin: Option<(usize, usize)>,
     max_vis: usize,
     ngroups: usize,
+    tree: Option<TreeExec>,
+}
+
+/// Fixed tree metadata for the short-context two-leaf verifier.
+#[derive(Clone, Copy)]
+struct TreeExec {
+    base: usize,
+    primary_len: usize,
+    alt_row: usize,
 }
 
 impl NemoRunner {
@@ -1029,22 +1039,41 @@ impl NemoRunner {
                             self.state.gdp_base(bank, 1),
                         ],
                     };
-                    workspace.decode(
-                        s,
-                        &rt.store,
-                        weights,
-                        Some((rt.lt.as_ref(), &self.coded)),
-                        state,
-                        slots,
-                        banks,
-                        groups,
-                        batch.ngroups,
-                        input,
-                        update,
-                        t,
-                        h,
-                        None,
-                    )?;
+                    if let Some(tree) = batch.tree {
+                        workspace.decode_tree(
+                            s,
+                            &rt.store,
+                            weights,
+                            Some((rt.lt.as_ref(), &self.coded)),
+                            state,
+                            slots,
+                            banks,
+                            input,
+                            update,
+                            t,
+                            h,
+                            tree.primary_len,
+                            tree.alt_row,
+                            None,
+                        )?;
+                    } else {
+                        workspace.decode(
+                            s,
+                            &rt.store,
+                            weights,
+                            Some((rt.lt.as_ref(), &self.coded)),
+                            state,
+                            slots,
+                            banks,
+                            groups,
+                            batch.ngroups,
+                            input,
+                            update,
+                            t,
+                            h,
+                            None,
+                        )?;
+                    }
                     if rt.recording {
                         self.record_projection(rt, bank, t)?;
                     }
@@ -1057,6 +1086,20 @@ impl NemoRunner {
                 let state = self.state.sparse_state(bank, 0);
                 if let Some((slot, pos)) = batch.origin {
                     ws.prefill(s, &rt.store, weights, state, slot, input, update, pos, t)?;
+                } else if let Some(tree) = batch.tree {
+                    ws.decode_tree(
+                        s,
+                        &rt.store,
+                        weights,
+                        state,
+                        input,
+                        update,
+                        t,
+                        slots,
+                        positions,
+                        tree.base,
+                        batch.max_vis,
+                    )?;
                 } else {
                     ws.decode(
                         s,
@@ -1479,6 +1522,7 @@ impl NemoRunner {
                 origin: None,
                 max_vis: visible,
                 ngroups: groups.len(),
+                tree: None,
             };
             let key = GraphKey {
                 t,
@@ -1545,6 +1589,7 @@ impl NemoRunner {
                             origin: Some((slot, pos)),
                             max_vis: self.max_vis(pos + len),
                             ngroups: 1,
+                            tree: None,
                         },
                         splice,
                     )?;
@@ -1568,6 +1613,244 @@ impl NemoRunner {
             rows.len() * self.cfg.vocab,
             "NemoChonk logits",
         )
+    }
+
+    /// Run one exact tree verify forward (short-context two-leaf shape).
+    pub(crate) fn forward_tree_verify(
+        &mut self,
+        rt: &mut Runtime,
+        tree: &DraftTree,
+        slot: usize,
+        base: usize,
+    ) -> Result<Vec<f32>, String> {
+        let t = tree.len();
+        if !(3..=ROW_INVARIANT_MAX_T).contains(&t) {
+            return Err(format!("NemoChonk tree verify rows {t} outside 3..={ROW_INVARIANT_MAX_T}"));
+        }
+        if base + t > self.state.max_len {
+            return Err(format!("NemoChonk tree verify exceeds context {}", self.state.max_len));
+        }
+        if base + t > self.cfg.index_topk && base < self.cfg.index_topk {
+            return Err(format!(
+                "NemoChonk tree verify {base}+{t} straddles the top-k boundary {}",
+                self.cfg.index_topk
+            ));
+        }
+        let tokens = tree.tokens();
+        if tokens.iter().any(|&id| id as usize >= self.cfg.vocab) {
+            return Err("NemoChonk tree token outside vocabulary".into());
+        }
+        let groups = Engine::groups(t, &vec![slot; t])?;
+        if groups.len() != 1 || groups[0].start != 0 || groups[0].len != t {
+            return Err("NemoChonk tree verify needs one contiguous slot group".into());
+        }
+        if !self.expert_tables_ready {
+            for i in 0..self.blocks.len() {
+                self.fill_expert_table(rt, i)?;
+            }
+            self.expert_tables_ready = true;
+        }
+        let positions: Vec<i32> = (0..t).map(|r| (base + r) as i32).collect();
+        let masks: Vec<i32> = (0..t).map(|r| tree.ancestors(r) as i32).collect();
+        let slots: Vec<i32> = vec![slot as i32; t];
+        let bank = self.state.live_bank(slot) as i32;
+        let banks: Vec<i32> = vec![bank; t];
+        let group_starts = [0i32, t as i32];
+        if let Some(ws) = &self.ws.sparse {
+            ws.set_tree_masks(&rt.stream, &masks)?;
+        }
+        cuda("", "tree token upload", self.ws.ids.copy_from_host(tokens))?;
+        cuda("", "tree slot upload", self.ws.slots.copy_from_host(&slots))?;
+        cuda("", "tree bank upload", self.ws.banks.copy_from_host(&banks))?;
+        cuda("", "tree group upload", self.ws.groups.copy_from_host(&group_starts))?;
+        cuda("", "tree position upload", self.ws.positions.copy_from_host(&positions))?;
+        self.ws.head.stage_rows(&(0..t).collect::<Vec<_>>())?;
+        let meta = tree.primary_len();
+        let alt_row = tree.alt_row();
+        let batch = Batch {
+            start: 0,
+            rows: t,
+            origin: None,
+            max_vis: base + t,
+            ngroups: 1,
+            tree: Some(TreeExec {
+                base,
+                primary_len: meta,
+                alt_row,
+            }),
+        };
+        self.trunk(rt, batch, None)?;
+        self.project(rt, t, true, false)?;
+        cuda("", "tree forward sync", rt.stream.sync())?;
+        rt.store.release_expert_warmer();
+        self.advance_coded(rt);
+        self.state.seq_len[slot] += t;
+        self.state.flip_live_bank(slot);
+        rt.last_rows[slot] = t;
+        rt.last_off[slot] = 0;
+        self.last_rows = t;
+        rt.download_f32_logits_ptr(
+            self.ws.logits.as_ptr(),
+            t * self.cfg.vocab,
+            "NemoChonk tree logits",
+        )
+    }
+
+    /// Settle a tree verify to the winning root-to-leaf path: replay its GDP
+    /// projections, compact accepted KV rows, and compact hidden rows for MTP.
+    pub(crate) fn settle_tree_verify(
+        &mut self,
+        rt: &mut Runtime,
+        tree: &DraftTree,
+        slot: usize,
+        base: usize,
+        path: &[usize],
+    ) -> Result<(), String> {
+        if path.is_empty() || path[0] != 0 || path.iter().any(|&r| r >= tree.len()) {
+            return Err("NemoChonk tree settle: invalid winning path".into());
+        }
+        let input_bank = 1 - self.state.live_bank(slot);
+        let rows = path.len();
+        let layers = self
+            .blocks
+            .iter()
+            .filter(|b| b.gdp.is_some())
+            .count();
+        let record = self
+            .ws
+            .record
+            .as_ref()
+            .ok_or("NemoChonk tree settle: verify record is missing")?;
+        let per_layer = record_rows() * gdp::PROJECTION * 2;
+        for layer in 0..layers {
+            for (dst_row, &src_row) in path.iter().enumerate() {
+                let src = unsafe {
+                    (record.as_ptr() as *const u8)
+                        .add(layer * per_layer + src_row * gdp::PROJECTION * 2)
+                        .cast::<c_void>()
+                };
+                let dst = unsafe {
+                    (self.ws.gdp.as_ref().unwrap().0.projection_mut() as *mut u8)
+                        .add(dst_row * gdp::PROJECTION * 2)
+                        .cast::<c_void>()
+                };
+                crate::state::copy_device_to_device(
+                    &rt.stream,
+                    dst,
+                    src,
+                    gdp::PROJECTION * 2,
+                )?;
+            }
+            self.upload_replay_rows(rows, slot, input_bank)?;
+            let weights = self
+                .blocks
+                .iter()
+                .filter_map(|b| b.gdp.as_ref())
+                .nth(layer)
+                .ok_or("NemoChonk tree settle: GDP layer index out of range")?;
+            let (workspace, _) = self.ws.gdp.as_ref().ok_or("NemoChonk tree settle: no GDP workspace")?;
+            let state = GdpDecodeBanks {
+                conv: [
+                    self.state.conv_base(layer, 0),
+                    self.state.conv_base(layer, 1),
+                ],
+                state: [
+                    self.state.gdp_base(layer, 0),
+                    self.state.gdp_base(layer, 1),
+                ],
+            };
+            workspace.replay(
+                &rt.stream,
+                &rt.store,
+                weights,
+                state,
+                self.ws.slots.as_ptr().cast(),
+                self.ws.banks.as_ptr().cast(),
+                self.ws.groups.as_ptr().cast(),
+                1,
+                workspace.projection_ptr(),
+                rows,
+            )?;
+        }
+        // Compact any non-contiguous accepted KV/indexer rows (alternate path).
+        let sparse_layers = self.cfg.attention_layers().count();
+        for layer in 0..sparse_layers {
+            let view = self.state.sparse_state(layer, 0);
+            let slot_kv = view.kv_slot_bytes;
+            let slot_idx = view.index_slot_bytes;
+            for (dst_pos, &src_row) in path.iter().enumerate() {
+                if src_row == dst_pos {
+                    continue;
+                }
+                let src_pos = base + src_row;
+                let dst_pos_abs = base + dst_pos;
+                unsafe {
+                    if !view.kv.is_null() {
+                        let src = (view.kv as *const u8)
+                            .add(slot * slot_kv + src_pos * view.kv_row);
+                        let dst = (view.kv as *mut u8)
+                            .add(slot * slot_kv + dst_pos_abs * view.kv_row);
+                        crate::state::copy_device_to_device(
+                            &rt.stream,
+                            dst.cast(),
+                            src.cast(),
+                            view.kv_row,
+                        )?;
+                    } else {
+                        let sk = (view.k as *const u8)
+                            .add(slot * slot_kv + src_pos * view.kv_row);
+                        let dk = (view.k as *mut u8)
+                            .add(slot * slot_kv + dst_pos_abs * view.kv_row);
+                        let sv = (view.v as *const u8)
+                            .add(slot * slot_kv + src_pos * view.kv_row);
+                        let dv = (view.v as *mut u8)
+                            .add(slot * slot_kv + dst_pos_abs * view.kv_row);
+                        crate::state::copy_device_to_device(
+                            &rt.stream,
+                            dk.cast(),
+                            sk.cast(),
+                            view.kv_row,
+                        )?;
+                        crate::state::copy_device_to_device(
+                            &rt.stream,
+                            dv.cast(),
+                            sv.cast(),
+                            view.kv_row,
+                        )?;
+                    }
+                    let src = (view.indexer as *const u8)
+                        .add(slot * slot_idx + src_pos * view.index_row);
+                    let dst = (view.indexer as *mut u8)
+                        .add(slot * slot_idx + dst_pos_abs * view.index_row);
+                    crate::state::copy_device_to_device(
+                        &rt.stream,
+                        dst.cast(),
+                        src.cast(),
+                        view.index_row,
+                    )?;
+                }
+            }
+        }
+        // Compact winning trunk hidden rows to 0..rows for MTP sync.
+        let h = self.cfg.hidden;
+        for (dst_row, &src_row) in path.iter().enumerate() {
+            if src_row == dst_row {
+                continue;
+            }
+            let src = unsafe {
+                (self.ws.hidden.as_ptr() as *const u8).add(src_row * h * 2)
+            };
+            let dst = unsafe {
+                (self.ws.hidden.as_ptr() as *mut u8).add(dst_row * h * 2)
+            };
+            crate::state::copy_device_to_device(&rt.stream, dst.cast(), src.cast(), h * 2)?;
+        }
+        self.state.seq_len[slot] = base + rows;
+        rt.last_rows[slot] = rows;
+        rt.last_off[slot] = 0;
+        self.last_rows = rows;
+        cuda("", "tree settle sync", rt.stream.sync())?;
+        Ok(())
     }
 
     pub(crate) fn logits_of_rows(

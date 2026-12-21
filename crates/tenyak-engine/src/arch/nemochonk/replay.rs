@@ -50,6 +50,7 @@ impl NemoRunner {
                 origin: prefill.then_some((slot, pos)),
                 max_vis: self.max_vis(pos + rows),
                 ngroups: 1,
+                tree: None,
             },
             index,
             bank,
@@ -89,6 +90,7 @@ impl NemoRunner {
             origin: prefill.then_some((slot, pos)),
             max_vis: self.max_vis(pos + rows),
             ngroups: 1,
+            tree: None,
         };
         if !self.expert_tables_ready {
             self.fill_expert_table(rt, index)?;

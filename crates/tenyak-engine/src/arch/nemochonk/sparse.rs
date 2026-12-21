@@ -86,6 +86,7 @@ pub(crate) struct SparseWorkspace {
     pub(crate) selected: DeviceBuf,
     pub(crate) union_ws: DeviceBuf,
     pub(crate) positions: DeviceBuf,
+    tree_masks: DeviceBuf,
     pub(crate) decode_partial: DeviceBuf,
     pub(crate) decode_ml: DeviceBuf,
 }
@@ -128,6 +129,7 @@ impl SparseWorkspace {
                 BufRow::device("selected", capacity * topk * 4),
                 BufRow::device("union_ws", union_bytes),
                 BufRow::device("positions", capacity.max(decode_rows) * 4),
+                BufRow::device("tree_masks", 16 * 4),
                 BufRow::device("decode_partial", decode_rows * decode_chunks * 16 * 256 * 4),
                 BufRow::device("decode_ml", decode_rows * decode_chunks * 16 * 2 * 4),
             ],
@@ -165,6 +167,7 @@ impl SparseWorkspace {
         let selected = alloc!("selected");
         let union_ws = alloc!("union_ws");
         let positions = alloc!("positions");
+        let tree_masks = alloc!("tree_masks");
         let decode_partial = alloc!("decode_partial");
         let decode_ml = alloc!("decode_ml");
         cur.finish().map_err(|e| e.to_string())?;
@@ -194,6 +197,7 @@ impl SparseWorkspace {
             selected,
             union_ws,
             positions,
+            tree_masks,
             decode_partial,
             decode_ml,
         })
@@ -522,6 +526,8 @@ impl SparseWorkspace {
                     state.index_slot_bytes,
                     slots,
                     positions,
+                    std::ptr::null(),
+                    0,
                     self.scores.as_ptr().cast(),
                     self.tmax.as_ptr().cast(),
                     self.max_len,
@@ -549,6 +555,87 @@ impl SparseWorkspace {
             ),
         )
     }
+    /// Upload the per-row ancestor masks for a tree verify.
+    pub(crate) fn set_tree_masks(
+        &self,
+        _stream: &Stream,
+        masks: &[i32],
+    ) -> Result<(), String> {
+        cuda("sparse ", "tree masks", self.tree_masks.copy_from_host(masks))
+    }
+
+    /// Short-context tree selection: contiguous prefix plus each row's
+    /// ancestors, in ascending physical position order.
+    pub(crate) fn select_decode_tree(
+        &self,
+        stream: &Stream,
+        state: SparseStateView,
+        rows: usize,
+        slots: *const i32,
+        positions: *const i32,
+        base: usize,
+        max_vis: usize,
+    ) -> Result<(), String> {
+        assert!(rows >= 1 && rows <= self.capacity.min(16));
+        if base + rows <= self.topk {
+            return cuda(
+                "sparse ",
+                "select decode tree",
+                nemochonk::select_rows_tree(
+                    stream,
+                    self.selected.as_ptr().cast(),
+                    self.tree_masks.as_ptr().cast(),
+                    rows,
+                    base,
+                    self.topk,
+                ),
+            );
+        }
+        if base < self.topk {
+            return Err(format!(
+                "tree verify base {base} is inside the top-k boundary {}",
+                self.topk
+            ));
+        }
+        cuda("sparse ", 
+            "score decode tree",
+            nemochonk::score_decode(
+                stream,
+                self.q_fp8.as_ptr(),
+                self.scaled_w.as_ptr().cast(),
+                state.indexer,
+                state.index_slot_bytes,
+                slots,
+                positions,
+                self.tree_masks.as_ptr().cast(),
+                base,
+                self.scores.as_ptr().cast(),
+                self.tmax.as_ptr().cast(),
+                self.max_len,
+                self.ntile_max,
+                rows,
+                self.topk,
+                max_vis,
+            ),
+        )?;
+        cuda("sparse ", 
+            "select decode tree",
+            nemochonk::select_rows(
+                stream,
+                self.scores.as_ptr().cast(),
+                self.tmax.as_ptr().cast(),
+                positions,
+                self.selected.as_ptr().cast(),
+                rows,
+                self.max_len,
+                self.ntile_max,
+                self.topk,
+                self.topk,
+                SCORE_TILE,
+            ),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_decode(
         &self,
@@ -709,4 +796,50 @@ impl SparseWorkspace {
         )
     }
 
+    /// Decode tree verification (short context only): rows are packed in
+    /// physical order, written at positions `base + row`, and each row selects
+    /// only its ancestors via the uploaded masks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_tree(
+        &self,
+        stream: &Stream,
+        store: &ModelStore,
+        weights: &SparseWeights,
+        state: SparseStateView,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: usize,
+        slots: *const i32,
+        positions: *const i32,
+        base: usize,
+        max_vis: usize,
+    ) -> Result<(), String> {
+        self.prepare(
+            stream,
+            store,
+            weights,
+            state,
+            input,
+            rows,
+            0,
+            0,
+            slots,
+            positions,
+            false,
+        )?;
+        self.select_decode_tree(stream, state, rows, slots, positions, base, max_vis)?;
+        self.attention_decode(stream, state, rows, slots)?;
+        self.quantize(stream, self.attn.as_ptr(), rows, SELECTED_Q)?;
+        self.fp8_linear(
+            stream,
+            store,
+            weights.wo,
+            weights.wo_s,
+            output,
+            rows,
+            self.hidden,
+            SELECTED_Q,
+            false,
+        )
+    }
 }

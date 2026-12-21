@@ -93,6 +93,8 @@ pub(crate) fn specs(cfg: &C, slots: usize, max_rows: usize) -> BufTable {
     push("sm_s", HEAD_ROWS * size_of::<f32>());
     push("head_tok", HEAD_ROWS * size_of::<i32>());
     push("head_prob", HEAD_ROWS * size_of::<f32>());
+    push("head_alt_tok", HEAD_ROWS * size_of::<i32>());
+    push("head_alt_prob", HEAD_ROWS * size_of::<f32>());
     push("draft_ids", HEAD_ROWS * size_of::<i32>());
     BufTable::from_rows("nemochonk MTP", rows_out)
 }
@@ -156,6 +158,8 @@ pub(crate) struct NemoMtp {
     pub(crate) sm_s: DeviceBuf,
     pub(crate) head_tok: DeviceBuf,
     pub(crate) head_prob: DeviceBuf,
+    pub(crate) head_alt_tok: DeviceBuf,
+    pub(crate) head_alt_prob: DeviceBuf,
     pub(crate) draft_ids: DeviceBuf,
 }
 
@@ -209,6 +213,8 @@ impl NemoMtp {
         let sm_s = alloc("sm_s")?;
         let head_tok = alloc("head_tok")?;
         let head_prob = alloc("head_prob")?;
+        let head_alt_tok = alloc("head_alt_tok")?;
+        let head_alt_prob = alloc("head_alt_prob")?;
         let draft_ids = alloc("draft_ids")?;
         cur.finish().map_err(|e| e.to_string())?;
         let id = |name: &str| store.require(name).map(|t| t.id);
@@ -289,6 +295,8 @@ impl NemoMtp {
             sm_s,
             head_tok,
             head_prob,
+            head_alt_tok,
+            head_alt_prob,
             draft_ids,
         })
     }
@@ -320,6 +328,8 @@ impl NemoMtp {
         cols: usize,
         out_tok: *mut i32,
         out_prob: *mut f32,
+        out_alt_tok: *mut i32,
+        out_alt_prob: *mut f32,
     ) -> Result<(), String> {
         if rows == 0 || rows > HEAD_ROWS {
             return Err(format!(
@@ -376,6 +386,8 @@ impl NemoMtp {
                 self.cand_scores.as_ptr().cast(),
                 out_tok,
                 out_prob,
+                out_alt_tok,
+                out_alt_prob,
                 rows,
                 cols,
                 self.h,
@@ -474,15 +486,16 @@ impl DraftDriver for NemoMtpDriver {
     ) -> Result<OneDraft, String> {
         e.ensure_nemo_mtp()?;
         if k == 0 {
-            return Ok(OneDraft { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp: true });
+            return Ok(OneDraft { drafts: Vec::new(), chain: None, alt: None, draft_s: 0.0, mtp: true });
         }
         let t = Instant::now();
         let out = e.nemo_draft_core(&[(slot, token, k)], cols, 1.0, None, false)?;
         e.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
-        let (drafts, chain) = out.into_iter().next().expect("one draft result");
+        let (drafts, chain, alt) = out.into_iter().next().expect("one draft result");
         Ok(OneDraft {
             drafts,
             chain: Some(chain),
+            alt,
             draft_s: t.elapsed().as_secs_f64(),
             mtp: true,
         })
@@ -499,14 +512,15 @@ impl DraftDriver for NemoMtpDriver {
     ) -> Result<OneDraft, String> {
         e.ensure_nemo_mtp()?;
         if k == 0 {
-            return Ok(OneDraft { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp: true });
+            return Ok(OneDraft { drafts: Vec::new(), chain: None, alt: None, draft_s: 0.0, mtp: true });
         }
         let t = Instant::now();
         let out = e.nemo_draft_core(&[(slot, token, k)], cols, calib, None, true)?;
-        let (drafts, chain) = out.into_iter().next().expect("one draft result");
+        let (drafts, chain, alt) = out.into_iter().next().expect("one draft result");
         Ok(OneDraft {
             drafts,
             chain: Some(chain),
+            alt,
             draft_s: t.elapsed().as_secs_f64(),
             mtp: true,
         })
@@ -530,7 +544,7 @@ impl DraftDriver for NemoMtpDriver {
             .map(|&j| (slots[j], anchors[j], kmax[j]))
             .collect();
         let out = e.nemo_draft_core(&items, cols, calib, Some((cap, n)), false)?;
-        for (&j, (d, c)) in ready.iter().zip(out) {
+        for (&j, (d, c, _)) in ready.iter().zip(out) {
             drafts[j] = d;
             chains[j] = c;
         }
@@ -1054,6 +1068,8 @@ impl Engine {
         row_off: usize,
         out_tok: *mut i32,
         out_prob: *mut f32,
+        out_alt_tok: *mut i32,
+        out_alt_prob: *mut f32,
     ) -> Result<(), String> {
         let (rt, n) = self.split_nemo();
         let mtp = n.mtp()?;
@@ -1076,6 +1092,8 @@ impl Engine {
             cols,
             out_tok,
             out_prob,
+            out_alt_tok,
+            out_alt_prob,
         )
     }
 
@@ -1100,7 +1118,15 @@ impl Engine {
                     mtp.head_prob.as_ptr() as *mut f32,
                 )
             };
-            self.nemo_head_round_from(n, cols, r0, tok_ptr, prob_ptr)?;
+            self.nemo_head_round_from(
+                n,
+                cols,
+                r0,
+                tok_ptr,
+                prob_ptr,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )?;
             let (rt, _, mtp) = self.split_nemo_mtp()?;
             rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
             let mut t = vec![0i32; n];
@@ -1149,7 +1175,7 @@ impl Engine {
         calib: f64,
         adaptive: Option<(usize, usize)>,
         planned: bool,
-    ) -> Result<Vec<(Vec<u32>, Vec<f64>)>, String> {
+    ) -> Result<Vec<(Vec<u32>, Vec<f64>, Option<(u32, f64)>)>, String> {
         let n_items = items.len();
         if n_items == 0 {
             return Ok(Vec::new());
@@ -1163,11 +1189,12 @@ impl Engine {
         let calib = calib * CONF_CALIB;
         let mut drafts = vec![Vec::<u32>::new(); n_items];
         let mut chains = vec![Vec::<f64>::new(); n_items];
+        let mut alts: Vec<Option<(u32, f64)>> = vec![None; n_items];
         let mut last_row = vec![0usize; n_items];
         let depth_limit = self.nemo_mtp()?.depth;
         let max_k = items.iter().map(|&(_, _, k)| k.min(depth_limit)).max().unwrap_or(0);
         if max_k == 0 {
-            return Ok(drafts.into_iter().zip(chains).collect());
+            return Ok(drafts.into_iter().zip(chains).zip(alts).map(|((d, c), a)| (d, c, a)).collect());
         }
         let device_chain = n_items == 1 && adaptive.is_none() && !planned;
         let dev = if device_chain {
@@ -1224,7 +1251,8 @@ impl Engine {
             let mut toks_buf = Vec::with_capacity(rows);
             let mut positions_buf = Vec::with_capacity(rows);
             let mut slots_buf = Vec::with_capacity(rows);
-            let (tokens, hidden, mode, out_tok, out_prob) = if device_chain {
+            let (tokens, hidden, mode, out_tok, out_prob, out_alt_tok, out_alt_prob) =
+                if device_chain {
                 let (slot, anchor, len) = dev.unwrap();
                 let (_, _, mtp) = self.split_nemo_mtp()?;
                 let hidden = if depth == 0 {
@@ -1252,6 +1280,8 @@ impl Engine {
                     },
                     unsafe { (mtp.draft_ids.as_ptr() as *mut i32).add(depth) },
                     unsafe { (mtp.head_prob.as_ptr() as *mut f32).add(depth) },
+                    unsafe { (mtp.head_alt_tok.as_ptr() as *mut i32).add(depth) },
+                    unsafe { (mtp.head_alt_prob.as_ptr() as *mut f32).add(depth) },
                 )
             } else {
                 let (rt, n) = self.split_nemo();
@@ -1308,17 +1338,19 @@ impl Engine {
                     },
                     mtp.head_tok.as_ptr() as *mut i32,
                     mtp.head_prob.as_ptr() as *mut f32,
+                    mtp.head_alt_tok.as_ptr() as *mut i32,
+                    mtp.head_alt_prob.as_ptr() as *mut f32,
                 )
             };
             {
                 let (rt, n, mtp) = self.split_nemo_mtp()?;
                 layer_core(rt, n, mtp, rows, tokens, hidden, mode, &[])?;
             }
-            self.nemo_head_round_from(rows, cols, 0, out_tok, out_prob)?;
+            self.nemo_head_round_from(rows, cols, 0, out_tok, out_prob, out_alt_tok, out_alt_prob)?;
             if device_chain {
                 continue;
             }
-            let (toks_out, probs_out) = {
+            let (toks_out, probs_out, alt_toks, alt_probs) = {
                 let (rt, _, mtp) = self.split_nemo_mtp()?;
                 rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
                 let mut toks_out = vec![0i32; rows];
@@ -1334,7 +1366,18 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                (toks_out, probs_out)
+                let (alt_toks, alt_probs) = {
+                    let mut at = vec![-1i32; rows];
+                    let mut ap = vec![0f32; rows];
+                    mtp.head_alt_tok
+                        .copy_to_host(&mut at[..rows])
+                        .map_err(|e| e.to_string())?;
+                    mtp.head_alt_prob
+                        .copy_to_host(&mut ap[..rows])
+                        .map_err(|e| e.to_string())?;
+                    (at, ap)
+                };
+                (toks_out, probs_out, alt_toks, alt_probs)
             };
             {
                 let (_, n) = self.split_nemo_mut();
@@ -1342,6 +1385,9 @@ impl Engine {
                 for (r, &item) in active.iter().enumerate() {
                     let tok = toks_out[r] as u32;
                     let conf = if adaptive.is_some() || planned { probs_out[r] } else { 1.0 };
+                    if depth == 0 && alt_toks[r] >= 0 && alt_toks[r] as u32 != tok {
+                        alts[item] = Some((alt_toks[r] as u32, alt_probs[r] as f64));
+                    }
                     drafts[item].push(tok);
                     let p = ((conf as f64) * calib).min(1.0);
                     let chain = if depth == 0 {
@@ -1383,6 +1429,14 @@ impl Engine {
             mtp.head_prob
                 .copy_to_host(&mut probs[..k])
                 .map_err(|e| e.to_string())?;
+            let mut alt_tok = [-1i32; 1];
+            mtp.head_alt_tok
+                .copy_to_host(&mut alt_tok[..1])
+                .map_err(|e| e.to_string())?;
+            let mut alt_prob = [0f32; 1];
+            mtp.head_alt_prob
+                .copy_to_host(&mut alt_prob[..1])
+                .map_err(|e| e.to_string())?;
             let (_, n) = self.split_nemo_mut();
             let mtp = n.mtp_mut()?;
             let last = len - 1 + (k - 1);
@@ -1395,9 +1449,14 @@ impl Engine {
                 chain *= ((p as f64) * calib).min(1.0);
                 chains.push(chain);
             }
-            return Ok(vec![(drafts, chains)]);
+            let alt = if alt_tok[0] >= 0 && alt_tok[0] as u32 != drafts[0] {
+                Some((alt_tok[0] as u32, alt_prob[0] as f64))
+            } else {
+                None
+            };
+            return Ok(vec![(drafts, chains, alt)]);
         }
-        Ok(drafts.into_iter().zip(chains).collect())
+        Ok(drafts.into_iter().zip(chains).zip(alts).map(|((d, c), a)| (d, c, a)).collect())
     }
 
     pub(crate) fn nemo_mtp_sync_multi(

@@ -27,6 +27,28 @@ extern "C" {
         rows: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_gdp_decode_tree(
+        projection: *const c_void,
+        conv_weight: *const c_void,
+        a_log: *const c_void,
+        dt_bias: *const c_void,
+        norm_weight: *const c_void,
+        slots: *const c_int,
+        banks: *const c_int,
+        conv_bank0: *mut c_void,
+        conv_bank1: *mut c_void,
+        state_bank0: *mut f32,
+        state_bank1: *mut f32,
+        qkv: *mut c_void,
+        recurrent: *mut c_void,
+        out: *mut c_void,
+        g_capture: *mut f32,
+        beta_capture: *mut f32,
+        rows: c_int,
+        primary_len: c_int,
+        alt_row: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_gdp_prefill(
         projection: *const c_void,
         conv_weight: *const c_void,
@@ -252,6 +274,8 @@ extern "C" {
         cand_scores: *mut f32,
         out_tok: *mut c_int,
         out_prob: *mut f32,
+        out_alt_tok: *mut c_int,
+        out_alt_prob: *mut f32,
         rows: c_int,
         cols: c_int,
         h: c_int,
@@ -412,6 +436,8 @@ extern "C" {
         index_slot_bytes: i64,
         slots: *const i32,
         positions: *const i32,
+        tree_masks: *const i32,
+        tree_base: c_int,
         scores: *mut f32,
         tmax: *mut i32,
         score_stride: c_int,
@@ -433,6 +459,14 @@ extern "C" {
         topk: c_int,
         idx_width: c_int,
         tile: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_select_rows_tree(
+        out: *mut c_int,
+        masks: *const c_int,
+        rows: c_int,
+        base: c_int,
+        idx_width: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_fp8_prefill_gemm(
@@ -568,6 +602,54 @@ pub fn gdp_decode(
             g_capture,
             beta_capture,
             rows as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_decode_tree(
+    stream: &Stream,
+    projection: *const c_void,
+    conv_weight: *const c_void,
+    a_log: *const c_void,
+    dt_bias: *const c_void,
+    norm_weight: *const c_void,
+    slots: *const i32,
+    banks: *const i32,
+    conv: [*mut c_void; 2],
+    state: [*mut f32; 2],
+    qkv: *mut c_void,
+    recurrent: *mut c_void,
+    out: *mut c_void,
+    g_capture: *mut f32,
+    beta_capture: *mut f32,
+    rows: usize,
+    primary_len: usize,
+    alt_row: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_gdp_decode_tree(
+            projection,
+            conv_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            slots,
+            banks,
+            conv[0],
+            conv[1],
+            state[0],
+            state[1],
+            qkv,
+            recurrent,
+            out,
+            g_capture,
+            beta_capture,
+            rows as c_int,
+            primary_len as c_int,
+            alt_row as c_int,
             stream.as_ptr(),
         )
     };
@@ -1257,6 +1339,8 @@ pub fn score_decode(
     index_slot_bytes: usize,
     slots: *const i32,
     positions: *const i32,
+    tree_masks: *const i32,
+    tree_base: usize,
     scores: *mut f32,
     tmax: *mut i32,
     score_stride: usize,
@@ -1273,6 +1357,8 @@ pub fn score_decode(
             index_slot_bytes as i64,
             slots,
             positions,
+            tree_masks,
+            tree_base as c_int,
             scores,
             tmax,
             score_stride as c_int,
@@ -1316,6 +1402,27 @@ pub fn select_rows(
         )
     };
     check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_rows_tree(
+    stream: &Stream,
+    out: *mut i32,
+    masks: *const i32,
+    rows: usize,
+    base: usize,
+    idx_width: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_nemo_select_rows_tree(
+            out,
+            masks,
+            rows as c_int,
+            base as c_int,
+            idx_width as c_int,
+            stream.as_ptr(),
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1570,6 +1677,8 @@ pub fn head_rescore(
     cand_scores: *mut f32,
     out_tok: *mut i32,
     out_prob: *mut f32,
+    out_alt_tok: *mut i32,
+    out_alt_prob: *mut f32,
     rows: usize,
     cols: usize,
     h: usize,
@@ -1585,6 +1694,8 @@ pub fn head_rescore(
             cand_scores,
             out_tok,
             out_prob,
+            out_alt_tok,
+            out_alt_prob,
             rows as c_int,
             cols as c_int,
             h as c_int,

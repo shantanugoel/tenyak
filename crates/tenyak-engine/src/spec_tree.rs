@@ -109,6 +109,16 @@ impl DraftTree {
         self.tokens.is_empty()
     }
 
+    /// Number of primary draft rows in a root-sibling tree (`len - 2`).
+    pub fn primary_len(&self) -> usize {
+        self.tokens.len().saturating_sub(2)
+    }
+
+    /// Physical row of the alternate root child in a root-sibling tree.
+    pub fn alt_row(&self) -> usize {
+        self.tokens.len().saturating_sub(1)
+    }
+
     /// Input token of physical row `row`.
     pub fn token(&self, row: usize) -> u32 {
         self.tokens[row]

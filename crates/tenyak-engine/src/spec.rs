@@ -22,6 +22,7 @@ use crate::forward::Engine;
 use crate::arch::qwen4::dflash::DflashDriver;
 use crate::arch::qwen4::mtp::{MtpDriver, MtpHead};
 use crate::pick::argmax;
+use crate::spec_tree::DraftTree;
 use crate::scheduler::SPEC_MAX_K;
 use crate::slots::{ResetScope, SlotCx, SlotState};
 use crate::prefixstore::AuxBank;
@@ -293,6 +294,9 @@ pub struct OneDraft {
     /// of a draft head's confidences); `None` for Qwen4's MTP head, whose
     /// single-sequence draft carries none.
     pub chain: Option<Vec<f64>>,
+    /// An alternative first draft token and its probability, when the drafter
+    /// exposes a second candidate (NemoChonk MTP head).
+    pub alt: Option<(u32, f64)>,
     /// Seconds the draft took.
     pub draft_s: f64,
     /// The MTP head drafted (and its rows must be kept in step).
@@ -679,6 +683,105 @@ impl Engine {
     ) -> Result<SpecStep, String> {
         let d = DflashDriver.draft_one(self, slot, token, max_k, draft_cols)?;
         self.spec_verify(slot, token, d.drafts, d.draft_s, false, pick)
+    }
+
+    /// The second-token probability a root sibling needs for an exact tree
+    /// verify of `rows` rows at `slot`, or `None` when tree verify is not
+    /// eligible (non-Nemo, paged KV, boundary straddle, or too many rows).
+    /// Long contexts pay more per verify row, so they ask for a higher gate.
+    pub fn tree_verify_alt_min(&self, slot: usize, rows: usize) -> Option<f64> {
+        match &self.runner {
+            crate::runner::ModelRunner::Nemo(n) => {
+                let base = n.state.seq_len.get(slot).copied().unwrap_or(usize::MAX);
+                let ok = !n.state.paged
+                    && (3..=crate::ROW_INVARIANT_MAX_T).contains(&rows)
+                    && base.checked_add(rows).is_some_and(|end| {
+                        end <= n.state.max_len
+                            && (end <= n.cfg.index_topk || base >= n.cfg.index_topk)
+                    });
+                if !ok {
+                    None
+                } else if base + rows <= n.cfg.index_topk {
+                    Some(0.2)
+                } else {
+                    Some(0.5)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Run one exact tree verification for a NemoChonk single sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spec_verify_tree_one(
+        &mut self,
+        tree: &DraftTree,
+        slot: usize,
+        base: usize,
+        mtp: bool,
+        model_drafts: &[u32],
+        mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<SpecStep, String> {
+        self.rt.recording = true;
+        let forward = match &mut self.runner {
+            crate::runner::ModelRunner::Nemo(n) => n.forward_tree_verify(&mut self.rt, tree, slot, base),
+            _ => Err("tree verification is only implemented for NemoChonk".into()),
+        };
+        self.rt.recording = false;
+        let mut logits = forward?;
+        let v = self.unpadded_vocab_size();
+        let accept = tree.accept(|row| {
+            let row_slice = &mut logits[row * v..(row + 1) * v];
+            pick(row, row_slice)
+        });
+        if accept.stopped {
+            return Ok(SpecStep {
+                accepted: accept.accepted(),
+                tokens: accept.emitted,
+                verified_rows: tree.len(),
+            });
+        }
+        {
+            let (rt, n) = self.split_nemo_mut();
+            n.settle_tree_verify(rt, tree, slot, base, &accept.path)?;
+        }
+        if mtp {
+            let accepted_inputs: Vec<u32> = accept
+                .path
+                .iter()
+                .skip(1)
+                .map(|&r| tree.token(r))
+                .collect();
+            let head_valid = accepted_inputs
+                .iter()
+                .zip(model_drafts)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let keep = base + accept.accepted().min(head_valid);
+            {
+                let (_, n) = self.split_nemo_mut();
+                if let Ok(m) = n.mtp_mut() {
+                    if m.rows[slot] > keep {
+                        m.rows[slot] = keep;
+                    }
+                }
+            }
+            let winning_inputs: Vec<u32> = accept
+                .path
+                .iter()
+                .map(|&r| tree.token(r))
+                .collect();
+            let next = *accept
+                .emitted
+                .last()
+                .ok_or("tree verification produced no tokens")?;
+            self.drafter_sync_multi(&[(slot, &winning_inputs, next)])?;
+        }
+        Ok(SpecStep {
+            accepted: accept.accepted(),
+            tokens: accept.emitted,
+            verified_rows: tree.len(),
+        })
     }
 
     fn spec_verify(

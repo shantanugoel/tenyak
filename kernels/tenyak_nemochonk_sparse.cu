@@ -492,10 +492,13 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
     const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
     const uint8_t *__restrict__ index_layer, long long index_slot_bytes,
     const int *__restrict__ slots, const int *__restrict__ positions,
+    const int *__restrict__ tree_masks, int tree_base,
     float *__restrict__ scores, unsigned *__restrict__ tmax, int score_stride, int ntile_max,
     int topk) {
     const int row = blockIdx.y;
     const int vis = positions[row] + 1;
+    const int tree_mask = tree_masks ? tree_masks[row] : 0;
+    const bool tree_on = tree_masks != nullptr;
     if (vis <= topk) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
@@ -543,7 +546,10 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
     unsigned gmx = 0u;
     for (int it = 0; it < 8; ++it) {
         const int pos = pos0 + base_local + it;
-        const bool active = pos < vis;
+        const bool in_vis = pos < vis;
+        const bool allowed = !tree_on || pos < tree_base ||
+                             ((pos - tree_base) < 16 && ((tree_mask >> (pos - tree_base)) & 1));
+        const bool active = in_vis && allowed;
         const uint8_t *rp = smem + (base_local + it) * IndexRow;
         float kf[16];
         float ks = 0.f;
@@ -580,6 +586,8 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
                 if (dot[h] > 0.f) score += sw[h] * dot[h];
             scores[(size_t)row * score_stride + pos] = score;
             gmx = max(gmx, nemo::sortable_key(score));
+        } else if (in_vis && !allowed && loc == 0 && tree_on) {
+            scores[(size_t)row * score_stride + pos] = -CUDART_INF_F;
         }
     }
 #pragma unroll
@@ -1245,7 +1253,8 @@ extern "C" int ty_nemo_sparse_cache_write(const void *k, const void *v, const vo
 
 extern "C" int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w,
                                     const void *index_layer, long long index_slot_bytes,
-                                    const int *slots, const int *positions, float *scores,
+                                    const int *slots, const int *positions,
+                                    const int *tree_masks, int tree_base, float *scores,
                                     int *tmax, int score_stride, int ntile_max, int rows,
                                     int topk, int max_vis, void *stream) {
     if (rows <= 0) return 0;
@@ -1253,6 +1262,46 @@ extern "C" int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w,
     if (chunks <= 0) return 0;
     k_nemo_score_decode<<<dim3(chunks, rows), 256, score_decode_smem(), (cudaStream_t)stream>>>(
         (const uint8_t *)q_fp8, scaled_w, (const uint8_t *)index_layer, index_slot_bytes, slots,
-        positions, scores, reinterpret_cast<unsigned *>(tmax), score_stride, ntile_max, topk);
+        positions, tree_masks, tree_base, scores, reinterpret_cast<unsigned *>(tmax), score_stride,
+        ntile_max, topk);
+    return (int)cudaGetLastError();
+}
+
+// Short-context tree verification selection: every row sees the contiguous
+// committed prefix [0, base) and only the physical speculative rows in its
+// ancestor mask, in ascending position order, padded with -1.
+__global__ __launch_bounds__(256) void k_nemo_select_rows_tree(
+    int *__restrict__ out, const int *__restrict__ masks, int rows, int base,
+    int idx_width) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int mask = masks[r];
+    int *orow = out + (size_t)r * idx_width;
+    for (int e = threadIdx.x; e < idx_width; e += blockDim.x) {
+        int val = -1;
+        if (e < base) {
+            val = e;
+        } else {
+            int want = e - base;
+            unsigned m = (unsigned)mask;
+            while (m) {
+                const int j = __ffs(m) - 1;
+                m &= m - 1u;
+                if (want == 0) {
+                    val = base + j;
+                    break;
+                }
+                --want;
+            }
+        }
+        orow[e] = val;
+    }
+}
+
+extern "C" int ty_nemo_select_rows_tree(int *out, const int *masks, int rows, int base,
+                                         int idx_width, void *stream) {
+    if (rows <= 0 || rows > 16 || base < 0 || idx_width <= 0) return -1;
+    k_nemo_select_rows_tree<<<rows, 256, 0, (cudaStream_t)stream>>>(out, masks, rows, base,
+                                                                   idx_width);
     return (int)cudaGetLastError();
 }

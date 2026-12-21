@@ -164,6 +164,145 @@ __global__ void __launch_bounds__(32 * DecodeWarps) gdp_decode_state(
     }
 }
 
+// Tree verification GDP: one root anchor (row 0), a contiguous primary chain
+// rows 1..primary_len, and one root sibling at alt_row.  Both leaves start
+// from the state/history after the root; replay settles the accepted path.
+__device__ __forceinline__ void gdp_state_step(
+    const bf16 *qkv_row, const bf16 *proj_row, const bf16 *a_log, const bf16 *dt_bias,
+    float state[ValuesPerWarp][KeyPerLane], float (*directions)[Dk], float &decay, float *beta,
+    bf16 *recurrent, int hv, int warp, int lane, int d, int v0, float *g_capture,
+    float *beta_capture, int row, int tile) {
+    const bf16 *direction =
+        warp == 0 ? qkv_row + hv * Dk : qkv_row + Q + (hv * Updates + warp - 1) * Dk;
+    float x[KeyPerLane], square = 0.f;
+#pragma unroll
+    for (int i = 0; i < KeyPerLane; ++i) {
+        x[i] = ty_to_f(direction[d + i]);
+        square = fmaf(x[i], x[i], square);
+    }
+    float scale = rsqrtf(ty_warp_sum(square) + 1e-6f);
+    if (warp == 0) scale *= rsqrtf((float)Dk);
+#pragma unroll
+    for (int i = 0; i < KeyPerLane; ++i) directions[warp][d + i] = x[i] * scale;
+    if (threadIdx.x == 0) {
+        const float gv = log_decay(ty_to_f(proj_row[hv]), a_log[hv], dt_bias[hv]);
+        decay = expf(gv);
+        if (g_capture && tile == 0) g_capture[(size_t)row * Heads + hv] = gv;
+    }
+    if (threadIdx.x < Updates) {
+        const int u = threadIdx.x;
+        beta[u] = sigmoid(ty_to_f(proj_row[Heads + hv * Updates + u]));
+        if (beta_capture && tile == 0)
+            beta_capture[((size_t)row * Heads + hv) * Updates + u] = beta[u];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v) {
+#pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) state[v][i] *= decay;
+    }
+#pragma unroll
+    for (int u = 0; u < Updates; ++u) {
+#pragma unroll
+        for (int v = 0; v < ValuesPerWarp; ++v) {
+            float accum = 0.f;
+#pragma unroll
+            for (int i = 0; i < KeyPerLane; ++i) {
+                accum = fmaf(state[v][i], directions[1 + u][d + i], accum);
+            }
+            const float pred = ty_warp_sum(accum);
+            const float value = ty_to_f(qkv_row[Q + K + (hv * Updates + u) * Dv + v0 + v]);
+            const float delta = (value - pred) * beta[u];
+#pragma unroll
+            for (int i = 0; i < KeyPerLane; ++i) {
+                state[v][i] = fmaf(delta, directions[1 + u][d + i], state[v][i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v) {
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i)
+            dot = fmaf(state[v][i], directions[0][d + i], dot);
+        dot = ty_warp_sum(dot);
+        if (lane == 0)
+            recurrent[((size_t)row * Heads + hv) * Dv + v0 + v] = ty_to_b(dot);
+    }
+    __syncthreads();
+}
+
+__global__ void gdp_decode_conv_tree(const bf16 *projection, const bf16 *weight,
+                                     const int *slots, const int *banks, void *conv_bank0,
+                                     void *conv_bank1, bf16 *qkv, int primary_len, int alt_row) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = blockIdx.y;
+    if (c >= Conv || g != 0) return;
+    const int slot = slots[0];
+    const int bank = banks[0];
+    bf16 *in = (bf16 *)(bank ? conv_bank1 : conv_bank0) + (size_t)slot * 3 * Conv + c;
+    bf16 l3 = in[0], l2 = in[Conv], l1 = in[2 * Conv];
+    auto step = [&](int row) {
+        const bf16 raw = projection[(size_t)row * Projection + c];
+        qkv[(size_t)row * Conv + c] = conv_silu(weight + 4 * c, l3, l2, l1, raw);
+        l3 = l2;
+        l2 = l1;
+        l1 = raw;
+    };
+    step(0);
+    const bf16 r3 = l3, r2 = l2, r1 = l1;
+    for (int row = 1; row <= primary_len; ++row) step(row);
+    l3 = r3;
+    l2 = r2;
+    l1 = r1;
+    step(alt_row);
+}
+
+__global__ __launch_bounds__(32 * DecodeWarps) void gdp_decode_state_tree(
+    const bf16 *projection, const bf16 *qkv, const bf16 *a_log, const bf16 *dt_bias,
+    const int *slots, const int *banks, float *state_bank0, float *state_bank1, bf16 *recurrent,
+    float *g_capture, float *beta_capture, int primary_len, int alt_row) {
+    const int hv = blockIdx.x;
+    const int tile = blockIdx.z;
+    if (blockIdx.y != 0) return;
+    const int slot = slots[0];
+    const int bank = banks[0];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int d = lane * KeyPerLane;
+    const int v0 = tile * Tile + warp * ValuesPerWarp;
+    const size_t state_base = (((size_t)slot * Heads + hv) * Dv + v0) * Dk + d;
+    float *state_in = (bank ? state_bank1 : state_bank0) + state_base;
+    __shared__ float directions[1 + Updates][Dk];
+    __shared__ float beta[Updates], decay;
+    float state[ValuesPerWarp][KeyPerLane];
+    float root_state[ValuesPerWarp][KeyPerLane];
+#pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v) {
+        const float4 s = *reinterpret_cast<const float4 *>(state_in + v * Dk);
+        state[v][0] = s.x;
+        state[v][1] = s.y;
+        state[v][2] = s.z;
+        state[v][3] = s.w;
+    }
+    auto step_row = [&](int row) {
+        const bf16 *qkv_row = qkv + (size_t)row * Conv;
+        const bf16 *proj_row = projection + (size_t)row * Projection + Conv + Gate;
+        gdp_state_step(qkv_row, proj_row, a_log, dt_bias, state, directions, decay, beta,
+                       recurrent, hv, warp, lane, d, v0, g_capture, beta_capture, row, tile);
+    };
+    step_row(0);
+#pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v)
+#pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) root_state[v][i] = state[v][i];
+    for (int row = 1; row <= primary_len; ++row) step_row(row);
+#pragma unroll
+    for (int v = 0; v < ValuesPerWarp; ++v)
+#pragma unroll
+        for (int i = 0; i < KeyPerLane; ++i) state[v][i] = root_state[v][i];
+    step_row(alt_row);
+}
+
 // Each lane owns two value coordinates and contributes to one head's RMS.
 __global__ void gdp_gate_norm(const bf16 *projection, const bf16 *recurrent, const bf16 *weight,
                               bf16 *out, int updates) {
@@ -392,6 +531,33 @@ extern "C" int ty_nemo_gdp_decode(const void *projection, const void *conv_weigh
         (const bf16 *)projection, (const bf16 *)qkv, (const bf16 *)a_log, (const bf16 *)dt_bias,
         slots, banks, group_starts, state_bank0, state_bank1, (bf16 *)recurrent, g_capture,
         beta_capture);
+    TY_CHECK(cudaGetLastError());
+    gdp_gate_norm<<<dim3(Heads, rows), 32, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)recurrent, (const bf16 *)norm_weight,
+        (bf16 *)out, 1);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_gdp_decode_tree(const void *projection, const void *conv_weight,
+                                        const void *a_log, const void *dt_bias, const void *norm_weight,
+                                        const int *slots, const int *banks, void *conv_bank0,
+                                        void *conv_bank1, float *state_bank0, float *state_bank1,
+                                        void *qkv, void *recurrent, void *out, float *g_capture,
+                                        float *beta_capture, int rows, int primary_len,
+                                        int alt_row, void *stream) {
+    if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T || primary_len < 0 || alt_row <= primary_len ||
+        alt_row >= rows)
+        return -1;
+    const auto s = (cudaStream_t)stream;
+    constexpr int Threads = 128;
+    gdp_decode_conv_tree<<<dim3((Conv + Threads - 1) / Threads, 1), Threads, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)conv_weight, slots, banks, conv_bank0,
+        conv_bank1, (bf16 *)qkv, primary_len, alt_row);
+    TY_CHECK(cudaGetLastError());
+    gdp_decode_state_tree<<<dim3(Heads, 1, Dv / Tile), 32 * DecodeWarps, 0, s>>>(
+        (const bf16 *)projection, (const bf16 *)qkv, (const bf16 *)a_log,
+        (const bf16 *)dt_bias, slots, banks, state_bank0, state_bank1, (bf16 *)recurrent,
+        g_capture, beta_capture, primary_len, alt_row);
     TY_CHECK(cudaGetLastError());
     gdp_gate_norm<<<dim3(Heads, rows), 32, 0, s>>>(
         (const bf16 *)projection, (const bf16 *)recurrent, (const bf16 *)norm_weight,
@@ -1905,7 +2071,8 @@ __global__ __launch_bounds__(32)
 void k_nemo_head_finalize(const int *__restrict__ cand_i, const float *__restrict__ cand_v,
                           const float *__restrict__ cand_scores, const float *__restrict__ sm_m,
                           const float *__restrict__ sm_s, int *__restrict__ out_tok,
-                          float *__restrict__ out_prob, int rows) {
+                          float *__restrict__ out_prob, int *__restrict__ out_alt_tok,
+                          float *__restrict__ out_alt_prob, int rows) {
     int row = blockIdx.x;
     if (row >= rows) return;
     int lane = threadIdx.x;
@@ -1948,8 +2115,35 @@ void k_nemo_head_finalize(const int *__restrict__ cand_i, const float *__restric
         if (lane == 0) {
             out_tok[row] = 0;
             out_prob[row] = 0.f;
+            if (out_alt_tok) out_alt_tok[row] = -1;
+            if (out_alt_prob) out_alt_prob[row] = 0.f;
         }
         return;
+    }
+    float sec = -INFINITY;
+    int sec_id = -1;
+    {
+        const int ids[2] = {id0, id1};
+        const float vs[2] = {ex0, ex1};
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int id = ids[p];
+            const float v = vs[p];
+            if (id < 0 || id == best_id || isnan(v)) continue;
+            if (sec_id < 0 || v > sec || (v == sec && id < sec_id)) {
+                sec = v;
+                sec_id = id;
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, sec, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, sec_id, o);
+        if (oi >= 0 && (sec_id < 0 || ov > sec || (ov == sec && oi < sec_id))) {
+            sec = ov;
+            sec_id = oi;
+        }
     }
     float ma = sm_m[row];
     float M = ma;
@@ -1981,6 +2175,15 @@ void k_nemo_head_finalize(const int *__restrict__ cand_i, const float *__restric
         if (p > 1.0) p = 1.0;
         out_tok[row] = best_id;
         out_prob[row] = (float)p;
+        if (out_alt_tok) out_alt_tok[row] = sec_id;
+        if (out_alt_prob) {
+            double p2 = 0.0;
+            if (sec_id >= 0 && zlane > 0.0 && isfinite(zlane))
+                p2 = exp((double)sec - (double)M) / zlane;
+            if (p2 < 0.0) p2 = 0.0;
+            if (p2 > 1.0) p2 = 1.0;
+            out_alt_prob[row] = (float)p2;
+        }
     }
 }
 
@@ -2044,8 +2247,9 @@ extern "C" int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i
 
 extern "C" int ty_nemo_head_rescore(const void *x, const void *w, const int *cand_i,
                                     const float *cand_v, const float *sm_m, const float *sm_s,
-                                    float *cand_scores, int *out_tok, float *out_prob, int rows,
-                                    int cols, int h, void *stream) {
+                                    float *cand_scores, int *out_tok, float *out_prob,
+                                    int *out_alt_tok, float *out_alt_prob, int rows, int cols,
+                                    int h, void *stream) {
     if (rows <= 0 || rows > nemo::MaxDecodeRows || cols <= 0 || h <= 0) return -1;
     cudaStream_t st = (cudaStream_t)stream;
     dim3 grid(8, rows);
@@ -2054,6 +2258,6 @@ extern "C" int ty_nemo_head_rescore(const void *x, const void *w, const int *can
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return (int)e;
     k_nemo_head_finalize<<<rows, 32, 0, st>>>(cand_i, cand_v, cand_scores, sm_m, sm_s,
-                                              out_tok, out_prob, rows);
+                                              out_tok, out_prob, out_alt_tok, out_alt_prob, rows);
     return (int)cudaGetLastError();
 }

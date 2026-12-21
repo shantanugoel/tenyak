@@ -803,7 +803,7 @@ impl DraftDriver for DflashDriver {
         }
         let chain = running_products(&conf[..drafts.len().min(conf.len())]);
         let draft_s = t_draft.elapsed().as_secs_f64();
-        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
+        Ok(OneDraft { drafts, chain: Some(chain), alt: None, draft_s, mtp: false })
     }
 
     fn draft_multi(

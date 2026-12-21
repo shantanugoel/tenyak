@@ -422,7 +422,7 @@ impl DraftDriver for MtpDriver {
         let drafts = e.mtp_draft_cols(slot, token, k, draft_cols)?;
         e.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let draft_s = t_draft.elapsed().as_secs_f64();
-        Ok(OneDraft { drafts, chain: None, draft_s, mtp: true })
+        Ok(OneDraft { drafts, chain: None, alt: None, draft_s, mtp: true })
     }
 
     fn draft_multi(

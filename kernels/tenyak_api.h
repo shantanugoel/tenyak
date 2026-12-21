@@ -57,6 +57,12 @@ int ty_nemo_gdp_decode(const void *projection, const void *conv_weight, const vo
                        void *conv_bank1, float *state_bank0, float *state_bank1, void *qkv,
                        void *recurrent, void *out, float *g_capture, float *beta_capture,
                        int rows, void *stream);
+int ty_nemo_gdp_decode_tree(const void *projection, const void *conv_weight, const void *a_log,
+                            const void *dt_bias, const void *norm_weight, const int *slots,
+                            const int *banks, void *conv_bank0, void *conv_bank1,
+                            float *state_bank0, float *state_bank1, void *qkv, void *recurrent,
+                            void *out, float *g_capture, float *beta_capture, int rows,
+                            int primary_len, int alt_row, void *stream);
 
 int ty_nemo_gdp_prefill(const void *projection, const void *conv_weight, const void *a_log,
                         const void *dt_bias, const void *norm_weight, void *conv_in, void *conv_out,
@@ -99,7 +105,8 @@ int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i, float *pa
                       int rows, int cols, void *stream);
 int ty_nemo_head_rescore(const void *x, const void *w, const int *cand_i, const float *cand_v,
                          const float *sm_m, const float *sm_s, float *cand_scores,
-                         int *out_tok, float *out_prob, int rows, int cols, int h, void *stream);
+                         int *out_tok, float *out_prob, int *out_alt_tok, float *out_alt_prob,
+                         int rows, int cols, int h, void *stream);
 
 /* ---- tenyak_nemochonk_coded.cu ---- */
 TY_CUDA_ONLY int ty_skinny_gemm_coded_extra(const void *x, const void *cw, const void *rawtab,
@@ -132,11 +139,14 @@ int ty_nemo_sparse_cache_write(const void *k, const void *v, const void *index_r
                                void *stream);
 int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w, const void *index_layer,
                          long long index_slot_bytes, const int *slots, const int *positions,
-                         float *scores, int *tmax, int score_stride, int ntile_max,
-                         int rows, int topk, int max_vis, void *stream);
+                         const int *tree_masks, int tree_base, float *scores, int *tmax,
+                         int score_stride, int ntile_max, int rows, int topk, int max_vis,
+                         void *stream);
 int ty_nemo_select_rows(const float *scores, const int *tmax, const int *positions, int *out,
                         int rows, int score_stride, int ntile_max, int topk, int idx_width,
                         int tile, void *stream);
+int ty_nemo_select_rows_tree(int *out, const int *masks, int rows, int base, int idx_width,
+                             void *stream);
 
 /* ---- tenyak_nemochonk_mma.cu ---- */
 int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const void *table,

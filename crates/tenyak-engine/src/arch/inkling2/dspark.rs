@@ -2456,7 +2456,7 @@ impl DraftDriver for DsparkDriver {
         };
         let draft_s = t_draft.elapsed().as_secs_f64();
         let chain = chain[..drafts.len().min(chain.len())].to_vec();
-        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
+        Ok(OneDraft { drafts, chain: Some(chain), alt: None, draft_s, mtp: false })
     }
 
     fn draft_multi(

@@ -170,6 +170,26 @@ fn spec_trace() -> bool {
     *T.get_or_init(|| knobs::ns::flag(Ns::Debug, "spec-trace"))
 }
 
+fn tree_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("TY_TREE").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
+fn tree_alt_override() -> Option<f64> {
+    static MIN: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("TY_TREE_ALT_MIN")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| v.clamp(0.0, 1.0))
+    })
+}
+
 /// Speculative-decoding totals over every request (see
 /// [`Scheduler::spec_counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -370,6 +390,20 @@ impl Scheduler {
             }
         }
         let greedy = self.live[i].hooks.is_none() && !self.live[i].prompt_logits;
+        let base = self.engine.seq_len(slot);
+        let tree = if greedy && tree_enabled() && !used_lookup && model.mtp && !drafts.is_empty() {
+            model.alt.and_then(|(alt, p2)| {
+                if alt == drafts[0] {
+                    return None;
+                }
+                let t = crate::spec_tree::DraftTree::root_sibling(token, &drafts, alt).ok()?;
+                let min = tree_alt_override()
+                    .or_else(|| self.engine.tree_verify_alt_min(slot, t.len()))?;
+                (p2 >= min).then_some(t)
+            })
+        } else {
+            None
+        };
         let seq = &mut self.live[i];
         let mut emitted: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
         let pick = |_: usize, row: &mut [f32]| {
@@ -379,9 +413,19 @@ impl Scheduler {
         };
         let saved_greedy = self.engine.greedy_screen();
         self.engine.set_greedy_screen(greedy);
-        let v = self
-            .engine
-            .spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick);
+        let v = if let Some(tree) = tree {
+            self.engine.spec_verify_tree_one(
+                &tree,
+                slot,
+                base,
+                model.mtp,
+                &model.drafts,
+                pick,
+            )
+        } else {
+            self.engine
+                .spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick)
+        };
         self.engine.set_greedy_screen(saved_greedy);
         let step = v?;
         self.spec_steps += 1;
