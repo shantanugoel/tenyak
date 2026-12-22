@@ -308,6 +308,7 @@ impl Builder {
             coded,
             qwen: qwen_info,
             inkling: inkling_info,
+            dense: None,
             nemo: None,
             nemo_vision: None,
             assumptions: vec![],
@@ -1664,6 +1665,202 @@ fn dflash_fp8_option_plans_packed_weights_head_and_host_uploads() {
             "off has no {name} row"
         );
     }
+}
+
+fn dense_inputs(
+    cfg: crate::dense_kv::DenseKvConfig,
+    cap: Option<u64>,
+    prefix: bool,
+    resident: u64,
+) -> PlanInputs {
+    let paged = cap.is_some();
+    PlanInputs {
+        arch: PlanArch::DenseKv,
+        slots: 2,
+        max_len: 4096,
+        max_tokens: 8,
+        logits_rows: 4,
+        kv_dtype: KvDtype::Bf16,
+        kv_pool: cap,
+        granularity: if paged { PLAN_VMM_GRANULARITY as u64 } else { 1 },
+        granularity_source: if paged { GranularitySource::Assumed } else { GranularitySource::Dense },
+        drafter: DrafterInfo::Off,
+        warm_mode: 1,
+        warm_threads: 2,
+        vision: None,
+        prefix: prefix.then_some(PrefixInfo {
+            checkpoints: 2,
+            store_ram_requested: 0,
+            disk_dir: false,
+            disk_budget: 0,
+        }),
+        weights: WeightInfo { warmable: 1000, resident, imported: false, partial: false, ngram_bytes: 0 },
+        coded: CodedInfo::none(),
+        qwen: None,
+        inkling: None,
+        dense: Some(cfg),
+        nemo: None,
+        nemo_vision: None,
+        assumptions: vec![],
+    }
+}
+
+#[test]
+fn dense_kv_plan_uses_native_rows_only() {
+    use crate::dense_kv::test_config;
+    use crate::state::DenseKvStatePlan;
+    use crate::workspace::DenseKvWorkspaceSizes;
+    let cfg = test_config();
+    for (cap, prefix, resident) in [
+        (None, false, 0),
+        (None, true, 0),
+        (Some(2 * GIB), true, 0),
+        (None, false, 1000),
+    ] {
+        let inputs = dense_inputs(cfg.clone(), cap, prefix, resident);
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.arch, PlanArch::DenseKv);
+        assert_eq!(p.arch.name(), "Dense-KV");
+        assert!(p.rows.iter().all(|r| r.bytes > 0), "zero-byte row: {:?}",
+                p.rows.iter().find(|r| r.bytes == 0));
+        assert!(p.rows.iter().all(|r| !r.owner.contains("qwen4")), "Qwen4 owner leaked");
+        let banned = [
+            "gdn_state", "gdn_conv", "ple_conv", "idx_k", "idx_tail", "idx_tail_pos",
+            "idx_tail_len", "idx_ngroups", "moe_ws", "gdn_ws", "qsa_ws", "router_logits",
+            "route_w", "route_w_bf16", "route_idx", "expert_out", "sh_gate", "sh_up",
+            "sh_out", "sh_gate_sig", "hc_inv", "mix_w", "lowrank", "ple_emb", "ple_key",
+            "ple_val", "ple_gated", "ple_gated_n", "ple_conv_out", "qkv", "z", "core",
+            "gdn_q", "gdn_k", "gdn_v", "idx_qk", "idx_out",
+        ];
+        for r in &p.rows {
+            assert!(!banned.contains(&r.name), "Qwen4-shaped row {}:{}", r.owner, r.name);
+        }
+        let state = p.rows.iter().filter(|r| r.owner == "dense kv state")
+            .map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(state, ["kv_k", "kv_v", "kv_len"]);
+        let ws = p.rows.iter().filter(|r| r.owner == "dense kv workspace")
+            .map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(ws, [
+            "hidden", "normed", "q", "k", "v", "attn", "block_out", "mlp_gate", "mlp_up",
+            "token_ids", "positions", "slots", "group_start", "group_slot", "logits",
+            "logits_in", "row_idx",
+        ]);
+        let has_weights = p.rows.iter().any(|r| r.owner == "model weights");
+        assert_eq!(has_weights, resident == 0);
+        let state_plan = DenseKvStatePlan::with_granularity(
+            &cfg, inputs.slots, inputs.max_len, cap.is_some(), inputs.kv_dtype,
+            if cap.is_some() { PLAN_VMM_GRANULARITY } else { 1 },
+        ).unwrap();
+        let reach = inputs.slots as u64 * state_plan.kv_fresh(state_plan.max_len) as u64;
+        let want_kv = cap.map_or(0, |c| c.min(reach));
+        assert_eq!(p.layout.kv_counted, want_kv);
+        assert_eq!(p.rows.iter().any(|r| r.name == "mapped_reachable"), want_kv > 0);
+        let ws_device = DenseKvWorkspaceSizes::new(&cfg, inputs.max_tokens, inputs.logits_rows)
+            .unwrap().owned_total().unwrap() as u64;
+        assert_eq!(
+            p.layout.warm_claim_without_slab,
+            state_plan.device_bytes() as u64 + want_kv + ws_device + MarginPolicy::DEFAULT.optional_floor
+        );
+        if cap.is_some() {
+            let report = p.kv_floor_report(64).unwrap();
+            assert_eq!(report.floor_bytes, state_plan.kv_fresh(64) as u64);
+            assert!(report.slot_cap > 0);
+        } else {
+            assert!(p.kv_floor_report(64).is_err());
+        }
+        // Tiny vocabulary fits the 4096-byte staging row: no growth row.
+        assert!(!p.rows.iter().any(|r| r.name == "logits_stage_grown"));
+    }
+}
+
+#[test]
+fn dense_kv_plan_staging_growth_is_accounted_and_bad_inputs_are_refused() {
+    use crate::dense_kv::test_config;
+    let mut cfg = test_config();
+    cfg.vocab_size = 2048;
+    let inputs = dense_inputs(cfg, None, false, 0);
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+    let grown = p.rows.iter().find(|r| r.name == "logits_stage_grown").expect("staging growth row");
+    assert_eq!(grown.bytes, 4 * 2048 * 2);
+    assert_eq!(grown.backing, PlanBacking::Pinned);
+    assert_eq!(grown.lifetime, Lifetime::LongPrefill);
+    let prior = p.rows.iter().find(|r| r.name == "logits_stage_prior").expect("prior staging row");
+    assert_eq!(prior.bytes, 3 * 2048 * 2);
+    assert!(prior.transient);
+    let long_phase = p.phase(PhaseKind::LongPrefill);
+    let growth = long_phase.substeps.iter()
+        .find(|s| s.name == "logits stage growth").expect("growth substep");
+    let overlap = growth.rows.iter().filter(|&&id| {
+        let r = &p.rows[id];
+        r.name == "logits_stage_prior" || r.name == "logits_stage_grown"
+    }).count();
+    assert_eq!(overlap, 2, "prior and new staging overlap during growth");
+    assert!(growth.rows.iter().all(|&id| p.rows[id].name != "logits_stage"));
+    let long_prefill = long_phase.substeps.iter()
+        .find(|s| s.name == "long prefill").expect("long prefill substep");
+    assert_eq!(growth.bytes, long_prefill.bytes + 3 * 2048 * 2);
+    assert_eq!(growth.bytes, 28672 + long_prefill.bytes - 16384);
+    assert_eq!(p.layout.lazy_extra_bytes, 28672 - 4096);
+
+    let bad_cfg = |f: &dyn Fn(&mut crate::dense_kv::DenseKvConfig)| {
+        let mut c = test_config();
+        f(&mut c);
+        c
+    };
+    for (name, inputs) in [
+        ("zero slots", { let mut i = dense_inputs(test_config(), None, false, 0); i.slots = 0; i }),
+        ("zero len", { let mut i = dense_inputs(test_config(), None, false, 0); i.max_len = 0; i }),
+        ("zero tokens", { let mut i = dense_inputs(test_config(), None, false, 0); i.max_tokens = 0; i }),
+        ("zero logits rows", { let mut i = dense_inputs(test_config(), None, false, 0); i.logits_rows = 0; i }),
+        ("vision", { let mut i = dense_inputs(test_config(), None, false, 0); i.vision = Some(VisionInfo { max_patches: 16 }); i }),
+        ("drafter", { let mut i = dense_inputs(test_config(), None, false, 0); i.drafter = DrafterInfo::CheckpointOwn; i }),
+        ("coded", { let mut i = dense_inputs(test_config(), None, false, 0); i.coded = CodedInfo { dense_rows: vec![BufRow::device("slab", 16)], both_rows: vec![], requested: true }; i }),
+        ("paged g=0", { let mut i = dense_inputs(test_config(), Some(1 << 20), false, 0); i.granularity = 0; i }),
+        ("bad geometry", dense_inputs(bad_cfg(&|c| c.rotary_dim = 64), None, false, 0)),
+    ] {
+        match MemoryPlan::build(&inputs, &snapshot(Some(TOTAL_DEFAULT), None), &MarginPolicy::DEFAULT) {
+            Err(PlanError::Invalid(_)) => {}
+            other => panic!("{name}: expected Invalid, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn dense_kv_plan_prefix_rows_and_constrained_pool_budget() {
+    use crate::dense_kv::test_config;
+    use crate::state::DenseKvStatePlan;
+    let cfg = test_config();
+    let cap = 18u64 << 20;
+    let mut inputs = dense_inputs(cfg.clone(), Some(cap), true, 0);
+    inputs.prefix = Some(PrefixInfo {
+        checkpoints: 2,
+        store_ram_requested: 2 << 20,
+        disk_dir: true,
+        disk_budget: 128u64 << 30,
+    });
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+    assert!(p.rows.iter().all(|r| r.bytes > 0));
+    let snap = p.rows.iter().find(|r| r.owner == "prefix cache" && r.name == "snapshot")
+        .expect("prefix snapshot row");
+    assert_eq!(snap.count, 2 * inputs.slots as u64);
+    assert!(p.rows.iter().any(|r| r.owner == "prefix disk ring" && r.name == "staging"));
+    let arena = p.rows.iter().find(|r| r.owner == "prefix store arena" && r.name == "arena")
+        .expect("prefix RAM arena row");
+    assert_eq!(arena.bytes, 2 << 20);
+
+    let state_plan = DenseKvStatePlan::with_granularity(
+        &cfg, inputs.slots, inputs.max_len, true, inputs.kv_dtype, PLAN_VMM_GRANULARITY,
+    ).unwrap();
+    let reach = inputs.slots as u64 * state_plan.kv_fresh(state_plan.max_len) as u64;
+    assert_eq!(p.layout.kv_counted, cap.min(reach));
+    let report = p.kv_floor_report(64).unwrap();
+    let floor = state_plan.kv_fresh(64) as u64;
+    assert_eq!(report.budget, cap);
+    assert_eq!(report.floor_bytes, floor);
+    assert_eq!(report.needed, state_plan.kv_fresh(state_plan.max_len) as u64
+        + (inputs.slots as u64 - 1) * floor);
+    assert_eq!(report.slot_cap, cap - (inputs.slots as u64 - 1) * floor);
+    assert!(report.slot_cap > 0);
 }
 
 #[test]

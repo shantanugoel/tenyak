@@ -6,6 +6,7 @@ pub mod benchprompt;
 pub mod benchstate;
 pub mod checkkit;
 pub mod coded;
+pub mod dense_kv;
 pub mod drafter;
 pub(crate) mod fingerprint;
 pub mod foldcache;
