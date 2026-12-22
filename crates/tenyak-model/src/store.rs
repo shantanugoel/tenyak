@@ -720,6 +720,7 @@ pub struct ModelStore {
 struct Stage {
     buf: [PinnedBuf; 2],
     streams: [Stream; 2],
+    repack_buf: Option<DeviceBuf>,
 }
 
 const STAGE_BYTES: usize = 16 << 20;
@@ -1256,8 +1257,8 @@ impl ModelStore {
             return Ok(false);
         };
         let mut lines = text.lines();
-        if lines.next() != Some("tenyak-hold v1") {
-            return Err(format!("{}: not a v1 manifest", path.display()));
+        if lines.next() != Some("tenyak-hold v2") {
+            return Err(format!("{}: not a v2 manifest", path.display()));
         }
         let mut pid = 0i32;
         let mut handle = [0u8; 64];
@@ -1385,7 +1386,7 @@ impl ModelStore {
             return Err(e);
         }
         let handle = arena.ipc_handle().map_err(|e| format!("cudaIpcGetMemHandle: {e}"))?;
-        let mut m = String::from("tenyak-hold v1\n");
+        let mut m = String::from("tenyak-hold v2\n");
         m += &format!("model {}\n", self.dir.display());
         m += &format!("pid {}\n", std::process::id());
         m += &format!("bytes {total}\n");
@@ -1975,7 +1976,15 @@ impl ModelStore {
         let _scope = tenyak_cuda::memledger::scope("store thread staging");
         let info = &self.infos[id];
         let conversion = self.conversions.get(&id).copied();
-        let segs = if conversion.is_none() { self.segments(id, off0, nbytes) } else { Vec::new() };
+        let is_post_dma_repack = matches!(
+            conversion,
+            Some(Conversion::W2KMajorWeight { .. } | Conversion::W2KMajorScale { .. })
+        );
+        let segs = if conversion.is_none() || is_post_dma_repack {
+            self.segments(id, off0, nbytes)
+        } else {
+            Vec::new()
+        };
         STAGE.with(|cell| -> Result<(), String> {
             let mut st = cell.borrow_mut();
             if st.is_none() {
@@ -1996,11 +2005,12 @@ impl ModelStore {
                 *st = Some(Stage {
                     buf: [b0, b1],
                     streams: [ms()?, ms()?],
+                    repack_buf: None,
                 });
             }
-            let stage = st.as_ref().unwrap();
+            let stage = st.as_mut().unwrap();
             let r = (|| -> Result<(), String> {
-                if let Some(conversion) = conversion {
+                if let Some(conversion) = conversion.filter(|_| !is_post_dma_repack) {
                     debug_assert_eq!((off0, nbytes), (0, info.nbytes));
                     self.stage_nemo_conversion(stage, info, conversion, dst)?;
                 }
@@ -2055,6 +2065,9 @@ impl ModelStore {
                 for s in &stage.streams {
                     s.sync().map_err(|e| format!("staging sync: {e}"))?;
                 }
+                if let Some(conv) = conversion.filter(|_| is_post_dma_repack) {
+                    self.repack_w2_kmajor_gpu(stage, conv, dst, nbytes, &info.name)?;
+                }
                 Ok(())
             })();
             if r.is_err() {
@@ -2102,12 +2115,74 @@ impl ModelStore {
                     &read(scale)?[off / 8..(off + len) / 8],
                     output,
                 ),
+                Conversion::W2KMajorWeight { .. } | Conversion::W2KMajorScale { .. } => {
+                    unreachable!("W2 K-major repack runs post-DMA on GPU")
+                }
             };
             result.map_err(|e| format!("{}: {e}", info.name))?;
             let target = unsafe { dst.cast::<u8>().add(off).cast() };
             memcpy_async(target, host.cast(), len, MEMCPY_HOST_TO_DEVICE, stream)
                 .map_err(|e| format!("H2D {}: {e}", info.name))?;
         }
+        Ok(())
+    }
+
+    fn repack_w2_kmajor_gpu(
+        &self,
+        stage: &mut Stage,
+        conv: Conversion,
+        dst: *mut c_void,
+        nbytes: usize,
+        name: &str,
+    ) -> Result<(), String> {
+        let (n, k, is_weight) = match conv {
+            Conversion::W2KMajorWeight { n, k } => (n, k, true),
+            Conversion::W2KMajorScale { n, k } => (n, k, false),
+            _ => return Ok(()),
+        };
+        let expert_bytes = if is_weight { n * (k / 2) } else { n * (k / 32) };
+        if expert_bytes == 0 || !nbytes.is_multiple_of(expert_bytes) {
+            return Err(format!(
+                "{name}: repack byte count {nbytes} not divisible by expert_bytes {expert_bytes}"
+            ));
+        }
+        let experts = nbytes / expert_bytes;
+        if experts == 0 {
+            return Ok(());
+        }
+        let chunk_e = experts.min(if is_weight { 8 } else { 64 });
+        let need = chunk_e * expert_bytes;
+        let need_alloc = stage.repack_buf.as_ref().is_none_or(|b| b.bytes() < need);
+        if need_alloc {
+            stage.repack_buf = None;
+            stage.repack_buf = Some(
+                DeviceBuf::new(need).map_err(|e| format!("{name}: repack scratch alloc: {e}"))?,
+            );
+        }
+        let tmp = stage.repack_buf.as_ref().unwrap();
+        let stream = &stage.streams[0];
+        for e0 in (0..experts).step_by(chunk_e) {
+            let cnt = (experts - e0).min(chunk_e);
+            let bytes = cnt * expert_bytes;
+            let ptr = unsafe { (dst as *mut u8).add(e0 * expert_bytes) as *mut c_void };
+            let rc = if is_weight {
+                tenyak_cuda::nemochonk::repack_w2_q(stream, ptr, tmp.as_ptr(), cnt, n, k)
+            } else {
+                tenyak_cuda::nemochonk::repack_w2_s(stream, ptr, tmp.as_ptr(), cnt, n, k)
+            };
+            rc.map_err(|e| format!("{name}: repack kernel: {e}"))?;
+            memcpy_async(
+                ptr,
+                tmp.as_ptr(),
+                bytes,
+                tenyak_cuda::MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )
+            .map_err(|e| format!("{name}: repack D2D: {e}"))?;
+        }
+        stream
+            .sync()
+            .map_err(|e| format!("{name}: repack sync: {e}"))?;
         Ok(())
     }
 
@@ -2214,7 +2289,10 @@ impl ModelStore {
     /// are dropped; a boundary page shared with a neighbouring expert stays.
     fn drop_source_range(&self, id: usize, off0: usize, nbytes: usize) {
         let ps = page_size();
-        let segs = if let Some(conv) = self.conversions.get(&id) {
+        let segs = if let Some(
+            conv @ (Conversion::Fp8 { .. } | Conversion::Exponent),
+        ) = self.conversions.get(&id)
+        {
             assert_eq!((off0, nbytes), (0, self.infos[id].nbytes));
             let mut pieces = self.infos[id].pieces.clone();
             if let Conversion::Fp8 { scale } = conv {

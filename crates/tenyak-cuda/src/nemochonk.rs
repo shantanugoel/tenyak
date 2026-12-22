@@ -191,6 +191,22 @@ extern "C" {
         experts: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_repack_w2_q(
+        src: *const c_void,
+        dst: *mut c_void,
+        experts: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_repack_w2_s(
+        src: *const c_void,
+        dst: *mut c_void,
+        experts: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_experts_decode_w1(
         xq: *const c_void,
         xs: *const c_void,
@@ -201,6 +217,7 @@ extern "C" {
         used_count: *const c_int,
         out_q: *mut c_void,
         out_s: *mut c_void,
+        act_mask: *mut c_void,
         raw: *mut f32,
         n: c_int,
         k: c_int,
@@ -210,6 +227,7 @@ extern "C" {
     fn ty_nemo_experts_decode_w2(
         mid_q: *const c_void,
         mid_s: *const c_void,
+        act_mask: *const c_void,
         table: *const c_void,
         dst2src: *const c_int,
         list: *const c_int,
@@ -218,6 +236,8 @@ extern "C" {
         n: c_int,
         k: c_int,
         max_used: c_int,
+        max_cnt: c_int,
+        split_k: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_moe_combine_norm(
@@ -230,6 +250,7 @@ extern "C" {
         rows: c_int,
         topk: c_int,
         latent: c_int,
+        split_k: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_head_quantize(
@@ -296,6 +317,18 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_expert_w2_mxfp4(
+        mid_q: *const c_void,
+        mid_s: *const c_void,
+        table: *const c_void,
+        expert_offset: *const c_int,
+        expert_count: *const c_int,
+        out: *mut f32,
+        n: c_int,
+        k: c_int,
+        experts: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_expert_w2_kmajor_mxfp4(
         mid_q: *const c_void,
         mid_s: *const c_void,
         table: *const c_void,
@@ -979,6 +1012,48 @@ pub fn stacked_split(
     check(rc)
 }
 
+pub fn repack_w2_q(
+    stream: &Stream,
+    src: *const c_void,
+    dst: *mut c_void,
+    experts: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_repack_w2_q(
+            src,
+            dst,
+            experts as c_int,
+            n as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn repack_w2_s(
+    stream: &Stream,
+    src: *const c_void,
+    dst: *mut c_void,
+    experts: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_repack_w2_s(
+            src,
+            dst,
+            experts as c_int,
+            n as c_int,
+            k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn experts_decode_w1(
     stream: &Stream,
@@ -991,6 +1066,7 @@ pub fn experts_decode_w1(
     used_count: *const i32,
     out_q: *mut c_void,
     out_s: *mut c_void,
+    act_mask: *mut c_void,
     raw: *mut f32,
     n: usize,
     k: usize,
@@ -1007,6 +1083,7 @@ pub fn experts_decode_w1(
             used_count,
             out_q,
             out_s,
+            act_mask,
             raw,
             n as c_int,
             k as c_int,
@@ -1022,6 +1099,7 @@ pub fn experts_decode_w2(
     stream: &Stream,
     mid_q: *const c_void,
     mid_s: *const c_void,
+    act_mask: *const c_void,
     table: *const c_void,
     dst2src: *const i32,
     list: *const i32,
@@ -1030,11 +1108,14 @@ pub fn experts_decode_w2(
     n: usize,
     k: usize,
     max_used: usize,
+    max_cnt: usize,
+    split_k: usize,
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_experts_decode_w2(
             mid_q,
             mid_s,
+            act_mask,
             table,
             dst2src,
             list,
@@ -1043,6 +1124,8 @@ pub fn experts_decode_w2(
             n as c_int,
             k as c_int,
             max_used as c_int,
+            max_cnt as c_int,
+            split_k as c_int,
             stream.as_ptr(),
         )
     };
@@ -1061,6 +1144,7 @@ pub fn moe_combine_norm(
     rows: usize,
     topk: usize,
     latent: usize,
+    split_k: usize,
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_moe_combine_norm(
@@ -1073,6 +1157,7 @@ pub fn moe_combine_norm(
             rows as c_int,
             topk as c_int,
             latent as c_int,
+            split_k as c_int,
             stream.as_ptr(),
         )
     };
@@ -1128,6 +1213,36 @@ pub fn expert_w2_mxfp4(
 ) -> CudaResult<()> {
     let rc = unsafe {
         ty_nemo_expert_w2_mxfp4(
+            mid_q,
+            mid_s,
+            table,
+            expert_offset,
+            expert_count,
+            out,
+            n as c_int,
+            k as c_int,
+            experts as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn expert_w2_kmajor_mxfp4(
+    stream: &Stream,
+    mid_q: *const c_void,
+    mid_s: *const c_void,
+    table: *const c_void,
+    expert_offset: *const i32,
+    expert_count: *const i32,
+    out: *mut f32,
+    n: usize,
+    k: usize,
+    experts: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_expert_w2_kmajor_mxfp4(
             mid_q,
             mid_s,
             table,

@@ -87,6 +87,7 @@ pub(crate) struct MoeWorkspace {
     pub(crate) used_count: DeviceBuf,
     pub(crate) mid_q: DeviceBuf,
     pub(crate) mid_s: DeviceBuf,
+    pub(crate) act_mask: DeviceBuf,
     pub(crate) y2: DeviceBuf,
     pub(crate) latent_sum: DeviceBuf,
     pub(crate) normed: DeviceBuf,
@@ -130,7 +131,8 @@ impl MoeWorkspace {
                 BufRow::device("used_count", 4),
                 BufRow::device("mid_q", p * i),
                 BufRow::device("mid_s", p * (i / 32)),
-                BufRow::device("y2", p * l * 4),
+                BufRow::device("act_mask", p_dec.max(1) * (i / 32) * 4),
+                BufRow::device("y2", p.max(p_dec * 4) * l * 4),
                 BufRow::device("latent_sum", capacity * l * 4),
                 BufRow::device("normed", capacity * l * 2),
                 BufRow::device("routed_out", capacity * h * 2),
@@ -165,6 +167,7 @@ impl MoeWorkspace {
         let used_count = alloc!("used_count");
         let mid_q = alloc!("mid_q");
         let mid_s = alloc!("mid_s");
+        let act_mask = alloc!("act_mask");
         let y2 = alloc!("y2");
         let latent_sum = alloc!("latent_sum");
         let normed = alloc!("normed");
@@ -196,6 +199,7 @@ impl MoeWorkspace {
             used_count,
             mid_q,
             mid_s,
+            act_mask,
             y2,
             latent_sum,
             normed,
@@ -434,6 +438,18 @@ impl MoeWorkspace {
                 self.experts,
             ),
         )?;
+        let use_sparse_w2 = tenyak_model::nemochonk::w2_kmajor_eligible(self.latent, self.inter);
+        let split_k = if use_sparse_w2 { 4 } else { 1 };
+        let act_mask_mut = if use_sparse_w2 {
+            self.act_mask.as_ptr()
+        } else {
+            ptr::null_mut()
+        };
+        let act_mask_const = if use_sparse_w2 {
+            self.act_mask.as_ptr() as *const c_void
+        } else {
+            ptr::null()
+        };
         cuda("MoE ", 
             "expert decode w1",
             nemochonk::experts_decode_w1(
@@ -447,6 +463,7 @@ impl MoeWorkspace {
                 self.used_count.as_ptr() as *const i32,
                 self.mid_q.as_ptr(),
                 self.mid_s.as_ptr(),
+                act_mask_mut,
                 ptr::null_mut(),
                 self.inter,
                 self.latent,
@@ -459,6 +476,7 @@ impl MoeWorkspace {
                 stream,
                 self.mid_q.as_ptr(),
                 self.mid_s.as_ptr(),
+                act_mask_const,
                 table.as_ptr(),
                 self.dst2src.as_ptr() as *const i32,
                 self.expert_list.as_ptr() as *const i32,
@@ -467,6 +485,8 @@ impl MoeWorkspace {
                 self.latent,
                 self.inter,
                 p,
+                rows,
+                split_k,
             ),
         )?;
         let norm_w = Self::w(store, weights.routed_norm)?;
@@ -483,6 +503,7 @@ impl MoeWorkspace {
                 rows,
                 self.topk,
                 self.latent,
+                split_k,
             ),
         )
     }
@@ -566,8 +587,20 @@ impl MoeWorkspace {
                 self.experts,
             ),
         )?;
-        cuda("MoE ", 
-            "expert prefill w2",
+        let w2_res = if tenyak_model::nemochonk::w2_kmajor_eligible(self.latent, self.inter) {
+            nemochonk::expert_w2_kmajor_mxfp4(
+                stream,
+                self.mid_q.as_ptr(),
+                self.mid_s.as_ptr(),
+                table.as_ptr(),
+                self.expert_offset.as_ptr() as *const i32,
+                self.expert_count.as_ptr() as *const i32,
+                self.y2.as_ptr() as *mut f32,
+                self.latent,
+                self.inter,
+                self.experts,
+            )
+        } else {
             nemochonk::expert_w2_mxfp4(
                 stream,
                 self.mid_q.as_ptr(),
@@ -579,8 +612,9 @@ impl MoeWorkspace {
                 self.latent,
                 self.inter,
                 self.experts,
-            ),
-        )?;
+            )
+        };
+        cuda("MoE ", "expert prefill w2", w2_res)?;
         let norm_w = Self::w(store, weights.routed_norm)?;
         cuda("MoE ", 
             "combine/norm",
@@ -595,6 +629,7 @@ impl MoeWorkspace {
                 rows,
                 self.topk,
                 self.latent,
+                1,
             ),
         )
     }

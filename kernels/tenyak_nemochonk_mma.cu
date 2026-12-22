@@ -454,6 +454,236 @@ extern "C" int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const voi
         expert_count, pair_token, out_q, out_s, N, K, experts, stream);
 }
 
+template <int WM, int RN, int STAGES, int THREADS, int SN>
+__global__ __launch_bounds__(THREADS) void k_nemo_expert_w2_kmajor_gemm(
+    const uint8_t *__restrict__ xq, const uint8_t *__restrict__ xs,
+    const nemo::ExpertPtrs *__restrict__ table, const int *__restrict__ expert_offset,
+    const int *__restrict__ expert_count, float *__restrict__ out, int N, int K) {
+    constexpr int BK = 128;
+    constexpr int NW = THREADS / 32;
+    static_assert(WM == 128 && NW == 8);
+    constexpr int NTILES = RN / 8;
+    constexpr int HALF_WM = WM / 2; // 64 bytes per K-row
+    constexpr int W_STAGE_BYTES = 4 * 32 * HALF_WM; // 8192 B
+    constexpr int WS_STAGE_BYTES = 4 * WM; // 512 B
+    constexpr int ASTRIDE = BK + 16;
+    constexpr int SLDS = 8;
+    constexpr size_t stage_bytes =
+        (size_t)STAGES * (W_STAGE_BYTES + WS_STAGE_BYTES + (size_t)RN * ASTRIDE +
+                          (size_t)RN * SLDS);
+    extern __shared__ __align__(16) unsigned char smem[];
+    uint8_t *sW = smem;
+    uint8_t *sWs = sW + (size_t)STAGES * W_STAGE_BYTES;
+    uint8_t *sA = sWs + (size_t)STAGES * WS_STAGE_BYTES;
+    uint8_t *sAs = sA + (size_t)STAGES * RN * ASTRIDE;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int n0 = blockIdx.x * WM;
+    const int e = blockIdx.y;
+    const int total = expert_count[e];
+    if (total <= 0) return;
+    const int base = expert_offset[e];
+    const nemo::ExpertPtrs ep = table[e];
+    const uint8_t *wq = ep.w2_q;
+    const uint8_t *ws = ep.w2_s;
+    const int K32 = K >> 5;
+    const int niter = K / BK;
+    const int num_stripes = N / SN;
+    const int st = n0 / SN;
+    const int sub_off_s = n0 - st * SN;
+    const int sub_off_b = sub_off_s >> 1;
+    constexpr int HALF_SN = SN >> 1;
+
+    __shared__ int sRowIdx[RN];
+    constexpr uint64_t E2M1_TO_E4M3_LUT = 0x4c4844403c383000ULL;
+
+    for (int c0 = 0; c0 < total; c0 += RN) {
+        const int p0 = base + c0;
+        const int cnt = min(RN, total - c0);
+        for (int r = tid; r < RN; r += THREADS) {
+            sRowIdx[r] = (r < cnt) ? (p0 + r) : -1;
+        }
+        __syncthreads();
+
+        auto load_stage = [&](int kt, int buf) {
+            const int kb0 = kt * BK;
+            const int ks0 = kt * 4;
+            uint8_t *Ab = sA + (size_t)buf * RN * ASTRIDE;
+            uint8_t *As = sAs + (size_t)buf * RN * SLDS;
+            uint8_t *Wb = sW + (size_t)buf * W_STAGE_BYTES;
+            uint8_t *Wsb = sWs + (size_t)buf * WS_STAGE_BYTES;
+            for (int i = 0; i < (RN * (BK / 16) + THREADS - 1) / THREADS; ++i) {
+                const int idx = i * THREADS + tid;
+                if (idx < RN * (BK / 16)) {
+                    const int r = idx / (BK / 16);
+                    const int ch = idx % (BK / 16);
+                    const int ridx = sRowIdx[r];
+                    const bool ok = ridx >= 0;
+                    const uint8_t *src = xq + (size_t)(ok ? ridx : 0) * K + kb0 + ch * 16;
+                    ty_cp_async_16(&Ab[(size_t)r * ASTRIDE + ch * 16], src, ok);
+                }
+            }
+            // 4 blocks * 32 K-rows * 4 chunks of 16B = 512 chunks -> 2 per thread
+            for (int i = 0; i < 2; ++i) {
+                const int idx = i * THREADS + tid;
+                const int s = idx >> 7;        // 0..3
+                const int rem = idx & 127;
+                const int k_in = rem >> 2;     // 0..31
+                const int c16 = rem & 3;       // 0..3
+                const int bk = ks0 + s;
+                const size_t blk_idx = (size_t)bk * num_stripes + st;
+                const uint8_t *src = wq + blk_idx * (size_t)(32 * HALF_SN) +
+                                     (size_t)k_in * HALF_SN + sub_off_b + (c16 << 4);
+                ty_cp_async_16(&Wb[(size_t)idx << 4], src, true);
+            }
+            for (int r = tid; r < RN; r += THREADS) {
+                const int ridx = sRowIdx[r];
+                const bool ok = ridx >= 0;
+                ty_cp_async_4(&As[(size_t)r * SLDS],
+                              xs + (size_t)(ok ? ridx : 0) * K32 + ks0, ok);
+            }
+            // 4 blocks * 128 B = 32 chunks of 16B
+            if (tid < 32) {
+                const int s = tid >> 3;
+                const int c16 = tid & 7;
+                const int bk = ks0 + s;
+                const size_t blk_idx = (size_t)bk * num_stripes + st;
+                const uint8_t *src = ws + blk_idx * (size_t)SN + sub_off_s + (c16 << 4);
+                ty_cp_async_16(&Wsb[(size_t)tid << 4], src, true);
+            }
+        };
+
+        float acc[NTILES][4];
+#pragma unroll
+        for (int ni = 0; ni < NTILES; ++ni)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[ni][q] = 0.f;
+
+        const int pre = STAGES - 1 < niter ? STAGES - 1 : niter;
+        for (int s = 0; s < pre; ++s) {
+            load_stage(s, s);
+            ty_cp_async_commit();
+        }
+        const int row0 = warp * 16 + gid;
+        const int row1 = row0 + 8;
+        const int b0 = row0 >> 1;
+        const int b1 = row1 >> 1;
+        const int sh0 = (row0 & 1) ? 4 : 0;
+        const int sh1 = (row1 & 1) ? 4 : 0;
+
+        for (int kt = 0; kt < niter; ++kt) {
+            if (kt + STAGES - 2 < niter) ty_cp_async_wait<STAGES - 2>();
+            else ty_cp_async_wait<0>();
+            __syncthreads();
+            const int buf = kt % STAGES;
+            const uint8_t *Wb = sW + (size_t)buf * W_STAGE_BYTES;
+            const uint8_t *Wsb = sWs + (size_t)buf * WS_STAGE_BYTES;
+            const uint8_t *Ab = sA + (size_t)buf * RN * ASTRIDE;
+            const uint8_t *As = sAs + (size_t)buf * RN * SLDS;
+
+            uint32_t sfa = 0u, sfb[NTILES];
+            if (tig == 0) {
+                sfa = (uint32_t)Wsb[0 * WM + row0] | ((uint32_t)Wsb[1 * WM + row0] << 8) |
+                      ((uint32_t)Wsb[2 * WM + row0] << 16) | ((uint32_t)Wsb[3 * WM + row0] << 24);
+            } else if (tig == 1) {
+                sfa = (uint32_t)Wsb[0 * WM + row1] | ((uint32_t)Wsb[1 * WM + row1] << 8) |
+                      ((uint32_t)Wsb[2 * WM + row1] << 16) | ((uint32_t)Wsb[3 * WM + row1] << 24);
+            }
+#pragma unroll
+            for (int ni = 0; ni < NTILES; ++ni) {
+                const int c0r = ni * 8 + gid;
+                sfb[ni] = (tig == 0) ? *reinterpret_cast<const uint32_t *>(&As[c0r * SLDS]) : 0u;
+            }
+
+            auto e2m1_reg = [&](uint32_t c) -> uint32_t {
+                const uint32_t mag = (uint32_t)((E2M1_TO_E4M3_LUT >> ((c & 7u) << 3)) & 0xffu);
+                return mag | ((c & 8u) << 4);
+            };
+            auto pack4 = [&](const uint8_t *blk_w, int kbase, int bidx, int sh) -> uint32_t {
+                const uint32_t e0 = e2m1_reg((blk_w[(kbase + 0) * HALF_WM + bidx] >> sh) & 0xfu);
+                const uint32_t e1 = e2m1_reg((blk_w[(kbase + 1) * HALF_WM + bidx] >> sh) & 0xfu);
+                const uint32_t e2 = e2m1_reg((blk_w[(kbase + 2) * HALF_WM + bidx] >> sh) & 0xfu);
+                const uint32_t e3 = e2m1_reg((blk_w[(kbase + 3) * HALF_WM + bidx] >> sh) & 0xfu);
+                return e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+            };
+
+            auto run_ks = [&](int s, auto bid_tag) {
+                constexpr int BID = decltype(bid_tag)::value;
+                const int kb = s * 32;
+                const uint8_t *blk_w = Wb + (size_t)s * (32 * HALF_WM);
+                const uint32_t af[4] = {
+                    pack4(blk_w, tig * 4, b0, sh0),
+                    pack4(blk_w, tig * 4, b1, sh1),
+                    pack4(blk_w, 16 + tig * 4, b0, sh0),
+                    pack4(blk_w, 16 + tig * 4, b1, sh1),
+                };
+#pragma unroll
+                for (int ni = 0; ni < NTILES; ++ni) {
+                    const int c0r = ni * 8 + gid;
+                    uint32_t bf[2];
+                    bf[0] = *reinterpret_cast<const uint32_t *>(
+                        &Ab[(size_t)c0r * ASTRIDE + kb + tig * 4]);
+                    bf[1] = *reinterpret_cast<const uint32_t *>(
+                        &Ab[(size_t)c0r * ASTRIDE + kb + 16 + tig * 4]);
+                    nemo::mma_m16n8k32_mxfp8<BID>(acc[ni], af, bf, sfa, sfb[ni]);
+                }
+            };
+            run_ks(0, std::integral_constant<int, 0>{});
+            run_ks(1, std::integral_constant<int, 1>{});
+            run_ks(2, std::integral_constant<int, 2>{});
+            run_ks(3, std::integral_constant<int, 3>{});
+            const int nxt = kt + STAGES - 1;
+            if (nxt < niter) {
+                load_stage(nxt, nxt % STAGES);
+                ty_cp_async_commit();
+            }
+        }
+        __syncthreads();
+
+        const int weight_col = n0 + warp * 16 + gid;
+#pragma unroll
+        for (int ni = 0; ni < NTILES; ++ni) {
+            const int t0 = ni * 8 + 2 * tig;
+            if (t0 < cnt) {
+                if (weight_col < N) out[(size_t)(p0 + t0) * N + weight_col] = acc[ni][0];
+                if (weight_col + 8 < N) out[(size_t)(p0 + t0) * N + weight_col + 8] = acc[ni][2];
+            }
+            if (t0 + 1 < cnt) {
+                if (weight_col < N) out[(size_t)(p0 + t0 + 1) * N + weight_col] = acc[ni][1];
+                if (weight_col + 8 < N)
+                    out[(size_t)(p0 + t0 + 1) * N + weight_col + 8] = acc[ni][3];
+            }
+        }
+        __syncthreads();
+    }
+    (void)stage_bytes;
+}
+
+template <int SN>
+static int launch_expert_w2_kmajor(const uint8_t *xq, const uint8_t *xs,
+                                   const nemo::ExpertPtrs *table, const int *expert_offset,
+                                   const int *expert_count, float *out, int N, int K, int experts,
+                                   void *stream) {
+    constexpr int WM = 128, RN = 128, ST = 3, TH = 256;
+    constexpr size_t smem_bytes =
+        (size_t)ST * (4 * 32 * (WM / 2) + 4 * WM + (size_t)RN * (128 + 16) + (size_t)RN * 8);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_expert_w2_kmajor_gemm<WM, RN, ST, TH, SN>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      (int)smem_bytes));
+        attr = true;
+    }
+    const dim3 g((N + WM - 1) / WM, experts);
+    k_nemo_expert_w2_kmajor_gemm<WM, RN, ST, TH, SN><<<g, TH, smem_bytes, (cudaStream_t)stream>>>(
+        xq, xs, table, expert_offset, expert_count, out, N, K);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *table,
                                        const int *expert_offset, const int *expert_count, float *out,
                                        int N, int K, int experts, void *stream) {
@@ -462,6 +692,22 @@ extern "C" int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, con
     return launch_expert<false>(
         (const uint8_t *)mid_q, (const uint8_t *)mid_s, (const nemo::ExpertPtrs *)table,
         expert_offset, expert_count, nullptr, out, nullptr, N, K, experts, stream);
+}
+
+extern "C" int ty_nemo_expert_w2_kmajor_mxfp4(const void *mid_q, const void *mid_s,
+                                              const void *table, const int *expert_offset,
+                                              const int *expert_count, float *out, int N, int K,
+                                              int experts, void *stream) {
+    if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 128) != 0) return -1;
+    if (((((uintptr_t)mid_q) | ((uintptr_t)table)) & 15) != 0) return -1;
+    if ((N % 256) == 0) {
+        return launch_expert_w2_kmajor<256>((const uint8_t *)mid_q, (const uint8_t *)mid_s,
+                                            (const nemo::ExpertPtrs *)table, expert_offset,
+                                            expert_count, out, N, K, experts, stream);
+    }
+    return launch_expert_w2_kmajor<128>((const uint8_t *)mid_q, (const uint8_t *)mid_s,
+                                        (const nemo::ExpertPtrs *)table, expert_offset,
+                                        expert_count, out, N, K, experts, stream);
 }
 
 template <int BM, int BN, int NWM, int NWN>

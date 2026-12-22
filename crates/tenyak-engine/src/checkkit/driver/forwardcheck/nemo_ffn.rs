@@ -1038,6 +1038,7 @@ fn raw_w1_row_invariance(
             fx.moe.used_count.as_ptr() as *const i32,
             fx.moe.mid_q.as_ptr(),
             fx.moe.mid_s.as_ptr(),
+            std::ptr::null_mut(),
             raw.as_ptr() as *mut f32,
             inter,
             latent,
