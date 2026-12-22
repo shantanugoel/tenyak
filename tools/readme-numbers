@@ -270,8 +270,11 @@ def render_block(root, cfg, baseline, nongate, results):
                 "historical": any(r.get("status") == "historical" for r in res_list)}
 
     def render_table(row_ids):
-        table = ["| | " + " | ".join(c["label"] for c in cols) + " |",
-                 "|---|" + "---:|" * len(cols)]
+        # Transposed presentation: one row per model, one column per metric.
+        # Adding a model adds a row rather than growing the table width.
+        table = ["| model | " + " | ".join(cfg["rows"][rid]["label"] for rid in row_ids) + " |",
+                 "|---|" + "---:|" * len(row_ids)]
+        rendered = {rid: {} for rid in row_ids}
         for rid in row_ids:
             row = cfg["rows"][rid]
             infos = {cid: info_for(rid, row, row["cells"][cid]) for cid in col_ids}
@@ -288,7 +291,6 @@ def render_block(root, cfg, baseline, nongate, results):
                     for cid, v in items:
                         if v == target:
                             winners.add(cid)
-            cells = []
             for cid in col_ids:
                 ci = infos[cid]
                 main = ci["main"]
@@ -298,11 +300,13 @@ def render_block(root, cfg, baseline, nongate, results):
                     main = f"**{main}**"
                 if ci["cold"] is not None:
                     cold = ci["cold"] + (f" {row['unit']}" if row["unit"] else "")
-                    rendered = f"{main} (cold: {cold})"
+                    cell = f"{main} (cold: {cold})"
                 else:
-                    rendered = main
-                cells.append(rendered + ci["label"] + (" (historical)" if ci["historical"] else ""))
-            table.append("| " + row["label"] + " | " + " | ".join(cells) + " |")
+                    cell = main
+                rendered[rid][cid] = cell + ci["label"] + (" (historical)" if ci["historical"] else "")
+        for c in cols:
+            table.append("| " + c["label"] + " | " +
+                         " | ".join(rendered[rid][c["id"]] for rid in row_ids) + " |")
         return table
 
     regression = [rid for rid, row in cfg["rows"].items() if row.get("mode", "regression") == "regression"]

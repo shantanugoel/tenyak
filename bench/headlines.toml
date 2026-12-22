@@ -1,5 +1,7 @@
 # The README headline table's schema (issue #104), rendered by tools/readme-numbers
-# between the two `headline` markers in README.md.  A cell is either a baseline
+# between the two `headline` markers in README.md.  `columns` are the model columns
+# in the schema and are emitted as rows in the transposed README tables (so adding a
+# model adds a row).  A cell is either a baseline
 # metric (`metric = "<baseline key>"`, with `set = "1x"|"4x"` for the decode
 # rows) or a `nongate` entry below; a multi-value cell uses `metrics = [...]`
 # (prefill's 8k / 64k pair) or `nongates = [...]` (bf16 / fp8 KV headroom).

@@ -109,7 +109,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         after = RN.render(REAL_ROOT, cfg, base2, results).splitlines()
         diff = [(a, b) for a, b in zip(before, after) if a != b]
         self.assertEqual(len(diff), 1)
-        self.assertIn("| 1-stream decode", diff[0][0])
+        self.assertIn("| Qwen4-35B-A3B FP8 |", diff[0][0])
         self.assertIn("**80.0 tok/s** (gate 1x)", diff[0][1])
         old = RN.fmt_num(baseline["metrics"]["fp8_multi_1x_dflash_tps"]["value"], 1)
         self.assertIn(f"**{old} tok/s** (gate 1x)", diff[0][0])
