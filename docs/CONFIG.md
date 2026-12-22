@@ -214,7 +214,7 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_SPEC_CALIB` | float (>= 0) | 1 | scales a draft's predicted acceptance before the multi-stream planner weighs it | engine / swept | engine/scheduler | stable | no |
 | `TENYAK_SPEC_COST` | pair (A,B) | 22.9,1.08 (Qwen4) / 18.0,1.1 (Inkling-2-Mini) | the multi-stream planner's step cost model in milliseconds, `A + B * E[distinct experts per layer]`; the default is per model, so a value is only the default when it equals that model's own pair | engine / swept | engine/scheduler | stable | no |
 | `TENYAK_SPEC_MTP_K` | integer (1..7 (clamped)) | 2 at ≤ 2 streams, else 1 | MTP drafts per stream in a multi-stream step (the default depends on the stream count, so any value is an override) | engine / swept | engine/scheduler | stable | no |
-| `TENYAK_SPEC_ROWS` | integer (1..16) | 16 | cap on one multi-stream verify's rows (16 = `ROW_INVARIANT_MAX_T`, the row-invariant maximum); a larger value is clamped to 16 | engine / swept | engine/scheduler | stable | no |
+| `TENYAK_SPEC_ROWS` | integer (1..16) | 16 | cap on one multi-stream verify's rows (16 = `ROW_INVARIANT_MAX_T`, the row-invariant maximum); a larger value is clamped to 16. Multi-stream speculation runs only when this cap leaves at least 4 rows beyond one per sequence (#147) | engine / swept | engine/scheduler | stable | no |
 
 ### Debug, trace and self-checks
 

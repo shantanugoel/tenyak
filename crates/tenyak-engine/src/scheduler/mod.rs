@@ -132,7 +132,7 @@ use crate::kvfloor::{self, KvFloor};
 use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 
 use fork::ForkGroup;
-use spec::{spec_multi_on, spec_multi_rows};
+use spec::{spec_multi_fits, spec_multi_on, spec_multi_rows};
 pub(crate) use spec::plan_rows;
 #[cfg(test)]
 pub(crate) use spec::lookup_rows;
@@ -882,7 +882,7 @@ impl Scheduler {
         if self.spec_k > 0
             && !self.dry_run
             && self.live.len() >= 2
-            && self.live.len() < spec_multi_rows().min(self.engine.logits_rows())
+            && spec_multi_fits(self.live.len(), spec_multi_rows().min(self.engine.logits_rows()))
             && spec_multi_on()
             && (self.pending.is_empty() || self.live.len() == self.engine.slots())
             && self.live.iter().all(|s| !s.finished && !s.is_prefilling())
@@ -929,7 +929,11 @@ impl Scheduler {
                     let speculative = self.spec_k > 0 && !self.dry_run && if idx.len() == 1 {
                         self.can_spec(idx[0])
                     } else {
-                        idx.len() < spec_multi_rows().min(self.engine.logits_rows()) && spec_multi_on()
+                        spec_multi_on()
+                            && spec_multi_fits(
+                                idx.len(),
+                                spec_multi_rows().min(self.engine.logits_rows()),
+                            )
                     };
                     if speculative && idx.len() == 1 {
                         self.spec_step(idx[0], &mut report)?;
