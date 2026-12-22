@@ -68,7 +68,7 @@ how each number was taken.
 
 ### Recommended presets
 
-- **Daily multi-agent coding server, Qwen4:** FP8 checkpoint with the DFlash2
+- **Daily multi-agent coding server, [Qwen4](docs/recipes/qwen4-35b-a3b.md):** FP8 checkpoint with the DFlash2
   drafter in `models/dflash2` (found next to the model; or `--drafter-dir DIR`),
   plus `--slots 4 --max-len 524288 --prefix-store-dir ~/.cache/tenyak/prefix-store
   --prefix-store-gb 128`. The prefix store lives on NVMe (it keeps only a 4 × 64 MiB
@@ -81,7 +81,7 @@ how each number was taken.
   `--kv-cache-dtype fp8` (21.8 GiB free). The BF16 checkpoint fits 4 × 320k
   (9.2 GiB free), or 4 × 576k with `--kv-cache-dtype fp8` (11.2 GiB free). The BF16/fp8 640k config remains
   published and still boots, but it may run without coded weights below about 117 GiB free.
-- **Daily server, Inkling-2-Mini:** `--slots 4 --max-len 393216` with the same
+- **Daily server, [Inkling-2-Mini](docs/recipes/inkling-2-mini.md):** `--slots 4 --max-len 393216` with the same
   prefix-store flags. DSpark speculation is on by default. This leaves about
   29 GiB free. Verified maxima: 4 × 512k with bf16 KV (11.9 GiB free), or
   4 × 1M with `--kv-cache-dtype fp8` (9.6 GiB free). Past those the
@@ -90,10 +90,10 @@ how each number was taken.
   [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)). Configurations that need more
   than 115 GiB free under the calibrated reserve (listed there) refuse at startup; the
   recommended contexts above still boot at 110 GiB.
-- **NemoChonk-Nano-95B-A7B:** `--slots 4 --max-len 1048576` with the same prefix-store
+- **NemoChonk-Nano-95B-A7B ([recipe](docs/recipes/nemochonk-nano-95b-a7b.md)):** `--slots 4 --max-len 1048576` with the same prefix-store
   flags. FP8 KV (the model's own format) and both drafters are on by default.
   This leaves about 20 GiB free with images in use. Verified maximum with bf16 KV: 4 × 768k.
-- **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter.
+- **Solo, fastest:** [Qwen4 FP8 with the DFlash2 drafter](docs/recipes/qwen4-35b-a3b.md).
 - **Many users:** Qwen4 FP8 with `--slots 32 --max-len 131072 --kv-cache-gb 8
   --prefix-checkpoints 1`, for about 134 tok/s in total. Snapshots are charged
   separately from the KV budget as slots × checkpoints × the aligned snapshot size
