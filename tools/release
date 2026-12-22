@@ -209,7 +209,10 @@ def check_gate_report(root, gate_run):
             if c.get("id") not in completed:
                 continue
             if c.get("stage") == "perf" and c.get("metrics"):
-                expected_keys = [k for k in baseline_keys if any(re.fullmatch(p, k) for p in c["metrics"])]
+                if c.get("selected_metric_keys") is not None:
+                    expected_keys = list(c["selected_metric_keys"])
+                else:
+                    expected_keys = [k for k in baseline_keys if any(re.fullmatch(p, k) for p in c["metrics"])]
                 if not expected_keys:
                     missing_ev.append(f"{c['id']}:empty expected metric set")
                 for k in expected_keys:

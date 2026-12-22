@@ -729,7 +729,7 @@
    "value": 1.3409,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/qwen4-35b-a3b-fp8 > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
+   "command": "tools/gate perf --metrics fp8_warm_first_s  # gate bounded tenyak-hold lifecycle + median of 3 ctxbench runs",
    "provenance": {
     "baseline_metric": "fp8_warm_first_s",
     "baseline_file": "bench/baseline.json",
@@ -1166,7 +1166,7 @@
    "value": 0.8655,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/inkling-2-mini > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
+   "command": "tools/gate perf --metrics inkling_warm_first_s  # gate bounded tenyak-hold lifecycle + median of 3 ctxbench runs",
    "provenance": {
     "baseline_metric": "inkling_warm_first_s",
     "baseline_file": "bench/baseline.json",
@@ -2108,7 +2108,7 @@
    "value": 1.6875,
    "unit": "s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/nemochonk-nano-95b-a7b > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
+   "command": "tools/gate perf --metrics nemochonk_warm_first_s  # gate bounded tenyak-hold lifecycle + median of 3 ctxbench runs",
    "provenance": {
     "baseline_metric": "nemochonk_warm_first_s",
     "baseline_file": "bench/baseline.json",
@@ -2186,7 +2186,7 @@
    "value": 1.6452,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/qwen4-35b-a3b > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
+   "command": "tools/gate perf --metrics warm_first_s  # gate bounded tenyak-hold lifecycle + median of 3 ctxbench runs",
    "provenance": {
     "baseline_metric": "warm_first_s",
     "baseline_file": "bench/baseline.json",

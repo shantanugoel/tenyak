@@ -138,12 +138,12 @@ def _entry_selected_for_paths(entry, paths):
     return [p for p in paths if _match_any(p, entry["owns"])]
 
 
-def _metric_keys(root, entry):
+def _metric_keys(root, entry, plan_tier="pr"):
     """Concrete baseline metric keys matched by this entry's metric patterns.
 
-    For PR-tier perf groups the selection is intersected with the regression suite
-    and its gate dimensions in bench/workloads.toml, so the routine plan runs only
-    the declared 1x/4x/length subset and full plans keep all metrics.
+    For a PR plan the selection is intersected with the regression suite and its
+    gate dimensions in bench/workloads.toml, so the routine plan runs only the
+    declared 1x/4x/length subset; a full plan keeps every matched key.
     """
     try:
         with open(os.path.join(root, "bench", "baseline.json"), encoding="utf-8") as f:
@@ -151,7 +151,7 @@ def _metric_keys(root, entry):
     except (OSError, ValueError):
         metrics = {}
     keys = [k for k in sorted(metrics) if any(re.fullmatch(p, k) for p in entry["metrics"])]
-    if entry.get("stage") != "perf" or entry.get("tier") != "pr":
+    if entry.get("stage") != "perf" or plan_tier != "pr":
         return keys
     try:
         with open(os.path.join(root, "bench", "results.json"), encoding="utf-8") as f:
@@ -240,12 +240,15 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
     chosen_ids = {e["id"] for e in chosen}
     chosen = [e for e in entries if e["id"] in chosen_ids]
     selected_rows, selected_metrics, selected_metric_patterns = {}, [], []
+    metric_keys_by_id = {}
     for e in chosen:
         if e["match"]:
             selected_rows.setdefault(e["stage"], []).extend(e["match"])
         if e["metrics"]:
+            keys = _metric_keys(root, e, tier)
+            metric_keys_by_id[e["id"]] = keys
             selected_metric_patterns.extend(e["metrics"])
-            selected_metrics.extend(_metric_keys(root, e))
+            selected_metrics.extend(keys)
     for st in selected_rows:
         # dedupe, keep order
         selected_rows[st] = list(dict.fromkeys(selected_rows[st]))
@@ -310,6 +313,7 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
             "registry_estimate_s": e["estimate_s"],
             "measured_s": measured.get(e["id"]),
             "models": e["models"], "rows": e["match"], "metrics": e["metrics"],
+            "selected_metric_keys": metric_keys_by_id.get(e["id"]),
             "prereqs": e["prereqs"], "reason": reasons.get(e["id"], ""),
             "command": e["command"], "negative_control": e["negative_control"],
         } for e in chosen],

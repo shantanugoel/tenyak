@@ -4246,8 +4246,11 @@ class Gate:
                     st = c.get("stage")
                     missing = []
                     if st == "perf" and c.get("metrics"):
-                        expected = [k for k in inventory_metrics
-                                    if any(re.fullmatch(p, k) for p in c["metrics"])]
+                        if c.get("selected_metric_keys") is not None:
+                            expected = list(c["selected_metric_keys"])
+                        else:
+                            expected = [k for k in inventory_metrics
+                                        if any(re.fullmatch(p, k) for p in c["metrics"])]
                         if not expected:
                             missing.append("empty expected metric set")
                         missing += [f"metric {k}" for k in expected if k not in self.metrics]

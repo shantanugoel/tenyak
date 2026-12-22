@@ -15,6 +15,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -209,8 +210,9 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
         if r["status"] == "measured":
             if not r["revision"].strip() or not r["command"].strip():
                 raise BenchError(f"{key}: measured result needs non-empty revision and command")
-            if not isinstance(r.get("value"), (int, float)) or isinstance(r.get("value"), bool):
-                raise BenchError(f"{key}.value: measured result needs a number")
+            if (not isinstance(r.get("value"), (int, float)) or isinstance(r.get("value"), bool)
+                    or not math.isfinite(float(r["value"]))):
+                raise BenchError(f"{key}.value: measured result needs a finite number")
             if r["unit"] in ("tok/s", "ms", "ms/token", "s") and r["input_tokens"] <= 0:
                 raise BenchError(f"{key}.input_tokens: speed/TTFT result needs actual input tokens")
             if r["mode"] == "published":
@@ -228,13 +230,14 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
                 samples = prov.get("samples")
                 if not isinstance(samples, list) or len(samples) < r["runs"]:
                     raise BenchError(f"{key}.provenance.samples: needs one numeric entry per run")
-                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in samples):
-                    raise BenchError(f"{key}.provenance.samples: every sample must be a number")
+                if not all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                           and math.isfinite(float(x)) for x in samples):
+                    raise BenchError(f"{key}.provenance.samples: every sample must be a finite number")
                 summary = prov.get("summary")
-                if not isinstance(summary, dict) or not all(isinstance(summary.get(k), (int, float))
-                                                            and not isinstance(summary.get(k), bool)
-                                                            for k in ("median", "spread")):
-                    raise BenchError(f"{key}.provenance.summary: needs numeric median and spread")
+                if not isinstance(summary, dict) or not all(
+                        isinstance(summary.get(k), (int, float)) and not isinstance(summary.get(k), bool)
+                        and math.isfinite(float(summary.get(k))) for k in ("median", "spread")):
+                    raise BenchError(f"{key}.provenance.summary: needs finite numeric median and spread")
                 med = statistics.median(samples)
                 spread = max(samples) - min(samples)
                 if abs(summary["median"] - med) > 1e-6 * max(1.0, abs(med)):
@@ -265,17 +268,29 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
 def expected_drafters(catalog, mid, wid, mode):
     model = catalog["models"][mid]
     rec = catalog["presets"][mid].get("mixed_drafter", "")
+    all_d = list(model["drafters"])
+    if mode == "published":
+        # Published tables always compare plain (no speculation) with the
+        # recommended drafter on identical inputs, so both are required.
+        return sorted(set(["plain", rec]) - {""})
     if wid in ("long_context", "legacy_synthetic_context", "boot"):
         return ["off"]
     if wid == "gate_prompt_set":
-        return list(model["drafters"])
+        return all_d
     if wid in ("mixed_load", "max_context", "conversation_short"):
         return [rec] if rec else []
     if wid in ("short_chat", "multi_turn_agent"):
-        return list(model["drafters"]) if mode == "regression" else ([rec] if rec else [])
+        return all_d
     if wid in ("prose", "code", "structured_output"):
         return [rec] if rec else []
     return []
+
+
+def expected_kvs(catalog, mid, wid):
+    model = catalog["models"][mid]
+    if wid in ("long_context", "legacy_synthetic_context", "max_context", "conversation_short"):
+        return [dt for dt in model["kv_dtypes"] if dt in ("bf16", "fp8")]
+    return ["fp8"] if mid == "nemochonk" else ["bf16"]
 
 
 def coverage_data(w, catalog, results):
@@ -301,12 +316,20 @@ def coverage_data(w, catalog, results):
                         historical = sorted(rid for rid in match if results[rid]["status"] == "historical")
                         got_drafters = sorted({results[rid]["drafter"] for rid in measured})
                         missing_drafters = sorted(set(required) - set(got_drafters))
+                        req_kv = expected_kvs(catalog, mid, wid)
+                        got_kv = sorted({results[rid]["kv"] for rid in measured})
+                        missing_kv = sorted(set(req_kv) - set(got_kv))
                         variants = sorted({(results[rid]["drafter"], results[rid]["kv"]) for rid in measured})
-                        if measured and not missing_drafters:
+                        if measured and not missing_drafters and not missing_kv:
                             status, reason, ids = "measured", "measured result(s) recorded", measured
                         elif measured:
                             status = "partial"
-                            reason = "missing drafter(s): " + ", ".join(missing_drafters)
+                            bits = []
+                            if missing_drafters:
+                                bits.append("missing drafter(s): " + ", ".join(missing_drafters))
+                            if missing_kv:
+                                bits.append("missing KV variant(s): " + ", ".join(missing_kv))
+                            reason = "; ".join(bits)
                             ids = measured
                         elif historical:
                             status = "historical"
@@ -329,6 +352,7 @@ def coverage_data(w, catalog, results):
                             "model": mid, "mode": mode, "workload": wid, "length": length,
                             "streams": stream, "status": status, "reason": reason,
                             "required_drafters": required, "missing_drafters": missing_drafters,
+                            "required_kv": req_kv, "missing_kv": missing_kv,
                             "measured_variants": [{"drafter": d, "kv": kv} for d, kv in variants],
                             "results": ids,
                         }

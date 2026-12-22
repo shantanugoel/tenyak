@@ -96,12 +96,18 @@ class BenchWorkloadsTest(unittest.TestCase):
                            "samples": [None, None, None], "summary": {"median": None, "spread": None}}
         with self.assertRaises(bw.BenchError) as x:
             bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
-        self.assertIn("sample must be a number", str(x.exception))
+        self.assertIn("finite number", str(x.exception))
         r["provenance"].update({"samples": [1.0, 2.0, 3.0], "summary": {"median": 2.0, "spread": 2.0}})
         r["value"] = 99.0
         with self.assertRaises(bw.BenchError) as x:
             bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
         self.assertIn("!= samples median", str(x.exception))
+        r["provenance"].update({"samples": [float("nan"), 2.0, 3.0],
+                                "summary": {"median": 2.0, "spread": 3.0}})
+        r["value"] = 2.0
+        with self.assertRaises(bw.BenchError) as x:
+            bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
+        self.assertIn("finite number", str(x.exception))
 
     def test_regression_suite_covers_baseline_workloads(self):
         w = bw.load_toml(REAL_ROOT, "bench/workloads.toml")
