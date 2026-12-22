@@ -1245,7 +1245,7 @@ class GateModelsTest(unittest.TestCase):
         data = json.loads(pathlib.Path(g.dir, "report.json").read_text())
         self.assertEqual(sorted(data), sorted(["head", "dirty", "ok", "checks", "metrics", "steps", "stage_wall",
                                                "quiet_windows", "ab_metrics", "ab_tagged_steps", "base_steps",
-                                               "env", "model_check_matrix"]))
+                                               "env", "model_check_matrix", "check_times"]))
         self.assertEqual((data["head"], data["dirty"], data["ok"]), ("abc123456", True, True))
         matrix = data["model_check_matrix"]
         self.assertEqual(matrix["models"], c["model_order"])

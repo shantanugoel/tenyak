@@ -1,0 +1,580 @@
+{
+ "source": "tmp/gate/runs/20261222-052954/report.json",
+ "reference_revision": "39b3285b101bc30659747d0a1a3ffe8ff58fb2d8",
+ "total_min": 106.0,
+ "stage_wall_s": {
+  "unit": 105.0,
+  "fast+cpu": 410.7,
+  "sanitize": 1114.2,
+  "correct": 1267.7,
+  "exact": 284.7,
+  "fp8": 216.4,
+  "inkling": 740.2,
+  "nemochonk": 1225.8,
+  "perf": 997.0
+ },
+ "top_steps": [
+  {
+   "step": "correct / prefixcheck",
+   "secs": 339.2
+  },
+  {
+   "step": "nemochonk / prefixcheck NemoChonk",
+   "secs": 315.2
+  },
+  {
+   "step": "inkling / prefixcheck Inkling",
+   "secs": 297.1
+  },
+  {
+   "step": "nemochonk / serve_e2e NemoChonk",
+   "secs": 227.6
+  },
+  {
+   "step": "perf / mixed nemochonk new",
+   "secs": 155.7
+  },
+  {
+   "step": "perf / mixed new",
+   "secs": 151.3
+  },
+  {
+   "step": "sanitize / memcheck prefixcheck tiny Inkling pooled, fp8 KV",
+   "secs": 142.3
+  },
+  {
+   "step": "nemochonk / schedcheck spec NemoChonk",
+   "secs": 129.3
+  },
+  {
+   "step": "correct / kvpoolcheck",
+   "secs": 116.6
+  },
+  {
+   "step": "sanitize / memcheck prefixcheck tiny NemoChonk pooled, fp8 KV",
+   "secs": 115.8
+  },
+  {
+   "step": "sanitize / memcheck prefixcheck tiny NemoChonk vision, fp8 KV",
+   "secs": 110.6
+  },
+  {
+   "step": "correct / schedcheck spec MTP",
+   "secs": 103.7
+  },
+  {
+   "step": "perf / mixed inkling new",
+   "secs": 98.9
+  },
+  {
+   "step": "perf / mixed fp8 new",
+   "secs": 97.1
+  },
+  {
+   "step": "sanitize / memcheck prefixcheck tiny pooled, nvfp4 KV",
+   "secs": 80.3
+  },
+  {
+   "step": "sanitize / memcheck prefixcheck tiny pooled, fp8 KV",
+   "secs": 79.7
+  },
+  {
+   "step": "correct / forkcheck",
+   "secs": 79.3
+  },
+  {
+   "step": "correct / schedcheck spec DFlash2",
+   "secs": 78.8
+  },
+  {
+   "step": "nemochonk / forkcheck NemoChonk",
+   "secs": 77.8
+  },
+  {
+   "step": "correct / schedcheck spec DFlash2 FP8 drafter",
+   "secs": 77.4
+  },
+  {
+   "step": "sanitize / racecheck kvqcheck",
+   "secs": 76.7
+  },
+  {
+   "step": "fast / inkmoedcheck",
+   "secs": 74.0
+  },
+  {
+   "step": "fast / kvpoolcheck tiny Inkling, fp8 KV",
+   "secs": 72.2
+  },
+  {
+   "step": "inkling / forkcheck Inkling",
+   "secs": 70.5
+  },
+  {
+   "step": "perf / ctxbench inkling 64k new",
+   "secs": 70.1
+  },
+  {
+   "step": "unit / unit tests base list",
+   "secs": 66.9
+  },
+  {
+   "step": "perf / ctxbench nemochonk 64k new",
+   "secs": 62.5
+  },
+  {
+   "step": "perf / ctxbench 64k new",
+   "secs": 59.9
+  },
+  {
+   "step": "sanitize / memcheck schedcheck tiny MTP",
+   "secs": 58.9
+  },
+  {
+   "step": "perf / ctxbench fp8 64k new",
+   "secs": 54.6
+  },
+  {
+   "step": "fast / kvpoolcheck tiny Inkling",
+   "secs": 54.3
+  },
+  {
+   "step": "fast / inkling GPU tests (engine)",
+   "secs": 53.1
+  },
+  {
+   "step": "nemochonk / nllcheck nemochonk kv bf16 512 decode tail (floor)",
+   "secs": 52.6
+  },
+  {
+   "step": "fast / serve_e2e tiny",
+   "secs": 51.1
+  },
+  {
+   "step": "sanitize / memcheck schedcheck tiny NemoChonk, fp8 KV",
+   "secs": 51.0
+  },
+  {
+   "step": "perf / ctxbench nemochonk 4x8k new",
+   "secs": 50.9
+  },
+  {
+   "step": "nemochonk / forwardcheck NemoChonk",
+   "secs": 49.5
+  },
+  {
+   "step": "exact / multibench 4x-plain",
+   "secs": 49.0
+  },
+  {
+   "step": "fast / kvpoolcheck tiny, nvfp4 KV",
+   "secs": 47.9
+  },
+  {
+   "step": "sanitize / memcheck schedcheck tiny Inkling",
+   "secs": 47.5
+  },
+  {
+   "step": "exact / multibench 4x-mtp",
+   "secs": 41.9
+  },
+  {
+   "step": "exact / multibench 4x-dflash",
+   "secs": 40.1
+  },
+  {
+   "step": "nemochonk / multibench nemochonk_4x-plain",
+   "secs": 39.1
+  },
+  {
+   "step": "nemochonk / multibench nemochonk_4x-mtp",
+   "secs": 36.6
+  },
+  {
+   "step": "correct / logprobcheck MTP",
+   "secs": 35.8
+  },
+  {
+   "step": "nemochonk / nllcheck NemoChonk 16384 vs saved reference",
+   "secs": 34.8
+  },
+  {
+   "step": "nemochonk / nllcheck nemochonk kv bf16 8192",
+   "secs": 34.6
+  },
+  {
+   "step": "nemochonk / nllcheck nemochonk kv fp8 8192",
+   "secs": 34.6
+  },
+  {
+   "step": "correct / graphcheck",
+   "secs": 34.2
+  },
+  {
+   "step": "inkling / multibench inkling_4x-plain",
+   "secs": 33.9
+  }
+ ],
+ "steps_s": {
+  "build / build": 2.7,
+  "correct / detcheck T=200 (narrow MoE tile)": 12.7,
+  "correct / forkcheck": 79.3,
+  "correct / forwardcheck": 10.0,
+  "correct / graphcheck": 34.2,
+  "correct / graphcheck head off": 32.0,
+  "correct / holder start bf16": 10.0,
+  "correct / kvpoolcheck": 116.6,
+  "correct / logprobcheck DFlash2": 18.0,
+  "correct / logprobcheck MTP": 35.8,
+  "correct / mmcheck --spec DFlash2": 15.6,
+  "correct / mmcheck --spec MTP": 15.8,
+  "correct / mmcheck video": 4.9,
+  "correct / mmcheck video --spec DFlash2": 22.3,
+  "correct / mmcheck video --spec MTP": 22.8,
+  "correct / mmcheck vs HF": 4.1,
+  "correct / moecheck T=128 (narrow MoE tile)": 3.1,
+  "correct / moecheck T=32 (narrow MoE tile)": 3.0,
+  "correct / mtpcheck": 2.4,
+  "correct / multibench kv fp8 2x-dflash": 10.0,
+  "correct / multibench kv fp8 2x-mtp": 9.4,
+  "correct / multibench kv fp8 2x-plain": 13.3,
+  "correct / multibench kv nvfp4 2x-dflash": 9.8,
+  "correct / multibench kv nvfp4 2x-mtp": 9.6,
+  "correct / multibench kv nvfp4 2x-plain": 12.5,
+  "correct / nllcheck kv bf16 1024 (floor)": 17.1,
+  "correct / nllcheck kv bf16 2048": 17.0,
+  "correct / nllcheck kv fp8 2048": 16.8,
+  "correct / nllcheck kv nvfp4 2048": 19.8,
+  "correct / prefixcheck": 339.2,
+  "correct / qsa select exact (rowinv, 16.6k prefix)": 26.9,
+  "correct / schedcheck spec DFlash2": 78.8,
+  "correct / schedcheck spec DFlash2 FP8 drafter": 77.4,
+  "correct / schedcheck spec MTP": 103.7,
+  "correct / servecheck": 17.9,
+  "correct / structcheck DFlash2": 17.6,
+  "correct / structcheck MTP": 21.5,
+  "correct / visioncheck": 11.2,
+  "correct / visionfwd": 5.3,
+  "cpu / README headline": 0.0,
+  "cpu / decoder fuzz": 4.3,
+  "cpu / grammarcheck": 0.7,
+  "cpu / grammarcheck inkling": 0.6,
+  "cpu / grammarcheck nemochonk": 0.9,
+  "cpu / imgproccheck": 2.5,
+  "cpu / jpegcheck": 2.2,
+  "cpu / videoproccheck": 5.3,
+  "exact / holder stop bf16": 1.1,
+  "exact / multibench 1x-dflash": 21.5,
+  "exact / multibench 1x-mtp": 22.5,
+  "exact / multibench 1x-plain": 25.6,
+  "exact / multibench 2x-dflash": 24.9,
+  "exact / multibench 2x-mtp": 26.6,
+  "exact / multibench 2x-plain": 31.5,
+  "exact / multibench 4x-dflash": 40.1,
+  "exact / multibench 4x-mtp": 41.9,
+  "exact / multibench 4x-plain": 49.0,
+  "fast / batchcheck": 1.4,
+  "fast / batchcheck tiny Inkling": 2.2,
+  "fast / batchcheck tiny NemoChonk, bf16 KV": 1.4,
+  "fast / batchcheck tiny NemoChonk, fp8 KV": 1.5,
+  "fast / bufspec tables": 3.1,
+  "fast / decodecheck": 0.9,
+  "fast / decodecheck coded": 0.9,
+  "fast / decodecheck uncapped": 0.9,
+  "fast / decodecheck uncapped bf16": 0.9,
+  "fast / detcheck tiny Inkling T=1": 1.0,
+  "fast / detcheck tiny Inkling T=16": 1.2,
+  "fast / detcheck tiny Inkling T=20": 1.5,
+  "fast / detcheck tiny Inkling T=400": 1.6,
+  "fast / detcheck tiny Inkling T=400, fp8 KV": 1.7,
+  "fast / detcheck tiny Inkling T=8": 1.3,
+  "fast / detcheck tiny NemoChonk T=1, bf16 KV": 1.1,
+  "fast / detcheck tiny NemoChonk T=1, fp8 KV": 1.0,
+  "fast / detcheck tiny NemoChonk T=400, bf16 KV": 1.3,
+  "fast / detcheck tiny NemoChonk T=400, fp8 KV": 1.5,
+  "fast / detcheck tiny NemoChonk union T=100": 1.2,
+  "fast / detcheck tiny NemoChonk union T=20": 1.2,
+  "fast / detcheck tiny T=1": 1.1,
+  "fast / detcheck tiny T=32": 1.4,
+  "fast / detcheck tiny T=400": 1.6,
+  "fast / forkcheck tiny": 1.8,
+  "fast / forkcheck tiny Inkling": 2.6,
+  "fast / forkcheck tiny Inkling pooled KV": 2.4,
+  "fast / forkcheck tiny Inkling, fp8 KV": 3.0,
+  "fast / forkcheck tiny NemoChonk pooled, bf16 KV": 2.6,
+  "fast / forkcheck tiny NemoChonk pooled, fp8 KV": 2.5,
+  "fast / forkcheck tiny NemoChonk, bf16 KV": 2.7,
+  "fast / forkcheck tiny NemoChonk, fp8 KV": 2.6,
+  "fast / forkcheck tiny pooled KV": 1.7,
+  "fast / forkcheck tiny, fp8 KV": 1.9,
+  "fast / forkcheck tiny, nvfp4 KV": 1.4,
+  "fast / forwardcheck tiny": 1.0,
+  "fast / forwardcheck tiny Inkling": 1.3,
+  "fast / forwardcheck tiny NemoChonk": 2.8,
+  "fast / forwardcheck tiny NemoChonk, coded": 2.8,
+  "fast / forwardcheck tiny NemoChonk, coded control force": 3.0,
+  "fast / forwardcheck tiny NemoChonk, coded zero-trailer": 3.7,
+  "fast / forwardcheck tiny per-expert": 1.1,
+  "fast / forwardcheck tiny, coded": 0.9,
+  "fast / graphcheck tiny": 1.4,
+  "fast / graphcheck tiny Inkling": 2.1,
+  "fast / graphcheck tiny Inkling, fp8 KV": 2.5,
+  "fast / graphcheck tiny NemoChonk, bf16 KV": 2.7,
+  "fast / graphcheck tiny NemoChonk, fp8 KV": 2.9,
+  "fast / hccheck small-coded": 0.5,
+  "fast / hccheck zero-trailer": 0.4,
+  "fast / inkattncheck": 4.5,
+  "fast / inkdecodecheck tiny Inkling": 2.1,
+  "fast / inkling GPU tests (cuda)": 1.0,
+  "fast / inkling GPU tests (engine)": 53.1,
+  "fast / inkmoedcheck": 74.0,
+  "fast / kvpoolcheck tiny": 19.7,
+  "fast / kvpoolcheck tiny Inkling": 54.3,
+  "fast / kvpoolcheck tiny Inkling, fp8 KV": 72.2,
+  "fast / kvpoolcheck tiny NemoChonk, bf16 KV": 8.9,
+  "fast / kvpoolcheck tiny NemoChonk, fp8 KV": 8.1,
+  "fast / kvpoolcheck tiny, fp8 KV": 28.5,
+  "fast / kvpoolcheck tiny, nvfp4 KV": 47.9,
+  "fast / kvqcheck": 1.8,
+  "fast / logprobcheck tiny": 1.7,
+  "fast / logprobcheck tiny Inkling": 1.8,
+  "fast / ltcheck": 3.6,
+  "fast / moedcheck": 1.9,
+  "fast / moefp8check": 3.0,
+  "fast / mtpcheck tiny": 0.9,
+  "fast / nemoheadcheck": 0.7,
+  "fast / ngramcheck": 0.1,
+  "fast / nvfp4test": 12.1,
+  "fast / opstest": 0.4,
+  "fast / pletest": 0.6,
+  "fast / prefix fingerprint goldens": 9.2,
+  "fast / prefixcheck tiny": 13.3,
+  "fast / prefixcheck tiny Inkling": 8.1,
+  "fast / prefixcheck tiny Inkling faults": 20.8,
+  "fast / prefixcheck tiny Inkling pooled KV": 18.0,
+  "fast / prefixcheck tiny Inkling pooled, fp8 KV": 17.7,
+  "fast / prefixcheck tiny NemoChonk faults, bf16 KV": 21.6,
+  "fast / prefixcheck tiny NemoChonk faults, fp8 KV": 20.6,
+  "fast / prefixcheck tiny NemoChonk pooled, bf16 KV": 10.6,
+  "fast / prefixcheck tiny NemoChonk pooled, fp8 KV": 11.0,
+  "fast / prefixcheck tiny NemoChonk vision, bf16 KV": 15.2,
+  "fast / prefixcheck tiny NemoChonk vision, fp8 KV": 12.6,
+  "fast / prefixcheck tiny NemoChonk, bf16 KV": 10.5,
+  "fast / prefixcheck tiny NemoChonk, fp8 KV": 11.1,
+  "fast / prefixcheck tiny faults": 17.0,
+  "fast / prefixcheck tiny pooled KV": 10.5,
+  "fast / prefixcheck tiny pooled, fp8 KV": 19.1,
+  "fast / prefixcheck tiny pooled, nvfp4 KV": 19.1,
+  "fast / qsaselcheck": 6.9,
+  "fast / qsatccheck": 1.3,
+  "fast / rowinv tiny Inkling T=16": 2.2,
+  "fast / rowinv tiny Inkling T=16, fp8 KV": 2.1,
+  "fast / rowinv tiny Inkling T=8": 1.8,
+  "fast / rowinv tiny NemoChonk T=16, bf16 KV": 2.0,
+  "fast / rowinv tiny NemoChonk T=16, fp8 KV": 1.9,
+  "fast / rowinv tiny NemoChonk T=8, bf16 KV": 2.1,
+  "fast / rowinv tiny NemoChonk T=8, fp8 KV": 1.9,
+  "fast / rowinv tiny T=16": 1.4,
+  "fast / rowinv tiny T=8": 1.2,
+  "fast / schedcheck tiny": 2.1,
+  "fast / schedcheck tiny Inkling": 8.0,
+  "fast / schedcheck tiny Inkling invariants": 9.7,
+  "fast / schedcheck tiny Inkling, fp8 KV": 13.8,
+  "fast / schedcheck tiny MTP": 10.6,
+  "fast / schedcheck tiny MTP, fp8 KV": 9.5,
+  "fast / schedcheck tiny MTP, nvfp4 KV": 10.6,
+  "fast / schedcheck tiny NemoChonk invariants, bf16 KV": 12.2,
+  "fast / schedcheck tiny NemoChonk invariants, fp8 KV": 10.5,
+  "fast / schedcheck tiny NemoChonk, bf16 KV": 12.3,
+  "fast / schedcheck tiny NemoChonk, fp8 KV": 11.1,
+  "fast / schedcheck tiny invariants": 11.1,
+  "fast / serve smoke tiny Inkling": 1.8,
+  "fast / serve smoke tiny NemoChonk": 1.9,
+  "fast / serve smoke tiny NemoChonk, no drafter": 1.5,
+  "fast / serve_e2e tiny": 51.1,
+  "fast / skinnycoded selftest": 12.1,
+  "fast / skinnycoded selftest BIG_N=1024": 11.8,
+  "fast / skinnycoded zero-trailer": 1.0,
+  "fast / skinnyfp8": 0.7,
+  "fast / stagecheck": 0.9,
+  "fast / storecheck slice fault": 0.6,
+  "fast / verifycheck tiny": 1.3,
+  "fast / verifycheck tiny Inkling": 1.6,
+  "fast / verifycheck tiny NemoChonk, bf16 KV": 1.9,
+  "fast / verifycheck tiny NemoChonk, fp8 KV": 1.9,
+  "fast / visioncheck tiny NemoChonk": 0.8,
+  "fast / visionfwd tiny NemoChonk": 1.9,
+  "fp8 / holder start bf16": 10.2,
+  "fp8 / holder start fp8": 5.6,
+  "fp8 / holder stop bf16": 0.9,
+  "fp8 / holder stop fp8": 0.7,
+  "fp8 / multibench fp8_1x-dflash": 9.6,
+  "fp8 / multibench fp8_1x-mtp": 10.2,
+  "fp8 / multibench fp8_1x-plain": 14.3,
+  "fp8 / multibench fp8_2x-dflash": 13.3,
+  "fp8 / multibench fp8_2x-mtp": 13.1,
+  "fp8 / multibench fp8_2x-plain": 17.6,
+  "fp8 / multibench fp8_4x-dflash": 26.4,
+  "fp8 / multibench fp8_4x-mtp": 25.1,
+  "fp8 / multibench fp8_4x-plain": 29.8,
+  "fp8 / nllcheck bf16 1024 (floor)": 10.4,
+  "fp8 / nllcheck bf16 2048": 20.6,
+  "fp8 / nllcheck fp8 2048": 19.3,
+  "fp8 / qwen4 fp8 config test": 0.2,
+  "fp8 / storecheck": 5.6,
+  "inkling / detcheck Inkling T=1": 3.7,
+  "inkling / detcheck Inkling T=20": 4.1,
+  "inkling / detcheck Inkling T=400": 4.5,
+  "inkling / forkcheck Inkling": 70.5,
+  "inkling / forwardcheck Inkling": 4.9,
+  "inkling / graphcheck Inkling": 23.1,
+  "inkling / inkling GPU tests (real checkpoint)": 4.7,
+  "inkling / inkling store test (real checkpoint)": 0.2,
+  "inkling / logprobcheck Inkling": 26.2,
+  "inkling / multibench inkling kv fp8 4x-dspark": 18.6,
+  "inkling / multibench inkling kv fp8 4x-plain": 18.8,
+  "inkling / multibench inkling_1x-dspark": 17.0,
+  "inkling / multibench inkling_1x-plain": 17.4,
+  "inkling / multibench inkling_4x-dspark": 33.9,
+  "inkling / multibench inkling_4x-plain": 33.9,
+  "inkling / nllcheck inkling kv bf16 1024 (floor)": 18.2,
+  "inkling / nllcheck inkling kv bf16 2048": 18.4,
+  "inkling / nllcheck inkling kv fp8 2048": 18.2,
+  "inkling / nllcheck inkling moed off 1024 (floor)": 26.3,
+  "inkling / nllcheck inkling moed off 2048": 26.8,
+  "inkling / nllcheck inkling moed on 2048": 25.2,
+  "inkling / prefixcheck Inkling": 297.1,
+  "inkling / rowinv Inkling T=16": 5.9,
+  "inkling / rowinv Inkling T=8": 5.3,
+  "inkling / structcheck DSpark": 16.2,
+  "inkling / visioncheck Inkling": 1.2,
+  "nemochonk / detcheck NemoChonk T=1": 9.6,
+  "nemochonk / detcheck NemoChonk T=20": 11.2,
+  "nemochonk / detcheck NemoChonk T=400": 11.0,
+  "nemochonk / forkcheck NemoChonk": 77.8,
+  "nemochonk / forwardcheck NemoChonk": 49.5,
+  "nemochonk / multibench nemochonk kv fp8 4x-mtp": 23.3,
+  "nemochonk / multibench nemochonk kv fp8 4x-plain": 24.5,
+  "nemochonk / multibench nemochonk_1x-mtp": 22.5,
+  "nemochonk / multibench nemochonk_1x-plain": 27.2,
+  "nemochonk / multibench nemochonk_4x-mtp": 36.6,
+  "nemochonk / multibench nemochonk_4x-plain": 39.1,
+  "nemochonk / nllcheck NemoChonk 16384 vs saved reference": 34.8,
+  "nemochonk / nllcheck nemochonk kv bf16 512 decode tail (floor)": 52.6,
+  "nemochonk / nllcheck nemochonk kv bf16 8192": 34.6,
+  "nemochonk / nllcheck nemochonk kv fp8 8192": 34.6,
+  "nemochonk / prefixcheck NemoChonk": 315.2,
+  "nemochonk / rowinv NemoChonk T=16": 17.1,
+  "nemochonk / schedcheck spec NemoChonk": 129.3,
+  "nemochonk / serve_e2e NemoChonk": 227.6,
+  "nemochonk / visioncheck NemoChonk": 13.8,
+  "nemochonk / visionfwd NemoChonk": 33.8,
+  "perf / cold fp8 new": 6.3,
+  "perf / cold inkling new": 3.5,
+  "perf / cold nemochonk new": 10.0,
+  "perf / cold new": 9.8,
+  "perf / coldcache": 1.3,
+  "perf / ctxbench 64k new": 59.9,
+  "perf / ctxbench 8k new": 33.8,
+  "perf / ctxbench fp8 64k new": 54.6,
+  "perf / ctxbench fp8 8k new": 27.9,
+  "perf / ctxbench inkling 64k new": 70.1,
+  "perf / ctxbench inkling 8k new": 22.7,
+  "perf / ctxbench nemochonk 4x8k new": 50.9,
+  "perf / ctxbench nemochonk 64k new": 62.5,
+  "perf / ctxbench nemochonk 8k new": 31.3,
+  "perf / mixed fp8 new": 97.1,
+  "perf / mixed inkling new": 98.9,
+  "perf / mixed nemochonk new": 155.7,
+  "perf / mixed new": 151.3,
+  "perf / warm fp8 new": 4.0,
+  "perf / warm inkling new": 2.9,
+  "perf / warm nemochonk new": 5.4,
+  "perf / warm new": 5.0,
+  "sanitize / memcheck batchcheck": 1.6,
+  "sanitize / memcheck batchcheck tiny Inkling": 3.6,
+  "sanitize / memcheck batchcheck tiny NemoChonk, fp8 KV": 3.3,
+  "sanitize / memcheck decodecheck": 1.3,
+  "sanitize / memcheck decodecheck coded": 1.3,
+  "sanitize / memcheck forkcheck tiny": 9.0,
+  "sanitize / memcheck forkcheck tiny Inkling": 19.1,
+  "sanitize / memcheck forkcheck tiny NemoChonk, fp8 KV": 16.3,
+  "sanitize / memcheck forwardcheck tiny": 1.3,
+  "sanitize / memcheck forwardcheck tiny Inkling": 1.7,
+  "sanitize / memcheck forwardcheck tiny NemoChonk": 15.9,
+  "sanitize / memcheck forwardcheck tiny NemoChonk, coded": 15.9,
+  "sanitize / memcheck forwardcheck tiny, coded": 1.4,
+  "sanitize / memcheck hccheck small-coded quick": 0.9,
+  "sanitize / memcheck inkattncheck": 1.6,
+  "sanitize / memcheck inkdecodecheck tiny Inkling": 2.6,
+  "sanitize / memcheck inkmoedcheck": 8.1,
+  "sanitize / memcheck kvqcheck": 5.3,
+  "sanitize / memcheck logprobcheck tiny": 8.0,
+  "sanitize / memcheck logprobcheck tiny Inkling": 10.0,
+  "sanitize / memcheck moefp8check": 11.1,
+  "sanitize / memcheck mtpcheck tiny": 1.3,
+  "sanitize / memcheck nvfp4test": 31.2,
+  "sanitize / memcheck opstest": 0.7,
+  "sanitize / memcheck pletest": 0.7,
+  "sanitize / memcheck prefixcheck tiny Inkling pooled, fp8 KV": 142.3,
+  "sanitize / memcheck prefixcheck tiny NemoChonk pooled, fp8 KV": 115.8,
+  "sanitize / memcheck prefixcheck tiny NemoChonk vision, fp8 KV": 110.6,
+  "sanitize / memcheck prefixcheck tiny pooled, fp8 KV": 79.7,
+  "sanitize / memcheck prefixcheck tiny pooled, nvfp4 KV": 80.3,
+  "sanitize / memcheck qsaselcheck": 1.3,
+  "sanitize / memcheck schedcheck tiny Inkling": 47.5,
+  "sanitize / memcheck schedcheck tiny MTP": 58.9,
+  "sanitize / memcheck schedcheck tiny NemoChonk, fp8 KV": 51.0,
+  "sanitize / memcheck skinnycoded selftest small": 1.7,
+  "sanitize / memcheck stagecheck": 0.9,
+  "sanitize / memcheck visioncheck tiny NemoChonk": 1.0,
+  "sanitize / memcheck visionfwd tiny NemoChonk": 5.2,
+  "sanitize / racecheck decodecheck": 8.0,
+  "sanitize / racecheck detcheck tiny NemoChonk T=1, fp8 KV": 3.1,
+  "sanitize / racecheck detcheck tiny NemoChonk union T=100": 24.8,
+  "sanitize / racecheck detcheck tiny NemoChonk union T=20": 15.5,
+  "sanitize / racecheck forwardcheck tiny": 4.9,
+  "sanitize / racecheck forwardcheck tiny Inkling": 8.6,
+  "sanitize / racecheck hccheck small-coded quick": 4.8,
+  "sanitize / racecheck inkattncheck": 18.6,
+  "sanitize / racecheck inkdecodecheck tiny Inkling": 32.0,
+  "sanitize / racecheck inkmoedcheck": 18.2,
+  "sanitize / racecheck kvqcheck": 76.7,
+  "sanitize / racecheck mtpcheck tiny": 2.2,
+  "sanitize / racecheck opstest": 0.9,
+  "sanitize / racecheck pletest": 1.3,
+  "sanitize / racecheck qsaselcheck": 19.6,
+  "sanitize / racecheck skinnycoded selftest small": 4.0,
+  "sanitize / racecheck stagecheck": 1.6,
+  "unit / clippy": 0.4,
+  "unit / doc references resolve": 0.0,
+  "unit / doc tests": 0.9,
+  "unit / ffi_check tests": 0.1,
+  "unit / knob policy tests": 1.3,
+  "unit / lt_pins tests": 0.1,
+  "unit / maxctx tests": 4.2,
+  "unit / quiet lock tests": 25.4,
+  "unit / sampler tests": 0.4,
+  "unit / tokenizer crosscheck": 1.1,
+  "unit / unit tests": 3.6,
+  "unit / unit tests base list": 66.9
+ },
+ "duplicate_names_across_stages": [
+  {
+   "name": "holder start bf16",
+   "stages": [
+    "correct",
+    "fp8"
+   ]
+  },
+  {
+   "name": "holder stop bf16",
+   "stages": [
+    "exact",
+    "fp8"
+   ]
+  }
+ ],
+ "check_count": 305,
+ "step_count": 353
+}

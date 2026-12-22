@@ -1,0 +1,652 @@
+# Executable check registry (issues #267, #265).
+#
+# One [[check]] entry owns a selectable group of gate report rows and/or perf
+# metric keys.  `match` is a full-match regex against the report row name in
+# `stage`; `metrics` is a full-match regex against baseline metric keys.
+# `owns` is a repo-relative glob list used by `tools/gate plan` to select the
+# group for a changed path.  Tiers: pr (routine PR), full (requested/full or
+# release), release (release only), manual (documented by-hand), retired (kept
+# only to record a removed check and why).  Every current gate row must match
+# one entry (tools/test_gate_plan.py enforces this).
+version = 1
+reference_revision = "39b3285b101bc30659747d0a1a3ffe8ff58fb2d8"
+costs_file = "bench/check-costs.json"
+
+[policy]
+# Changes to these require maintainer approval; authors cannot self-approve.
+protected = [
+  "bench/baseline.json",
+  "bench/ref/**",
+  "bench/models.toml",
+  "bench/headlines.toml",
+  "bench/check-costs.json",
+  "tools/oracle/goldens/**",
+  "refdata/**",
+]
+budgets_s = { pr = 900, shared_kernel = 1800, full = 7200 }
+shared_paths = [
+  "crates/tenyak-engine/src/scheduler/**",
+  "crates/tenyak-engine/src/runner/**",
+  "crates/tenyak-engine/src/state.rs",
+  "crates/tenyak-engine/src/prefix.rs",
+  "crates/tenyak-engine/src/prefixstore.rs",
+  "crates/tenyak-engine/src/prefixdisk/**",
+  "crates/tenyak-engine/src/kvpool.rs",
+  "crates/tenyak-engine/src/hc.rs",
+  "crates/tenyak-cuda/src/lib.rs",
+  "crates/tenyak-cuda/src/kernels.rs",
+  "crates/tenyak-cuda/src/ops.rs",
+  "crates/tenyak-cuda/src/coded.rs",
+  "kernels/tenyak_api.h",
+  "kernels/tenyak_ops.cu",
+  "kernels/tenyak_gdn.cu",
+  "kernels/tenyak_moe.cu",
+  "kernels/tenyak_hc.cu",
+  "kernels/tenyak_vision.cu",
+  "kernels/tenyak_kvq.cuh",
+  "kernels/tenyak_skinny*",
+  "kernels/tenyak_coded*",
+  "kernels/ty_*.cuh",
+  "kernels/tenyak_pdl.cuh",
+]
+
+[[check]]
+id = "docs.references"
+title = "docs Rust references resolve"
+stage = "unit"
+match = ["doc references resolve"]
+owns = ["docs/**", "README.md", "AGENTS.md", "CONTRIBUTING.md", ".github/**"]
+docs_only = true
+surfaces = ["docs"]
+models = []
+gpu = false
+mem_gib = 0
+estimate_s = 1
+prereqs = []
+command = "python3 tools/docrefs"
+negative_control = "a deleted, renamed or shortened referenced .rs file fails"
+tier = "pr"
+
+[[check]]
+id = "docs.headline"
+title = "README generated headline and per-model tables"
+stage = "cpu"
+match = ["README headline", "docs structure and links"]
+owns = ["README.md", "docs/**", "bench/headlines.toml", "bench/baseline.json", "tools/readme-numbers", "tools/docscheck"]
+docs_only = true
+surfaces = ["docs"]
+models = []
+gpu = false
+mem_gib = 0
+estimate_s = 2
+prereqs = []
+command = "python3 tools/readme-numbers --check; python3 tools/docscheck"
+negative_control = "a hand-edited generated region or broken internal link fails"
+tier = "pr"
+
+[[check]]
+id = "build.cargo"
+title = "workspace release build"
+stage = "build"
+match = ["cargo build --release"]
+owns = ["**"]
+surfaces = ["build"]
+models = []
+gpu = false
+mem_gib = 0
+estimate_s = 3
+prereqs = ["bench/models.toml"]
+command = "cargo build --release --workspace"
+negative_control = "a compile error or missing FFI/kernel symbol fails"
+tier = "pr"
+
+[[check]]
+id = "unit.core"
+title = "clippy, crate tests, FFI, sampler, tokenizer and doc tests"
+stage = "unit"
+match = ["clippy warning-free", "unit tests", "ffi_check tests", "lt_pins tests", "sampler tests", "tokenizer crosscheck", "doc tests"]
+owns = ["**"]
+surfaces = ["unit"]
+models = []
+gpu = false
+mem_gib = 0
+estimate_s = 95
+prereqs = ["bench/models.toml"]
+command = "tools/gate unit"
+negative_control = "a compile error, failed assertion, ignored/filtered test or dropped lib test fails"
+tier = "pr"
+
+[[check]]
+id = "unit.tools"
+title = "quiet, knob, maxctx, model-manifest, provenance, release and docs-tool tests"
+stage = "unit"
+match = ["quiet lock tests", "knob policy tests", "maxctx tests"]
+owns = ["tools/**", "bench/**", ".github/**", "docs/**"]
+surfaces = ["tooling", "docs"]
+models = []
+gpu = false
+mem_gib = 0
+estimate_s = 15
+prereqs = []
+command = "python3 tools/test_quiet.py"
+negative_control = "each suite's own negative fixture fails its assertion"
+tier = "pr"
+
+[[check]]
+id = "cpu.media"
+title = "image/video processing against references"
+stage = "cpu"
+match = ["imgproccheck", "jpegcheck", "decoder fuzz", "videoproccheck"]
+owns = ["crates/tenyak-engine/src/imageproc.rs", "crates/tenyak-engine/src/jpeg.rs", "crates/tenyak-engine/src/videoproc.rs", "crates/tenyak-engine/src/vision.rs", "crates/tenyak-engine/src/arch/*imgproc*", "crates/tenyak-serve/src/images.rs", "crates/tenyak-serve/src/video.rs", "crates/tenyak-serve/src/media.rs", "kernels/tenyak_vision.cu"]
+surfaces = ["cpu", "media"]
+models = ["qwen_bf16"]
+gpu = false
+mem_gib = 0
+estimate_s = 12
+prereqs = ["refdata/imgproc-work", "refdata/jpeg", "refdata/video"]
+command = "tools/gate cpu"
+negative_control = "capped decoders and reference mismatches fail; Pillow differential is exact"
+tier = "pr"
+
+[[check]]
+id = "cpu.grammar"
+title = "structured-output grammar checks"
+stage = "cpu"
+match = ["grammarcheck", "grammarcheck inkling", "grammarcheck nemochonk"]
+owns = ["crates/tenyak-serve/src/grammar.rs", "crates/tenyak-serve/src/bin/grammarcheck.rs", "crates/tenyak-tokenizer/**", "crates/tenyak-model/src/config.rs"]
+surfaces = ["cpu", "grammar"]
+models = ["qwen_bf16", "inkling", "nemochonk"]
+gpu = false
+mem_gib = 0
+estimate_s = 4
+prereqs = ["models/"]
+command = "tools/gate cpu"
+negative_control = "corrupted responses are rejected where they go wrong"
+tier = "pr"
+
+[[check]]
+id = "fast.shared"
+title = "shared and tooling tiny-model checks"
+stage = "fast"
+match = ["prefix fingerprint goldens", "bufspec tables", "serve_e2e tiny", "storecheck slice fault"]
+owns = ["crates/tenyak-engine/src/benchprompt.rs", "crates/tenyak-engine/src/benchstate.rs", "crates/tenyak-engine/src/build_inputs.rs", "crates/tenyak-engine/src/checkkit.rs", "crates/tenyak-engine/src/fingerprint.rs", "crates/tenyak-engine/src/foldcache.rs", "crates/tenyak-engine/src/memplan/**", "crates/tenyak-engine/src/options.rs", "crates/tenyak-engine/src/pick.rs", "crates/tenyak-engine/src/provenance.rs", "crates/tenyak-engine/src/rope.rs", "crates/tenyak-engine/src/row_window.rs", "crates/tenyak-engine/src/slots.rs", "crates/tenyak-engine/src/util.rs", "crates/tenyak-engine/src/bin/**", "crates/tenyak-cuda/src/build/**", "crates/tenyak-cuda/src/lt.rs", "crates/tenyak-cuda/src/memledger.rs", "crates/tenyak-cuda/src/ns.rs", "crates/tenyak-cuda/src/testutil.rs", "crates/tenyak-cuda/src/bufspec.rs", "crates/tenyak-cuda/ltpicks/**", "tools/gate", "tools/gate_models.py", "tools/gate_plan.py", "tools/serve_e2e.py", "tools/oracle/**"]
+surfaces = ["fast", "runtime"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 12
+estimate_s = 70
+prereqs = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model", "tools/oracle/tiny-qwen4-tokenizer"]
+command = "tools/gate fast"
+negative_control = "the tiny suites require exact pass lines, zero skips and named negative controls"
+tier = "pr"
+
+[[check]]
+id = "fast.qwen"
+title = "tiny Qwen4 and shared kernel checks"
+stage = "fast"
+match = ["^(?!.*(?:Inkling|NemoChonk)).*$"]
+owns = ["crates/tenyak-engine/src/arch/qwen4/**", "crates/tenyak-engine/src/forward.rs", "crates/tenyak-engine/src/weights.rs", "crates/tenyak-engine/src/workspace.rs", "crates/tenyak-engine/src/state.rs", "crates/tenyak-engine/src/coded.rs", "crates/tenyak-engine/src/spec.rs", "crates/tenyak-engine/src/spec_tree.rs", "crates/tenyak-engine/src/drafter.rs", "crates/tenyak-engine/src/golden.rs", "crates/tenyak-engine/src/hc.rs", "crates/tenyak-engine/src/kvpool.rs", "crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/prefixstore.rs", "crates/tenyak-engine/src/prefixdisk/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/runner/**", "crates/tenyak-cuda/src/ops.rs", "crates/tenyak-cuda/src/coded.rs", "crates/tenyak-cuda/src/dflash.rs", "crates/tenyak-cuda/src/kernels.rs", "crates/tenyak-cuda/src/qsa_ref.rs", "crates/tenyak-cuda/src/lib.rs", "kernels/tenyak_api.h", "kernels/tenyak_codec.cu", "kernels/tenyak_coded*", "kernels/tenyak_dflash.cu", "kernels/tenyak_fp8.cuh", "kernels/tenyak_gdn.cu", "kernels/tenyak_hc.cu", "kernels/tenyak_kvq.cuh", "kernels/tenyak_moe.cu", "kernels/tenyak_nvfp4.cu", "kernels/tenyak_ops.cu", "kernels/tenyak_pdl.cuh", "kernels/tenyak_ple.cu", "kernels/tenyak_qsa*", "kernels/tenyak_skinny*", "kernels/tenyak_shim.cu", "kernels/ty_*.cuh"]
+surfaces = ["fast", "runtime"]
+models = ["qwen_bf16", "qwen_fp8"]
+gpu = true
+mem_gib = 12
+estimate_s = 180
+prereqs = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model", "tools/oracle/tiny-qwen4-tokenizer"]
+command = "tools/gate fast"
+negative_control = "kernel checks include changed-tree/zeroed-trailer controls and exact pass lines"
+tier = "pr"
+
+[[check]]
+id = "fast.inkling"
+title = "tiny Inkling-2 checks"
+stage = "fast"
+match = [".*Inkling.*"]
+owns = ["crates/tenyak-engine/src/arch/inkling2/**", "crates/tenyak-cuda/src/inkling2.rs", "kernels/tenyak_inkling2*"]
+surfaces = ["fast", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 12
+estimate_s = 100
+prereqs = ["tools/oracle/tiny-inkling2", "tools/oracle/tiny-inkling2-tokenizer"]
+command = "tools/gate fast"
+negative_control = "inkattncheck/inkmoedcheck carry caught-fault controls and tiny suites require exact pass lines"
+tier = "pr"
+
+[[check]]
+id = "fast.nemochonk"
+title = "tiny NemoChonk checks"
+stage = "fast"
+match = [".*NemoChonk.*"]
+owns = ["crates/tenyak-engine/src/arch/nemochonk.rs", "crates/tenyak-engine/src/arch/nemochonk/**", "crates/tenyak-engine/src/arch/nemochonk_imgproc.rs", "crates/tenyak-cuda/src/nemochonk.rs", "kernels/tenyak_nemochonk*"]
+surfaces = ["fast", "model"]
+models = ["nemochonk"]
+gpu = true
+mem_gib = 12
+estimate_s = 130
+prereqs = ["refdata/nemochonk/tiny-mtp", "refdata/nemochonk/tiny-vision", "refdata/nemochonk/tiny-vision-mtp"]
+command = "tools/gate fast"
+negative_control = "coded zero-trailer and vision fault controls must fail; exact pass lines required"
+tier = "pr"
+
+[[check]]
+id = "sanitize.pr_smoke"
+title = "compute-sanitizer smoke on shared tiny ops"
+stage = "sanitize"
+match = ["^(?:memcheck|racecheck) (?:opstest|pletest|stagecheck)$"]
+owns = ["crates/tenyak-cuda/src/ops.rs", "kernels/tenyak_ops.cu", "kernels/tenyak_ple.cu"]
+surfaces = ["sanitize", "runtime"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 12
+estimate_s = 15
+prereqs = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp"]
+command = "tools/gate sanitize"
+negative_control = "a sanitizer error/warning or missing own pass line fails"
+tier = "pr"
+
+[[check]]
+id = "sanitize.shared"
+title = "full shared compute-sanitizer matrix"
+stage = "sanitize"
+match = ["^(?!.*(?:Inkling|NemoChonk)).*$"]
+owns = ["crates/tenyak-engine/src/state.rs", "crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/kvpool.rs", "crates/tenyak-engine/src/hc.rs", "crates/tenyak-cuda/src/ops.rs", "kernels/tenyak_hc.cu", "kernels/tenyak_kvq.cuh", "kernels/tenyak_nvfp4.cu", "kernels/tenyak_qsa*", "kernels/tenyak_skinny*"]
+surfaces = ["sanitize", "runtime"]
+models = ["qwen_bf16", "qwen_fp8"]
+gpu = true
+mem_gib = 12
+estimate_s = 420
+prereqs = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model"]
+command = "tools/gate sanitize"
+negative_control = "0 errors (racecheck: 0 warnings) plus the check's own pass line"
+tier = "full"
+
+[[check]]
+id = "sanitize.inkling"
+title = "Inkling tiny compute-sanitizer rows"
+stage = "sanitize"
+match = [".*Inkling.*"]
+owns = ["crates/tenyak-engine/src/arch/inkling2/**", "crates/tenyak-cuda/src/inkling2.rs", "kernels/tenyak_inkling2*"]
+surfaces = ["sanitize", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 12
+estimate_s = 260
+prereqs = ["tools/oracle/tiny-inkling2"]
+command = "tools/gate sanitize"
+negative_control = "0 errors (racecheck: 0 warnings) plus the check's own pass line"
+tier = "full"
+
+[[check]]
+id = "sanitize.nemochonk"
+title = "NemoChonk tiny compute-sanitizer rows"
+stage = "sanitize"
+match = [".*NemoChonk.*"]
+owns = ["crates/tenyak-engine/src/arch/nemochonk.rs", "crates/tenyak-engine/src/arch/nemochonk/**", "crates/tenyak-cuda/src/nemochonk.rs", "kernels/tenyak_nemochonk*"]
+surfaces = ["sanitize", "model"]
+models = ["nemochonk"]
+gpu = true
+mem_gib = 12
+estimate_s = 400
+prereqs = ["refdata/nemochonk/tiny-mtp", "refdata/nemochonk/tiny-vision", "refdata/nemochonk/tiny-vision-mtp"]
+command = "tools/gate sanitize"
+negative_control = "0 errors (racecheck: 0 warnings) plus the check's own pass line"
+tier = "full"
+
+[[check]]
+id = "correct.qwen.arch"
+title = "Qwen4 real-checkpoint architecture, graph and narrow-MoE checks"
+stage = "correct"
+match = ["forwardcheck", "mtpcheck", "graphcheck", "graphcheck head off", "servecheck", "moecheck.*", "detcheck T=200.*", "qsa select exact.*", "kvpoolcheck"]
+owns = ["crates/tenyak-engine/src/arch/qwen4/**", "crates/tenyak-engine/src/forward.rs", "crates/tenyak-engine/src/weights.rs", "crates/tenyak-engine/src/workspace.rs", "crates/tenyak-engine/src/kvpool.rs", "crates/tenyak-engine/src/hc.rs", "crates/tenyak-engine/src/coded.rs", "crates/tenyak-cuda/src/ops.rs", "crates/tenyak-cuda/src/coded.rs", "crates/tenyak-cuda/src/qsa_ref.rs", "kernels/tenyak_hc.cu", "kernels/tenyak_moe.cu", "kernels/tenyak_qsa*", "kernels/tenyak_skinny*"]
+surfaces = ["correct", "model"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 170
+prereqs = ["models/qwen4-35b-a3b", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp"]
+command = "tools/gate correct"
+negative_control = "forwardcheck/mtpcheck/vision checks bound drift and include injecting controls"
+tier = "pr"
+
+[[check]]
+id = "correct.qwen.spec"
+title = "Qwen4 speculation, scheduling, struct and logprob checks"
+stage = "correct"
+match = ["schedcheck spec.*", "structcheck.*", "logprobcheck.*"]
+owns = ["crates/tenyak-engine/src/spec.rs", "crates/tenyak-engine/src/spec_tree.rs", "crates/tenyak-engine/src/drafter.rs", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/prefixstore.rs", "crates/tenyak-engine/src/prefixdisk/**", "crates/tenyak-engine/src/runner/**", "crates/tenyak-cuda/src/dflash.rs", "kernels/tenyak_dflash.cu", "crates/tenyak-serve/src/grammar.rs", "crates/tenyak-serve/src/logprobs.rs"]
+surfaces = ["correct", "runtime", "speculation"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 260
+prereqs = ["models/qwen4-35b-a3b", "models/dflash2", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp"]
+command = "tools/gate correct"
+negative_control = "structcheck has a stale-mask control; forkcheck has two negative controls; prefix/fork require bit-identical proof"
+tier = "pr"
+
+[[check]]
+id = "correct.qwen.prefix"
+title = "Qwen4 real prefix and fork checks (expensive, requested-full)"
+stage = "correct"
+match = ["prefixcheck", "forkcheck"]
+owns = ["crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/prefixstore.rs", "crates/tenyak-engine/src/prefixdisk/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/runner/**", "crates/tenyak-engine/src/spec.rs", "crates/tenyak-engine/src/spec_tree.rs", "crates/tenyak-engine/src/drafter.rs", "crates/tenyak-cuda/src/dflash.rs", "kernels/tenyak_dflash.cu"]
+surfaces = ["correct", "prefix", "speculation"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 420
+prereqs = ["models/qwen4-35b-a3b", "models/dflash2"]
+command = "tools/gate correct"
+negative_control = "prefix/fork require bit-identical proof and forkcheck has two negative controls"
+tier = "full"
+
+[[check]]
+id = "correct.qwen.vision"
+title = "Qwen4 image/video correctness against HF"
+stage = "correct"
+match = ["visioncheck", "visionfwd", "mmcheck.*"]
+owns = ["crates/tenyak-engine/src/imageproc.rs", "crates/tenyak-engine/src/videoproc.rs", "crates/tenyak-engine/src/vision.rs", "crates/tenyak-cuda/src/vision.rs", "kernels/tenyak_vision.cu"]
+surfaces = ["correct", "media"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 120
+prereqs = ["models/qwen4-35b-a3b", "refdata/oracle/vision", "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref"]
+command = "tools/gate correct"
+negative_control = "visioncheck runs --neg-control; mmcheck reports logit drift against HF bounds"
+tier = "pr"
+
+[[check]]
+id = "correct.qwen.kv"
+title = "Qwen4 quantised-KV NLL and speculation exactness"
+stage = "correct"
+match = ["(?:fp8|nvfp4) KV:.*"]
+owns = ["crates/tenyak-engine/src/state.rs", "crates/tenyak-cuda/src/nvfp4.rs", "kernels/tenyak_kvq.cuh", "kernels/tenyak_nvfp4.cu"]
+surfaces = ["correct", "kv"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 120
+prereqs = ["models/qwen4-35b-a3b", "refdata/prompts/essay.ids"]
+command = "tools/gate correct"
+negative_control = "kvqcheck is the bit-exact kernel check; NLL uses bf16's chunk-size floor and speculation == plain"
+tier = "pr"
+
+[[check]]
+id = "exact.qwen"
+title = "Qwen4 BF16 multibench exactness and saved reference"
+stage = "exact"
+match = [".*"]
+owns = ["crates/tenyak-engine/src/arch/qwen4/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/spec.rs", "crates/tenyak-engine/src/spec_tree.rs", "crates/tenyak-engine/src/drafter.rs", "crates/tenyak-cuda/src/dflash.rs", "kernels/tenyak_dflash.cu", "kernels/tenyak_moe.cu", "kernels/tenyak_ops.cu"]
+surfaces = ["exact", "model"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 285
+prereqs = ["models/qwen4-35b-a3b", "models/dflash2", "bench/prompts/"]
+command = "tools/gate exact"
+negative_control = "plain must equal saved reference; every drafter must equal plain token for token"
+tier = "pr"
+
+[[check]]
+id = "fp8.checkpoint"
+title = "Qwen4 FP8 checkpoint loading, quality and exactness"
+stage = "fp8"
+match = [".*"]
+owns = ["models/qwen4-35b-a3b-fp8", "crates/tenyak-engine/src/weights.rs", "crates/tenyak-model/**", "crates/tenyak-cuda/src/kernels.rs", "kernels/tenyak_fp8.cuh", "kernels/tenyak_skinny*", "kernels/tenyak_moe.cu"]
+surfaces = ["fp8", "model"]
+models = ["qwen_fp8"]
+gpu = true
+mem_gib = 40
+estimate_s = 230
+prereqs = ["models/qwen4-35b-a3b-fp8", "models/qwen4-35b-a3b", "bench/prompts/"]
+command = "tools/gate fp8"
+negative_control = "FP8 NLL/KLD compared to bf16's own chunk floor; plain == saved reference and drafters == plain"
+tier = "pr"
+
+[[check]]
+id = "inkling.exact"
+title = "Inkling-2 multibench exactness and saved reference"
+stage = "inkling"
+match = ["plain .*", "dspark .*"]
+owns = ["crates/tenyak-engine/src/arch/inkling2/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/spec.rs", "crates/tenyak-engine/src/drafter.rs", "kernels/tenyak_inkling2*"]
+surfaces = ["exact", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 24
+estimate_s = 105
+prereqs = ["models/inkling-2-mini", "bench/prompts/"]
+command = "tools/gate inkling"
+negative_control = "plain must equal saved reference; DSpark must equal plain token for token"
+tier = "pr"
+
+[[check]]
+id = "inkling.correct"
+title = "Inkling-2 real-checkpoint correctness and scheduling (fast subset)"
+stage = "inkling"
+match = ["structcheck DSpark", "graphcheck Inkling", "forwardcheck Inkling", "visioncheck Inkling", "logprobcheck Inkling", "rowinv Inkling.*", "detcheck Inkling.*"]
+owns = ["crates/tenyak-engine/src/arch/inkling2/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/drafter.rs", "crates/tenyak-cuda/src/inkling2.rs", "kernels/tenyak_inkling2*"]
+surfaces = ["correct", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 24
+estimate_s = 150
+prereqs = ["models/inkling-2-mini", "refdata/oracle/inkling2/"]
+command = "tools/gate inkling"
+negative_control = "forwardcheck compares fp32/bf16 oracles; rowinv/detcheck controls must detect a difference"
+tier = "pr"
+
+[[check]]
+id = "inkling.prefix"
+title = "Inkling-2 real prefix and fork checks (expensive, requested-full)"
+stage = "inkling"
+match = ["prefixcheck Inkling", "forkcheck Inkling"]
+owns = ["crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/prefixstore.rs", "crates/tenyak-engine/src/prefixdisk/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/runner/**", "crates/tenyak-engine/src/arch/inkling2/**", "kernels/tenyak_inkling2*"]
+surfaces = ["correct", "prefix", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 24
+estimate_s = 370
+prereqs = ["models/inkling-2-mini"]
+command = "tools/gate inkling"
+negative_control = "prefix/fork require bit-identical proof"
+tier = "full"
+
+[[check]]
+id = "inkling.kv"
+title = "Inkling-2 fp8 KV quality and speculation exactness"
+stage = "inkling"
+match = ["fp8 KV:.*", "decode experts:.*"]
+owns = ["crates/tenyak-engine/src/arch/inkling2/**", "crates/tenyak-engine/src/state.rs", "crates/tenyak-cuda/src/inkling2.rs", "kernels/tenyak_kvq.cuh", "kernels/tenyak_inkling2*"]
+surfaces = ["correct", "kv", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 24
+estimate_s = 130
+prereqs = ["models/inkling-2-mini", "refdata/prompts/essay.ids"]
+command = "tools/gate inkling"
+negative_control = "bf16 chunk-size noise floor and captured-mass bound; speculation == plain"
+tier = "pr"
+
+[[check]]
+id = "inkling.cargo"
+title = "Inkling store and real-checkpoint GPU cargo tests"
+stage = "inkling"
+match = ["inkling store test.*", "inkling GPU tests.*"]
+owns = ["crates/tenyak-model/tests/inkling2_store.rs", "crates/tenyak-engine/tests/gpu_inkling2_real.rs", "crates/tenyak-model/src/**"]
+surfaces = ["checkpoint", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 24
+estimate_s = 10
+prereqs = ["models/inkling-2-mini", "refdata/oracle/inkling2/"]
+command = "tools/gate inkling"
+negative_control = "tests require exact pass counts and forbid skipping"
+tier = "pr"
+
+[[check]]
+id = "nemochonk.exact"
+title = "NemoChonk multibench exactness and saved reference"
+stage = "nemochonk"
+match = ["plain .*", "mtp .*"]
+owns = ["crates/tenyak-engine/src/arch/nemochonk.rs", "crates/tenyak-engine/src/arch/nemochonk/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/spec.rs", "crates/tenyak-cuda/src/nemochonk.rs", "kernels/tenyak_nemochonk*"]
+surfaces = ["exact", "model"]
+models = ["nemochonk"]
+gpu = true
+mem_gib = 56
+estimate_s = 130
+prereqs = ["models/nemochonk-nano-95b-a7b", "bench/prompts/"]
+command = "tools/gate nemochonk"
+negative_control = "plain must equal saved reference; MTP must equal plain token for token"
+tier = "pr"
+
+[[check]]
+id = "nemochonk.correct"
+title = "NemoChonk real-checkpoint correctness (fast subset)"
+stage = "nemochonk"
+match = ["forwardcheck NemoChonk", "NLL vs saved reference", "fp8 KV:.*", "rowinv NemoChonk.*", "detcheck NemoChonk.*", "visioncheck NemoChonk", "visionfwd NemoChonk"]
+owns = ["crates/tenyak-engine/src/arch/nemochonk.rs", "crates/tenyak-engine/src/arch/nemochonk/**", "crates/tenyak-engine/src/arch/nemochonk_imgproc.rs", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/prefix.rs", "crates/tenyak-cuda/src/nemochonk.rs", "kernels/tenyak_nemochonk*"]
+surfaces = ["correct", "model"]
+models = ["nemochonk"]
+gpu = true
+mem_gib = 56
+estimate_s = 330
+prereqs = ["models/nemochonk-nano-95b-a7b", "refdata/nemochonk/real", "refdata/nemochonk/nll/"]
+command = "tools/gate nemochonk"
+negative_control = "NLL bounded by fork A/A floor; detcheck/rowinv/vision controls must detect differences"
+tier = "pr"
+
+[[check]]
+id = "nemochonk.long"
+title = "NemoChonk real prefix/fork/sched/serve checks (expensive, requested-full)"
+stage = "nemochonk"
+match = ["prefixcheck NemoChonk", "forkcheck NemoChonk", "schedcheck spec NemoChonk", "serve_e2e NemoChonk"]
+owns = ["crates/tenyak-engine/src/prefix.rs", "crates/tenyak-engine/src/prefixstore.rs", "crates/tenyak-engine/src/prefixdisk/**", "crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/runner/**", "crates/tenyak-engine/src/arch/nemochonk/**", "crates/tenyak-serve/**"]
+surfaces = ["correct", "prefix", "serve", "model"]
+models = ["nemochonk"]
+gpu = true
+mem_gib = 56
+estimate_s = 750
+prereqs = ["models/nemochonk-nano-95b-a7b", "refdata/nemochonk/real"]
+command = "tools/gate nemochonk"
+negative_control = "prefix/fork require bit-identical proof; serve_e2e exercises HTTP and images"
+tier = "full"
+
+[[check]]
+id = "sanitize.sched"
+title = "shared scheduler/prompt sanitizer subset"
+stage = "sanitize"
+match = ["^(?:memcheck schedcheck tiny MTP|racecheck forwardcheck tiny)$"]
+owns = ["crates/tenyak-engine/src/scheduler/**", "crates/tenyak-engine/src/runner/**", "crates/tenyak-engine/src/spec.rs"]
+surfaces = ["sanitize", "runtime"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 12
+estimate_s = 60
+prereqs = ["tools/oracle/tiny-model-mtp"]
+command = "tools/gate sanitize"
+negative_control = "a sanitizer error/warning or missing own pass line fails"
+tier = "pr"
+
+[[check]]
+id = "perf.qwen_bf16"
+title = "Qwen4 BF16 regression perf subset"
+stage = "perf"
+match = ["all metrics"]
+metrics = ["decode_8k_ms", "decode_64k_ms", "prefill_8k_tps", "prefill_64k_tps", "multi_1x_.*_tps", "multi_2x_.*_tps", "multi_4x_.*_tps", "mixed_.*_ms", "cold_first_s", "cold_resident_s", "warm_first_s"]
+owns = ["crates/tenyak-engine/src/arch/qwen4/**", "crates/tenyak-engine/src/forward.rs", "crates/tenyak-engine/src/weights.rs", "crates/tenyak-engine/src/workspace.rs", "crates/tenyak-engine/src/hc.rs", "crates/tenyak-engine/src/coded.rs", "crates/tenyak-cuda/src/ops.rs", "crates/tenyak-cuda/src/coded.rs", "kernels/tenyak_hc.cu", "kernels/tenyak_moe.cu", "kernels/tenyak_qsa*", "kernels/tenyak_skinny*", "bench/prompts/**"]
+surfaces = ["perf", "model"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 120
+prereqs = ["models/qwen4-35b-a3b", "models/dflash2", "bench/baseline.json"]
+command = "tools/gate perf"
+negative_control = "baseline tolerance plus ABBA A/B confirmation; tolerances from measured A/A spreads"
+tier = "pr"
+
+[[check]]
+id = "perf.qwen_fp8"
+title = "Qwen4 FP8 regression perf subset"
+stage = "perf"
+match = ["all metrics"]
+metrics = ["fp8_decode_.*", "fp8_prefill_.*", "fp8_multi_.*", "fp8_mixed_.*", "fp8_cold_.*", "fp8_warm_.*"]
+owns = ["models/qwen4-35b-a3b-fp8", "crates/tenyak-engine/src/weights.rs", "crates/tenyak-model/**", "kernels/tenyak_fp8.cuh", "kernels/tenyak_skinny*", "kernels/tenyak_moe.cu", "bench/prompts/**"]
+surfaces = ["perf", "model"]
+models = ["qwen_fp8"]
+gpu = true
+mem_gib = 40
+estimate_s = 150
+prereqs = ["models/qwen4-35b-a3b-fp8", "models/qwen4-35b-a3b", "bench/baseline.json"]
+command = "tools/gate perf"
+negative_control = "baseline tolerance plus ABBA A/B confirmation"
+tier = "pr"
+
+[[check]]
+id = "perf.inkling"
+title = "Inkling-2 regression perf subset"
+stage = "perf"
+match = ["all metrics"]
+metrics = ["inkling_decode_.*", "inkling_prefill_.*", "inkling_multi_.*", "inkling_mixed_.*", "inkling_cold_.*", "inkling_warm_.*"]
+owns = ["crates/tenyak-engine/src/arch/inkling2/**", "crates/tenyak-cuda/src/inkling2.rs", "kernels/tenyak_inkling2*", "bench/prompts/**"]
+surfaces = ["perf", "model"]
+models = ["inkling"]
+gpu = true
+mem_gib = 24
+estimate_s = 120
+prereqs = ["models/inkling-2-mini", "bench/baseline.json"]
+command = "tools/gate perf"
+negative_control = "baseline tolerance plus ABBA A/B confirmation"
+tier = "pr"
+
+[[check]]
+id = "perf.nemochonk"
+title = "NemoChonk regression perf subset"
+stage = "perf"
+match = ["all metrics"]
+metrics = ["nemochonk_decode_.*", "nemochonk_prefill_.*", "nemochonk_multi_.*", "nemochonk_mixed_.*", "nemochonk_cold_.*", "nemochonk_warm_.*"]
+owns = ["crates/tenyak-engine/src/arch/nemochonk.rs", "crates/tenyak-engine/src/arch/nemochonk/**", "crates/tenyak-cuda/src/nemochonk.rs", "kernels/tenyak_nemochonk*", "bench/prompts/**"]
+surfaces = ["perf", "model"]
+models = ["nemochonk"]
+gpu = true
+mem_gib = 56
+estimate_s = 250
+prereqs = ["models/nemochonk-nano-95b-a7b", "bench/baseline.json"]
+command = "tools/gate perf"
+negative_control = "baseline tolerance plus ABBA A/B confirmation"
+tier = "pr"
+
+[[check]]
+id = "perf.shared"
+title = "all-model perf regression set for benchmark/workload changes"
+stage = "perf"
+match = ["all metrics"]
+metrics = [".*"]
+owns = ["bench/prompts/**", "bench/workloads.toml", "bench/headlines.toml", "bench/check-costs.json", "crates/tenyak-engine/src/benchprompt.rs", "crates/tenyak-engine/src/mixload.rs", "crates/tenyak-engine/src/bin/multibench.rs", "crates/tenyak-engine/src/bin/ctxbench.rs", "tools/ab"]
+surfaces = ["perf", "bench"]
+models = ["qwen_bf16", "qwen_fp8", "inkling", "nemochonk"]
+gpu = true
+mem_gib = 70
+estimate_s = 650
+prereqs = ["models/", "bench/baseline.json"]
+command = "tools/gate perf"
+negative_control = "baseline tolerance plus ABBA A/B confirmation"
+tier = "pr"
+
+# ---- explicit manual / release dispositions (not run by the routine full gate)
+[[check]]
+id = "manual.real-prefix-faults"
+title = "real-checkpoint prefixcheck --faults"
+stage = "manual"
+match = []
+owns = []
+surfaces = ["manual", "correct"]
+models = ["qwen_bf16"]
+gpu = true
+mem_gib = 70
+estimate_s = 0
+prereqs = ["models/qwen4-35b-a3b"]
+command = "tools/gpu ./target/release/prefixcheck models/qwen4-35b-a3b --faults"
+negative_control = "fault injection requires every section to pass"
+tier = "manual"
+disposition = "Real fault injection stays off the gate (#221); tiny Inkling gates all seven fault sections."

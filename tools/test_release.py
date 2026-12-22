@@ -246,11 +246,15 @@ class ReleaseTest(unittest.TestCase):
         def no_perf_verdict(r):
             r["checks"] = [c for c in r["checks"] if c[0] != "perf"]
 
+        def partial_plan(r):
+            r["scope"] = {"tier": "pr", "complete": False, "checks": ["fast.qwen"]}
+
         cases.append(("dirty run", dirty, "dirty"))
         cases.append(("non-default env", nondefault, "nondefault"))
         cases.append(("missing stage", missing_stage, "missing stage"))
         cases.append(("preset metric missing", missing_metric, "multi_4x_plain_tps"))
         cases.append(("no perf verdict", no_perf_verdict, "perf, all metrics"))
+        cases.append(("partial plan", partial_plan, "partial planned run"))
         for name, mutate, needle in cases:
             with self.subTest(name):
                 root = self.make_tree(name.replace(" ", "_"))

@@ -59,6 +59,7 @@ from test_sasscmp import SasscmpTest  # noqa: E402,F401  sasscmp's KERNEL_ID mod
 from test_ab import AbTest  # noqa: E402,F401  tools/ab's provenance and verdict tests (#103)
 from test_readme_numbers import ReadmeNumbersTest  # noqa: E402,F401  README headline tests (#104)
 from test_release import ReleaseTest  # noqa: E402,F401  the release report suite (#129)
+from test_gate_plan import GatePlanTest  # noqa: E402,F401  the check registry/planner suite (#267)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""

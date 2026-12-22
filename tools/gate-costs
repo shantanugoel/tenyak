@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Summarize a gate report.json (issue #265).
+
+    tools/gate-costs REPORT_JSON
+    tools/gate-costs REPORT_JSON --write bench/check-costs.json
+    tools/gate-costs REPORT_JSON --compare OTHER_REPORT_JSON
+
+Prints stage wall times, the costliest steps, names appearing in more than one
+stage (deduplication candidates, not automatic removals) and the check-row count.
+"""
+import argparse
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SNAPSHOT = "bench/check-costs.json"
+
+
+class CostError(Exception):
+    pass
+
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError) as x:
+        raise CostError(f"{path}: {x}") from None
+    if not isinstance(d, dict) or not isinstance(d.get("steps"), list):
+        raise CostError(f"{path}: not a gate report.json (steps missing)")
+    return d
+
+
+def summarize(d, path=""):
+    steps = {}
+    for s in d["steps"]:
+        k = f"{s['stage']} / {s['name']}"
+        steps[k] = steps.get(k, 0.0) + float(s.get("secs", 0))
+    stages = {k: round(float(v), 1) for k, v in d.get("stage_wall", {}).items()}
+    total = round(sum(stages.values()) / 60.0, 1) if stages else round(sum(steps.values()) / 60.0, 1)
+    names = {}
+    for s in d["steps"]:
+        names.setdefault(s["name"], set()).add(s["stage"])
+    duplicates = sorted((n, sorted(st)) for n, st in names.items() if len(st) > 1)
+    return {
+        "source": path,
+        "reference_revision": d.get("head", ""),
+        "total_min": total,
+        "stage_wall_s": stages,
+        "top_steps": [{"step": k, "secs": round(v, 1)}
+                      for k, v in sorted(steps.items(), key=lambda kv: (-kv[1], kv[0]))[:50]],
+        "steps_s": dict(sorted((k, round(v, 1)) for k, v in steps.items())),
+        "duplicate_names_across_stages": [{"name": n, "stages": st} for n, st in duplicates],
+        "check_count": len(d.get("checks", [])),
+        "step_count": len(d["steps"]),
+    }
+
+
+def render(s):
+    lines = [f"costs: {s['reference_revision'][:9] or 'unknown revision'}, {s['total_min']} min, "
+             f"{s['step_count']} steps, {s['check_count']} check rows",
+             "stages: " + ", ".join(f"{k} {v / 60:.1f} min" for k, v in s["stage_wall_s"].items()),
+             "", "| # | step | s |", "|---:|---|---:|"]
+    for i, r in enumerate(s["top_steps"][:25], 1):
+        lines.append(f"| {i} | {r['step']} | {r['secs']} |")
+    if s["duplicate_names_across_stages"]:
+        lines += ["", "names reused across stages (review equivalence before deduplicating):"]
+        for d in s["duplicate_names_across_stages"]:
+            lines.append(f"- {d['name']}: {', '.join(d['stages'])}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tools/gate-costs")
+    ap.add_argument("report")
+    ap.add_argument("--write", metavar="PATH", help=f"write a compact snapshot (e.g. {SNAPSHOT})")
+    ap.add_argument("--compare", metavar="OTHER_REPORT_JSON")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        s = summarize(load(a.report), a.report)
+        cmp = summarize(load(a.compare), a.compare) if a.compare else None
+        if a.write:
+            path = a.write if os.path.isabs(a.write) else os.path.join(ROOT, a.write)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                json.dump(s, f, indent=1)
+                f.write("\n")
+    except CostError as x:
+        print(f"gate-costs: {x}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps({"current": s, "compare": cmp}, indent=1))
+    else:
+        print(render(s))
+        if cmp:
+            print(f"\ncompare: {cmp['reference_revision'][:9] or 'unknown'}: {cmp['total_min']} min -> "
+                  f"{s['total_min']} min ({s['total_min'] - cmp['total_min']:+.1f} min)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

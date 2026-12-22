@@ -176,6 +176,9 @@ def check_gate_report(root, gate_run):
     missing = [s for s in gm.STAGES if s not in done]
     if missing:
         raise Refuse(f"{rel}: stage_wall is missing stage(s): {', '.join(missing)}")
+    scope = report.get("scope")
+    if isinstance(scope, dict) and not scope.get("complete"):
+        raise Refuse(f"{rel}: partial planned run (scope.complete is false); a release needs a full gate run")
     metrics = report.get("metrics")
     if not isinstance(metrics, dict):
         raise Refuse(f"{rel}: metrics is missing or not an object")
