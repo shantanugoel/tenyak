@@ -494,21 +494,56 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
     const int *__restrict__ slots, const int *__restrict__ positions,
     const int *__restrict__ tree_masks, int tree_base,
     float *__restrict__ scores, unsigned *__restrict__ tmax, int score_stride, int ntile_max,
-    int topk) {
-    const int row = blockIdx.y;
-    const int vis = positions[row] + 1;
-    const int tree_mask = tree_masks ? tree_masks[row] : 0;
+    int rows, int topk) {
+    const int my_row = blockIdx.y;
+    if (my_row >= rows) return;
+    const int my_vis = positions[my_row] + 1;
+    if (my_vis <= topk) return;
+
+    // Group up to 4 query rows sharing the same slot so one CTA loads each
+    // 256-row IndexRow tile from DRAM once instead of up to 4 times.
+    const int my_slot = slots[my_row];
+    int prior = 0;
+    for (int r = 0; r < my_row; ++r) {
+        if (slots[r] == my_slot && (positions[r] + 1) > topk) ++prior;
+    }
+    if ((prior & 3) != 0) return;
+
+    int g_rows[4];
+    int g_vis[4];
+    int g_tmask[4];
+    int g_cnt = 1;
+    g_rows[0] = my_row;
+    g_vis[0] = my_vis;
     const bool tree_on = tree_masks != nullptr;
-    if (vis <= topk) return;
+    g_tmask[0] = tree_on ? tree_masks[my_row] : 0;
+    int max_vis = my_vis;
+    for (int r = my_row + 1; r < rows && g_cnt < 4; ++r) {
+        if (slots[r] == my_slot) {
+            const int rv = positions[r] + 1;
+            if (rv > topk) {
+                g_rows[g_cnt] = r;
+                g_vis[g_cnt] = rv;
+                g_tmask[g_cnt] = tree_on ? tree_masks[r] : 0;
+                if (rv > max_vis) max_vis = rv;
+                ++g_cnt;
+            }
+        }
+    }
+
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     const int grp = lane >> 3, loc = lane & 7;
     const int pos0 = blockIdx.x * DecTilePos;
-    if (pos0 >= vis) return;
+    if (pos0 >= max_vis) return;
+
     extern __shared__ __align__(16) unsigned char smem[];
-    const uint8_t *slotbase = index_layer + (size_t)slots[row] * (size_t)index_slot_bytes;
+    __align__(16) __shared__ uint8_t s_q[4][IdxHeads * IdxD];
+    __shared__ float s_sw[4][IdxHeads];
+
+    const uint8_t *slotbase = index_layer + (size_t)my_slot * (size_t)index_slot_bytes;
     const uint8_t *src = slotbase + (size_t)pos0 * IndexRow;
-    const int npos = min(DecTilePos, vis - pos0);
+    const int npos = min(DecTilePos, max_vis - pos0);
     const int nbytes = npos * IndexRow;
     if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
         const int nvec = nbytes >> 4;
@@ -526,36 +561,30 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
             *reinterpret_cast<uint32_t *>(smem + w * 4) =
                 __ldcs(reinterpret_cast<const uint32_t *>(src + w * 4));
     }
-    __syncthreads();
-    const uint8_t *qrow = q_fp8 + (size_t)row * (IdxHeads * IdxD);
-    float qv[IdxHeads][16];
-#pragma unroll
-    for (int h = 0; h < IdxHeads; ++h) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t raw = *reinterpret_cast<const uint32_t *>(
-                qrow + h * IdxD + loc * 4 + j * 32);
-            fp8x4_to_f32(raw, qv[h][j * 4], qv[h][j * 4 + 1], qv[h][j * 4 + 2],
-                         qv[h][j * 4 + 3]);
+
+    for (int m = 0; m < g_cnt; ++m) {
+        const uint8_t *qrow = q_fp8 + (size_t)g_rows[m] * (IdxHeads * IdxD);
+        if (tid < (IdxHeads * IdxD) / 4) {
+            *reinterpret_cast<uint32_t *>(&s_q[m][tid * 4]) =
+                *reinterpret_cast<const uint32_t *>(qrow + tid * 4);
+        }
+        if (tid < IdxHeads) {
+            s_sw[m][tid] = scaled_w[(size_t)g_rows[m] * IdxHeads + tid];
         }
     }
-    float sw[IdxHeads];
-#pragma unroll
-    for (int h = 0; h < IdxHeads; ++h) sw[h] = scaled_w[(size_t)row * IdxHeads + h];
+    __syncthreads();
+
     const int base_local = warp * 32 + grp * 8;
-    unsigned gmx = 0u;
+    unsigned gmx[4] = {0u, 0u, 0u, 0u};
     for (int it = 0; it < 8; ++it) {
         const int pos = pos0 + base_local + it;
-        const bool in_vis = pos < vis;
-        const bool allowed = !tree_on || pos < tree_base ||
-                             ((pos - tree_base) < 16 && ((tree_mask >> (pos - tree_base)) & 1));
-        const bool active = in_vis && allowed;
+        const bool any_vis = pos < max_vis;
         const uint8_t *rp = smem + (base_local + it) * IndexRow;
         float kf[16];
         float ks = 0.f;
-        if (active && loc == 0) ks = *reinterpret_cast<const float *>(rp + IdxD);
+        if (any_vis && loc == 0) ks = *reinterpret_cast<const float *>(rp + IdxD);
         ks = __shfl_sync(0xffffffffu, ks, grp * 8);
-        if (active) {
+        if (any_vis) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw =
@@ -568,35 +597,53 @@ __global__ __launch_bounds__(256) void k_nemo_score_decode(
 #pragma unroll
             for (int i = 0; i < 16; ++i) kf[i] = 0.f;
         }
-        float dot[IdxHeads];
+        for (int m = 0; m < g_cnt; ++m) {
+            const int vis = g_vis[m];
+            const bool in_vis = pos < vis;
+            const bool allowed = !tree_on || pos < tree_base ||
+                                 ((pos - tree_base) < 16 &&
+                                  ((g_tmask[m] >> (pos - tree_base)) & 1));
+            const bool active = in_vis && allowed;
+            float dot[IdxHeads];
 #pragma unroll
-        for (int h = 0; h < IdxHeads; ++h) {
-            float d = 0.f;
+            for (int h = 0; h < IdxHeads; ++h) {
+                float d = 0.f;
+                if (active) {
+                    float qv[16];
 #pragma unroll
-            for (int i = 0; i < 16; ++i) d = fmaf(qv[h][i], kf[i], d);
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
-            d += __shfl_xor_sync(0xffffffffu, d, 2);
-            d += __shfl_xor_sync(0xffffffffu, d, 4);
-            dot[h] = d;
-        }
-        if (active && loc == 0) {
-            float score = 0.f;
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t raw = *reinterpret_cast<const uint32_t *>(
+                            &s_q[m][h * IdxD + loc * 4 + j * 32]);
+                        fp8x4_to_f32(raw, qv[j * 4], qv[j * 4 + 1], qv[j * 4 + 2], qv[j * 4 + 3]);
+                    }
 #pragma unroll
-            for (int h = 0; h < IdxHeads; ++h)
-                if (dot[h] > 0.f) score += sw[h] * dot[h];
-            scores[(size_t)row * score_stride + pos] = score;
-            gmx = max(gmx, nemo::sortable_key(score));
-        } else if (in_vis && !allowed && loc == 0 && tree_on) {
-            scores[(size_t)row * score_stride + pos] = -CUDART_INF_F;
+                    for (int i = 0; i < 16; ++i) d = fmaf(qv[i], kf[i], d);
+                }
+                d += __shfl_xor_sync(0xffffffffu, d, 1);
+                d += __shfl_xor_sync(0xffffffffu, d, 2);
+                d += __shfl_xor_sync(0xffffffffu, d, 4);
+                dot[h] = d;
+            }
+            if (active && loc == 0) {
+                float score = 0.f;
+#pragma unroll
+                for (int h = 0; h < IdxHeads; ++h)
+                    if (dot[h] > 0.f) score += s_sw[m][h] * dot[h];
+                scores[(size_t)g_rows[m] * score_stride + pos] = score;
+                gmx[m] = max(gmx[m], nemo::sortable_key(score));
+            } else if (in_vis && !allowed && loc == 0 && tree_on) {
+                scores[(size_t)g_rows[m] * score_stride + pos] = -CUDART_INF_F;
+            }
         }
     }
+    const int t8 = (pos0 >> 3) + warp * 4 + grp;
+    for (int m = 0; m < g_cnt; ++m) {
+        unsigned g = gmx[m];
 #pragma unroll
-    for (int off = 1; off <= 4; off <<= 1)
-        gmx = max(gmx, __shfl_xor_sync(0xffffffffu, gmx, off));
-    if (loc == 0) {
-        const int t8 = (pos0 >> 3) + warp * 4 + grp;
-        if (t8 * 8 < vis)
-            tmax[(size_t)row * ntile_max + t8] = gmx;
+        for (int off = 1; off <= 4; off <<= 1)
+            g = max(g, __shfl_xor_sync(0xffffffffu, g, off));
+        if (loc == 0 && t8 * 8 < g_vis[m])
+            tmax[(size_t)g_rows[m] * ntile_max + t8] = g;
     }
 }
 
@@ -1263,7 +1310,7 @@ extern "C" int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w,
     k_nemo_score_decode<<<dim3(chunks, rows), 256, score_decode_smem(), (cudaStream_t)stream>>>(
         (const uint8_t *)q_fp8, scaled_w, (const uint8_t *)index_layer, index_slot_bytes, slots,
         positions, tree_masks, tree_base, scores, reinterpret_cast<unsigned *>(tmax), score_stride,
-        ntile_max, topk);
+        ntile_max, rows, topk);
     return (int)cudaGetLastError();
 }
 
