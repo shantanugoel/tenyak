@@ -698,6 +698,7 @@ impl Api {
                     }
                     GenEvent::Failed { message } => return Err(error(500, "server_error", &message)),
                 },
+                Next::Idle => continue,
                 Next::Gone => {
                     return Err(error(499, "client_closed_request", "the client went away"))
                 }

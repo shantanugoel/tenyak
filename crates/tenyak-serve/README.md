@@ -151,7 +151,10 @@ Thinking: `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none`,
 response carries `reasoning_content`; with it off, everything is `content`.
 Tool calls come back as `tool_calls` with `finish_reason: "tool_calls"`; a
 stream holds back the text from `<tool_call>` on and sends the parsed calls as
-one delta at the end.
+one delta at the end.  Both OpenAI streaming endpoints send an SSE
+`: keep-alive` comment after 10 s without output, including while a tool call
+is held back or the prompt is still prefilling; `/v1/messages` sends its
+`ping` and `/v1/responses` the same comment on the same 10 s schedule.
 
 Video: `mm_processor_kwargs: {"fps": X}` or `{"num_frames": N}`, or the same
 keys on the content part.  Frames are decoded with `ffmpeg`, sampled and resized

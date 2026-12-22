@@ -35,9 +35,6 @@
 
 use super::*;
 
-/// How long a stream may stay silent before a `ping`.
-const PING: Duration = Duration::from_secs(10);
-
 /// An error response in Anthropic's shape, from one in OpenAI's:
 /// `{"type": "error", "error": {"type", "message"}}`, the type from the
 /// status.  Headers (`Retry-After`) are kept.
@@ -178,7 +175,7 @@ impl Api {
         )?;
         send(conn, json!({"type": "ping"}))?;
         let mut blocks = Blocks::default();
-        self.drive_chat(conn, id, rx, chat, PING, |conn, piece| match piece {
+        self.drive_chat(conn, id, rx, chat, super::sse::KEEPALIVE, |conn, piece| match piece {
             Piece::Idle => send(conn, json!({"type": "ping"})),
             Piece::Reasoning(t) => blocks.delta(conn, true, t),
             Piece::Text(t) => blocks.delta(conn, false, t),
