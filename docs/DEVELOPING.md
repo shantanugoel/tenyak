@@ -251,16 +251,22 @@ environment.
 
 ## Verify
 
-**Merge to `main` only on a full `tools/gate` PASS:**
+**The merge gate is tiered; the canonical change-class -> evidence matrix, approvals and rerun rules are in
+[`docs/verification.md`](verification.md).** PRs run build/unit/docs plus affected checks and targeted perf;
+the **full gate runs only on maintainer request or at release** (no scheduled nightly full gate).
 
 ```bash
-tools/gate                  # everything, ~80–85 min, exit 0 = pass
-tools/gate unit fast cpu    # ~5–7 min: run at least this before calling a change safe
-tools/gate correct exact    # any subset of: unit fast cpu sanitize correct exact fp8 inkling perf
-tools/gate unit             # seconds after the tree is built, no GPU lease: the CPU-only tests while the GPU is busy
-tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
-tools/gate fast --allow-env # with TENYAK_* set: recorded, never a baseline
+tools/gate plan --base main --diff   # required checks, reasons, estimate, budget/escalation
+tools/gate pr --base main --diff     # run the PR plan (10-15 min normal; shared kernel up to ~30 min)
+tools/gate full                      # complete gate (maintainer request or release)
+tools/gate unit fast cpu             # focused CPU + tiny suite
+tools/gate unit                      # seconds after the tree is built, no GPU lease
+tools/gate fast --lanes 1            # the tiny checks one at a time (default: 3 lanes)
+tools/gate fast --allow-env          # with TENYAK_* set: recorded, never a baseline
 ```
+
+The stage list below is the technical reference for `tools/gate full` and stage slices; the policy lives
+only in [`docs/verification.md`](verification.md).
 
 After the cold-load checks, `correct` and `fp8` run each real-model check
 (bar `storecheck`) against a weight holder; a step that was meant to and did not map it fails, as

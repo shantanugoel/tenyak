@@ -176,7 +176,10 @@ for many users, long contexts and coding agents.
 
 - [`docs/CONFIG.md`](docs/CONFIG.md): every server option
 - [`crates/tenyak-serve/README.md`](crates/tenyak-serve/README.md): the serving surface in depth
-- [`docs/DEVELOPING.md`](docs/DEVELOPING.md): start here to contribute: build, GPU rules, the gate, benchmarking, source layout
+- [`AGENTS.md`](AGENTS.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md): agent/contributor rules and the PR path
+- [`docs/verification.md`](docs/verification.md): change classes, required evidence, commands, approvals, reruns
+- [`docs/references.md`](docs/references.md) · [`docs/optimization.md`](docs/optimization.md): source shelf and optimization loop
+- [`docs/DEVELOPING.md`](docs/DEVELOPING.md): build, GPU rules, traps, data layout, technical stage reference
 - [`docs/DESIGN.md`](docs/DESIGN.md): architecture
 - [`docs/bench/`](docs/bench/README.md): measurements per model, and how each was taken
 - [GitHub issues](https://github.com/shantanugoel/tenyak/issues): what's left
