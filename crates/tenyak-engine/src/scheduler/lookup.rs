@@ -508,6 +508,22 @@ mod tests {
         let hist: Vec<u32> = vec![90, 1, 2, 3, 4, 7, 91, 1, 2, 3, 4, 8, 92, 93];
         let mut lk = Lookup::new(hist, 0);
         assert!(lk.propose_stitched(&[1, 2, 3, 4], 4, 4).is_none());
+        // a strictly longer unambiguous match overrides an earlier shorter ambiguous tie
+        let resolved: Vec<u32> = vec![
+            50, 1, 2, 3, 4, 9, // older length-5 match [50,1,2,3,4] -> 9
+            60, 1, 2, 3, 4, 7, // newer length-4 match -> 7
+            70, 1, 2, 3, 4, 8, // newest length-4 match -> 8 (ties with above at len 4)
+            92, 93,
+        ];
+        let mut lk = Lookup::new(resolved, 0);
+        let p = lk.propose_stitched(&[50, 1, 2, 3, 4], 3, 4).expect("longer match breaks tie");
+        assert_eq!(p.match_len, 5);
+        assert_eq!(p.toks[0], 9);
+        // degenerate inputs: empty drafts, zero max_ext, or total < NGRAM
+        assert!(lk.propose_stitched(&[], 4, 4).is_none());
+        assert!(lk.propose_stitched(&[50, 1, 2, 3, 4], 0, 4).is_none());
+        let mut tiny = Lookup::new(vec![1], 0);
+        assert!(tiny.propose_stitched(&[2, 3], 4, 4).is_none());
         // identical next tokens are not ambiguous
         let same: Vec<u32> = vec![90, 1, 2, 3, 4, 7, 91, 1, 2, 3, 4, 7, 92, 93];
         let mut lk = Lookup::new(same, 0);

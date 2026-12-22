@@ -193,6 +193,17 @@ fn stitch_counts(join: usize, drafted: usize, accepted: usize) -> Option<(usize,
     (drafted > join).then(|| (drafted - join, accepted.saturating_sub(join), accepted >= join))
 }
 
+/// Update lookup stats after a stitched step (`drafted > join`).
+/// Always records the model prefix's acceptance; updates lookup acceptance and
+/// cooldown only when the join was reached so pre-join rejections do not
+/// penalize lookup.
+fn note_stitched(lk: &mut Lookup, join: usize, drafted: usize, accepted: usize) {
+    lk.note_model(accepted.min(join));
+    if let Some((ext_drafted, ext_accepted, true)) = stitch_counts(join, drafted, accepted) {
+        lk.note_lookup(ext_drafted, ext_accepted);
+    }
+}
+
 /// `TENYAK_DEBUG=spec-trace`: log every multi-sequence speculative step.
 fn spec_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -420,7 +431,7 @@ impl Scheduler {
             && self.engine.drafter_caps().name == crate::spec::DrafterCaps::DFLASH2
         {
             let m = model.drafts.len();
-            if m > 0 && model.chain.as_ref().is_some_and(|c| c.len() >= m) {
+            if m > 0 && model.chain.as_ref().is_some_and(|c| c.len() == m) {
                 let max_ext = kl.saturating_sub(m);
                 let mut q_stitch = 0.0f64;
                 let ext = if max_ext > 0 {
@@ -539,7 +550,7 @@ impl Scheduler {
         }
         if let Some(lk) = self.live[i].lookup.as_mut() {
             if let Some(join) = stitch_join.filter(|&join| drafted > join) {
-                lk.note_model(step.accepted.min(join));
+                note_stitched(lk, join, drafted, step.accepted);
             } else if used_lookup {
                 lk.note_lookup(drafted, step.accepted);
             } else {
@@ -693,7 +704,7 @@ impl Scheduler {
                     continue;
                 }
                 let m = drafts[j].len();
-                if chains[j].len() < m {
+                if chains[j].len() != m {
                     continue;
                 }
                 let (slot, left) = {
@@ -836,7 +847,7 @@ impl Scheduler {
             }
             if let Some(lk) = seq.lookup.as_mut() {
                 if let Some(join) = stitch_join[j].filter(|&join| drafted > join) {
-                    lk.note_model(steps[j].accepted.min(join));
+                    note_stitched(lk, join, drafted, steps[j].accepted);
                 } else if used_lookup[j] {
                     lk.note_lookup(drafted, steps[j].accepted);
                 } else if kmax[j] > 0 {
@@ -909,11 +920,28 @@ mod tests {
         for (i, want) in [0.9, 0.8, 0.7, 0.35, 0.175, 0.0875].iter().enumerate() {
             assert!((combined[i] - want).abs() < 1e-12, "i={i}: {}", combined[i]);
         }
+        assert_eq!(append_stitched_chain(&[0.9, 0.8], 0.5, 0), vec![0.9, 0.8]);
+        assert_eq!(stitch_counts(5, 4, 3), None, "drafted shorter than join");
         assert_eq!(stitch_counts(5, 5, 4), None, "no extension rows verified");
         assert_eq!(stitch_counts(5, 10, 3), Some((5, 0, false)), "rejected before join");
         assert_eq!(stitch_counts(5, 10, 5), Some((5, 0, true)), "join reached, first ext rejected");
         assert_eq!(stitch_counts(5, 10, 7), Some((5, 2, true)), "later extension rejected");
         assert_eq!(stitch_counts(5, 10, 10), Some((5, 5, true)), "full acceptance");
+
+        // Pre-join rejections must not move lookup acceptance or trigger cooldown.
+        let mut lk = Lookup::new(vec![], 0);
+        let q0 = lk.q();
+        note_stitched(&mut lk, 5, 10, 3);
+        note_stitched(&mut lk, 5, 10, 2);
+        assert_eq!(lk.q(), q0, "pre-join rejections leave lookup q unchanged");
+        assert!(!lk.cooling(), "pre-join rejections do not cool lookup down");
+
+        // Post-join rejections do update lookup acceptance and trigger cooldown.
+        note_stitched(&mut lk, 5, 10, 5);
+        assert!(lk.q() < q0, "post-join miss lowers lookup q");
+        assert!(!lk.cooling());
+        note_stitched(&mut lk, 5, 10, 5);
+        assert!(lk.cooling(), "two post-join misses pause lookup");
     }
 
     #[test]
