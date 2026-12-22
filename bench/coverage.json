@@ -1,0 +1,1613 @@
+{
+ "cells": {
+  "inkling|pooled|32|32": {
+   "length": "pooled",
+   "mode": "pooled",
+   "model": "inkling",
+   "reason": "32-stream pooled-KV sweep not recorded in current results",
+   "results": [],
+   "status": "not measured",
+   "streams": 32
+  },
+  "inkling|published|128k|1": {
+   "length": "128k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|128k|4": {
+   "length": "128k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|1m|1": {
+   "length": "1m",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|1m|4": {
+   "length": "1m",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|256k|1": {
+   "length": "256k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|256k|4": {
+   "length": "256k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|2k|1": {
+   "length": "2k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|2k|4": {
+   "length": "2k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|32k|1": {
+   "length": "32k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|32k|4": {
+   "length": "32k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|512k|1": {
+   "length": "512k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|512k|4": {
+   "length": "512k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|64k|1": {
+   "length": "64k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|64k|4": {
+   "length": "64k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|8k|1": {
+   "length": "8k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|8k|4": {
+   "length": "8k",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|published|max|1": {
+   "length": "max",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|max|4": {
+   "length": "max",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "nongate.headroom_inkling_bf16",
+    "nongate.headroom_inkling_fp8",
+    "nongate.max_context_inkling_bf16",
+    "nongate.max_context_inkling_fp8"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "inkling|published|short|1": {
+   "length": "short",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|published|short|4": {
+   "length": "short",
+   "mode": "published",
+   "model": "inkling",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|128k|1": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|128k|4": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|1m|1": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|1m|4": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|256k|1": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|256k|4": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|2k|1": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|2k|4": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|32k|1": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|32k|4": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|512k|1": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|512k|4": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|64k|1": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.inkling_decode_64k_ms",
+    "baseline.inkling_prefill_64k_tps",
+    "nongate.inkling_ttft_cached",
+    "nongate.inkling_ttft_cold"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "inkling|regression|64k|4": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.inkling_mixed_itl_mean_ms",
+    "baseline.inkling_mixed_itl_p99_ms",
+    "baseline.inkling_mixed_ttft_long_ms"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "inkling|regression|8k|1": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.inkling_decode_8k_ms",
+    "baseline.inkling_prefill_8k_tps"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "inkling|regression|8k|4": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|max|1": {
+   "length": "max",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "inkling|regression|max|4": {
+   "length": "max",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "inkling|regression|short|1": {
+   "length": "short",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.inkling_cold_first_s",
+    "baseline.inkling_cold_resident_s",
+    "baseline.inkling_multi_1x_dspark_tps",
+    "baseline.inkling_multi_1x_plain_tps",
+    "baseline.inkling_warm_first_s",
+    "nongate.inkling_chat_1x_dspark_tps"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "inkling|regression|short|4": {
+   "length": "short",
+   "mode": "regression",
+   "model": "inkling",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.inkling_multi_4x_dspark_tps",
+    "baseline.inkling_multi_4x_plain_tps",
+    "nongate.inkling_chat_4x_dspark_tps"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "nemochonk|pooled|32|32": {
+   "length": "pooled",
+   "mode": "pooled",
+   "model": "nemochonk",
+   "reason": "32-stream pooled-KV sweep not recorded in current results",
+   "results": [],
+   "status": "not measured",
+   "streams": 32
+  },
+  "nemochonk|published|128k|1": {
+   "length": "128k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|128k|4": {
+   "length": "128k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|1m|1": {
+   "length": "1m",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|1m|4": {
+   "length": "1m",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|256k|1": {
+   "length": "256k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|256k|4": {
+   "length": "256k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|2k|1": {
+   "length": "2k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|2k|4": {
+   "length": "2k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|32k|1": {
+   "length": "32k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|32k|4": {
+   "length": "32k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|512k|1": {
+   "length": "512k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|512k|4": {
+   "length": "512k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|64k|1": {
+   "length": "64k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|64k|4": {
+   "length": "64k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|8k|1": {
+   "length": "8k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|8k|4": {
+   "length": "8k",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|published|max|1": {
+   "length": "max",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|max|4": {
+   "length": "max",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "nongate.headroom_nemochonk_bf16",
+    "nongate.headroom_nemochonk_fp8",
+    "nongate.max_context_nemochonk_bf16",
+    "nongate.max_context_nemochonk_fp8"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "nemochonk|published|short|1": {
+   "length": "short",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|published|short|4": {
+   "length": "short",
+   "mode": "published",
+   "model": "nemochonk",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|128k|1": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|128k|4": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|1m|1": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|1m|4": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|256k|1": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|256k|4": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|2k|1": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|2k|4": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|32k|1": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|32k|4": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|512k|1": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|512k|4": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|64k|1": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.nemochonk_decode_64k_ms",
+    "baseline.nemochonk_prefill_64k_tps",
+    "nongate.nemochonk_ttft_cached",
+    "nongate.nemochonk_ttft_cold"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "nemochonk|regression|64k|4": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.nemochonk_mixed_itl_mean_ms",
+    "baseline.nemochonk_mixed_itl_p99_ms",
+    "baseline.nemochonk_mixed_ttft_long_ms"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "nemochonk|regression|8k|1": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.nemochonk_decode_8k_ms",
+    "baseline.nemochonk_prefill_8k_tps"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "nemochonk|regression|8k|4": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.nemochonk_decode_4x8k_ms",
+    "baseline.nemochonk_prefill_4x8k_tps"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "nemochonk|regression|max|1": {
+   "length": "max",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "nemochonk|regression|max|4": {
+   "length": "max",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "nemochonk|regression|short|1": {
+   "length": "short",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.nemochonk_cold_first_s",
+    "baseline.nemochonk_cold_resident_s",
+    "baseline.nemochonk_multi_1x_mtp_tps",
+    "baseline.nemochonk_multi_1x_plain_tps",
+    "baseline.nemochonk_warm_first_s"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "nemochonk|regression|short|4": {
+   "length": "short",
+   "mode": "regression",
+   "model": "nemochonk",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.nemochonk_multi_4x_mtp_tps",
+    "baseline.nemochonk_multi_4x_plain_tps"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "qwen_bf16|pooled|32|32": {
+   "length": "pooled",
+   "mode": "pooled",
+   "model": "qwen_bf16",
+   "reason": "32-stream pooled-KV sweep not recorded in current results",
+   "results": [],
+   "status": "not measured",
+   "streams": 32
+  },
+  "qwen_bf16|published|128k|1": {
+   "length": "128k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|128k|4": {
+   "length": "128k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|1m|1": {
+   "length": "1m",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "exceeds published max context 589824",
+   "results": [],
+   "status": "unsupported",
+   "streams": 1
+  },
+  "qwen_bf16|published|1m|4": {
+   "length": "1m",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "exceeds published max context 589824",
+   "results": [],
+   "status": "unsupported",
+   "streams": 4
+  },
+  "qwen_bf16|published|256k|1": {
+   "length": "256k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|256k|4": {
+   "length": "256k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|2k|1": {
+   "length": "2k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|2k|4": {
+   "length": "2k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|32k|1": {
+   "length": "32k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|32k|4": {
+   "length": "32k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|512k|1": {
+   "length": "512k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|512k|4": {
+   "length": "512k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|64k|1": {
+   "length": "64k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|64k|4": {
+   "length": "64k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|8k|1": {
+   "length": "8k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|8k|4": {
+   "length": "8k",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|max|1": {
+   "length": "max",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|max|4": {
+   "length": "max",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "nongate.headroom_qwen_bf16_bf16",
+    "nongate.headroom_qwen_bf16_fp8",
+    "nongate.max_context_qwen_bf16_bf16",
+    "nongate.max_context_qwen_bf16_fp8"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "qwen_bf16|published|short|1": {
+   "length": "short",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|published|short|4": {
+   "length": "short",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|128k|1": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|128k|4": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|1m|1": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "exceeds published max context 589824",
+   "results": [],
+   "status": "unsupported",
+   "streams": 1
+  },
+  "qwen_bf16|regression|1m|4": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "exceeds published max context 589824",
+   "results": [],
+   "status": "unsupported",
+   "streams": 4
+  },
+  "qwen_bf16|regression|256k|1": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|256k|4": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|2k|1": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|2k|4": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|32k|1": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|32k|4": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|512k|1": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|512k|4": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|64k|1": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.decode_64k_ms",
+    "baseline.prefill_64k_tps",
+    "nongate.qwen_ttft_bf16_cached",
+    "nongate.qwen_ttft_bf16_cold"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|64k|4": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.mixed_itl_mean_ms",
+    "baseline.mixed_itl_p99_ms",
+    "baseline.mixed_ttft_long_ms"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|8k|1": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.decode_8k_ms",
+    "baseline.prefill_8k_tps"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|8k|4": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|max|1": {
+   "length": "max",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|max|4": {
+   "length": "max",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_bf16|regression|short|1": {
+   "length": "short",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.cold_first_s",
+    "baseline.cold_resident_s",
+    "baseline.multi_1x_dflash_tps",
+    "baseline.multi_1x_mtp_tps",
+    "baseline.multi_1x_plain_tps",
+    "baseline.warm_first_s"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "qwen_bf16|regression|short|4": {
+   "length": "short",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.multi_4x_dflash_tps",
+    "baseline.multi_4x_mtp_tps",
+    "baseline.multi_4x_plain_tps"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "qwen_fp8|pooled|32|32": {
+   "length": "pooled",
+   "mode": "pooled",
+   "model": "qwen_fp8",
+   "reason": "32-stream pooled-KV sweep not recorded in current results",
+   "results": [],
+   "status": "not measured",
+   "streams": 32
+  },
+  "qwen_fp8|published|128k|1": {
+   "length": "128k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|128k|4": {
+   "length": "128k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|1m|1": {
+   "length": "1m",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|1m|4": {
+   "length": "1m",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|256k|1": {
+   "length": "256k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|256k|4": {
+   "length": "256k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|2k|1": {
+   "length": "2k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|2k|4": {
+   "length": "2k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|32k|1": {
+   "length": "32k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|32k|4": {
+   "length": "32k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|512k|1": {
+   "length": "512k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|512k|4": {
+   "length": "512k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|64k|1": {
+   "length": "64k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|64k|4": {
+   "length": "64k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|8k|1": {
+   "length": "8k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|8k|4": {
+   "length": "8k",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|max|1": {
+   "length": "max",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|max|4": {
+   "length": "max",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "nongate.headroom_qwen_fp8_bf16",
+    "nongate.headroom_qwen_fp8_fp8",
+    "nongate.max_context_qwen_fp8_bf16",
+    "nongate.max_context_qwen_fp8_fp8"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "qwen_fp8|published|short|1": {
+   "length": "short",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|published|short|4": {
+   "length": "short",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "reason": "requires a published tenyak-serve 3-run quiet-window sweep",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|128k|1": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|128k|4": {
+   "length": "128k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|1m|1": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|1m|4": {
+   "length": "1m",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|256k|1": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|256k|4": {
+   "length": "256k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|2k|1": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|2k|4": {
+   "length": "2k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|32k|1": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|32k|4": {
+   "length": "32k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|512k|1": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|512k|4": {
+   "length": "512k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|64k|1": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.fp8_decode_64k_ms",
+    "baseline.fp8_prefill_64k_tps",
+    "nongate.qwen_ttft_fp8_cached",
+    "nongate.qwen_ttft_fp8_cold"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|64k|4": {
+   "length": "64k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.fp8_mixed_itl_mean_ms",
+    "baseline.fp8_mixed_itl_p99_ms",
+    "baseline.fp8_mixed_ttft_long_ms"
+   ],
+   "status": "measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|8k|1": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.fp8_decode_8k_ms",
+    "baseline.fp8_prefill_8k_tps"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|8k|4": {
+   "length": "8k",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|max|1": {
+   "length": "max",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|max|4": {
+   "length": "max",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "routine gate covers only short/8k/64k; sweep is on-demand",
+   "results": [],
+   "status": "not measured",
+   "streams": 4
+  },
+  "qwen_fp8|regression|short|1": {
+   "length": "short",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.fp8_cold_first_s",
+    "baseline.fp8_cold_resident_s",
+    "baseline.fp8_multi_1x_dflash_tps",
+    "baseline.fp8_multi_1x_mtp_tps",
+    "baseline.fp8_multi_1x_plain_tps",
+    "baseline.fp8_warm_first_s"
+   ],
+   "status": "measured",
+   "streams": 1
+  },
+  "qwen_fp8|regression|short|4": {
+   "length": "short",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "reason": "measured result(s) recorded",
+   "results": [
+    "baseline.fp8_multi_4x_dflash_tps",
+    "baseline.fp8_multi_4x_mtp_tps",
+    "baseline.fp8_multi_4x_plain_tps"
+   ],
+   "status": "measured",
+   "streams": 4
+  }
+ },
+ "lengths": [
+  "short",
+  "2k",
+  "8k",
+  "32k",
+  "64k",
+  "128k",
+  "max",
+  "256k",
+  "512k",
+  "1m"
+ ],
+ "pooled_streams": [
+  32
+ ],
+ "schema_version": 1,
+ "streams": [
+  1,
+  4
+ ]
+}

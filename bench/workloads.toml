@@ -1,0 +1,179 @@
+# Benchmark workload catalog (issue #145).
+#
+# Two official modes, never mixed silently:
+#   regression  binary benches (ctxbench, multibench, prefixbench) for the gate
+#   published   tenyak-serve with published preset flags for user-facing claims
+# Long contexts are built deterministically from committed token-id seeds (no
+# runtime downloads).  Published results require the median of three clean
+# quiet-window runs; other hardware is informational.  Coverage gaps are
+# generated explicitly into docs/bench/coverage.md from these definitions.
+version = 1
+
+[modes.regression]
+runner = "binary benches (ctxbench, multibench, prefixbench)"
+purpose = "small fixed gate subset and component evidence"
+repeats = 2
+
+[modes.published]
+runner = "tenyak-serve with published preset flags"
+purpose = "user-facing headline throughput, TTFT and mixed-load claims"
+repeats = 3
+hardware = "canonical DGX Spark (GB10, CUDA 13)"
+
+[coverage]
+lengths = ["short", "2k", "8k", "32k", "64k", "128k", "max"]
+extended = ["256k", "512k", "1m"]
+streams = [1, 4]
+pooled_streams = [32]
+gate_subset = ["short", "8k", "64k", "1x", "4x", "mixed", "boot"]
+
+[corpus]
+short_chat = ["bench/prompts/write.json", "bench/prompts/code.json", "bench/prompts/explain.json",
+              "bench/prompts/math.json", "bench/prompts/analyze.json", "bench/prompts/zh.json"]
+prose = ["bench/prompts/explain.json", "bench/prompts/write.json"]
+code = ["bench/prompts/code.json", "bench/prompts/agent-edit-rs.json"]
+structured = ["bench/prompts/structured.json"]
+multi_turn_agent = ["bench/prompts/agent-edit-rs.json", "bench/prompts/agent-edit.json",
+                    "bench/prompts/agent-diff.json", "bench/prompts/agent-write.json"]
+long_seeds = ["bench/prompts/ctx8k-a.ids", "bench/prompts/ctx8k-b.ids",
+              "bench/prompts/ctx8k-c.ids", "bench/prompts/ctx8k-d.ids"]
+long_builder = "cycle_ids"
+
+[[workload]]
+id = "short_chat"
+category = "short_chat"
+runner = "multibench"
+modes = ["regression", "published"]
+streams = [1, 4]
+length = "short"
+decode = 256
+prompts = ["bench/prompts/write.ids", "bench/prompts/code.ids", "bench/prompts/explain.ids",
+           "bench/prompts/math.ids", "bench/prompts/analyze.ids", "bench/prompts/zh.ids"]
+sampling = "greedy for exactness; published preset defaults otherwise"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "prose"
+category = "prose"
+runner = "multibench"
+modes = ["published"]
+streams = [1, 4]
+length = "short"
+decode = 256
+prompts = ["bench/prompts/explain.ids", "bench/prompts/write.ids"]
+sampling = "published preset defaults"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "code"
+category = "code"
+runner = "multibench"
+modes = ["published"]
+streams = [1, 4]
+length = "short"
+decode = 256
+prompts = ["bench/prompts/code.ids", "bench/prompts/agent-edit-rs.ids"]
+sampling = "published preset defaults"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "structured_output"
+category = "structured"
+runner = "multibench"
+modes = ["published"]
+streams = [1, 4]
+length = "short"
+decode = 256
+prompts = ["bench/prompts/structured.ids"]
+sampling = "published preset defaults"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "multi_turn_agent"
+category = "multi_turn_agent"
+runner = "multibench"
+modes = ["published", "regression"]
+streams = [1, 4]
+length = "short"
+decode = 256
+prompts = ["bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-edit.ids",
+           "bench/prompts/agent-diff.ids", "bench/prompts/agent-write.ids"]
+sampling = "published preset defaults"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "gate_prompt_set"
+category = "short_chat"
+runner = "multibench"
+modes = ["regression"]
+streams = [1, 2, 4]
+length = "short"
+decode = 256
+prompts = ["bench/prompts/write.ids", "bench/prompts/code.ids", "bench/prompts/analyze.ids",
+           "bench/prompts/zh.ids", "refdata/prompts/longdoc.ids"]
+sampling = "greedy"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "long_context"
+category = "long_context"
+runner = "ctxbench"
+modes = ["regression", "published"]
+streams = [1, 4]
+lengths = ["2k", "8k", "32k", "64k", "128k", "max", "256k", "512k", "1m"]
+seeds = ["bench/prompts/ctx8k-a.ids", "bench/prompts/ctx8k-b.ids",
+         "bench/prompts/ctx8k-c.ids", "bench/prompts/ctx8k-d.ids"]
+builder = "cycle_ids"
+decode = 256
+sampling = "greedy"
+thinking = "not applicable (fixed token ids)"
+
+[[workload]]
+id = "mixed_load"
+category = "mixed_load"
+runner = "multibench --mixed"
+modes = ["regression", "published"]
+streams = [4]
+lengths = ["64k"]
+long = "refdata/prompts/essay.txt"
+long_len = 65536
+long_after = 16
+long_decode = 32
+decode = 896
+prompts = ["bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids",
+           "bench/prompts/agent-fresh.ids"]
+sampling = "greedy"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "boot"
+category = "boot"
+runner = "ctxbench (coldcache / weight holder)"
+modes = ["regression"]
+streams = [1]
+length = "short"
+decode = 1
+prompts = ["bench/prompts/write.ids"]
+sampling = "greedy"
+thinking = "not applicable"
+
+[[workload]]
+id = "conversation_short"
+category = "multi_turn_agent"
+runner = "prefixbench"
+modes = ["regression", "published"]
+streams = [1]
+lengths = ["short", "8k", "32k", "64k"]
+prompts = ["bench/prompts/agent-edit-rs.ids"]
+sampling = "published preset defaults"
+thinking = "checkpoint default"
+
+[[workload]]
+id = "max_context"
+category = "long_context"
+runner = "maxctx (tenyak-serve preset flags)"
+modes = ["published"]
+streams = [4]
+lengths = ["max"]
+sampling = "published preset defaults"
+thinking = "checkpoint default"

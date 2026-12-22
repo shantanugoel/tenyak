@@ -431,10 +431,13 @@ def build_report(root, args):
     if not isinstance(baseline, dict) or not isinstance(baseline.get("metrics"), dict):
         raise Refuse(f"{baseline_path}: metrics is missing")
     baseline_metrics = baseline["metrics"]
-    headlines = load_toml(root, "bench/headlines.toml")
-    nongate = headlines.get("nongate")
-    if not isinstance(nongate, dict):
-        raise Refuse("bench/headlines.toml: nongate table is missing")
+    results_doc = load_json(root, "bench/results.json")
+    results = results_doc.get("results") if isinstance(results_doc, dict) else None
+    if not isinstance(results, dict):
+        raise Refuse("bench/results.json: results table is missing")
+    nongate = {k[len("nongate."):]: v for k, v in results.items() if k.startswith("nongate.")}
+    if not nongate:
+        raise Refuse("bench/results.json: nongate results are missing")
     # --write needs the release file and its markers before anything is rendered.
     if args.write:
         rel = f"docs/releases/v{version}.md"
@@ -628,15 +631,16 @@ def build_report(root, args):
             s = summaries.get((pid, kv))
             if s is None:
                 continue
-            parsed = parse_ctx_value(val) if val is not None else None
+            parsed = int(val) if isinstance(val, (int, float)) else parse_ctx_value(val)
             if parsed != s["max_len"]:
-                fail(pid, f"bench/headlines.toml {key} = {val!r} ({parsed}) != max_len {s['max_len']} ({kv})")
+                fail(pid, f"bench/results.json {key} = {val!r} ({parsed}) != max_len {s['max_len']} ({kv})")
             hkey = f"headroom_{pid}_{kv}"
             if hkey in nongate and isinstance(nongate[hkey], dict):
                 hval = nongate[hkey].get("value")
                 runval = f"{s['min_gib']:.2f}" if s["min_gib"] is not None else NO_PREV
-                if str(hval) != runval:
-                    headline_drift.append(f"{hkey}: bench/headlines.toml has {hval!r}, run has {runval}")
+                got = f"{float(hval):.2f}" if isinstance(hval, (int, float)) else str(hval)
+                if got != runval:
+                    headline_drift.append(f"{hkey}: bench/results.json has {got!r}, run has {runval}")
 
     # failing checks: preset perf rows, quality evidence, other gate checks
     metric_owner = {k: pid for pid in perf_models
@@ -793,7 +797,7 @@ def render_md(out, catalog, baseline_metrics, prev_baseline, nongate):
         lines.append("")
     lines += [f"## Regressions vs {out['prev'] or NO_PREV}"]
     lines += [f"- {r}" for r in out["regressions"]] or ["- none"]
-    lines += ["", "## Headline drift (update `bench/headlines.toml` and `docs/bench/*.md`, then `tools/readme-numbers --write`)"]
+    lines += ["", "## Headline drift (update `bench/results.json`, `bench/headlines.toml` and `docs/bench/*.md`, then `tools/readme-numbers --write` and `tools/bench_workloads --write`)"]
     lines += [f"- {r}" for r in out["headline_drift"]] or ["- none"]
     lines += ["", "## Policy mismatches"]
     lines += [f"- {r}" for r in out["policy_mismatches"]] or ["- none"]

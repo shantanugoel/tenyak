@@ -1,5 +1,10 @@
 # Benchmarks
 
+Current generated tables: [`current.md`](current.md) (per-model results from `bench/results.json`).
+Coverage and explicit gaps: [`coverage.md`](coverage.md). Audit: [`audit.md`](audit.md).
+Workload catalog: [`../bench/workloads.toml`](../../bench/workloads.toml). Refresh with
+`tools/bench_workloads --write` after recording results; `tools/readme-numbers --write` updates the README headline.
+
 | file | contents |
 |---|---|
 | [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md) | Qwen4-35B-A3B, BF16 and FP8: decode, speculation, prefill, long context, prefix cache, pooled KV, KV quantisation, boot, vision |

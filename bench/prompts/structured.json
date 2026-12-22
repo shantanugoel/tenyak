@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "Return only a JSON object with keys \"status\" (string), \"items\" (array of 3 objects with \"id\" and \"score\"), and \"total\" (number). No prose."}]}

@@ -43,7 +43,14 @@ def load(root=ROOT):
             baseline = json.load(f)
     except (OSError, ValueError) as x:
         raise ReadmeError(f"bench/baseline.json: {x}") from None
-    return cfg, baseline
+    try:
+        with open(os.path.join(root, "bench", "results.json"), encoding="utf-8") as f:
+            results = json.load(f).get("results")
+    except (OSError, ValueError) as x:
+        raise ReadmeError(f"bench/results.json: {x}") from None
+    if not isinstance(results, dict) or not results:
+        raise ReadmeError("bench/results.json: results table is missing")
+    return cfg, baseline, results
 
 
 def _spans(text):
@@ -82,8 +89,16 @@ def fmt_num(value, decimals, thousands=False):
     return f"{q:,.{decimals}f}" if thousands else f"{q:.{decimals}f}"
 
 
-def validate(root, cfg, baseline):
-    """Raise ReadmeError for any schema, source or rounding problem."""
+def _parse_count_display(display):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([kKmM])", display)
+    if not m:
+        return None
+    n = Decimal(m.group(1))
+    return int(n * (1024 if m.group(2).lower() == "k" else 1048576))
+
+
+def validate(root, cfg, baseline, results):
+    """Raise ReadmeError for any schema, result or rounding problem."""
     if cfg.get("version") != 1:
         raise ReadmeError(f"bench/headlines.toml: version must be 1, not {cfg.get('version')!r}")
     cols = cfg.get("columns")
@@ -105,51 +120,40 @@ def validate(root, cfg, baseline):
     for name in nongate:
         if name in metrics:
             raise ReadmeError(f"bench/headlines.toml: nongate name {name!r} collides with a baseline metric key")
-    spans = {}
     for name, entry in nongate.items():
         key = f"nongate.{name}"
         if not isinstance(entry, dict):
             raise ReadmeError(f"bench/headlines.toml: {key} must be a table")
-        for f in ("value", "display", "measured"):
+        for f in ("result", "display"):
             if not isinstance(entry.get(f), str) or not entry[f]:
                 raise ReadmeError(f"bench/headlines.toml: {key}.{f} must be a non-empty string")
-        src = entry.get("source")
-        if not isinstance(src, dict) or not isinstance(src.get("path"), str) or not isinstance(src.get("anchor"), str) \
-                or not src["path"] or not src["anchor"]:
-            raise ReadmeError(f"bench/headlines.toml: {key}.source needs path and anchor")
-        path = src["path"]
-        if os.path.isabs(path) or ".." in path.split("/"):
-            raise ReadmeError(f"bench/headlines.toml: {key}.source.path must be relative without '..'")
-        full = os.path.join(root, path)
-        try:
-            with open(full, encoding="utf-8") as f:
-                text = f.read()
-        except OSError as x:
-            raise ReadmeError(f"{key}: cannot read {path}: {x}") from None
-        anchor = src["anchor"]
-        count = text.count(anchor)
-        if count == 0:
-            raise ReadmeError(f"{key}: anchor {anchor!r} not found in {path}")
-        if count != 1:
-            raise ReadmeError(f"{key}: anchor {anchor!r} occurs {count} times in {path}, not once")
-        if path not in spans:
-            spans[path] = _spans(text)
-        pos = text.find(anchor)
-        for a, b in spans[path]:
-            if a <= pos < b:
-                raise ReadmeError(f"{key}: anchor {anchor!r} is inside a generated region in {path}")
-        line = next((l for l in text.splitlines() if anchor in l), "")
-        if entry["value"] not in line:
-            raise ReadmeError(f"{key}: value {entry['value']!r} is absent from the anchored line in {path}")
+        if entry["result"] != key:
+            raise ReadmeError(f"bench/headlines.toml: {key}.result must be {key!r}")
+        if any(k in entry for k in ("value", "measured", "source")):
+            raise ReadmeError(f"bench/headlines.toml: {key} must not duplicate value/measured/source; use bench/results.json")
+        res = results.get(entry["result"])
+        if not isinstance(res, dict):
+            raise ReadmeError(f"bench/headlines.toml: {key}: result {entry['result']!r} not found in bench/results.json")
+        if res.get("status") != "measured":
+            raise ReadmeError(f"bench/headlines.toml: {key}: result status is {res.get('status')!r}, not measured")
+        for f in ("workload", "mode", "revision", "command"):
+            if not isinstance(res.get(f), str) or not res[f]:
+                raise ReadmeError(f"bench/results.json: {entry['result']}.{f} is required")
+        val = res.get("value")
         display = entry["display"]
-        if _is_num(entry["value"]):
-            if not _is_num(display):
-                raise ReadmeError(f"{key}: display {display!r} is not a number for value {entry['value']!r}")
-            want = fmt_num(entry["value"], _decimals(display))
-            if want != display:
-                raise ReadmeError(f"{key}: value {entry['value']!r} rounds to {want!r}, not {display!r}")
-        elif display != entry["value"]:
-            raise ReadmeError(f"{key}: display {display!r} != non-numeric value {entry['value']!r}")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if res.get("unit") == "tokens":
+                parsed = _parse_count_display(display)
+                if parsed != int(val):
+                    raise ReadmeError(f"{key}: display {display!r} != token value {val!r}")
+            else:
+                if not _is_num(display):
+                    raise ReadmeError(f"{key}: display {display!r} is not a number for value {val!r}")
+                want = fmt_num(val, _decimals(display))
+                if want != display:
+                    raise ReadmeError(f"{key}: value {val!r} rounds to {want!r}, not {display!r}")
+        elif display != str(val):
+            raise ReadmeError(f"{key}: display {display!r} != non-numeric value {val!r}")
     rows = cfg.get("rows")
     if not isinstance(rows, dict) or not rows:
         raise ReadmeError("bench/headlines.toml: rows must be a non-empty table")
@@ -159,6 +163,9 @@ def validate(root, cfg, baseline):
             raise ReadmeError(f"bench/headlines.toml: {key} must be a table")
         if not isinstance(row.get("label"), str) or not row["label"]:
             raise ReadmeError(f"bench/headlines.toml: {key}.label is required")
+        mode = row.get("mode", "regression")
+        if mode not in ("regression", "published"):
+            raise ReadmeError(f"bench/headlines.toml: {key}.mode must be regression or published")
         if not isinstance(row.get("unit"), str):
             raise ReadmeError(f"bench/headlines.toml: {key}.unit must be a string")
         fmt = row.get("format")
@@ -188,6 +195,8 @@ def validate(root, cfg, baseline):
                 for k in keys:
                     if k not in metrics:
                         raise ReadmeError(f"bench/headlines.toml: {ck}: baseline metric {k!r} not found")
+                    if f"baseline.{k}" not in results:
+                        raise ReadmeError(f"bench/headlines.toml: {ck}: baseline metric {k!r} has no bench/results.json entry")
                 if "set" in cell and not isinstance(cell["set"], str):
                     raise ReadmeError(f"bench/headlines.toml: {ck}.set must be a string")
                 if row.get("labels") and "set" not in cell:
@@ -205,11 +214,12 @@ def validate(root, cfg, baseline):
     return col_ids
 
 
-def _nongate_num(entry):
-    return Decimal(entry["value"]) if _is_num(entry["value"]) else None
+def _nongate_num(res):
+    v = res.get("value")
+    return Decimal(str(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def render_block(root, cfg, baseline, nongate):
+def render_block(root, cfg, baseline, nongate, results):
     """The generated block, markers included, without a trailing newline."""
     cols = cfg["columns"]
     col_ids = [c["id"] for c in cols]
@@ -227,59 +237,69 @@ def render_block(root, cfg, baseline, nongate):
             return {"main": text, "numeric": numeric, "label": label, "group": group, "cold": None}
         names = [cell["nongate"]] if "nongate" in cell else cell["nongates"]
         entries = [nongate[n] for n in names]
+        res_list = [results[e["result"]] for e in entries]
         if len(entries) == 1 and "cold" in cell:
             e = entries[0]
+            r = res_list[0]
             cold = nongate[cell["cold"]]["display"]
             label = ""
             if row.get("labels") and e.get("prompt_set"):
-                label = f" ({e['prompt_set']}, {e['measured']})"
-            return {"main": e["display"], "numeric": _nongate_num(e), "label": label,
+                label = f" ({e['prompt_set']}, {r['revision']})"
+            return {"main": e["display"], "numeric": _nongate_num(r), "label": label,
                     "group": e.get("prompt_set") or rid, "cold": cold}
         text = " / ".join(e["display"] for e in entries)
         label = ""
         if row.get("labels") and len(entries) == 1 and entries[0].get("prompt_set"):
             e = entries[0]
-            label = f" ({e['prompt_set']}, {e['measured']})"
-        numeric = _nongate_num(entries[0]) if len(entries) == 1 else None
+            label = f" ({e['prompt_set']}, {res_list[0]['revision']})"
+        numeric = _nongate_num(res_list[0]) if len(entries) == 1 and res_list[0].get("unit") != "tokens" else None
         group = entries[0].get("prompt_set") or rid if len(entries) == 1 else rid
         return {"main": text, "numeric": numeric, "label": label, "group": group, "cold": None}
 
-    lines = [START,
-             "| | " + " | ".join(c["label"] for c in cols) + " |",
-             "|---|" + "---:|" * len(cols)]
-    for rid, row in cfg["rows"].items():
-        infos = {cid: info_for(rid, row, row["cells"][cid]) for cid in col_ids}
-        winners = set()
-        if row.get("bold"):
-            groups = {}
-            for cid, ci in infos.items():
-                if ci["numeric"] is not None:
-                    groups.setdefault(ci["group"], []).append((cid, ci["numeric"]))
-            for group, items in groups.items():
-                if len(items) < 2:
-                    continue
-                target = max(v for _, v in items) if row["bold"] == "max" else min(v for _, v in items)
-                for cid, v in items:
-                    if v == target:
-                        winners.add(cid)
-        cells = []
-        for cid in col_ids:
-            ci = infos[cid]
-            main = ci["main"]
-            if row["unit"]:
-                main = f"{main} {row['unit']}"
-            if cid in winners:
-                main = f"**{main}**"
-            if ci["cold"] is not None:
-                cold = ci["cold"] + (f" {row['unit']}" if row["unit"] else "")
-                rendered = f"{main} (cold: {cold})"
-            else:
-                rendered = main
-            cells.append(rendered + ci["label"])
-        lines.append("| " + row["label"] + " | " + " | ".join(cells) + " |")
-    lines.append("")
-    lines.append(_provenance_line(baseline))
-    lines.append(END)
+    def render_table(row_ids):
+        table = ["| | " + " | ".join(c["label"] for c in cols) + " |",
+                 "|---|" + "---:|" * len(cols)]
+        for rid in row_ids:
+            row = cfg["rows"][rid]
+            infos = {cid: info_for(rid, row, row["cells"][cid]) for cid in col_ids}
+            winners = set()
+            if row.get("bold"):
+                groups = {}
+                for cid, ci in infos.items():
+                    if ci["numeric"] is not None:
+                        groups.setdefault(ci["group"], []).append((cid, ci["numeric"]))
+                for group, items in groups.items():
+                    if len(items) < 2:
+                        continue
+                    target = max(v for _, v in items) if row["bold"] == "max" else min(v for _, v in items)
+                    for cid, v in items:
+                        if v == target:
+                            winners.add(cid)
+            cells = []
+            for cid in col_ids:
+                ci = infos[cid]
+                main = ci["main"]
+                if row["unit"]:
+                    main = f"{main} {row['unit']}"
+                if cid in winners:
+                    main = f"**{main}**"
+                if ci["cold"] is not None:
+                    cold = ci["cold"] + (f" {row['unit']}" if row["unit"] else "")
+                    rendered = f"{main} (cold: {cold})"
+                else:
+                    rendered = main
+                cells.append(rendered + ci["label"])
+            table.append("| " + row["label"] + " | " + " | ".join(cells) + " |")
+        return table
+
+    regression = [rid for rid, row in cfg["rows"].items() if row.get("mode", "regression") == "regression"]
+    published = [rid for rid, row in cfg["rows"].items() if row.get("mode") == "published"]
+    lines = [START]
+    if regression:
+        lines += ["**Regression gate (binary benches; `tools/gate` baseline)**", ""] + render_table(regression)
+    if published:
+        lines += ["", "**Published presets (`tenyak-serve` with preset flags)**", ""] + render_table(published)
+    lines += ["", _provenance_line(baseline), END]
     return "\n".join(lines)
 
 
@@ -300,14 +320,14 @@ def _provenance_line(baseline):
         pcs = "; ".join(parts)
     else:
         pcs = "none (all at the baseline commit)"
-    return f"_Baseline `{str(top)[:9]}` recorded {date}; per-metric commits: {pcs}._"
+    return f"_Baseline `{str(top)[:9]}` recorded {date}; per-metric commits: {pcs}. Non-gate rows are backed by `bench/results.json`; coverage and gaps: `docs/bench/coverage.md`._"
 
 
-def render(root, cfg=None, baseline=None):
-    if cfg is None or baseline is None:
-        cfg, baseline = load(root)
-    validate(root, cfg, baseline)
-    return render_block(root, cfg, baseline, cfg.get("nongate", {}))
+def render(root, cfg=None, baseline=None, results=None):
+    if cfg is None or baseline is None or results is None:
+        cfg, baseline, results = load(root)
+    validate(root, cfg, baseline, results)
+    return render_block(root, cfg, baseline, cfg.get("nongate", {}), results)
 
 
 def replace_region(readme, block):
@@ -320,10 +340,10 @@ def replace_region(readme, block):
     return readme[:a] + block + readme[b + len(END):]
 
 
-def expected_readme(root, cfg=None, baseline=None, readme=None):
-    if cfg is None or baseline is None:
-        cfg, baseline = load(root)
-    block = render(root, cfg, baseline)
+def expected_readme(root, cfg=None, baseline=None, readme=None, results=None):
+    if cfg is None or baseline is None or results is None:
+        cfg, baseline, results = load(root)
+    block = render(root, cfg, baseline, results)
     if readme is None:
         try:
             with open(os.path.join(root, "README.md"), encoding="utf-8") as f:

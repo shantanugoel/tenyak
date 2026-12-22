@@ -54,7 +54,7 @@ class ReleaseTest(unittest.TestCase):
     def make_tree(self, name="root"):
         root = os.path.join(self.tmp, name)
         for rel in ("bench/models.toml", "bench/baseline.json", "bench/headlines.toml", "bench/checks.toml",
-                    "bench/check-costs.json", "bench/check-inventory.json"):
+                    "bench/check-costs.json", "bench/check-inventory.json", "bench/results.json"):
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             shutil.copy2(os.path.join(REAL_ROOT, rel), os.path.join(root, rel))
         os.makedirs(os.path.join(root, "tools"), exist_ok=True)
@@ -122,8 +122,8 @@ class ReleaseTest(unittest.TestCase):
         }
 
     def make_summaries(self, root, head):
-        with open(os.path.join(root, "bench/headlines.toml"), "rb") as f:
-            hl = tomllib.load(f)
+        with open(os.path.join(root, "bench", "results.json"), encoding="utf-8") as f:
+            res = json.load(f)["results"]
         dirs = {}
         for pid in self.catalog["model_order"]:
             if "perf" not in self.catalog["models"][pid]["stages"]:
@@ -134,7 +134,7 @@ class ReleaseTest(unittest.TestCase):
                 d = f"maxctx-{pid}-{kv}"
                 os.makedirs(os.path.join(root, "runs", d), exist_ok=True)
                 coding = "dense+hc" if pid == "qwen_fp8" else "dense"
-                headline = hl["nongate"].get(f"headroom_{pid}_{kv}")
+                headline = res.get(f"nongate.headroom_{pid}_{kv}")
                 min_gib = float(headline["value"]) if headline else 8.0
                 s = {
                     "model": model, "kv_cache_dtype": kv, "max_len": max_len, "mode": "long", "slots": 4,
@@ -432,11 +432,10 @@ class ReleaseTest(unittest.TestCase):
         with self.subTest("headline max_context mismatch"):
             root = self.make_tree("headline")
             self.summaries = self.make_summaries(root, self.head(root))
-            hp = os.path.join(root, "bench", "headlines.toml")
-            text = pathlib.Path(hp).read_text()
-            text = text.replace('[nongate.max_context_qwen_bf16_bf16]\nvalue = "320k"',
-                                '[nongate.max_context_qwen_bf16_bf16]\nvalue = "704k"', 1)
-            pathlib.Path(hp).write_text(text)
+            rp = os.path.join(root, "bench", "results.json")
+            data = json.loads(pathlib.Path(rp).read_text())
+            data["results"]["nongate.max_context_qwen_bf16_bf16"]["value"] = 720896
+            pathlib.Path(rp).write_text(json.dumps(data))
             rc, out, err = self.cli(root)
             self.assertEqual(rc, 1)
             data = self.out_json(root)

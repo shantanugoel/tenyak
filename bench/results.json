@@ -1,0 +1,2152 @@
+{
+ "schema_version": 1,
+ "note": "Measured results keyed by workload + model + drafter/KV + dimensions (issue #145). Values trace to a named workload, command, revision and provenance; gaps are generated in bench/coverage.json and docs/bench/coverage.md.",
+ "results": {
+  "baseline.cold_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 2.4244,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "cold_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.cold_resident_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 8.2,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "cold_resident_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.decode_64k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 256,
+   "value": 27.265,
+   "unit": "ms/token",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "decode_64k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.decode_8k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 256,
+   "value": 26.895,
+   "unit": "ms/token",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "decode_8k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_cold_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 2.3809,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b-fp8 --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_cold_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_cold_resident_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 5.21,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b-fp8 --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_cold_resident_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_decode_64k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 256,
+   "value": 23.097,
+   "unit": "ms/token",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_decode_64k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_decode_8k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 256,
+   "value": 22.737,
+   "unit": "ms/token",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_decode_8k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_mixed_itl_mean_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 209.3,
+   "unit": "ms",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "fp8_mixed_itl_mean_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_mixed_itl_p99_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 388.1,
+   "unit": "ms",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "fp8_mixed_itl_p99_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_mixed_ttft_long_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 27064.8,
+   "unit": "ms",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "fp8_mixed_ttft_long_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_1x_dflash_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 73.42,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_1x_dflash_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_1x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 66.2,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_1x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_1x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 44.9,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_1x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_2x_dflash_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 2,
+   "length": "short",
+   "input_tokens": 118,
+   "output_tokens": 256,
+   "value": 102.59,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_2x_dflash_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_2x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 2,
+   "length": "short",
+   "input_tokens": 118,
+   "output_tokens": 256,
+   "value": 98.55,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_2x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_2x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 2,
+   "length": "short",
+   "input_tokens": 118,
+   "output_tokens": 256,
+   "value": 72.19,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_2x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_4x_dflash_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 115.44,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_4x_dflash_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_4x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 110.75,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_4x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_multi_4x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 103.21,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "fp8_multi_4x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_prefill_64k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 0,
+   "value": 5239.4,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_prefill_64k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_prefill_8k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 0,
+   "value": 5500.8,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_prefill_8k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.fp8_warm_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 1.3409,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b-fp8 --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "fp8_warm_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_cold_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 2.8666,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/inkling-2-mini --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_cold_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_cold_resident_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 2.9,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/inkling-2-mini --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_cold_resident_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_decode_64k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 256,
+   "value": 36.48,
+   "unit": "ms/token",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_decode_64k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_decode_8k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 256,
+   "value": 27.851,
+   "unit": "ms/token",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_decode_8k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_mixed_itl_mean_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 293.1,
+   "unit": "ms",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "inkling_mixed_itl_mean_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_mixed_itl_p99_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 600.0,
+   "unit": "ms",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "inkling_mixed_itl_p99_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_mixed_ttft_long_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 35662.8,
+   "unit": "ms",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "inkling_mixed_ttft_long_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_multi_1x_dspark_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 39.85,
+   "unit": "tok/s",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "inkling_multi_1x_dspark_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_multi_1x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 38.49,
+   "unit": "tok/s",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "inkling_multi_1x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_multi_4x_dspark_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 80.7,
+   "unit": "tok/s",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "inkling_multi_4x_dspark_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_multi_4x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 79.92,
+   "unit": "tok/s",
+   "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "inkling_multi_4x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_prefill_64k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 0,
+   "value": 2772.9,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_prefill_64k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_prefill_8k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 0,
+   "value": 3466.5,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_prefill_8k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.inkling_warm_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 0.8655,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/inkling-2-mini --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "inkling_warm_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.mixed_itl_mean_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 284.0,
+   "unit": "ms",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "mixed_itl_mean_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.mixed_itl_p99_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 513.4,
+   "unit": "ms",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "mixed_itl_p99_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.mixed_ttft_long_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 36398.0,
+   "unit": "ms",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "mixed_ttft_long_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_1x_dflash_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 52.28,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_1x_dflash_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_1x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 49.21,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_1x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_1x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 51,
+   "output_tokens": 256,
+   "value": 38.08,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_1x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_2x_dflash_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 2,
+   "length": "short",
+   "input_tokens": 118,
+   "output_tokens": 256,
+   "value": 81.42,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_2x_dflash_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_2x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 2,
+   "length": "short",
+   "input_tokens": 118,
+   "output_tokens": 256,
+   "value": 73.86,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_2x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_2x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 2,
+   "length": "short",
+   "input_tokens": 118,
+   "output_tokens": 256,
+   "value": 55.27,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_2x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_4x_dflash_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 87.55,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_4x_dflash_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_4x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 81.0,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_4x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.multi_4x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7196,
+   "output_tokens": 256,
+   "value": 73.73,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "multi_4x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_cold_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 8.6507,
+   "unit": "s",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/nemochonk-nano-95b-a7b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_cold_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_cold_resident_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 8.7,
+   "unit": "s",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/nemochonk-nano-95b-a7b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_cold_resident_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_decode_4x8k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 256,
+   "value": 11.803,
+   "unit": "ms/token",
+   "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_decode_4x8k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_decode_64k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 256,
+   "value": 34.327,
+   "unit": "ms/token",
+   "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_decode_64k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_decode_8k_ms": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 256,
+   "value": 33.894,
+   "unit": "ms/token",
+   "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_decode_8k_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_mixed_itl_mean_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 296.1,
+   "unit": "ms",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "nemochonk_mixed_itl_mean_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_mixed_itl_p99_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 587.7,
+   "unit": "ms",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "nemochonk_mixed_itl_p99_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_mixed_ttft_long_ms": {
+   "workload": "mixed_load",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 32,
+   "value": 38398.6,
+   "unit": "ms",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "provenance": {
+    "baseline_metric": "nemochonk_mixed_ttft_long_ms",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_multi_1x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 42,
+   "output_tokens": 256,
+   "value": 42.17,
+   "unit": "tok/s",
+   "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "nemochonk_multi_1x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_multi_1x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 42,
+   "output_tokens": 256,
+   "value": 30.11,
+   "unit": "tok/s",
+   "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "provenance": {
+    "baseline_metric": "nemochonk_multi_1x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_multi_4x_mtp_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7224,
+   "output_tokens": 256,
+   "value": 90.35,
+   "unit": "tok/s",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "nemochonk_multi_4x_mtp_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_multi_4x_plain_tps": {
+   "workload": "gate_prompt_set",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "plain",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 7224,
+   "output_tokens": 256,
+   "value": 82.33,
+   "unit": "tok/s",
+   "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "provenance": {
+    "baseline_metric": "nemochonk_multi_4x_plain_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_prefill_4x8k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 0,
+   "value": 3917.2,
+   "unit": "tok/s",
+   "revision": "85658765c943a595b05bf93c5b60e5e268b43ed4",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_prefill_4x8k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "85658765c943a595b05bf93c5b60e5e268b43ed4",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_prefill_64k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 0,
+   "value": 3710.1,
+   "unit": "tok/s",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_prefill_64k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_prefill_8k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 0,
+   "value": 3921.7,
+   "unit": "tok/s",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_prefill_8k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.nemochonk_warm_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 1.6875,
+   "unit": "s",
+   "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/nemochonk-nano-95b-a7b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "nemochonk_warm_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.prefill_64k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 0,
+   "value": 5295.4,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "prefill_64k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.prefill_8k_tps": {
+   "workload": "long_context",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "8k",
+   "input_tokens": 8192,
+   "output_tokens": 0,
+   "value": 5427.5,
+   "unit": "tok/s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "provenance": {
+    "baseline_metric": "prefill_8k_tps",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "baseline.warm_first_s": {
+   "workload": "boot",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "off",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 8,
+   "output_tokens": 1,
+   "value": 1.6452,
+   "unit": "s",
+   "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "provenance": {
+    "baseline_metric": "warm_first_s",
+    "baseline_file": "bench/baseline.json",
+    "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
+    "recorded": "2026-12-21T21:39:09"
+   }
+  },
+  "nongate.headroom_inkling_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 367141,
+   "output_tokens": 0,
+   "value": 10.83,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| bf16 | 512k (524,288) | 767864f4 | 116.56 | **10.83**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_inkling_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 740902,
+   "output_tokens": 0,
+   "value": 8.63,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| fp8 | 1M (model max) | 767864f4 | 116.45 | **8.63**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_nemochonk_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 554128,
+   "output_tokens": 0,
+   "value": 16.01,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "anchor": "| bf16 | 768k (786,432) | 116.42 | **16.01**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_nemochonk_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 728083,
+   "output_tokens": 0,
+   "value": 22.92,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "anchor": "| fp8 (default) | 1M (model max) | 115.64 | **22.92**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_qwen_bf16_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 229212,
+   "output_tokens": 0,
+   "value": 9.56,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| BF16 | bf16 | 320k (327,680) | 767864f4 | 116.34 | **9.56**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_qwen_bf16_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 410362,
+   "output_tokens": 0,
+   "value": 9.93,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| BF16 | fp8 | 576k (589,824) | 767864f4 | 116.48 | **9.93**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_qwen_fp8_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 455879,
+   "output_tokens": 0,
+   "value": 13.02,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.headroom_qwen_fp8_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 737215,
+   "output_tokens": 0,
+   "value": 20.91,
+   "unit": "GiB",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| FP8 | fp8 | 1M (model max) | 767864f4 | 116.56 | **20.91**"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.inkling_chat_1x_dspark_tps": {
+   "workload": "short_chat",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "short",
+   "input_tokens": 32,
+   "output_tokens": 128,
+   "value": 42.0,
+   "unit": "tok/s",
+   "revision": "v0.8.1",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <32-token chat> --decode 128",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| DSpark MTP | **42.0 tok/s** (23.8 ms/token) | **132.9 tok/s** (61.7 ms/step) |"
+    },
+    "measured_label": "v0.8.1",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.inkling_chat_4x_dspark_tps": {
+   "workload": "short_chat",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "short",
+   "input_tokens": 32,
+   "output_tokens": 128,
+   "value": 132.9,
+   "unit": "tok/s",
+   "revision": "v0.8.1",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <32-token chat> --decode 128",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |"
+    },
+    "measured_label": "v0.8.1",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.inkling_ttft_cached": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 69000,
+   "output_tokens": 1,
+   "value": 0.47,
+   "unit": "s",
+   "revision": "v0.8.1",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,69000",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |"
+    },
+    "measured_label": "v0.8.1",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.inkling_ttft_cold": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 69000,
+   "output_tokens": 1,
+   "value": 29.61,
+   "unit": "s",
+   "revision": "v0.8.1",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,69000",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |"
+    },
+    "measured_label": "v0.8.1",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_inkling_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 367141,
+   "output_tokens": 0,
+   "value": 524288,
+   "unit": "tokens",
+   "revision": "96bff14",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94**"
+    },
+    "measured_label": "96bff14",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_inkling_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "inkling",
+   "status": "measured",
+   "drafter": "dspark",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 740902,
+   "output_tokens": 0,
+   "value": 1048576,
+   "unit": "tokens",
+   "revision": "c2cb4621",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/inkling-2-mini.md",
+     "anchor": "| fp8 | 1M (model max) | 103.7 / 18.0 | **11.13**"
+    },
+    "measured_label": "c2cb4621",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_nemochonk_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 554128,
+   "output_tokens": 0,
+   "value": 786432,
+   "unit": "tokens",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "anchor": "| bf16 | 768k (786,432) | 116.42 | **16.01** / long | dense | 554,128 / 381 |"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_nemochonk_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 728083,
+   "output_tokens": 0,
+   "value": 1048576,
+   "unit": "tokens",
+   "revision": "767864f4",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "anchor": "| fp8 (default) | 1M (model max) | 115.64 | **22.92** / long | dense | 728,083 / 537 |"
+    },
+    "measured_label": "767864f4",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_qwen_bf16_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 229212,
+   "output_tokens": 0,
+   "value": 327680,
+   "unit": "tokens",
+   "revision": "96bff14",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5"
+    },
+    "measured_label": "96bff14",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_qwen_bf16_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 410362,
+   "output_tokens": 0,
+   "value": 589824,
+   "unit": "tokens",
+   "revision": "96bff14",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| BF16 | fp8 | 576k (589,824) | 99.9 / 21.8"
+    },
+    "measured_label": "96bff14",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_qwen_fp8_bf16": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "bf16",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 455879,
+   "output_tokens": 0,
+   "value": 655360,
+   "unit": "tokens",
+   "revision": "a32d9028",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"
+    },
+    "measured_label": "a32d9028",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.max_context_qwen_fp8_fp8": {
+   "workload": "max_context",
+   "mode": "published",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "dflash",
+   "kv": "fp8",
+   "streams": 4,
+   "length": "max",
+   "input_tokens": 737215,
+   "output_tokens": 0,
+   "value": 1048576,
+   "unit": "tokens",
+   "revision": "96bff14",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| FP8 | fp8 | 1M (model max) | 90.6 / 31.1"
+    },
+    "measured_label": "96bff14",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.nemochonk_ttft_cached": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 1,
+   "value": 0.31,
+   "unit": "s",
+   "revision": "a25146e5",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 8192,32000,65536",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "anchor": "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |"
+    },
+    "measured_label": "a25146e5",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.nemochonk_ttft_cold": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "nemochonk",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 1,
+   "value": 17.7,
+   "unit": "s",
+   "revision": "a25146e5",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 8192,32000,65536",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "anchor": "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |"
+    },
+    "measured_label": "a25146e5",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.qwen_ttft_bf16_cached": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "auto",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 1,
+   "value": 0.3,
+   "unit": "s",
+   "revision": "v0.7.0",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
+    },
+    "measured_label": "v0.7.0",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.qwen_ttft_bf16_cold": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "qwen_bf16",
+   "status": "measured",
+   "drafter": "auto",
+   "kv": "bf16",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 1,
+   "value": 13.4,
+   "unit": "s",
+   "revision": "v0.7.0",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
+    },
+    "measured_label": "v0.7.0",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.qwen_ttft_fp8_cached": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "auto",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 1,
+   "value": 0.21,
+   "unit": "s",
+   "revision": "v0.7.0",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 8192,32000,65536",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
+    },
+    "measured_label": "v0.7.0",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  },
+  "nongate.qwen_ttft_fp8_cold": {
+   "workload": "conversation_short",
+   "mode": "regression",
+   "model": "qwen_fp8",
+   "status": "measured",
+   "drafter": "auto",
+   "kv": "fp8",
+   "streams": 1,
+   "length": "64k",
+   "input_tokens": 65536,
+   "output_tokens": 1,
+   "value": 13.3,
+   "unit": "s",
+   "revision": "v0.7.0",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 8192,32000,65536",
+   "provenance": {
+    "legacy_source": {
+     "path": "docs/bench/qwen4-35b-a3b.md",
+     "anchor": "| RAM prefix store, 6 convs on 4 slots, 4k / 8k / 32k / 64k | 0.30 / 0.33 / 0.36 / 0.36 | **0.22 / 0.23 / 0.26 / 0.27** | 0.9 / 1.7 / 6.5 / 13.3 |"
+    },
+    "measured_label": "v0.7.0",
+    "hardware": "canonical DGX Spark (GB10)",
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
+   }
+  }
+ }
+}

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for `tools/readme-numbers` and `bench/headlines.toml` (issue #104).
+"""Tests for `tools/readme-numbers` and `bench/headlines.toml` (issue #104/#145).
 
 CPU only: no GPU, no lease, no build.  The current tree's rendering must
 reproduce README.md; a doctored baseline changes exactly the expected cell;
-every source-anchor, rounding, collision and generated-region rule fails clearly;
-and `--check`/`--write` round-trip on a disposable root under tmp/.
+every result-source, rounding and generated-region rule fails clearly; and
+`--check`/`--write` round-trip on a disposable root under tmp/.
 """
-
 import contextlib
 import copy
 import io
 import json
 import os
+import pathlib
 import shutil
 import sys
 import tempfile
@@ -39,9 +39,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(dir=tmp, prefix="readme-numbers-tests-"))
 
     def tree(self, name="root"):
-        """A disposable copy of the files the renderer reads."""
         root = os.path.join(self.tmp, name)
-        for rel in ("README.md", "bench/headlines.toml", "bench/baseline.json",
+        for rel in ("README.md", "bench/headlines.toml", "bench/baseline.json", "bench/results.json",
                     "docs/bench/qwen4-35b-a3b.md", "docs/bench/inkling-2-mini.md",
                     "docs/bench/nemochonk-nano-95b-a7b.md"):
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
@@ -56,14 +55,15 @@ class ReadmeNumbersTest(unittest.TestCase):
         with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
             f.write(text)
 
-    # ---- current tree -----------------------------------------------------
     def test_current_tree_renders_readme(self):
-        cfg, baseline = RN.load(REAL_ROOT)
-        RN.validate(REAL_ROOT, cfg, baseline)
+        cfg, baseline, results = RN.load(REAL_ROOT)
+        RN.validate(REAL_ROOT, cfg, baseline, results)
         readme = self.read(REAL_ROOT, "README.md")
-        self.assertEqual(RN.expected_readme(REAL_ROOT, cfg, baseline, readme), readme)
+        self.assertEqual(RN.expected_readme(REAL_ROOT, cfg, baseline, readme, results), readme)
         self.assertEqual(readme.count(RN.START), 1)
         self.assertEqual(readme.count(RN.END), 1)
+        self.assertIn("**Regression gate (binary benches", readme)
+        self.assertIn("**Published presets (`tenyak-serve`", readme)
         # 14 gate cells, 18 baseline metrics (4 cold + 3 + 3 decode + 8 prefill)
         cols = [c["id"] for c in cfg["columns"]]
         gate_cells = metrics = 0
@@ -78,14 +78,12 @@ class ReadmeNumbersTest(unittest.TestCase):
                     metrics += len(cell["metrics"])
         self.assertEqual((gate_cells, metrics), (14, 18))
         self.assertIn("5,428", readme)
-        # labels and the bold move: 4-stream bold is the gate set's FP8 value, not Inkling's short chat
         self.assertIn("**73.4 tok/s** (gate 1x)", readme)
         self.assertIn("52.3 tok/s (gate 1x)", readme)
         self.assertIn("42.0 tok/s (32-token chat, v0.8.1)", readme)
         self.assertIn("**115.4 tok/s** (gate 4x)", readme)
         self.assertIn("132.9 tok/s (32-token chat, v0.8.1)", readme)
         self.assertNotIn("**132.9 tok/s**", readme)
-        # every non-gate display is rendered
         for name, e in cfg["nongate"].items():
             self.assertIn(e["display"], readme, name)
         self.assertIn("13.0 / 20.9 GiB", readme)
@@ -101,75 +99,67 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertEqual(RN.fmt_num(110.78, 1), "110.8")
 
     def test_doctored_baseline_changes_exactly_one_cell(self):
-        cfg, baseline = RN.load(REAL_ROOT)
-        before = RN.render(REAL_ROOT, cfg, baseline).splitlines()
+        cfg, baseline, results = RN.load(REAL_ROOT)
+        before = RN.render(REAL_ROOT, cfg, baseline, results).splitlines()
         base2 = copy.deepcopy(baseline)
         base2["metrics"]["fp8_multi_1x_dflash_tps"]["value"] = 80.04
-        after = RN.render(REAL_ROOT, cfg, base2).splitlines()
+        after = RN.render(REAL_ROOT, cfg, base2, results).splitlines()
         diff = [(a, b) for a, b in zip(before, after) if a != b]
         self.assertEqual(len(diff), 1)
         self.assertIn("| 1-stream decode", diff[0][0])
         self.assertIn("**80.0 tok/s** (gate 1x)", diff[0][1])
         self.assertIn("**73.4 tok/s** (gate 1x)", diff[0][0])
 
-    # ---- validation failures ---------------------------------------------
-    def test_anchor_and_value_failures(self):
+    def test_result_source_and_display_failures(self):
         cases = []
-        # missing anchor
-        r = self.tree("missing")
-        t = self.read(r, "bench/headlines.toml").replace(
-            'anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"', 'anchor = "| NOPE | 640k |"', 1)
-        self.write(r, "bench/headlines.toml", t)
-        cases.append(("missing anchor", r, "not found"))
-        # duplicated anchor
-        r = self.tree("duplicate")
-        t = self.read(r, "bench/headlines.toml").replace(
-            'anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"', 'anchor = "**recommended max**"', 1)
-        self.write(r, "bench/headlines.toml", t)
-        cases.append(("duplicated anchor", r, "occurs"))
-        # value absent from the anchored line
-        r = self.tree("absent")
-        t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "13.02"\ndisplay = "13.0"',
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "99.99"\ndisplay = "100.0"', 1)
-        self.write(r, "bench/headlines.toml", t)
-        cases.append(("value absent", r, "absent from the anchored line"))
-        # value does not round to display
+        r = self.tree("missing_result")
+        rp = os.path.join(r, "bench/results.json")
+        data = json.loads(pathlib.Path(rp).read_text())
+        del data["results"]["nongate.headroom_qwen_fp8_bf16"]
+        pathlib.Path(rp).write_text(json.dumps(data))
+        cases.append(("missing result", r, "not found in bench/results.json"))
+
+        r = self.tree("status")
+        rp = os.path.join(r, "bench/results.json")
+        data = json.loads(pathlib.Path(rp).read_text())
+        data["results"]["nongate.headroom_qwen_fp8_bf16"]["status"] = "historical"
+        pathlib.Path(rp).write_text(json.dumps(data))
+        cases.append(("not measured status", r, "not measured"))
+
         r = self.tree("rounding")
-        t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "13.02"\ndisplay = "13.0"',
-            '[nongate.headroom_qwen_fp8_bf16]\nvalue = "13.02"\ndisplay = "13.1"', 1)
+        t = self.read(r, "bench/headlines.toml").replace('display = "13.0"', 'display = "13.1"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("wrong display", r, "rounds to"))
-        # non-gate name collides with a baseline key
-        r = self.tree("collision")
-        t = self.read(r, "bench/headlines.toml") + '''
-[nongate.fp8_decode_8k_ms]
-value = "1.0"
-display = "1.0"
-source = { path = "docs/bench/inkling-2-mini.md", anchor = "| DSpark MTP | **42.0 tok/s** (23.8 ms/token) | **132.9 tok/s** (61.7 ms/step) |" }
-measured = "x"
-'''
+
+        r = self.tree("tokens")
+        t = self.read(r, "bench/headlines.toml").replace('display = "320k"', 'display = "384k"', 1)
+        self.write(r, "bench/headlines.toml", t)
+        cases.append(("token display", r, "!= token value"))
+
+        r = self.tree("duplicate")
+        t = self.read(r, "bench/headlines.toml") + '\n[nongate.fp8_decode_8k_ms]\nresult = "nongate.fp8_decode_8k_ms"\ndisplay = "1.0"\nvalue = "1.0"\nsource = { path = "docs/bench/qwen4-35b-a3b.md", anchor = "x" }\n'
         self.write(r, "bench/headlines.toml", t)
         cases.append(("collision", r, "collides with a baseline metric key"))
+
+        r = self.tree("baseline_result")
+        rp = os.path.join(r, "bench/results.json")
+        data = json.loads(pathlib.Path(rp).read_text())
+        del data["results"]["baseline.prefill_8k_tps"]
+        pathlib.Path(rp).write_text(json.dumps(data))
+        cases.append(("baseline result missing", r, "has no bench/results.json entry"))
+
+        r = self.tree("duplicate_field")
+        t = self.read(r, "bench/headlines.toml").replace(
+            '[nongate.headroom_qwen_fp8_bf16]\nresult = "nongate.headroom_qwen_fp8_bf16"\ndisplay = "13.0"',
+            '[nongate.headroom_qwen_fp8_bf16]\nresult = "nongate.headroom_qwen_fp8_bf16"\ndisplay = "13.0"\nvalue = "13.02"', 1)
+        self.write(r, "bench/headlines.toml", t)
+        cases.append(("duplicated value", r, "must not duplicate"))
         for name, root, needle in cases:
             with self.subTest(name):
-                cfg, baseline = RN.load(root)
+                cfg, baseline, results = RN.load(root)
                 with self.assertRaises(RN.ReadmeError) as x:
-                    RN.validate(root, cfg, baseline)
+                    RN.validate(root, cfg, baseline, results)
                 self.assertIn(needle, str(x.exception))
-
-    def test_anchor_inside_generated_region_fails(self):
-        root = self.tree()
-        path = "docs/bench/qwen4-35b-a3b.md"
-        text = self.read(root, path)
-        anchor = "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"
-        line = next(l for l in text.splitlines() if anchor in l)
-        self.write(root, path, text.replace(line, f"{RN.START}\n{line}\n{RN.END}", 1))
-        cfg, baseline = RN.load(root)
-        with self.assertRaises(RN.ReadmeError) as x:
-            RN.validate(root, cfg, baseline)
-        self.assertIn("inside a generated region", str(x.exception))
 
     def test_hand_edit_in_generated_region_fails_check(self):
         root = self.tree()
@@ -193,7 +183,6 @@ measured = "x"
         with contextlib.redirect_stdout(out):
             self.assertEqual(RN.check(root), 0)
         self.assertIn("readme-numbers: README headline matches", out.getvalue())
-        # blank the generated region and round-trip through --write
         readme = self.read(root, "README.md")
         a = readme.index(RN.START) + len(RN.START)
         b = readme.index(RN.END)
