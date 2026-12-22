@@ -164,7 +164,7 @@ pub static KNOBS: &[Knob] = &[
         "speculate only when one request is decoding",
         values = "0 (off) or anything else (on)"),
     knob!("TENYAK_SPEC_ROWS", Integer, "16", Rule::Int { default: 16 }, Swept, Engine, EngineScheduler, STABLE,
-        "cap on one multi-stream verify's rows (16 = `ROW_INVARIANT_MAX_T`, the row-invariant maximum); a larger value is clamped to 16",
+        "cap on one multi-stream verify's rows (16 = `ROW_INVARIANT_MAX_T`, the row-invariant maximum); a larger value is clamped to 16. Multi-stream speculation runs only when this cap leaves at least 4 rows beyond one per sequence (#147)",
         values = "1..16"),
     knob!("TENYAK_TOKCACHE_MB", Integer, "64", Rule::Int { default: 64 }, Config, Engine, Serve, STABLE,
         "`tenyak-serve` keeps the token ids of chat segments already encoded (text plus ids, cleared when full), so a later turn encodes only what is new: ~20 ms → under 1 ms at 64k tokens; `0` turns it off",
