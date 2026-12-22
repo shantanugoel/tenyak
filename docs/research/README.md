@@ -170,7 +170,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Per-expert partial residency (VMM slices) | **adopted**: cold first token ~2.4 s | 3393d1d |
 | Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16). `tools/coldboot-repeat` had set 12 threads and a 48-shard read-ahead window; it now runs the defaults, 16 and 24, and staged promotion never used the window | 7b9fb5b; old: `crates/tenyak-model/src/store.rs` |
 | Fuse Inkling attention projections at load | **adopted**: +0.89 GiB headroom | #133 |
-| Runtime memory ledger (plan vs driver vs host) | **adopted**: names planned and driver bytes; 0.75–1.8 GiB still unattributed on long runs (#208); calibrated one reserve | #114 |
+| Runtime memory ledger (plan vs driver vs host) | **adopted**: names planned and driver bytes; #208 attributed the steady residual within 0.5 GiB (no measured cross-process driver retention; double-count fix plus reclaimable counters) and kept the calibrated reserve | #114, #208 |
 | Per-slot KV floor inside the pooled cache | **adopted**: `--kv-slot-floor N` keeps per-slot floors under a shared budget | #136 |
 | Pooled KV live-memory growth guard | **adopted**: releases idle pages under 8 GiB, refuses growth under 1 GiB | #185 |
 | `posix_fadvise` eviction of promoted source pages | **adopted**: memory accounting, not speed (`MADV_DONTNEED` keeps the page cache) | ec7b767 |

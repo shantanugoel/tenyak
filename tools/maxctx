@@ -155,6 +155,10 @@ def kill_exceeded(avail_bytes, kill_gib):
 
 
 def r_boot(start_bytes, min_bytes, slab_at_min_bytes, required_peak_bytes):
+    # Deliberately the whole-machine MemAvailable draw: the boot guard admits
+    # against live whole-machine MemAvailable too (#208).  Driver allocations
+    # are not retained across processes; start dependence is host background
+    # drift, not reuse, and a normalized start would omit admission risk.
     return start_bytes - min_bytes - slab_at_min_bytes - required_peak_bytes
 
 

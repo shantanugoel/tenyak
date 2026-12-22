@@ -77,6 +77,10 @@ struct Snap {
     anon_pages: u64,
     slab: u64,
     page_tables: u64,
+    active_file: Option<u64>,
+    inactive_file: Option<u64>,
+    k_reclaimable: Option<u64>,
+    s_reclaimable: Option<u64>,
     unevictable: u64,
     mlocked: u64,
     rss_anon: u64,
@@ -342,6 +346,10 @@ fn snap_now() -> Snap {
                 "AnonPages:" => s.anon_pages = b,
                 "SUnreclaim:" => s.slab = b,
                 "PageTables:" => s.page_tables = b,
+                "Active(file):" => s.active_file = Some(b),
+                "Inactive(file):" => s.inactive_file = Some(b),
+                "KReclaimable:" => s.k_reclaimable = Some(b),
+                "SReclaimable:" => s.s_reclaimable = Some(b),
                 "Unevictable:" => s.unevictable = b,
                 "Mlocked:" => s.mlocked = b,
                 _ => {}
@@ -409,6 +417,32 @@ fn mark_of<'a>(marks: &'a [Mark], name: &str) -> Option<&'a Mark> {
     marks.iter().find(|m| m.name == name)
 }
 
+/// Signed delta of reclaimable file cache over `base -> now`.  Linux counts
+/// `Active(file) + Inactive(file)` in `MemAvailable`; older/partial snapshots
+/// fall back to `Cached - Shmem` for both endpoints so a missing counter at
+/// one endpoint cannot manufacture a mixed-source delta.
+fn file_reclaimable_delta(base: &Snap, now: &Snap) -> i64 {
+    if let (Some(ba), Some(bi), Some(na), Some(ni)) =
+        (base.active_file, base.inactive_file, now.active_file, now.inactive_file)
+    {
+        return (na as i64 + ni as i64) - (ba as i64 + bi as i64);
+    }
+    (now.cached as i64 - now.shmem as i64) - (base.cached as i64 - base.shmem as i64)
+}
+
+/// Signed delta of kernel-reclaimable memory.  `KReclaimable` is preferred
+/// when both endpoints have it; otherwise both use `SReclaimable`.  If only
+/// one endpoint has a counter the delta is zero rather than mixed.
+fn kernel_reclaimable_delta(base: &Snap, now: &Snap) -> i64 {
+    if let (Some(b), Some(n)) = (base.k_reclaimable, now.k_reclaimable) {
+        return n as i64 - b as i64;
+    }
+    if let (Some(b), Some(n)) = (base.s_reclaimable, now.s_reclaimable) {
+        return n as i64 - b as i64;
+    }
+    0
+}
+
 /// Build the runtime ledger table rows `(component, bytes, source)` for
 /// `stage`.  Pure over the ledger state and a supplied "now" snapshot, so the
 /// attribution arithmetic is unit-tested without procfs or CUDA.
@@ -457,20 +491,27 @@ fn build_rows(
     };
     let tracked_used = -tracked_since_base;
     let untracked_driver = driver_used - tracked_used;
-    // The GB10 spike (issue #114) showed `cudaMemGetInfo` free and
-    // MemAvailable move together on this unified-memory box, and that
-    // `cudaMallocHost` pages move the driver free value while RssAnon stays
-    // put, so pinned pages are already attributed through their requested and
-    // driver rows and must not be subtracted from RssAnon again.  Host anon is
-    // the process RSS growth; page cache and kernel memory are `/proc` deltas
-    // from the same start mark.  Kernel memory is unreclaimable slab plus page
-    // tables: reclaimable slab is counted in MemAvailable, so using `Slab:`
-    // would double-count the draw.
-    let host_anon = now.rss_anon as i64 - start.snap.rss_anon as i64;
-    let page_cache = (now.cached as i64 - start.snap.cached as i64)
-        - (now.shmem as i64 - start.snap.shmem as i64);
-    let kernel_mem = (now.slab as i64 - start.snap.slab as i64)
-        + (now.page_tables as i64 - start.snap.page_tables as i64);
+    // On GB10 `cudaMemGetInfo` free equals `/proc/meminfo` MemFree
+    // byte-for-byte, so `driver_used` is the whole-machine MemFree drop after
+    // `driver_base`.  Post-context MemAvailable is approximately MemFree plus
+    // reclaimable file LRU plus `KReclaimable` (minus the low watermarks), so
+    // the post-context draw is `driver_used - reclaimable deltas`.  The
+    // reclaimable deltas start at `driver_base` because `context_init`
+    // already carries the full MemAvailable draw from `process_start` to
+    // `driver_base`; using `process_start` here would count pre-context cache
+    // changes twice.
+    //
+    // `untracked_driver = driver_used - tracked_used` already contains host
+    // anon growth, unreclaimable kernel/page-table growth and any other
+    // concurrent system-wide MemFree change.  `host_anon` and `kernel_mem`
+    // are diagnostic rows, not additive terms; adding them would double-count
+    // the draw (issue #208).  Pinned pages are likewise already in their
+    // requested/driver rows, so they are not subtracted from RssAnon again.
+    let host_anon = now.rss_anon as i64 - driver_base.snap.rss_anon as i64;
+    let page_cache = file_reclaimable_delta(&driver_base.snap, &now);
+    let kernel_reclaimable = kernel_reclaimable_delta(&driver_base.snap, &now);
+    let kernel_mem = (now.slab as i64 - driver_base.snap.slab as i64)
+        + (now.page_tables as i64 - driver_base.snap.page_tables as i64);
     let draw = start.snap.mem_available as i64 - now.mem_available as i64;
     let mut slack_by: BTreeMap<&'static str, i64> = BTreeMap::new();
     for owner in plan_by.keys().chain(req_by.keys()).chain(driver_by.keys()) {
@@ -480,15 +521,14 @@ fn build_rows(
     }
     let slack_total: i64 = slack_by.values().sum();
     let gap = draw - plan_total as i64;
-    // MemAvailable gains what the page cache gained, so the page-cache delta
-    // enters with a minus sign when explaining the draw.
+    // MemAvailable gains what reclaimable file/kernel pages gain, so their
+    // deltas enter with a minus sign when explaining the draw.
     let draw_est = context_init
         + requested_total as i64
         + slack_total
         + untracked_driver
-        + host_anon
-        + kernel_mem
-        - page_cache;
+        - page_cache
+        - kernel_reclaimable;
     let unattributed = draw - draw_est;
 
     let mut out: Vec<(String, i64, &'static str)> = Vec::new();
@@ -514,6 +554,7 @@ fn build_rows(
     out.push(("untracked_driver".into(), untracked_driver, "marks"));
     out.push(("host_anon".into(), host_anon, "host"));
     out.push(("page_cache".into(), page_cache, "host"));
+    out.push(("kernel_reclaimable".into(), kernel_reclaimable, "kernel"));
     out.push(("kernel_mem".into(), kernel_mem, "kernel"));
     out.push(("gap".into(), gap, "derived"));
     out.push(("unattributed".into(), unattributed, "derived"));
@@ -557,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn table_attribution_does_not_cancel_and_tags_stage() {
+    fn table_attribution_does_not_double_count_host_or_kernel() {
         let marks = vec![
             Mark { name: "process_start", seq: 0, snap: snap(1000, 100, 200, 10, 20, 5), driver_free: None },
             Mark { name: "cuda_init", seq: 0, snap: snap(900, 100, 200, 10, 20, 5), driver_free: Some(800) },
@@ -566,7 +607,7 @@ mod tests {
             Record {
                 ptr: 1,
                 requested: 200,
-                driver_delta: -220,
+                driver_delta: -200,
                 backing: Backing::Device,
                 owner: "qwen4 state",
                 seq: 1,
@@ -575,35 +616,133 @@ mod tests {
             Record {
                 ptr: 2,
                 requested: 50,
-                driver_delta: -60,
+                driver_delta: -50,
                 backing: Backing::Map,
                 owner: "prefix cache",
                 seq: 2,
                 live: true,
             },
         ];
-        let now = snap(600, 130, 210, 10, 25, 7);
-        let rows = build_rows(&records, &marks, &[("qwen4 state", 200)], now, Some(520));
+        // Free drop 287 = tracked 250 + host anon 30 + kernel/page-table 7.
+        // MemAvailable drop from 900 to 623 also includes +10 file cache.
+        let now = snap(623, 130, 210, 10, 25, 7);
+        let rows = build_rows(&records, &marks, &[("qwen4 state", 200)], now, Some(513));
         let get = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
         assert_eq!(get("cuda_context_init"), Some(100));
-        assert_eq!(get("untracked_driver"), Some(0));
+        assert_eq!(get("untracked_driver"), Some(37));
         assert_eq!(get("host_anon"), Some(30));
         assert_eq!(get("page_cache"), Some(10));
+        assert_eq!(get("kernel_reclaimable"), Some(0));
         assert_eq!(get("kernel_mem"), Some(7));
-        assert_eq!(get("gap"), Some(200));
-        // draw = 400; est = 100 + 250 + 30 + 30 + 0 + 7 - 10 = 407
-        assert_eq!(get("unattributed"), Some(-7));
-        // changing a host component must move unattributed, not vanish into untracked_driver
-        let mut now2 = now;
-        now2.rss_anon += 50;
-        let rows2 = build_rows(&records, &marks, &[("qwen4 state", 200)], now2, Some(520));
-        let get2 = |name: &str| rows2.iter().find(|r| r.0 == name).map(|r| r.1);
-        assert_eq!(get2("untracked_driver"), Some(0));
-        assert_eq!(get2("host_anon"), Some(80));
-        assert_eq!(get2("unattributed"), Some(-57));
+        assert_eq!(get("gap"), Some(177));
+        // draw = 377; est = 100 + 250 + 37 - 10 = 377.  host_anon and
+        // kernel_mem are already inside untracked_driver, so they are not
+        // added a second time.
+        assert_eq!(get("unattributed"), Some(0));
         // stage is on every formatted line and negative bytes survive
         let line = format_row("steady", "unattributed", -7, "derived");
         assert_eq!(line, "[memledger] stage=steady component=unattributed bytes=-7 source=derived");
+    }
+
+    #[test]
+    fn pre_context_reclaimable_uses_driver_base_and_fallback_mark() {
+        let start = snap(1000, 100, 200, 10, 20, 5);
+        // `cuda_init` has no driver free value: driver_base must fall through to
+        // the first later mark that has one, and context_init covers start to it.
+        let cuda_init = snap(900, 100, 150, 10, 20, 5);
+        let mut base = snap(800, 100, 150, 10, 20, 5);
+        base.active_file = Some(100);
+        base.inactive_file = Some(50);
+        base.k_reclaimable = Some(30);
+        base.s_reclaimable = Some(10);
+        let marks = vec![
+            Mark { name: "process_start", seq: 0, snap: start, driver_free: None },
+            Mark { name: "cuda_init", seq: 0, snap: cuda_init, driver_free: None },
+            Mark { name: "engine_built", seq: 0, snap: base, driver_free: Some(700) },
+        ];
+        let mut now = snap(660, 100, 160, 10, 25, 7);
+        now.active_file = Some(80);
+        now.inactive_file = Some(40);
+        now.k_reclaimable = Some(20);
+        now.s_reclaimable = Some(10);
+        let rows = build_rows(&[], &marks, &[], now, Some(600));
+        let get = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+        assert_eq!(get("cuda_context_init"), Some(200));
+        assert_eq!(get("untracked_driver"), Some(100));
+        // Deltas are from engine_built, not process_start; negative means the
+        // reclaimable pools shrank and therefore add to the draw.
+        assert_eq!(get("page_cache"), Some(-30));
+        assert_eq!(get("kernel_reclaimable"), Some(-10));
+        assert_eq!(get("unattributed"), Some(0));
+    }
+
+    #[test]
+    fn reclaimable_counter_choice_and_missing_endpoints() {
+        let mut base = Snap::default();
+        let mut now = Snap::default();
+
+        // Active(file)+Inactive(file) takes precedence over Cached-Shmem.
+        base.active_file = Some(100);
+        base.inactive_file = Some(50);
+        base.cached = 200;
+        base.shmem = 10;
+        now.active_file = Some(80);
+        now.inactive_file = Some(40);
+        now.cached = 190;
+        now.shmem = 10;
+        assert_eq!(file_reclaimable_delta(&base, &now), -30);
+        // Missing at one endpoint falls back for both endpoints, not mixed.
+        now.active_file = None;
+        assert_eq!(file_reclaimable_delta(&base, &now), -10);
+
+        // KReclaimable takes precedence when both endpoints have it.
+        base.k_reclaimable = Some(100);
+        base.s_reclaimable = Some(40);
+        now.k_reclaimable = Some(80);
+        now.s_reclaimable = Some(35);
+        assert_eq!(kernel_reclaimable_delta(&base, &now), -20);
+        // Missing K at one endpoint falls back to S on both.
+        now.k_reclaimable = None;
+        assert_eq!(kernel_reclaimable_delta(&base, &now), -5);
+        // Missing both sources at one endpoint produces no delta.
+        now.s_reclaimable = None;
+        assert_eq!(kernel_reclaimable_delta(&base, &now), 0);
+        // Positive deltas preserve signs too.
+        base.k_reclaimable = Some(80);
+        now.k_reclaimable = Some(100);
+        base.s_reclaimable = None;
+        now.s_reclaimable = None;
+        assert_eq!(kernel_reclaimable_delta(&base, &now), 20);
+        base.active_file = Some(20);
+        base.inactive_file = Some(30);
+        now.active_file = Some(50);
+        now.inactive_file = Some(40);
+        assert_eq!(file_reclaimable_delta(&base, &now), 40);
+    }
+
+    #[test]
+    fn negative_owner_slack_is_offset_by_reclaimable_eviction() {
+        let marks = vec![
+            Mark { name: "process_start", seq: 0, snap: snap(1000, 100, 100, 0, 0, 0), driver_free: None },
+            Mark { name: "cuda_init", seq: 0, snap: snap(1000, 100, 100, 0, 0, 0), driver_free: Some(1000) },
+        ];
+        let records = vec![Record {
+            ptr: 4,
+            requested: 100,
+            driver_delta: -60,
+            backing: Backing::Map,
+            owner: "qwen4 state",
+            seq: 1,
+            live: true,
+        }];
+        // Free drop 60 because 40 came from file cache; MemAvailable drops 100.
+        let now = snap(900, 100, 60, 0, 0, 0);
+        let rows = build_rows(&records, &marks, &[("qwen4 state", 100)], now, Some(940));
+        let get = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+        assert_eq!(get("slack/qwen4 state"), Some(-40));
+        assert_eq!(get("page_cache"), Some(-40));
+        assert_eq!(get("untracked_driver"), Some(0));
+        assert_eq!(get("unattributed"), Some(0));
     }
 
     #[test]
