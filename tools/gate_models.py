@@ -62,7 +62,7 @@ PERF_FAIL = ("FAIL", "REGRESSION", "IMPROVED (A/B)")
 _TOP = {"version", "model_order", "perf_order", "prompt_sets", "ab_prompt_sets", "fixtures", "drafters", "tiny",
         "oracles", "models", "presets", "mixed"}
 _MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
-               "stages", "exact_stage", "sets", "prompt_source", "prompt_files", "mixed_agents",
+               "no_preset", "stages", "exact_stage", "sets", "prompt_source", "prompt_files", "mixed_agents",
                "drafters", "kv_dtypes", "kv_rows",
                "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
 _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
@@ -342,10 +342,19 @@ def _validate(raw):
     presets = _table(raw.get("presets"), "presets")
     for pid, p in presets.items():
         catalog["presets"][pid] = _preset(pid, p, catalog, ids)
-    if sorted(catalog["presets"]) != sorted(order):
-        _err("presets", f"every model needs exactly one preset: {sorted(order)} vs {sorted(catalog['presets'])}")
+    no_preset = {mid for mid in order if catalog["models"][mid]["no_preset"]}
+    conflict = sorted(no_preset & set(catalog["presets"]))
+    if conflict:
+        _err(f"presets.{conflict[0]}",
+             f"{conflict[0]} is marked no_preset and must not have a preset")
+    expected = sorted(set(order) - no_preset)
+    if sorted(catalog["presets"]) != expected:
+        _err("presets", "every model needs exactly one preset unless it is marked no_preset = true: "
+             f"{expected} vs {sorted(catalog['presets'])}")
     seen = {}
     for mid in order:
+        if catalog["models"][mid]["no_preset"]:
+            continue
         for k in speed_keys(catalog, mid) + boot_keys(catalog, mid):
             if k in seen:
                 _err(f"models.{mid}", f"metric {k} is already owned by {seen[k]}")
@@ -409,6 +418,7 @@ def _model(mid, m, catalog):
            "primary": _bool(m["primary"], f"{key}.primary"),
            "optional": _bool(m["optional"], f"{key}.optional"),
            "quantized": _bool(m["quantized"], f"{key}.quantized"),
+           "no_preset": _bool(m.get("no_preset", False), f"{key}.no_preset"),
            "prompt_source": _str(m["prompt_source"], f"{key}.prompt_source"),
            "kv_rows": _strlist(m["kv_rows"], f"{key}.kv_rows", nonempty=False)}
     if out["prefix"] and not PREFIX_RE.match(out["prefix"]):
@@ -527,6 +537,8 @@ def _cross(catalog):
         _err("perf_order", f"the primary checkpoint {p} is measured first, not {catalog['perf_order'][0]}")
     if models[p]["optional"]:
         _err(f"models.{p}.optional", "the primary checkpoint cannot be optional")
+    if models[p]["no_preset"]:
+        _err(f"models.{p}.no_preset", "the primary checkpoint needs a preset")
     if models[p]["prefix"]:
         _err(f"models.{p}.prefix", f"the primary checkpoint's metrics are unprefixed, not {models[p]['prefix']!r}")
     if not [dt for dt in models[p]["kv_dtypes"] if dt != "bf16"]:
@@ -546,6 +558,8 @@ def _cross(catalog):
         if m["prefix"] in prefixes:
             _err(f"{key}.prefix", f"{m['prefix']!r} is already used by {prefixes[m['prefix']]}")
         prefixes[m["prefix"]] = mid
+        if m["no_preset"] and "perf" in m["stages"]:
+            _err(f"{key}.no_preset", "a model without a preset cannot declare the perf stage")
         if m["optional"]:
             if m["exact_stage"] in exact_stages:
                 _err(f"{key}.exact_stage", f"stage {m['exact_stage']!r} is already the optional stage of "
@@ -698,6 +712,8 @@ def _preset(pid, p, catalog, ids):
 # ---- derived keys --------------------------------------------------------
 def speed_keys(catalog, mid):
     """The preset's declared speed metrics for `mid` (decode, prefill, ctxbench extras, multibench, mixed load)."""
+    if catalog["models"][mid].get("no_preset"):
+        return []
     p = catalog["presets"][mid]
     extra = [k for e in p.get("ctxbench_extra", []) for k in (e["decode"], e["prefill"])]
     return list(p["decode"]) + list(p["prefill"]) + extra + list(p["multibench"]) + list(p["mixed"])
@@ -719,19 +735,23 @@ def mixed_tol(catalog):
 
 def boot_keys(catalog, mid):
     """The three boot metrics perf measures for `mid` (not declared by the preset)."""
+    if catalog["models"][mid].get("no_preset"):
+        return []
     pre = catalog["models"][mid]["prefix"]
     return [f"{pre}cold_first_s", f"{pre}cold_resident_s", f"{pre}warm_first_s"]
 
 
 def quantized_dtypes(catalog):
-    """Every quantised KV format any model publishes, in the canonical order."""
-    have = {dt for mid in catalog["model_order"] for dt in catalog["models"][mid]["kv_dtypes"]}
+    """Every quantised KV format any published model uses, in the canonical order."""
+    have = {dt for mid in catalog["model_order"] for dt in catalog["models"][mid]["kv_dtypes"]
+            if not catalog["models"][mid].get("no_preset")}
     return [dt for dt in KV_DTYPES if dt in have and dt != "bf16"]
 
 
 def set_names(catalog):
-    """Every prompt set a model uses, from the most streams to the fewest."""
-    have = {s for mid in catalog["model_order"] for s in catalog["models"][mid]["sets"]}
+    """Every prompt set a published model uses, from the most streams to the fewest."""
+    have = {s for mid in catalog["model_order"] for s in catalog["models"][mid]["sets"]
+            if not catalog["models"][mid].get("no_preset")}
     return sorted(have, key=lambda s: -int(SET_RE.match(s).group(1)))
 
 
@@ -758,6 +778,8 @@ def required_paths(catalog):
     if mx:
         out.append(mx["long"])
         for m in catalog["models"].values():
+            if m.get("no_preset"):
+                continue
             agents = m.get("mixed_agents", mx["agents"])
             out += agents
             if m["prompt_source"] == "json":  # re-tokenized from the .json
@@ -853,9 +875,11 @@ def matrix_rows(catalog):
     selected, a checkpoint that is absent, a set that was not run or a result."""
     models, order = catalog["models"], catalog["model_order"]
     qdts, sets = quantized_dtypes(catalog), set_names(catalog)
-    # the quantised KV formats each tiny fixture family runs under, from the manifest
+    # the quantised KV formats each published tiny fixture family runs under, from
+    # the manifest (presetless trials do not add evidence requirements)
     tiny_q = {fam: [dt for dt in KV_DTYPES if dt != "bf16"
-                    and any(dt in m["kv_dtypes"] for m in models.values() if m["tiny"] == fam)]
+                    and any(dt in m["kv_dtypes"] for m in models.values()
+                            if m["tiny"] == fam and not m.get("no_preset"))]
               for fam in catalog["tiny"]}
     rows = []
 
@@ -1191,7 +1215,13 @@ def matrix_rows(catalog):
                              ("perf.boot_cold_first", "perf · cold start, first token", "cold_first_s"),
                              ("perf.boot_cold_resident", "perf · cold start, fully resident", "cold_resident_s"),
                              ("perf.boot_warm_first", "perf · warm start (holder)", "warm_first_s")):
-        add(rid, label, {mid: {"evidence": [_m(models[mid]["prefix"] + name)], "na": None} for mid in order})
+        cells = {}
+        for mid in order:
+            if models[mid]["no_preset"]:
+                cells[mid] = {"evidence": [], "na": "no preset"}
+            else:
+                cells[mid] = {"evidence": [_m(models[mid]["prefix"] + name)], "na": None}
+        add(rid, label, cells)
     presets_now = catalog.get("presets", {})
     extra_names = sorted({e["name"] for p in presets_now.values() for e in p.get("ctxbench_extra", [])})
     for name in extra_names:
@@ -1200,7 +1230,9 @@ def matrix_rows(catalog):
             cells = {}
             for mid in order:
                 p = presets_now.get(mid)
-                if p and any(e["name"] == name for e in p.get("ctxbench_extra", [])):
+                if models[mid]["no_preset"]:
+                    cells[mid] = {"evidence": [], "na": "no preset"}
+                elif p and any(e["name"] == name for e in p.get("ctxbench_extra", [])):
                     cells[mid] = {"evidence": [_m(f"{models[mid]['prefix']}{kind}_{name}_{suffix}")], "na": None}
                 else:
                     cells[mid] = {"evidence": [], "na": f"no {name} ctxbench row in this preset"}
@@ -1209,6 +1241,9 @@ def matrix_rows(catalog):
         cells = {}
         for mid in order:
             m = models[mid]
+            if m["no_preset"]:
+                cells[mid] = {"evidence": [], "na": "no preset"}
+                continue
             ev = [_m(f"{m['prefix']}multi_{s}_{d}_tps") for d in m["drafters"]] if s in m["sets"] else []
             cells[mid] = {"evidence": ev, "na": None}
         add(f"perf.multi.{s}", f"perf · multibench {s}", cells, key="set")
@@ -1216,7 +1251,8 @@ def matrix_rows(catalog):
     # the row list before the presets are parsed (it only needs the IDs), so an absent
     # preset contributes no evidence here.
     presets = catalog.get("presets", {})
-    mixed_cells = {mid: {"evidence": [_m(k) for k in presets.get(mid, {}).get("mixed", [])], "na": None}
+    mixed_cells = {mid: ({"evidence": [], "na": "no preset"} if models[mid]["no_preset"] else
+                        {"evidence": [_m(k) for k in presets.get(mid, {}).get("mixed", [])], "na": None})
                    for mid in order}
     primary = next(mid for mid in order if models[mid]["primary"])
     gated = presets.get(primary, {}).get("mixed", [])
@@ -1241,8 +1277,8 @@ def _shared_label(row, models, order):
     family or a kernel set), not once per checkpoint."""
     if row["_key"] not in ("tiny", "arch"):
         return row["label"]
-    for arch in {models[mid]["arch"] for mid in order}:
-        group = [mid for mid in order if models[mid]["arch"] == arch]
+    for arch in {models[mid]["arch"] for mid in order if not models[mid].get("no_preset")}:
+        group = [mid for mid in order if models[mid]["arch"] == arch and not models[mid].get("no_preset")]
         if len(group) < 2:
             continue
         evs = [row["cells"][mid]["evidence"] for mid in group]

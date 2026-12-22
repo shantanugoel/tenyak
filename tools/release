@@ -495,7 +495,8 @@ def build_report(root, args):
 
     # quality failures (matrix cells)
     preset_sections = {}
-    perf_models = [mid for mid in catalog["model_order"] if "perf" in catalog["models"][mid]["stages"]]
+    perf_models = [mid for mid in catalog["model_order"]
+                   if "perf" in catalog["models"][mid]["stages"] and mid in catalog["presets"]]
     for pid in perf_models:
         preset = catalog["presets"][pid]
         model = catalog["models"][pid]
@@ -697,10 +698,10 @@ def build_report(root, args):
     skipped = [
         f"{mid} ({catalog['models'][mid]['label']})"
         for mid in catalog["model_order"]
-        if "perf" not in catalog["models"][mid]["stages"]
+        if "perf" not in catalog["models"][mid]["stages"] or mid not in catalog["presets"]
     ]
     if skipped:
-        print("skipping models with no perf stage: " + ", ".join(skipped))
+        print("skipping models with no preset or no perf stage: " + ", ".join(skipped))
     verdict = "FAIL" if failures else "PASS"
     out = {
         "version": version,

@@ -861,13 +861,18 @@ def _project(c):
 
     by_prefix = {models[mid]["prefix"]: (models[mid]["path"], sets_of(mid), drafters_of(mid)) for mid in order}
     multi_keys = {f"{models[mid]['prefix']}multi_{s}_{d}_tps": (models[mid]["prefix"], s, d)
-                  for mid in order for s in models[mid]["sets"] for d in models[mid]["drafters"]}
+                  for mid in order if mid in presets
+                  for s in models[mid]["sets"] for d in models[mid]["drafters"]}
     # the mixed-load row (#105): the one workload, the metrics each preset gates, their
     # tolerances and the drafter the server's `--drafter auto` would run for the checkpoint
     need("mixed" in c, "mixed", "the gate's mixed-load row needs it")
     mixed = c["mixed"]
     mixed_keys, mixed_engine, mixed_agents = {}, {}, {}
     for mid in order:
+        if mid not in presets:
+            need(models[mid].get("no_preset"), f"presets.{mid}",
+                 "the gate's mixed-load row needs this preset (or no_preset = true)")
+            continue
         for f in ("mixed", "mixed_drafter", "mixed_tol_pct"):
             need(f in presets[mid], f"presets.{mid}.{f}", "the gate's mixed-load row needs it")
         pre = models[mid]["prefix"]
@@ -890,7 +895,8 @@ def _project(c):
     need("4x" in models[ink_mid]["sets"], f"models.{ink_mid}.sets",
          "the gate's Inkling KV rows run a 4-stream multibench")
     # a variant's own metrics never collide with the checkpoint it is a variant of
-    prefixes = sorted((models[mid]["prefix"] for mid in order if models[mid]["prefix"]), key=len, reverse=True)
+    prefixes = sorted((models[mid]["prefix"] for mid in order
+                       if models[mid]["prefix"] and mid in presets), key=len, reverse=True)
     return {
         "MODEL": models[primary]["path"],
         "FP8_MODEL": models[fp8_mid]["path"],
@@ -1581,7 +1587,8 @@ NEEDS = {
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache", DFLASH, MIXED["long"]]
             + sorted({p for a in _P["MIXED_AGENTS"].values() for p in a})
-            + sorted({p.removesuffix(".ids") + ".json" for mid, m in CATALOG["models"].items() if m["prompt_source"] == "json"
+            + sorted({p.removesuffix(".ids") + ".json" for mid, m in CATALOG["models"].items()
+                      if m["prompt_source"] == "json" and not m["no_preset"]
                       for p in _P["MIXED_AGENTS"][m["prefix"]] if p.endswith(".ids")}),
     "fp8": [FP8_MODEL, MODEL, DFLASH, FIX["essay_ids"]] + sorted({p for s in SETS.values() for p in s})
            + sorted(FILE_TEST["fp8"]),
@@ -3834,7 +3841,7 @@ class Gate:
         for mid in CATALOG["perf_order"]:
             m = CATALOG["models"][mid]
             pre, path = m["prefix"], m["path"]
-            if "perf" not in m["stages"]:
+            if "perf" not in m["stages"] or mid not in CATALOG["presets"]:
                 continue
             if m["optional"] and m["exact_stage"] not in self.stages and not any(k.startswith(pre) for k in which or []):
                 continue
@@ -4134,7 +4141,7 @@ class Gate:
         if not merge:
             # a checkpoint absent from this run keeps its recorded metrics
             gone = tuple(CATALOG["models"][mid]["prefix"] for mid in CATALOG["model_order"]
-                         if CATALOG["models"][mid]["optional"]
+                         if mid in CATALOG["presets"] and CATALOG["models"][mid]["optional"]
                          and CATALOG["models"][mid]["exact_stage"] not in self.stages)
             metrics = {k: v for k, v in self.baseline.get("metrics", {}).items() if k.startswith(gone)} if gone else {}
         for k, v in sorted(self.metrics.items()):
@@ -4149,7 +4156,8 @@ class Gate:
                 metrics[k]["commit"] = head
         metrics = dict(sorted(metrics.items()))
         prefixed = " or ".join(f"{m['prefix']} ({m['path']})" for mid in CATALOG["model_order"]
-                               for m in (CATALOG["models"][mid],) if m["prefix"])
+                               for m in (CATALOG["models"][mid],)
+                               if m["prefix"] and mid in CATALOG["presets"])
         data = {"commit": self.baseline.get("commit", head) if merge else head,
                 "dirty": self.baseline.get("dirty", dirty) if merge else dirty,
                 "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
