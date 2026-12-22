@@ -13,6 +13,10 @@
   "inkling|published|code|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -39,6 +43,10 @@
   "inkling|published|code|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -65,6 +73,12 @@
   "inkling|published|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -93,6 +107,12 @@
   "inkling|published|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -121,6 +141,12 @@
   "inkling|published|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -149,6 +175,12 @@
   "inkling|published|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -177,6 +209,12 @@
   "inkling|published|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -205,6 +243,12 @@
   "inkling|published|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -233,6 +277,10 @@
   "inkling|published|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -261,6 +309,10 @@
   "inkling|published|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -289,6 +341,12 @@
   "inkling|published|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -317,6 +375,12 @@
   "inkling|published|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -345,6 +409,12 @@
   "inkling|published|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -373,6 +443,12 @@
   "inkling|published|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -401,6 +477,12 @@
   "inkling|published|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -429,6 +511,12 @@
   "inkling|published|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -457,6 +545,12 @@
   "inkling|published|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -485,6 +579,12 @@
   "inkling|published|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -513,6 +613,12 @@
   "inkling|published|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -541,6 +647,12 @@
   "inkling|published|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -569,6 +681,12 @@
   "inkling|published|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -597,6 +715,12 @@
   "inkling|published|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -625,6 +749,12 @@
   "inkling|published|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -653,6 +783,12 @@
   "inkling|published|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -681,6 +817,12 @@
   "inkling|published|max_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain",
+    "fp8/dspark",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -714,6 +856,10 @@
   "inkling|published|mixed_load|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -740,6 +886,10 @@
   "inkling|published|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -766,6 +916,10 @@
   "inkling|published|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -792,6 +946,10 @@
   "inkling|published|prose|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -818,6 +976,10 @@
   "inkling|published|prose|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -844,6 +1006,10 @@
   "inkling|published|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -870,6 +1036,10 @@
   "inkling|published|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -896,6 +1066,10 @@
   "inkling|published|structured_output|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -922,6 +1096,10 @@
   "inkling|published|structured_output|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -953,6 +1131,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -977,6 +1156,10 @@
   "inkling|regression|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "fp8/dspark"
+   ],
    "missing_drafters": [
     "dspark"
    ],
@@ -1003,6 +1186,10 @@
   "inkling|regression|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "fp8/dspark"
+   ],
    "missing_drafters": [
     "dspark"
    ],
@@ -1032,6 +1219,10 @@
   "inkling|regression|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "fp8/dspark"
+   ],
    "missing_drafters": [
     "dspark"
    ],
@@ -1058,6 +1249,10 @@
   "inkling|regression|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "fp8/dspark"
+   ],
    "missing_drafters": [
     "dspark"
    ],
@@ -1093,6 +1288,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -1117,6 +1313,10 @@
   "inkling|regression|gate_prompt_set|short|2": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -1152,6 +1352,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -1176,6 +1377,10 @@
   "inkling|regression|legacy_synthetic_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1205,6 +1410,10 @@
   "inkling|regression|legacy_synthetic_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1231,6 +1440,10 @@
   "inkling|regression|legacy_synthetic_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1260,6 +1473,10 @@
   "inkling|regression|legacy_synthetic_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1286,6 +1503,10 @@
   "inkling|regression|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1312,6 +1533,10 @@
   "inkling|regression|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1338,6 +1563,9 @@
   "inkling|regression|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1364,6 +1592,9 @@
   "inkling|regression|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1390,6 +1621,10 @@
   "inkling|regression|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1416,6 +1651,10 @@
   "inkling|regression|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1442,6 +1681,10 @@
   "inkling|regression|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1468,6 +1711,10 @@
   "inkling|regression|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1494,6 +1741,10 @@
   "inkling|regression|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1520,6 +1771,10 @@
   "inkling|regression|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1546,6 +1801,10 @@
   "inkling|regression|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1572,6 +1831,10 @@
   "inkling|regression|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1598,6 +1861,10 @@
   "inkling|regression|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1624,6 +1891,10 @@
   "inkling|regression|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1650,6 +1921,10 @@
   "inkling|regression|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1676,6 +1951,10 @@
   "inkling|regression|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1702,6 +1981,10 @@
   "inkling|regression|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1728,6 +2011,10 @@
   "inkling|regression|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -1759,6 +2046,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -1783,6 +2071,10 @@
   "inkling|regression|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -1809,6 +2101,10 @@
   "inkling|regression|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -1835,6 +2131,10 @@
   "inkling|regression|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -1863,6 +2163,10 @@
   "inkling|regression|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dspark",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dspark",
     "plain"
@@ -1901,6 +2205,10 @@
   "nemochonk|published|code|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -1927,6 +2235,10 @@
   "nemochonk|published|code|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -1953,6 +2265,12 @@
   "nemochonk|published|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -1981,6 +2299,12 @@
   "nemochonk|published|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2009,6 +2333,12 @@
   "nemochonk|published|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2037,6 +2367,12 @@
   "nemochonk|published|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2065,6 +2401,12 @@
   "nemochonk|published|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2093,6 +2435,12 @@
   "nemochonk|published|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2121,6 +2469,10 @@
   "nemochonk|published|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2149,6 +2501,10 @@
   "nemochonk|published|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2177,6 +2533,12 @@
   "nemochonk|published|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2205,6 +2567,12 @@
   "nemochonk|published|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2233,6 +2601,12 @@
   "nemochonk|published|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2261,6 +2635,12 @@
   "nemochonk|published|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2289,6 +2669,12 @@
   "nemochonk|published|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2317,6 +2703,12 @@
   "nemochonk|published|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2345,6 +2737,12 @@
   "nemochonk|published|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2373,6 +2771,12 @@
   "nemochonk|published|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2401,6 +2805,12 @@
   "nemochonk|published|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2429,6 +2839,12 @@
   "nemochonk|published|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2457,6 +2873,12 @@
   "nemochonk|published|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2485,6 +2907,12 @@
   "nemochonk|published|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2513,6 +2941,12 @@
   "nemochonk|published|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2541,6 +2975,12 @@
   "nemochonk|published|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2569,6 +3009,12 @@
   "nemochonk|published|max_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "bf16/plain",
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2602,6 +3048,10 @@
   "nemochonk|published|mixed_load|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2628,6 +3078,10 @@
   "nemochonk|published|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2654,6 +3108,10 @@
   "nemochonk|published|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2680,6 +3138,10 @@
   "nemochonk|published|prose|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2706,6 +3168,10 @@
   "nemochonk|published|prose|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2732,6 +3198,10 @@
   "nemochonk|published|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2758,6 +3228,10 @@
   "nemochonk|published|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2784,6 +3258,10 @@
   "nemochonk|published|structured_output|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2810,6 +3288,10 @@
   "nemochonk|published|structured_output|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -2841,6 +3323,7 @@
      "kv": "fp8"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -2865,6 +3348,10 @@
   "nemochonk|regression|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "fp8/mtp"
+   ],
    "missing_drafters": [
     "mtp"
    ],
@@ -2891,6 +3378,10 @@
   "nemochonk|regression|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "fp8/mtp"
+   ],
    "missing_drafters": [
     "mtp"
    ],
@@ -2920,6 +3411,10 @@
   "nemochonk|regression|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "fp8/mtp"
+   ],
    "missing_drafters": [
     "mtp"
    ],
@@ -2946,6 +3441,10 @@
   "nemochonk|regression|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/mtp",
+    "fp8/mtp"
+   ],
    "missing_drafters": [
     "mtp"
    ],
@@ -2981,6 +3480,7 @@
      "kv": "fp8"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -3005,6 +3505,10 @@
   "nemochonk|regression|gate_prompt_set|short|2": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -3040,6 +3544,7 @@
      "kv": "fp8"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -3064,6 +3569,10 @@
   "nemochonk|regression|legacy_synthetic_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3093,6 +3602,10 @@
   "nemochonk|regression|legacy_synthetic_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3119,6 +3632,10 @@
   "nemochonk|regression|legacy_synthetic_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3148,6 +3665,10 @@
   "nemochonk|regression|legacy_synthetic_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3177,6 +3698,10 @@
   "nemochonk|regression|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3203,6 +3728,10 @@
   "nemochonk|regression|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3229,6 +3758,9 @@
   "nemochonk|regression|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3255,6 +3787,9 @@
   "nemochonk|regression|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3281,6 +3816,10 @@
   "nemochonk|regression|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3307,6 +3846,10 @@
   "nemochonk|regression|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3333,6 +3876,10 @@
   "nemochonk|regression|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3359,6 +3906,10 @@
   "nemochonk|regression|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3385,6 +3936,10 @@
   "nemochonk|regression|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3411,6 +3966,10 @@
   "nemochonk|regression|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3437,6 +3996,10 @@
   "nemochonk|regression|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3463,6 +4026,10 @@
   "nemochonk|regression|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3489,6 +4056,10 @@
   "nemochonk|regression|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3515,6 +4086,10 @@
   "nemochonk|regression|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3541,6 +4116,10 @@
   "nemochonk|regression|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3567,6 +4146,10 @@
   "nemochonk|regression|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3593,6 +4176,10 @@
   "nemochonk|regression|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3619,6 +4206,10 @@
   "nemochonk|regression|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -3650,6 +4241,7 @@
      "kv": "fp8"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -3674,6 +4266,10 @@
   "nemochonk|regression|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -3700,6 +4296,10 @@
   "nemochonk|regression|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -3726,6 +4326,10 @@
   "nemochonk|regression|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -3752,6 +4356,10 @@
   "nemochonk|regression|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/mtp",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "mtp",
     "plain"
@@ -3788,6 +4396,10 @@
   "qwen_bf16|published|code|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3814,6 +4426,10 @@
   "qwen_bf16|published|code|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3840,6 +4456,12 @@
   "qwen_bf16|published|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3868,6 +4490,12 @@
   "qwen_bf16|published|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3896,6 +4524,12 @@
   "qwen_bf16|published|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3924,6 +4558,12 @@
   "qwen_bf16|published|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3952,6 +4592,12 @@
   "qwen_bf16|published|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -3980,6 +4626,12 @@
   "qwen_bf16|published|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4008,10 +4660,8 @@
   "qwen_bf16|published|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
-   "missing_drafters": [
-    "dflash",
-    "plain"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
    "missing_kv": [],
    "mode": "published",
    "model": "qwen_bf16",
@@ -4033,10 +4683,8 @@
   "qwen_bf16|published|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
-   "missing_drafters": [
-    "dflash",
-    "plain"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
    "missing_kv": [],
    "mode": "published",
    "model": "qwen_bf16",
@@ -4058,6 +4706,12 @@
   "qwen_bf16|published|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4086,6 +4740,12 @@
   "qwen_bf16|published|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4114,6 +4774,12 @@
   "qwen_bf16|published|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4142,6 +4808,12 @@
   "qwen_bf16|published|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4170,6 +4842,12 @@
   "qwen_bf16|published|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4198,6 +4876,12 @@
   "qwen_bf16|published|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4226,6 +4910,10 @@
   "qwen_bf16|published|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4254,6 +4942,10 @@
   "qwen_bf16|published|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4282,6 +4974,12 @@
   "qwen_bf16|published|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4310,6 +5008,12 @@
   "qwen_bf16|published|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4338,6 +5042,12 @@
   "qwen_bf16|published|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4366,6 +5076,12 @@
   "qwen_bf16|published|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4394,6 +5110,12 @@
   "qwen_bf16|published|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4422,6 +5144,12 @@
   "qwen_bf16|published|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4450,6 +5178,12 @@
   "qwen_bf16|published|max_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4483,6 +5217,10 @@
   "qwen_bf16|published|mixed_load|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4509,6 +5247,10 @@
   "qwen_bf16|published|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4535,6 +5277,10 @@
   "qwen_bf16|published|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4561,6 +5307,10 @@
   "qwen_bf16|published|prose|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4587,6 +5337,10 @@
   "qwen_bf16|published|prose|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4613,6 +5367,10 @@
   "qwen_bf16|published|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4639,6 +5397,10 @@
   "qwen_bf16|published|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4665,6 +5427,10 @@
   "qwen_bf16|published|structured_output|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4691,6 +5457,10 @@
   "qwen_bf16|published|structured_output|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -4722,6 +5492,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -4746,6 +5517,10 @@
   "qwen_bf16|regression|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -4772,6 +5547,10 @@
   "qwen_bf16|regression|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -4801,6 +5580,10 @@
   "qwen_bf16|regression|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -4827,6 +5610,10 @@
   "qwen_bf16|regression|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -4866,6 +5653,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -4905,6 +5693,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -4944,6 +5733,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -4970,6 +5760,10 @@
   "qwen_bf16|regression|legacy_synthetic_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -4999,6 +5793,10 @@
   "qwen_bf16|regression|legacy_synthetic_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5025,6 +5823,10 @@
   "qwen_bf16|regression|legacy_synthetic_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5054,6 +5856,10 @@
   "qwen_bf16|regression|legacy_synthetic_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5080,6 +5886,10 @@
   "qwen_bf16|regression|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5106,6 +5916,10 @@
   "qwen_bf16|regression|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5132,9 +5946,8 @@
   "qwen_bf16|regression|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
-   "missing_drafters": [
-    "off"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
    "model": "qwen_bf16",
@@ -5155,9 +5968,8 @@
   "qwen_bf16|regression|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
-   "missing_drafters": [
-    "off"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
    "model": "qwen_bf16",
@@ -5178,6 +5990,10 @@
   "qwen_bf16|regression|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5204,6 +6020,10 @@
   "qwen_bf16|regression|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5230,6 +6050,10 @@
   "qwen_bf16|regression|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5256,6 +6080,10 @@
   "qwen_bf16|regression|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5282,6 +6110,10 @@
   "qwen_bf16|regression|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5308,6 +6140,10 @@
   "qwen_bf16|regression|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5334,6 +6170,9 @@
   "qwen_bf16|regression|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5360,6 +6199,9 @@
   "qwen_bf16|regression|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5386,6 +6228,10 @@
   "qwen_bf16|regression|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5412,6 +6258,10 @@
   "qwen_bf16|regression|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5438,6 +6288,10 @@
   "qwen_bf16|regression|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5464,6 +6318,10 @@
   "qwen_bf16|regression|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5490,6 +6348,10 @@
   "qwen_bf16|regression|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5516,6 +6378,10 @@
   "qwen_bf16|regression|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -5547,6 +6413,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -5571,6 +6438,11 @@
   "qwen_bf16|regression|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -5599,6 +6471,11 @@
   "qwen_bf16|regression|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -5627,6 +6504,11 @@
   "qwen_bf16|regression|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -5655,6 +6537,11 @@
   "qwen_bf16|regression|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -5693,6 +6580,10 @@
   "qwen_fp8|published|code|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5719,6 +6610,10 @@
   "qwen_fp8|published|code|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5745,6 +6640,12 @@
   "qwen_fp8|published|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5773,6 +6674,12 @@
   "qwen_fp8|published|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5801,6 +6708,12 @@
   "qwen_fp8|published|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5829,6 +6742,12 @@
   "qwen_fp8|published|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5857,6 +6776,12 @@
   "qwen_fp8|published|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5885,6 +6810,12 @@
   "qwen_fp8|published|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5913,6 +6844,10 @@
   "qwen_fp8|published|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5941,6 +6876,10 @@
   "qwen_fp8|published|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5969,6 +6908,12 @@
   "qwen_fp8|published|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -5997,6 +6942,12 @@
   "qwen_fp8|published|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6025,6 +6976,12 @@
   "qwen_fp8|published|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6053,6 +7010,12 @@
   "qwen_fp8|published|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6081,6 +7044,12 @@
   "qwen_fp8|published|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6109,6 +7078,12 @@
   "qwen_fp8|published|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6137,6 +7112,12 @@
   "qwen_fp8|published|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6165,6 +7146,12 @@
   "qwen_fp8|published|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6193,6 +7180,12 @@
   "qwen_fp8|published|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6221,6 +7214,12 @@
   "qwen_fp8|published|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6249,6 +7248,12 @@
   "qwen_fp8|published|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6277,6 +7282,12 @@
   "qwen_fp8|published|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6305,6 +7316,12 @@
   "qwen_fp8|published|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6333,6 +7350,12 @@
   "qwen_fp8|published|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6361,6 +7384,12 @@
   "qwen_fp8|published|max_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain",
+    "fp8/dflash",
+    "fp8/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6394,6 +7423,10 @@
   "qwen_fp8|published|mixed_load|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6420,6 +7453,10 @@
   "qwen_fp8|published|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6446,6 +7483,10 @@
   "qwen_fp8|published|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6472,6 +7513,10 @@
   "qwen_fp8|published|prose|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6498,6 +7543,10 @@
   "qwen_fp8|published|prose|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6524,6 +7573,10 @@
   "qwen_fp8|published|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6550,6 +7603,10 @@
   "qwen_fp8|published|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6576,6 +7633,10 @@
   "qwen_fp8|published|structured_output|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6602,6 +7663,10 @@
   "qwen_fp8|published|structured_output|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "plain"
@@ -6633,6 +7698,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -6657,6 +7723,10 @@
   "qwen_fp8|regression|conversation_short|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -6683,6 +7753,10 @@
   "qwen_fp8|regression|conversation_short|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -6712,6 +7786,10 @@
   "qwen_fp8|regression|conversation_short|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -6738,6 +7816,10 @@
   "qwen_fp8|regression|conversation_short|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "fp8/dflash"
+   ],
    "missing_drafters": [
     "dflash"
    ],
@@ -6777,6 +7859,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -6816,6 +7899,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -6855,6 +7939,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -6881,6 +7966,10 @@
   "qwen_fp8|regression|legacy_synthetic_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -6910,6 +7999,10 @@
   "qwen_fp8|regression|legacy_synthetic_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -6936,6 +8029,10 @@
   "qwen_fp8|regression|legacy_synthetic_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -6965,6 +8062,10 @@
   "qwen_fp8|regression|legacy_synthetic_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -6991,6 +8092,10 @@
   "qwen_fp8|regression|long_context|128k|1": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7017,6 +8122,10 @@
   "qwen_fp8|regression|long_context|128k|4": {
    "length": "128k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7043,6 +8152,9 @@
   "qwen_fp8|regression|long_context|1m|1": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7069,6 +8181,9 @@
   "qwen_fp8|regression|long_context|1m|4": {
    "length": "1m",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7095,6 +8210,10 @@
   "qwen_fp8|regression|long_context|256k|1": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7121,6 +8240,10 @@
   "qwen_fp8|regression|long_context|256k|4": {
    "length": "256k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7147,6 +8270,10 @@
   "qwen_fp8|regression|long_context|2k|1": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7173,6 +8300,10 @@
   "qwen_fp8|regression|long_context|2k|4": {
    "length": "2k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7199,6 +8330,10 @@
   "qwen_fp8|regression|long_context|32k|1": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7225,6 +8360,10 @@
   "qwen_fp8|regression|long_context|32k|4": {
    "length": "32k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7251,6 +8390,10 @@
   "qwen_fp8|regression|long_context|512k|1": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7277,6 +8420,10 @@
   "qwen_fp8|regression|long_context|512k|4": {
    "length": "512k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7303,6 +8450,10 @@
   "qwen_fp8|regression|long_context|64k|1": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7329,6 +8480,10 @@
   "qwen_fp8|regression|long_context|64k|4": {
    "length": "64k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7355,6 +8510,10 @@
   "qwen_fp8|regression|long_context|8k|1": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7381,6 +8540,10 @@
   "qwen_fp8|regression|long_context|8k|4": {
    "length": "8k",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7407,6 +8570,10 @@
   "qwen_fp8|regression|long_context|max|1": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7433,6 +8600,10 @@
   "qwen_fp8|regression|long_context|max|4": {
    "length": "max",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/off",
+    "fp8/off"
+   ],
    "missing_drafters": [
     "off"
    ],
@@ -7464,6 +8635,7 @@
      "kv": "bf16"
     }
    ],
+   "missing_comparison_pairs": [],
    "missing_drafters": [],
    "missing_kv": [],
    "mode": "regression",
@@ -7488,6 +8660,11 @@
   "qwen_fp8|regression|multi_turn_agent|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -7516,6 +8693,11 @@
   "qwen_fp8|regression|multi_turn_agent|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -7544,6 +8726,11 @@
   "qwen_fp8|regression|short_chat|short|1": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",
@@ -7572,6 +8759,11 @@
   "qwen_fp8|regression|short_chat|short|4": {
    "length": "short",
    "measured_variants": [],
+   "missing_comparison_pairs": [
+    "bf16/dflash",
+    "bf16/mtp",
+    "bf16/plain"
+   ],
    "missing_drafters": [
     "dflash",
     "mtp",

@@ -10,7 +10,7 @@ Ask the human before: pushing `main`; merging or closing a PR; rewriting history
 `bench/baseline.json`, `bench/ref/**`, `bench/models.toml`, `bench/headlines.toml`,
 `bench/check-costs.json`, `bench/check-inventory.json`, goldens, floors or tolerances; expanding scope;
 adding dependencies; changing accepted design; starting a long or expensive GPU run (>~10 min, full gate,
-long-context or published sweeps). Branch, commit and open a PR for review without asking.
+long-context or published sweeps). Branch and commit without asking; open a PR when asked.
 
 ## Change class -> evidence quick table
 

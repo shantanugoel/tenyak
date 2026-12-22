@@ -335,40 +335,48 @@ def coverage_data(w, catalog, results):
                                  and r["status"] in ("measured", "historical")]
                         measured = sorted(rid for rid in match if results[rid]["status"] == "measured")
                         historical = sorted(rid for rid in match if results[rid]["status"] == "historical")
-                        by_drafter = {}
+                        by_kv_drafter = {}
                         for rid in measured:
-                            by_drafter.setdefault(results[rid]["drafter"], []).append(rid)
-                        missing_drafters = sorted(set(required) - set(by_drafter))
+                            r = results[rid]
+                            by_kv_drafter.setdefault((r["kv"], r["drafter"]), []).append(rid)
                         req_kv = expected_kvs(catalog, mid, wid, length)
                         got_kv = sorted({results[rid]["kv"] for rid in measured})
                         missing_kv = sorted(set(req_kv) - set(got_kv))
+                        missing_drafters = sorted({d for kv in req_kv for d in required
+                                                   if (kv, d) not in by_kv_drafter})
+                        missing_pairs = sorted(f"{kv}/{d}" for kv in req_kv for d in required
+                                               if (kv, d) not in by_kv_drafter)
                         unsupported_kv = unsupported_kvs(catalog, mid, wid, length)
                         variants = sorted({(results[rid]["drafter"], results[rid]["kv"]) for rid in measured})
-                        # Plain and recommended records must be comparable: same tokenized
-                        # inputs/source and the same KV configuration, not just both present.
+                        # Plain and recommended records must be comparable per KV: same
+                        # tokenized inputs/source within that KV configuration.
                         comparable = True
-                        if measured and not missing_drafters and "plain" in by_drafter and len(required) > 1:
-                            sigs = set()
-                            for drafter in required:
-                                for rid in by_drafter[drafter]:
-                                    r = results[rid]
-                                    prov = r.get("provenance", {})
-                                    sig = (r.get("kv"), r.get("input_tokens"),
-                                           tuple(r.get("per_stream_input_tokens", [])),
-                                           prov.get("source_hash"))
-                                    sigs.add(sig)
-                            comparable = len(sigs) == 1
-                        if measured and not missing_drafters and not missing_kv and comparable:
+                        mismatch_kv = []
+                        if measured and not missing_pairs and "plain" in required and len(required) > 1:
+                            for kv in req_kv:
+                                sigs = set()
+                                for drafter in required:
+                                    for rid in by_kv_drafter[(kv, drafter)]:
+                                        r = results[rid]
+                                        prov = r.get("provenance", {})
+                                        sig = (r.get("input_tokens"),
+                                               tuple(r.get("per_stream_input_tokens", [])),
+                                               prov.get("source_hash"))
+                                        sigs.add(sig)
+                                if len(sigs) != 1:
+                                    comparable = False
+                                    mismatch_kv.append(kv)
+                        if measured and not missing_pairs and comparable:
                             status, reason, ids = "measured", "measured result(s) recorded", measured
                         elif measured:
                             status = "partial"
                             bits = []
-                            if missing_drafters:
-                                bits.append("missing drafter(s): " + ", ".join(missing_drafters))
+                            if missing_pairs:
+                                bits.append("missing comparison pair(s): " + ", ".join(missing_pairs))
                             if missing_kv:
                                 bits.append("missing KV variant(s): " + ", ".join(missing_kv))
                             if not comparable:
-                                bits.append("plain/recommended inputs or KV differ")
+                                bits.append("plain/recommended inputs differ for KV: " + ", ".join(mismatch_kv))
                             reason = "; ".join(bits)
                             ids = measured
                         elif historical:
@@ -392,6 +400,7 @@ def coverage_data(w, catalog, results):
                             "model": mid, "mode": mode, "workload": wid, "length": length,
                             "streams": stream, "status": status, "reason": reason,
                             "required_drafters": required, "missing_drafters": missing_drafters,
+                            "missing_comparison_pairs": missing_pairs,
                             "required_kv": req_kv, "missing_kv": missing_kv,
                             "unsupported_kv": unsupported_kv,
                             "measured_variants": [{"drafter": d, "kv": kv} for d, kv in variants],

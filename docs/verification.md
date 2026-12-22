@@ -70,9 +70,9 @@ results they did not run. Unrun rows are stated explicitly in the PR.
 
 ## Rerun and review rules
 
-- A review edit invalidates only the affected checks; the PR states what was rerun, the revision/SHA, and why
-  the edit cannot affect other rows. A full rerun is required when shared runtime/kernel, protected data or the
-  reviewed head SHA changes materially.
+- A review edit invalidates only the affected checks; replan (`tools/gate plan --base main --diff`) and rerun
+  the affected evidence on the new reviewed head SHA, stating what was rerun and why other rows are unaffected.
+  Full execution happens only on maintainer request, at release, or when the plan explicitly escalates.
 - A performance/numerics claim carries its provenance: `--json` output and/or `tools/ab` `result.json`/`summary`
   plus the revision; a clean negative result is recorded in `docs/research/README.md`.
 - A confirmed improvement updates `bench/baseline.json` in the same PR or a follow-up with maintainer approval;
