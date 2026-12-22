@@ -1951,6 +1951,8 @@ class Gate:
         # executable items by the registry patterns; None keeps the full gate.
         self.selected_rows = getattr(args, "selected_rows", None)
         self.plan_meta = getattr(args, "plan", None)
+        self.entry_times = {}
+        self._registry_cache = None
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.dir = os.path.join(ROOT, "tmp/gate/runs", stamp)
         os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
@@ -2007,6 +2009,22 @@ class Gate:
         if stage == "perf" and any(re.fullmatch(p, "all metrics") for p in pats):
             return True
         return any(re.fullmatch(p, name) for p in pats)
+
+    def _registry_entries(self):
+        if self._registry_cache is None:
+            try:
+                with open(os.path.join(ROOT, "bench", "checks.toml"), "rb") as f:
+                    self._registry_cache = tomllib.load(f).get("check", [])
+            except (OSError, tomllib.TOMLDecodeError):
+                self._registry_cache = []
+        return self._registry_cache
+
+    def entry_for(self, stage, name):
+        """The registry check id whose row pattern matches, else None."""
+        for e in self._registry_entries():
+            if e.get("stage") == stage and any(re.fullmatch(p, name) for p in e.get("match", [])):
+                return e.get("id")
+        return None
 
     # ---- running things -------------------------------------------------
     def run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT, hold="default"):
@@ -2121,13 +2139,22 @@ class Gate:
     def record(self, name, t0, secs, rc, min_avail=None, hold="-", env=None):
         """`env`: the step's own overrides, as the report may show them (a secret is anonymous)."""
         th = threading.current_thread()
+        stage = getattr(self.tls, "stage", None) or self.cur_stage
+        label = getattr(self.tls, "label", None)
+        entry = self.entry_for(stage, label) if label else None
+        if entry is None:
+            entry = self.entry_for(stage, name)
         with self.lock:
-            self.steps.append({"stage": getattr(self.tls, "stage", None) or self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
+            key = entry or f"{stage}:{name}"
+            self.entry_times[key] = round(self.entry_times.get(key, 0.0) + secs, 2)
+            self.steps.append({"stage": stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
                                "lane": "main" if th is threading.main_thread() else th.name, "hold": hold,
                                "min_avail": min_avail, "env": safe_env(env or {}, self.policy)})
 
     def check(self, stage, name, ok, detail):
-        if not self.wants(stage, name):
+        # Filter execution only: a failure from a selected item or quiet window must
+        # always be recorded even when its label is not an entry's row pattern.
+        if ok and not self.wants(stage, name):
             return
         with self.lock:
             rows = getattr(self.tls, "rows", None)
@@ -2150,7 +2177,7 @@ class Gate:
             if not self.wants(stage, label):
                 buffers[i], self.tls.rows, self.tls.stage = [], None, None
                 return
-            self.tls.rows, self.tls.stage = [], stage
+            self.tls.rows, self.tls.stage, self.tls.label = [], stage, label
             try:
                 if self.aborting:  # a sibling failed admission or was interrupted: do not start new work
                     self.check(stage, label, False, "gate aborted")
@@ -2162,7 +2189,7 @@ class Gate:
             except Exception as x:
                 self.check(stage, label, False, f"gate error: {x!r}"[:110])
             finally:
-                buffers[i], self.tls.rows, self.tls.stage = self.tls.rows, None, None
+                buffers[i], self.tls.rows, self.tls.stage, self.tls.label = self.tls.rows, None, None, None
 
         try:
             for i in first:
@@ -3310,17 +3337,20 @@ class Gate:
                         for d in drafters:  # the drafters not run are not measured either
                             self.metrics.setdefault(f"{prefix}multi_{s}_{d}_tps", None)
                         break
-                    if not os.path.isdir(ref) and self.env_nondefault:
+                    exists = os.path.isdir(ref)
+                    if not exists and self.plan_meta and not self.args.update_baseline:
+                        self.check(stage, f"plain {s} vs reference", False,
+                                   f"missing saved reference {ref}; planned runs never seed references")
+                    elif not exists and self.env_nondefault:
                         self.check(stage, f"plain {s} vs reference", False,
                                    f"no saved reference {ref}; a non-default environment does not record one")
                     else:
-                        exists = os.path.isdir(ref)
                         same = exists and all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read()
                                               for f in os.listdir(ref))
                         ok, overwrite, detail = reference_action(exists, same, self.args.update_baseline,
                                                                  self.args.allow_drift)
                         self.check(stage, f"plain {s} vs reference", ok, detail)
-                        if ok and overwrite:
+                        if ok and overwrite and not self.plan_meta:
                             shutil.rmtree(ref, ignore_errors=True)
                             shutil.copytree(plain_dir, ref)
                     continue
@@ -3990,7 +4020,11 @@ class Gate:
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
         dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
                                     capture_output=True, text=True).stdout.strip())
-        missing = [p for s in self.stages for p in NEEDS[s] if not os.path.exists(os.path.join(ROOT, p))]
+        if self.plan_meta:
+            need = sorted({p for c in self.plan_meta.get("checks", []) for p in c.get("prereqs", [])})
+        else:
+            need = [p for s in self.stages for p in NEEDS[s]]
+        missing = [p for p in need if not os.path.exists(os.path.join(ROOT, p))]
         if missing:
             print("missing reference data (see docs/DEVELOPING.md, 'Where data lives' and 'Measure'):")
             for p in sorted(set(missing)):
@@ -4161,6 +4195,23 @@ class Gate:
         return lines
 
     def finish(self, head, dirty, t0):
+        # A planned slice must prove every selected registry entry produced evidence.
+        scope = None
+        if self.plan_meta:
+            scope = dict(self.plan_meta)
+            completed, missing = [], []
+            for c in scope.get("checks", []):
+                if c.get("stage") == "perf" and c.get("metrics"):
+                    ev = any(re.fullmatch(p, k) for p in c["metrics"] for k in self.metrics)
+                else:
+                    ev = any(st == c.get("stage") and any(re.fullmatch(p, n) for p in c.get("rows", []))
+                             for st, n, _, _ in self.checks)
+                (completed if ev else missing).append(c.get("id"))
+            for cid in missing:
+                st = next((c.get("stage") for c in scope.get("checks", []) if c.get("id") == cid), "plan")
+                self.check(st, f"plan evidence missing: {cid}", False, "no selected check or metric ran")
+            scope["completed"] = completed
+            scope["complete"] = bool(scope.get("complete")) and not missing
         # a held step whose rows do not look at rc must still fail the run
         ok = all(c[2] for c in self.checks) and not self.holder_failed
         internal = env_str(self.env_internal) or "none"
@@ -4196,18 +4247,15 @@ class Gate:
         lines += self.time_report(t0)
         report = "\n".join(lines) + "\n"
         open(os.path.join(self.dir, "report.md"), "w").write(report)
-        check_times = {}
-        for st in self.steps:
-            key = f"{st['stage']} / {st['name']}"
-            check_times[key] = round(check_times.get(key, 0.0) + st["secs"], 2)
+        check_times = dict(sorted(self.entry_times.items()))
         data = {"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics,
                 "steps": self.steps, "stage_wall": self.stage_wall,
                 "quiet_windows": self.quiet_windows, "ab_metrics": self.ab_metrics,
                 "ab_tagged_steps": self.ab_counts()[1], "base_steps": self.ab_counts()[0],
                 "model_check_matrix": matrix, "check_times": check_times,
                 "env": {"nondefault": self.env_nondefault, "accepted": self.env_accepted, "internal": self.env_internal}}
-        if self.plan_meta:
-            data["scope"] = self.plan_meta
+        if scope is not None:
+            data["scope"] = scope
         if uf:
             data["unit_floor"] = uf
         if self.holder_failed:
@@ -4329,6 +4377,8 @@ def _plan_cli(verb, argv):
     ap.add_argument("--run", action="store_true", help="execute the plan")
     ap.add_argument("--plan-only", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if verb == "pr" and not a.diff and not a.paths:
+        a.diff = True
     try:
         paths = gate_plan.changed_paths(ROOT, a.base, diff=a.diff) if a.diff else a.paths
         plan = gate_plan.build_plan(ROOT, paths, base=a.base if a.diff else None, tier=a.tier, diff=a.diff)

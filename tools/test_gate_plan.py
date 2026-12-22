@@ -100,10 +100,51 @@ class GatePlanTest(unittest.TestCase):
         self.assertTrue(p["escalated"])
         self.assertEqual(p["budget_s"], 1800)
         for want in ("fast.qwen", "fast.inkling", "fast.nemochonk", "sanitize.sched",
-                     "correct.qwen.spec", "inkling.correct", "nemochonk.correct"):
+                     "correct.qwen.spec", "inkling.correct", "nemochonk.correct",
+                     "perf.qwen_bf16", "perf.inkling", "perf.nemochonk"):
             self.assertIn(want, ids)
-        self.assertTrue(p["within_budget"])
+        # when the broad shared slice exceeds 30 min it must say so explicitly
+        if not p["within_budget"]:
+            self.assertTrue(p["requires_full_request"])
+            self.assertIn("exceeds the routine budget", gp.render_plan(p))
         self.assertIn("shared runtime/kernel", gp.render_plan(p))
+
+    def test_shared_kernel_common_has_real_correctness_exactness_perf(self):
+        p = self.plans(["kernels/ty_common.cuh"])
+        ids = {c["id"] for c in p["checks"]}
+        for want in ("fast.qwen", "fast.inkling", "fast.nemochonk", "correct.qwen.arch",
+                     "inkling.correct", "nemochonk.correct", "exact.qwen",
+                     "inkling.exact", "nemochonk.exact", "perf.qwen_bf16",
+                     "perf.inkling", "perf.nemochonk"):
+            self.assertIn(want, ids)
+        self.assertTrue(any(c["stage"] == "perf" for c in p["checks"]))
+
+    def test_serving_plan_selects_serve_and_mixed_perf(self):
+        p = self.plans(["crates/tenyak-serve/src/http.rs"])
+        ids = {c["id"] for c in p["checks"]}
+        for want in ("build.cargo", "unit.core", "fast.shared", "serve.correct", "serve.perf"):
+            self.assertIn(want, ids)
+        self.assertTrue(any(c["stage"] == "perf" for c in p["checks"]))
+
+    def test_protected_reference_selects_model_exactness(self):
+        p = self.plans(["bench/ref/inkling_multi-1x/0.out"])
+        ids = {c["id"] for c in p["checks"]}
+        self.assertIn("inkling.exact", ids)
+        self.assertIn("bench/ref/inkling_multi-1x/0.out", p["approval_required"])
+
+    def test_semantic_architecture_ownership(self):
+        def ids_for(stage, name):
+            return {e["id"] for e in self.reg["checks"] if e["stage"] == stage and
+                    any(__import__("re").fullmatch(p, name) for p in e["match"])}
+        self.assertEqual(ids_for("fast", "inkattncheck"), {"fast.inkling"})
+        self.assertEqual(ids_for("fast", "inkmoedcheck"), {"fast.inkling"})
+        self.assertEqual(ids_for("fast", "inkling GPU tests (engine)"), {"fast.inkling"})
+        self.assertEqual(ids_for("fast", "forwardcheck tiny Inkling"), {"fast.inkling"})
+        self.assertEqual(ids_for("fast", "forwardcheck tiny NemoChonk"), {"fast.nemochonk"})
+        self.assertNotIn("fast.qwen", ids_for("fast", "inkattncheck"))
+        self.assertEqual(ids_for("sanitize", "memcheck inkattncheck"), {"sanitize.inkling"})
+        self.assertEqual(ids_for("sanitize", "memcheck forwardcheck tiny NemoChonk"), {"sanitize.nemochonk"})
+        self.assertEqual(ids_for("fast", "serve_e2e tiny"), {"fast.shared"})
 
     def test_unknown_path_fails_broad(self):
         p = self.plans(["some/new/unknown.file"])
@@ -122,6 +163,8 @@ class GatePlanTest(unittest.TestCase):
     def test_full_plan_is_complete(self):
         p = self.plans([], tier="full")
         self.assertTrue(p["complete"])
+        self.assertEqual(p["budget_s"], 7200)
+        self.assertIn("prereqs", p["checks"][0])
         ids = {c["id"] for c in p["checks"]}
         self.assertNotIn("manual.real-prefix-faults", ids)
         self.assertIn("sanitize.shared", ids)
@@ -175,6 +218,30 @@ class GatePlanTest(unittest.TestCase):
         g2 = mod.Gate(args)
         self.assertTrue(g2.wants("perf", "decode_8k_ms"))
         self.assertTrue(g2.wants("perf", "all metrics"))
+
+    def test_failed_unselected_row_is_kept_and_missing_plan_evidence_fails(self):
+        import test_gate_models as tg
+        mod = tg.gate_module()
+        args = types.SimpleNamespace(stages=["unit"], update_baseline=False, merge_baseline=False,
+                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
+                                     baseline_file=None, allow_env=False,
+                                     selected_rows={"unit": ["doc references resolve"]})
+        g = mod.Gate(args)
+        g.check("unit", "quiet window", False, "failed")
+        g.check("unit", "clippy warning-free", True, "ok")
+        self.assertIn(("unit", "quiet window", False, "failed"), g.checks)
+        self.assertFalse(any(n == "clippy warning-free" for _, n, _, _ in g.checks))
+        # a plan entry with no produced evidence becomes a failed row at finish
+        g.plan_meta = {"checks": [{"id": "docs.references", "stage": "unit", "rows": ["doc references resolve"],
+                                   "metrics": []}], "complete": False}
+        g.selected_rows = None
+        g.dir = os.path.join(self.tmp, "run")
+        os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
+        g.stages, g.stage_wall, g.steps, g.metrics, g.metric_rows = ["unit"], {"unit": 1.0}, [], {}, []
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = g.finish("a" * 40, True, 0)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("plan evidence missing: docs.references" in n and not ok for _, n, ok, _ in g.checks))
 
     def test_costs_summarizer(self):
         report = os.path.join(self.tmp, "report.json")

@@ -177,8 +177,20 @@ def check_gate_report(root, gate_run):
     if missing:
         raise Refuse(f"{rel}: stage_wall is missing stage(s): {', '.join(missing)}")
     scope = report.get("scope")
-    if isinstance(scope, dict) and not scope.get("complete"):
-        raise Refuse(f"{rel}: partial planned run (scope.complete is false); a release needs a full gate run")
+    if isinstance(scope, dict):
+        if not scope.get("complete"):
+            raise Refuse(f"{rel}: partial planned run (scope.complete is false); a release needs a full gate run")
+        reg_path = os.path.join(root, "bench", "checks.toml")
+        try:
+            with open(reg_path, "rb") as f:
+                checks = tomllib.load(f).get("check", [])
+            expected = {c["id"] for c in checks if c.get("tier") not in ("manual", "retired")}
+        except (OSError, tomllib.TOMLDecodeError) as x:
+            raise Refuse(f"bench/checks.toml: {x}") from None
+        completed = set(scope.get("completed", []))
+        missing_ids = sorted(expected - completed)
+        if missing_ids:
+            raise Refuse(f"{rel}: planned full run is missing completed check id(s): {', '.join(missing_ids[:8])}")
     metrics = report.get("metrics")
     if not isinstance(metrics, dict):
         raise Refuse(f"{rel}: metrics is missing or not an object")

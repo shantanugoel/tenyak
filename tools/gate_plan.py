@@ -184,7 +184,8 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         # A path owned only by the broad catch-all build/unit entries is unknown:
         # fail broad, never silently skip.
         for p in paths:
-            specific = any(e["owns"] != ["**"] and _match_any(p, e["owns"]) for e in all_entries)
+            specific = any(e["tier"] == "pr" and e["owns"] != ["**"] and _match_any(p, e["owns"])
+                           for e in all_entries)
             if not specific:
                 unknown.append(p)
         if unknown:
@@ -197,7 +198,14 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
                               if fnmatch.fnmatchcase(p, pat)})
         if shared_hits and not unknown:
             chosen_ids = {e["id"] for e in chosen}
-            extra_ids = ("fast.inkling", "fast.nemochonk", "sanitize.pr_smoke", "sanitize.sched")
+            extra_ids = (
+                "fast.shared", "fast.qwen", "fast.inkling", "fast.nemochonk",
+                "sanitize.pr_smoke", "sanitize.sched",
+                "correct.qwen.arch", "correct.qwen.kv", "serve.correct",
+                "inkling.correct", "nemochonk.correct",
+                "exact.qwen", "inkling.exact", "nemochonk.exact", "fp8.checkpoint",
+                "perf.qwen_bf16", "perf.qwen_fp8", "perf.inkling", "perf.nemochonk",
+            )
             for e in all_entries:
                 if e["id"] in extra_ids and e["tier"] == "pr" and e["id"] not in chosen_ids:
                     chosen.append(e)
@@ -237,7 +245,15 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
                           if fnmatch.fnmatchcase(p, pat)})
     shared = bool(shared_hits) or any(e["tier"] == "full" and e["gpu"] for e in chosen)
     budgets = reg["policy"]["budgets_s"]
-    budget = budgets.get("shared_kernel" if shared else "pr", 900)
+    budget = budgets.get("full" if tier == "full" else ("shared_kernel" if shared else "pr"), 900)
+    measured = {}
+    if reg.get("costs_file"):
+        try:
+            with open(os.path.join(root, reg["costs_file"]), encoding="utf-8") as f:
+                costs = json.load(f)
+            measured = costs.get("entry_times_s", {})
+        except (OSError, ValueError):
+            measured = {}
     complete = tier == "full"
     return {
         "base": base,
@@ -248,9 +264,10 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         "checks": [{
             "id": e["id"], "title": e["title"], "stage": e["stage"], "tier": e["tier"],
             "gpu": e["gpu"], "mem_gib": e["mem_gib"], "estimate_s": e["estimate_s"],
+            "measured_s": measured.get(e["id"]),
             "models": e["models"], "rows": e["match"], "metrics": e["metrics"],
-            "reason": reasons.get(e["id"], ""), "command": e["command"],
-            "negative_control": e["negative_control"],
+            "prereqs": e["prereqs"], "reason": reasons.get(e["id"], ""),
+            "command": e["command"], "negative_control": e["negative_control"],
         } for e in chosen],
         "selected_rows": selected_rows,
         "selected_metric_patterns": list(dict.fromkeys(selected_metric_patterns)),
@@ -262,6 +279,7 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         "stage_estimates_s": {k: round(v, 1) for k, v in stage_estimates.items()},
         "budget_s": budget,
         "within_budget": estimate_s <= budget,
+        "requires_full_request": estimate_s > budget,
         "escalated": shared,
         "shared_paths": shared_hits,
         "approval_required": protected,
@@ -283,6 +301,8 @@ def render_plan(plan):
         lines.append("changed: " + (", ".join(plan["paths"][:8]) + (" …" if len(plan["paths"]) > 8 else "")))
     if plan["doc_only"]:
         lines.append("scope: docs-only (no GPU, no cargo build)")
+    if plan.get("requires_full_request"):
+        lines.append("escalation: plan exceeds the routine budget; request the full gate or a maintainer-approved slice")
     if plan.get("shared_paths"):
         lines.append("escalation: shared runtime/kernel paths -> shared-kernel budget: " + ", ".join(plan["shared_paths"][:5]))
     if plan["unknown_paths"]:

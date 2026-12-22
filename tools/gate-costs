@@ -11,7 +11,9 @@ stage (deduplication candidates, not automatic removals) and the check-row count
 import argparse
 import json
 import os
+import re
 import sys
+import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SNAPSHOT = "bench/check-costs.json"
@@ -32,11 +34,30 @@ def load(path):
     return d
 
 
-def summarize(d, path=""):
-    steps = {}
+def registry(root=ROOT):
+    try:
+        with open(os.path.join(root, "bench", "checks.toml"), "rb") as f:
+            return tomllib.load(f).get("check", [])
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+
+
+def entry_for(reg, stage, name):
+    for e in reg:
+        if e.get("stage") == stage and any(re.fullmatch(p, name) for p in e.get("match", [])):
+            return e["id"]
+    return None
+
+
+def summarize(d, path="", root=ROOT):
+    reg = registry(root)
+    steps, entries = {}, {}
     for s in d["steps"]:
         k = f"{s['stage']} / {s['name']}"
-        steps[k] = steps.get(k, 0.0) + float(s.get("secs", 0))
+        secs = float(s.get("secs", 0))
+        steps[k] = steps.get(k, 0.0) + secs
+        eid = entry_for(reg, s["stage"], s["name"]) or k
+        entries[eid] = entries.get(eid, 0.0) + secs
     stages = {k: round(float(v), 1) for k, v in d.get("stage_wall", {}).items()}
     total = round(sum(stages.values()) / 60.0, 1) if stages else round(sum(steps.values()) / 60.0, 1)
     names = {}
@@ -51,6 +72,7 @@ def summarize(d, path=""):
         "top_steps": [{"step": k, "secs": round(v, 1)}
                       for k, v in sorted(steps.items(), key=lambda kv: (-kv[1], kv[0]))[:50]],
         "steps_s": dict(sorted((k, round(v, 1)) for k, v in steps.items())),
+        "entry_times_s": dict(sorted((k, round(v, 1)) for k, v in entries.items())),
         "duplicate_names_across_stages": [{"name": n, "stages": st} for n, st in duplicates],
         "check_count": len(d.get("checks", [])),
         "step_count": len(d["steps"]),

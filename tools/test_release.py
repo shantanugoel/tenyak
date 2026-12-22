@@ -53,7 +53,7 @@ class ReleaseTest(unittest.TestCase):
 
     def make_tree(self, name="root"):
         root = os.path.join(self.tmp, name)
-        for rel in ("bench/models.toml", "bench/baseline.json", "bench/headlines.toml"):
+        for rel in ("bench/models.toml", "bench/baseline.json", "bench/headlines.toml", "bench/checks.toml"):
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             shutil.copy2(os.path.join(REAL_ROOT, rel), os.path.join(root, rel))
         os.makedirs(os.path.join(root, "tools"), exist_ok=True)
@@ -249,12 +249,16 @@ class ReleaseTest(unittest.TestCase):
         def partial_plan(r):
             r["scope"] = {"tier": "pr", "complete": False, "checks": ["fast.qwen"]}
 
+        def incomplete_plan_ids(r):
+            r["scope"] = {"tier": "full", "complete": True, "completed": ["fast.qwen"]}
+
         cases.append(("dirty run", dirty, "dirty"))
         cases.append(("non-default env", nondefault, "nondefault"))
         cases.append(("missing stage", missing_stage, "missing stage"))
         cases.append(("preset metric missing", missing_metric, "multi_4x_plain_tps"))
         cases.append(("no perf verdict", no_perf_verdict, "perf, all metrics"))
         cases.append(("partial plan", partial_plan, "partial planned run"))
+        cases.append(("incomplete planned ids", incomplete_plan_ids, "missing completed check id"))
         for name, mutate, needle in cases:
             with self.subTest(name):
                 root = self.make_tree(name.replace(" ", "_"))
