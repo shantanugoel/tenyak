@@ -1131,6 +1131,80 @@ cleanup:
     return status;
 }
 
+// C_f32[m, n] = beta * C_f32[m, n] + A_bf16[k, m]^T * B_bf16[k, n], row-major, fp32 compute.
+extern "C" int ty_lt_gemm_tn_bf16_f32(TyLt *lt, void *stream, const void *A,
+                                      const void *B, float *C, int m, int n, int k,
+                                      float beta) {
+    const float alpha = 1.0f;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    int status = 0;
+
+    if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+        CUBLAS_STATUS_SUCCESS)
+        return -1;
+    // Row-major C[m,n] = A[k,m]^T * B[k,n] <=> Col-major C[n,m] = B[n,k] * A[m,k]^T
+    cublasOperation_t transa = CUBLAS_OP_N, transb = CUBLAS_OP_T;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa));
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb));
+
+    if (cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, n, k, n) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, m, k, m) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, n, m, n) != CUBLAS_STATUS_SUCCESS) {
+        status = -2;
+        goto cleanup_tn;
+    }
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        status = -3;
+        goto cleanup_tn;
+    }
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &lt->workspace_bytes, sizeof(lt->workspace_bytes));
+    {
+        uint32_t mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
+    }
+
+    {
+        constexpr int MAX_CAND = 8;
+        cublasLtMatmulHeuristicResult_t heur[MAX_CAND];
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            lt->handle, op, la, lb, lc, lc, pref, MAX_CAND, heur, &returned);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            status = -4;
+            goto cleanup_tn;
+        }
+        int chosen = -1;
+        cublasStatus_t ms = CUBLAS_STATUS_NOT_SUPPORTED;
+        for (int c = 0; c < returned; ++c) {
+            ms = cublasLtMatmul(
+                lt->handle, op, &alpha, B, la, A, lb, &beta, C, lc, C, lc,
+                &heur[c].algo, lt->workspace, lt->workspace_bytes,
+                (cudaStream_t)stream);
+            if (ms == CUBLAS_STATUS_SUCCESS) {
+                chosen = c;
+                break;
+            }
+        }
+        if (chosen < 0) {
+            fprintf(stderr, "[tenyak] cublasLtMatmul(tn_f32) failed: %d\n", (int)ms);
+            status = -5;
+        }
+    }
+
+cleanup_tn:
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return status;
+}
+
 // ---- CUDA graphs -----------------------------------------------------------
 // The decode step is ~1350 small launches; replaying them as one graph cuts the
 // GPU's kernel-to-kernel gap from ~2.2 us to ~0.9 us on GB10.  Capture is

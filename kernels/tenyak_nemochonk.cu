@@ -2563,6 +2563,166 @@ extern "C" int ty_nemo_head_quantize(const void *w, void *q, void *s, int n, int
     return (int)cudaGetLastError();
 }
 
+__global__ __launch_bounds__(256)
+void k_nemo_head_svd_quant_u(const float *__restrict__ u_f32, uint8_t *__restrict__ u_fp8,
+                             float *__restrict__ u_scale, int rows, int rank) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const float *src = u_f32 + (size_t)row * rank;
+    uint8_t *dst = u_fp8 + (size_t)row * rank;
+    float amax = 0.f;
+    for (int i = lane; i < rank; i += 32) amax = fmaxf(amax, fabsf(src[i]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float sc = fmaxf(amax * (1.f / 448.f), 1e-12f);
+    const float inv = 1.f / sc;
+    if (lane == 0) u_scale[row] = sc;
+    for (int i = lane * 2; i < rank; i += 64) {
+        const float a = fminf(fmaxf(src[i] * inv, -448.f), 448.f);
+        const float b = fminf(fmaxf(src[i + 1] * inv, -448.f), 448.f);
+        *reinterpret_cast<uint16_t *>(dst + i) = nemo::e4m3x2(a, b);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_head_svd_project(const bf16 *__restrict__ x, const bf16 *__restrict__ v_r,
+                             float *__restrict__ h_proj, int rows, int rank, int hidden) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    const int row = blockIdx.y;
+    if (r >= rank || row >= rows) return;
+    const uint4 *xv = reinterpret_cast<const uint4 *>(x + (size_t)row * hidden);
+    const uint4 *vv = reinterpret_cast<const uint4 *>(v_r + (size_t)r * hidden);
+    const int nvec = hidden >> 3;
+    float acc = 0.f;
+    for (int i = lane; i < nvec; i += 32) {
+        const uint4 a = xv[i];
+        const uint4 b = vv[i];
+        const float2 a0 = bf2(a.x), b0 = bf2(b.x);
+        const float2 a1 = bf2(a.y), b1 = bf2(b.y);
+        const float2 a2 = bf2(a.z), b2 = bf2(b.z);
+        const float2 a3 = bf2(a.w), b3 = bf2(b.w);
+        acc = fmaf(a0.x, b0.x, acc);
+        acc = fmaf(a0.y, b0.y, acc);
+        acc = fmaf(a1.x, b1.x, acc);
+        acc = fmaf(a1.y, b1.y, acc);
+        acc = fmaf(a2.x, b2.x, acc);
+        acc = fmaf(a2.y, b2.y, acc);
+        acc = fmaf(a3.x, b3.x, acc);
+        acc = fmaf(a3.y, b3.y, acc);
+    }
+    const float sum = ty_warp_sum(acc);
+    if (lane == 0) h_proj[(size_t)row * rank + r] = sum;
+}
+
+template <int R>
+__global__ __launch_bounds__(256)
+void k_nemo_head_svd_score(const float *__restrict__ h_proj, const uint8_t *__restrict__ u_fp8,
+                           const float *__restrict__ u_scale, float *__restrict__ logits,
+                           int cols, int rank) {
+    extern __shared__ __align__(16) float s_h[];
+    const int total = R * rank;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) s_h[i] = h_proj[i];
+    __syncthreads();
+
+    // 16 threads per vocab row -> 16 rows per 256-thread block.
+    // Each thread loads 16 B (16 FP8 weights) per iteration -> 256 B coalesced per half-warp.
+    const int sub = threadIdx.x >> 4;   // 0..15
+    const int slane = threadIdx.x & 15; // 0..15
+    const int col = blockIdx.x * 16 + sub;
+    if (col >= cols) return;
+
+    const uint8_t *ur = u_fp8 + (size_t)col * rank;
+    const float sc = __ldg(u_scale + col);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+
+    for (int base = slane * 16; base < rank; base += 256) {
+        const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(ur + base));
+        const uint16_t *wp = reinterpret_cast<const uint16_t *>(&wv);
+        float wf[16];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f2 = nemo::fp8x2_to_f32(wp[j]);
+            wf[2 * j] = f2.x;
+            wf[2 * j + 1] = f2.y;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float *hr = s_h + r * rank + base;
+            float a = acc[r];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) a = fmaf(wf[j], hr[j], a);
+            acc[r] = a;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (slane == 0) logits[(size_t)r * cols + col] = v * sc;
+    }
+}
+
+template <int R>
+static int launch_head_svd_score(const float *h_proj, const uint8_t *u_fp8, const float *u_scale,
+                                 float *logits, int cols, int rank, cudaStream_t st) {
+    const size_t smem = (size_t)R * (size_t)rank * sizeof(float);
+    const int blocks = (cols + 15) / 16;
+    k_nemo_head_svd_score<R><<<blocks, 256, smem, st>>>(h_proj, u_fp8, u_scale, logits, cols, rank);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_head_svd_quant_u(const float *u_f32, void *u_fp8, float *u_scale, int rows,
+                                        int rank, void *stream) {
+    if (rows <= 0 || rank <= 0 || (rank & 15) != 0) return -1;
+    const int blocks = (rows + 7) / 8;
+    k_nemo_head_svd_quant_u<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        u_f32, (uint8_t *)u_fp8, u_scale, rows, rank);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_head_svd_project(const void *x, const void *v_r, float *h_proj, int rows,
+                                        int rank, int hidden, void *stream) {
+    if (rows <= 0 || rank <= 0 || hidden <= 0 || (hidden & 7) != 0) return -1;
+    const dim3 grid((rank + 7) / 8, rows);
+    k_nemo_head_svd_project<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)v_r, h_proj, rows, rank, hidden);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_head_svd_score(const float *h_proj, const void *u_fp8, const float *u_scale,
+                                      float *logits, int rows, int cols, int rank, void *stream) {
+    if (rows <= 0 || rows > 16 || cols <= 0 || rank <= 0 || (rank & 15) != 0) return -1;
+    auto st = (cudaStream_t)stream;
+    const uint8_t *up = (const uint8_t *)u_fp8;
+    switch (rows) {
+        case 1: return launch_head_svd_score<1>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 2: return launch_head_svd_score<2>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 3: return launch_head_svd_score<3>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 4: return launch_head_svd_score<4>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 5: return launch_head_svd_score<5>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 6: return launch_head_svd_score<6>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 7: return launch_head_svd_score<7>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 8: return launch_head_svd_score<8>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 9: return launch_head_svd_score<9>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 10: return launch_head_svd_score<10>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 11: return launch_head_svd_score<11>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 12: return launch_head_svd_score<12>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 13: return launch_head_svd_score<13>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 14: return launch_head_svd_score<14>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 15: return launch_head_svd_score<15>(h_proj, up, u_scale, logits, cols, rank, st);
+        case 16: return launch_head_svd_score<16>(h_proj, up, u_scale, logits, cols, rank, st);
+        default: return -1;
+    }
+}
+
 extern "C" int ty_nemo_head_score(const void *x, const void *q, const void *s, float *logits,
                                   int rows, int cols, int k, void *stream) {
     if (rows <= 0 || rows > nemo::MaxDecodeRows || cols <= 0 || k <= 0 || (k % 64) != 0)
@@ -2607,6 +2767,372 @@ extern "C" int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i
     if (e != cudaSuccess) return (int)e;
     k_nemo_head_topk_final<<<rows, 32, 0, st>>>(part_v, part_i, part_m, part_s, cand_i, cand_v,
                                                 sm_m, sm_s, rows, cols);
+    return (int)cudaGetLastError();
+}
+
+// Multi-block 11-bit (2048-bin) global histogram top-K shortlist:
+//   Pass 1 (64 blocks/row): per-chunk softmax stats + 2048-bin global histogram of top 11 bits.
+//   Pass 2 (1 block/row):   scan 2048 bins to find threshold bin where cumulative count >= k_short.
+//   Pass 3 (64 blocks/row): gather all entries with bin > thresh (plus bin == thresh up to k_short).
+constexpr int kSvdHistBins = 2048;
+constexpr int kSvdHistStride = 2056; // 2048 bins + [thresh, wcnt, rem_eq, exact_flag]
+
+__device__ __forceinline__ uint32_t svd_hist_bin(float v) {
+    if (isnan(v)) return 0u;
+    return nemo::sortable_key(v) >> 21; // top 11 bits: 0..2047
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_svd_hist_zero(uint32_t *__restrict__ hist_buf, int rows) {
+    const int row = blockIdx.x;
+    uint32_t *h = hist_buf + (size_t)row * kSvdHistStride;
+    for (int i = threadIdx.x; i < kSvdHistStride; i += 256) h[i] = 0u;
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_svd_hist_pass1(const float *__restrict__ logits, uint32_t *__restrict__ hist_buf,
+                           float *__restrict__ part_m, float *__restrict__ part_s, int cols) {
+    const int chunk = blockIdx.x; // 0..63
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float *src = logits + (size_t)row * cols;
+    const int c0 = (int)(((int64_t)chunk * cols) / 64);
+    const int c1 = (int)(((int64_t)(chunk + 1) * cols) / 64);
+
+    __shared__ uint32_t s_hist[kSvdHistBins];
+    for (int i = tid; i < kSvdHistBins; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+
+    float lmax = -INFINITY;
+    float lsum = 0.f;
+    for (int c = c0 + tid; c < c1; c += 256) {
+        const float v = __ldg(src + c);
+        if (!isnan(v)) {
+            if (v > lmax) {
+                lsum = (lmax > -INFINITY) ? (lsum * expf(lmax - v) + 1.f) : 1.f;
+                lmax = v;
+            } else if (v > -INFINITY) {
+                lsum += expf(v - lmax);
+            }
+        }
+        atomicAdd(&s_hist[svd_hist_bin(v)], 1u);
+    }
+    __syncthreads();
+
+    uint32_t *gh = hist_buf + (size_t)row * kSvdHistStride;
+    for (int i = tid; i < kSvdHistBins; i += 256) {
+        const uint32_t cnt = s_hist[i];
+        if (cnt != 0u) atomicAdd(&gh[i], cnt);
+    }
+
+    float wmax = lmax;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
+    float wsum = (lmax > -INFINITY && wmax > -INFINITY) ? (lsum * expf(lmax - wmax)) : 0.f;
+    wsum = ty_warp_sum(wsum);
+
+    __shared__ float s_m[8];
+    __shared__ float s_s[8];
+    if (lane == 0) {
+        s_m[warp] = wmax;
+        s_s[warp] = wsum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bm = s_m[0];
+        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, s_m[w]);
+        float bs = 0.f;
+        if (bm > -INFINITY) {
+            for (int w = 0; w < 8; ++w) {
+                if (s_m[w] > -INFINITY) bs += s_s[w] * expf(s_m[w] - bm);
+            }
+        }
+        part_m[(size_t)row * 64 + chunk] = bm;
+        part_s[(size_t)row * 64 + chunk] = bs;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void k_nemo_svd_hist_thresh(uint32_t *__restrict__ hist_buf, int k_short) {
+    const int row = blockIdx.x;
+    if (threadIdx.x != 0) return;
+    uint32_t *gh = hist_buf + (size_t)row * kSvdHistStride;
+    uint32_t cum = 0u;
+    uint32_t thresh = 0u;
+    for (int b = kSvdHistBins - 1; b >= 0; --b) {
+        const uint32_t c = gh[b];
+        if (cum + c >= (uint32_t)k_short) {
+            thresh = (uint32_t)b;
+            break;
+        }
+        cum += c;
+    }
+    gh[kSvdHistBins + 0] = thresh;
+    gh[kSvdHistBins + 1] = 0u;                         // strict-above write cursor (0..cum)
+    gh[kSvdHistBins + 2] = cum;                        // eq-bin write cursor (cum..k_short)
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_svd_hist_gather(const float *__restrict__ logits, uint32_t *__restrict__ hist_buf,
+                            int *__restrict__ cand_i, float *__restrict__ cand_v, int cols,
+                            int k_short) {
+    const int chunk = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float *src = logits + (size_t)row * cols;
+    int *dst_i = cand_i + (size_t)row * k_short;
+    float *dst_v = cand_v + (size_t)row * k_short;
+
+    if (cols <= k_short) {
+        if (chunk == 0) {
+            for (int c = tid; c < k_short; c += 256) {
+                if (c < cols) {
+                    dst_i[c] = c;
+                    dst_v[c] = __ldg(src + c);
+                } else {
+                    dst_i[c] = -1;
+                    dst_v[c] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+
+    uint32_t *gh = hist_buf + (size_t)row * kSvdHistStride;
+    const uint32_t thresh = gh[kSvdHistBins + 0];
+    const int c0 = (int)(((int64_t)chunk * cols) / 64);
+    const int c1 = (int)(((int64_t)(chunk + 1) * cols) / 64);
+
+    for (int c = c0 + tid; c < c1; c += 256) {
+        const float v = __ldg(src + c);
+        const uint32_t b = svd_hist_bin(v);
+        if (b > thresh) {
+            const uint32_t pos = atomicAdd(&gh[kSvdHistBins + 1], 1u);
+            if (pos < (uint32_t)k_short) {
+                dst_i[pos] = c;
+                dst_v[pos] = v;
+            }
+        } else if (b == thresh) {
+            const uint32_t pos = atomicAdd(&gh[kSvdHistBins + 2], 1u);
+            if (pos < (uint32_t)k_short) {
+                dst_i[pos] = c;
+                dst_v[pos] = v;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_svd_rescore(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
+                        const int *__restrict__ cand_i, float *__restrict__ cand_scores, int rows,
+                        int cols, int h, int k_short) {
+    const int row = blockIdx.y;
+    const int j = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows || j >= k_short) return;
+    const int id = cand_i[(size_t)row * k_short + j];
+    float val = -INFINITY;
+    if (id >= 0) {
+        const int ks = (cols >= 3072) ? 1 : 2;
+        const bf16 *xr = x + (size_t)row * h;
+        const bf16 *wr = w + (size_t)id * h;
+        val = nemo_head_dot(xr, wr, h, lane, ks);
+    }
+    if (lane == 0) cand_scores[(size_t)row * k_short + j] = val;
+}
+
+__global__ __launch_bounds__(256)
+void k_nemo_svd_finalize(const int *__restrict__ cand_i, const float *__restrict__ cand_v,
+                         const float *__restrict__ cand_scores, const float *__restrict__ part_m,
+                         const float *__restrict__ part_s, int *__restrict__ out_tok,
+                         float *__restrict__ out_prob, int *__restrict__ out_alt_tok,
+                         float *__restrict__ out_alt_prob, int k_short) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int *ci = cand_i + (size_t)row * k_short;
+    const float *cv = cand_v + (size_t)row * k_short;
+    const float *cs = cand_scores + (size_t)row * k_short;
+
+    float best = -INFINITY;
+    int best_id = -1;
+    for (int j = tid; j < k_short; j += 256) {
+        const int id = ci[j];
+        if (id < 0) continue;
+        const float v = cs[j];
+        if (!isnan(v) && (best_id < 0 || v > best || (v == best && id < best_id))) {
+            best = v;
+            best_id = id;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, best_id, o);
+        if (oi >= 0 && (best_id < 0 || ov > best || (ov == best && oi < best_id))) {
+            best = ov;
+            best_id = oi;
+        }
+    }
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    __shared__ float s_best;
+    __shared__ int s_best_id;
+    __shared__ float s_ma;
+    __shared__ float s_sa;
+    if (lane == 0) {
+        s_v[warp] = best;
+        s_i[warp] = best_id;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = -INFINITY;
+        int bi = -1;
+        for (int w = 0; w < 8; ++w) {
+            if (s_i[w] >= 0 && (bi < 0 || s_v[w] > bv || (s_v[w] == bv && s_i[w] < bi))) {
+                bv = s_v[w];
+                bi = s_i[w];
+            }
+        }
+        s_best = bv;
+        s_best_id = bi;
+        // Combine 64 chunk softmax stats into (s_ma, s_sa).
+        float ma = -INFINITY;
+        for (int ch = 0; ch < 64; ++ch) {
+            const float m = part_m[(size_t)row * 64 + ch];
+            if (m > ma) ma = m;
+        }
+        double sa = 0.0;
+        if (ma > -INFINITY) {
+            for (int ch = 0; ch < 64; ++ch) {
+                const float m = part_m[(size_t)row * 64 + ch];
+                if (m > -INFINITY) sa += (double)part_s[(size_t)row * 64 + ch] * exp((double)m - (double)ma);
+            }
+        }
+        s_ma = ma;
+        s_sa = (float)sa;
+    }
+    __syncthreads();
+
+    const int top_id = s_best_id;
+    const float top_v = s_best;
+    if (top_id < 0) {
+        if (tid == 0) {
+            out_tok[row] = 0;
+            out_prob[row] = 0.f;
+            if (out_alt_tok) out_alt_tok[row] = -1;
+            if (out_alt_prob) out_alt_prob[row] = 0.f;
+        }
+        return;
+    }
+
+    const bool want_alt = out_alt_tok != nullptr || out_alt_prob != nullptr;
+    float sec = -INFINITY;
+    int sec_id = -1;
+    if (want_alt) {
+        for (int j = tid; j < k_short; j += 256) {
+            const int id = ci[j];
+            if (id < 0 || id == top_id) continue;
+            const float v = cs[j];
+            if (!isnan(v) && (sec_id < 0 || v > sec || (v == sec && id < sec_id))) {
+                sec = v;
+                sec_id = id;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, sec, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, sec_id, o);
+            if (oi >= 0 && (sec_id < 0 || ov > sec || (ov == sec && oi < sec_id))) {
+                sec = ov;
+                sec_id = oi;
+            }
+        }
+        if (lane == 0) {
+            s_v[warp] = sec;
+            s_i[warp] = sec_id;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = -INFINITY;
+            int bi = -1;
+            for (int w = 0; w < 8; ++w) {
+                if (s_i[w] >= 0 && (bi < 0 || s_v[w] > bv || (s_v[w] == bv && s_i[w] < bi))) {
+                    bv = s_v[w];
+                    bi = s_i[w];
+                }
+            }
+            s_v[0] = bv;
+            s_i[0] = bi;
+        }
+        __syncthreads();
+    }
+
+    const float ma = s_ma;
+    const float M = fmaxf(ma, top_v);
+    double zlane = 0.0;
+    if (tid == 0 && ma > -INFINITY && !isnan(ma)) {
+        zlane += (double)s_sa * exp((double)ma - (double)M);
+    }
+    for (int j = tid; j < k_short; j += 256) {
+        const int id = ci[j];
+        if (id < 0) continue;
+        const float v = cs[j];
+        if (!isnan(v)) zlane += exp((double)v - (double)M);
+        const float a = cv[j];
+        if (!isnan(a) && a > -INFINITY) zlane -= exp((double)a - (double)M);
+    }
+    float zf = ty_warp_sum((float)zlane);
+    __shared__ float s_z[8];
+    if (lane == 0) s_z[warp] = zf;
+    __syncthreads();
+    if (tid == 0) {
+        double Z = 0.0;
+        for (int w = 0; w < 8; ++w) Z += (double)s_z[w];
+        const double num = exp((double)top_v - (double)M);
+        const double p = (Z > num) ? (num / Z) : 1.0;
+        out_tok[row] = top_id;
+        out_prob[row] = (float)fmin(fmax(p, 0.0), 1.0);
+        if (out_alt_tok) out_alt_tok[row] = s_i[0];
+        if (out_alt_prob) {
+            if (s_i[0] >= 0) {
+                const double a = exp((double)s_v[0] - (double)M);
+                const double pa = (Z > a) ? (a / Z) : 1.0;
+                out_alt_prob[row] = (float)fmin(fmax(pa, 0.0), 1.0);
+            } else {
+                out_alt_prob[row] = 0.f;
+            }
+        }
+    }
+}
+
+extern "C" int ty_nemo_head_svd_select_rescore(const float *logits, const void *x, const void *w,
+                                               int *hist_buf, int *cand_i, float *cand_v,
+                                               float *cand_scores, float *sm_m, float *sm_s,
+                                               int *out_tok, float *out_prob, int *out_alt_tok,
+                                               float *out_alt_prob, int rows, int cols, int h,
+                                               int k_short, void *stream) {
+    if (rows <= 0 || cols <= 0 || h <= 0 || k_short <= 0) return -1;
+    auto st = (cudaStream_t)stream;
+    uint32_t *hb = reinterpret_cast<uint32_t *>(hist_buf);
+    const dim3 sgrid(64, rows);
+    k_nemo_svd_hist_zero<<<rows, 256, 0, st>>>(hb, rows);
+    k_nemo_svd_hist_pass1<<<sgrid, 256, 0, st>>>(logits, hb, sm_m, sm_s, cols);
+    k_nemo_svd_hist_thresh<<<rows, 32, 0, st>>>(hb, k_short);
+    k_nemo_svd_hist_gather<<<sgrid, 256, 0, st>>>(logits, hb, cand_i, cand_v, cols, k_short);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+    const dim3 rgrid((k_short + 7) / 8, rows);
+    k_nemo_svd_rescore<<<rgrid, 256, 0, st>>>((const bf16 *)x, (const bf16 *)w, cand_i, cand_scores,
+                                              rows, cols, h, k_short);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+    k_nemo_svd_finalize<<<rows, 256, 0, st>>>(cand_i, cand_v, cand_scores, sm_m, sm_s, out_tok,
+                                              out_prob, out_alt_tok, out_alt_prob, k_short);
     return (int)cudaGetLastError();
 }
 
