@@ -594,10 +594,12 @@ impl ServeHooks {
             req.starts_in_reasoning,
             req.parse_tools,
         );
+        let mut decoder = StreamDecoder::new(tok, req.stops.clone());
+        decoder.set_text_stops(!stream_state.in_reasoning());
         ServeHooks {
             sampler: Sampler::new(req.sampling, req.seed.map(|s| s.wrapping_add(index as u64))),
             history,
-            decoder: StreamDecoder::new(tok, req.stops.clone()),
+            decoder,
             stop_tokens: req.stop_tokens.clone(),
             stream_state,
             tool_text: String::new(),
@@ -922,16 +924,37 @@ impl RequestHooks for ServeHooks {
                 in_reasoning,
                 in_tool_call,
             } => {
-                if Some(token) == *think_close {
-                    *in_reasoning = false;
+                let (to, tc, tool, ir, itc) = (*think_open, *think_close, *tool_call_open, *in_reasoning, *in_tool_call);
+                if Some(token) == tc {
+                    if ir {
+                        let tail = self.decoder.flush_segment_for(true);
+                        let hung = self.emit_delta(tail, token);
+                        if let ChatStreamState::Qwen4 { in_reasoning, .. } = &mut self.stream_state {
+                            *in_reasoning = false;
+                        }
+                        if hung {
+                            return true;
+                        }
+                    }
                     return false;
                 }
-                if Some(token) == *think_open {
-                    *in_reasoning = true;
+                if Some(token) == to {
+                    if !ir {
+                        let tail = self.decoder.flush_segment_for(false);
+                        let hung = self.emit_delta(tail, token);
+                        if let ChatStreamState::Qwen4 { in_reasoning, .. } = &mut self.stream_state {
+                            *in_reasoning = true;
+                        }
+                        if hung {
+                            return true;
+                        }
+                    }
                     return false;
                 }
-                if !*in_reasoning && Some(token) == *tool_call_open {
-                    *in_tool_call = true;
+                if !ir && Some(token) == tool && !itc {
+                    if let ChatStreamState::Qwen4 { in_tool_call, .. } = &mut self.stream_state {
+                        *in_tool_call = true;
+                    }
                 }
             }
             ChatStreamState::Inkling2 {
@@ -973,7 +996,7 @@ impl RequestHooks for ServeHooks {
                     None
                 };
                 if let Some(next) = next_phase {
-                    let tail = self.decoder.flush_segment();
+                    let tail = self.decoder.flush_segment_for(next != InklingPhase::InThinking);
                     if self.emit_delta(tail, token) {
                         return true;
                     }
@@ -999,7 +1022,7 @@ impl RequestHooks for ServeHooks {
                 };
                 if let Some((marker, reasoning, tool)) = next {
                     if (reasoning, tool) != (*in_reasoning, *in_tool_call) {
-                        let tail = self.decoder.flush_segment();
+                        let tail = self.decoder.flush_segment_for(!reasoning);
                         let hung = self.emit_delta(tail, token);
                         if let ChatStreamState::Mistral { in_reasoning, in_tool_call, .. } = &mut self.stream_state {
                             (*in_reasoning, *in_tool_call) = (reasoning, tool);
@@ -1127,12 +1150,35 @@ mod tests {
         stop_tokens: Vec<u32>,
         grammar: Option<llguidance::Matcher>,
     ) -> (Vec<(String, String)>, GenEvent) {
+        drive_with_stops(
+            tok,
+            tokens,
+            chat_stream,
+            starts_in_reasoning,
+            parse_tools,
+            stop_tokens,
+            grammar,
+            StopSpec::default(),
+        )
+    }
+
+    fn drive_with_stops(
+        tok: Arc<Tokenizer>,
+        tokens: &[u32],
+        chat_stream: bool,
+        starts_in_reasoning: bool,
+        parse_tools: bool,
+        stop_tokens: Vec<u32>,
+        grammar: Option<llguidance::Matcher>,
+        stops: StopSpec,
+    ) -> (Vec<(String, String)>, GenEvent) {
         let (tx, rx) = channel();
         let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
         req.chat_stream = chat_stream;
         req.starts_in_reasoning = starts_in_reasoning;
         req.parse_tools = parse_tools;
         req.stop_tokens = stop_tokens;
+        req.stops = stops;
         let mut hooks = ServeHooks::new(tok, &req, Arc::new(WorkerStats::new(128)), Arc::default())
             .with_grammar(grammar);
         let mut deltas = Vec::new();
@@ -1538,6 +1584,266 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn stop_texts(texts: &[&str]) -> StopSpec {
+        StopSpec {
+            texts: texts.iter().map(|s| s.to_string()).collect(),
+            ..StopSpec::default()
+        }
+    }
+
+    fn stopped_done(done: GenEvent) -> (Finish, String, String, Option<String>, Vec<u32>) {
+        let GenEvent::Done { finish, content, reasoning, stop, token_ids, .. } = done else {
+            panic!("expected Done");
+        };
+        (finish, content, reasoning, stop, token_ids)
+    }
+
+    #[test]
+    fn qwen4_stop_strings_ignore_reasoning_and_trim_content() {
+        let tok = crate::test_tok::qwen4();
+        let eos = tok.special_token_id(ChatFormat::Qwen4.end_of_turn_token()).unwrap();
+
+        // Stop only in reasoning: the whole reasoning and answer survive.
+        let seq = tok.encode("thinking STOP hello</think>Hi!<|im_end|>");
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            true,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        assert_eq!(deltas.iter().map(|(_, r)| r.as_str()).collect::<String>(), "thinking STOP hello");
+        assert_eq!(deltas.iter().map(|(c, _)| c.as_str()).collect::<String>(), "Hi!");
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(reasoning, "thinking STOP hello");
+        assert_eq!(content, "Hi!");
+        assert!(stop.is_none(), "a reasoning text stop must not fire");
+
+        // Present in both phases: reasoning is untouched and content cuts at
+        // the stop, streamed and non-streamed agreement.
+        let seq = tok.encode("thinking STOP hello</think>Hi! STOP world<|im_end|>");
+        for include_stop in [false, true] {
+            let mut spec = stop_texts(&["STOP"]);
+            spec.include_stop = include_stop;
+            let (deltas, done) = drive_with_stops(
+                tok.clone(),
+                &seq,
+                true,
+                true,
+                false,
+                vec![eos],
+                None,
+                spec,
+            );
+            let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+            let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+            let (finish, content, reasoning, stop, _) = stopped_done(done);
+            let want_content = if include_stop { "Hi! STOP" } else { "Hi! " };
+            assert_eq!(streamed_content, want_content);
+            assert_eq!(content, want_content);
+            assert_eq!(streamed_reasoning, "thinking STOP hello");
+            assert_eq!(reasoning, "thinking STOP hello");
+            assert_eq!(finish, Finish::Stop);
+            assert_eq!(stop.as_deref(), Some("STOP"));
+        }
+
+        // A stop string cannot span the reasoning/content boundary.
+        let seq = tok.encode("ST</think>OP<|im_end|>");
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            true,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(streamed_reasoning, "ST");
+        assert_eq!(reasoning, "ST");
+        assert_eq!(streamed_content, "OP");
+        assert_eq!(content, "OP");
+        assert!(stop.is_none());
+
+        // Token-sequence stops (stop_token_ids) still end reasoning globally.
+        let seq = tok.encode("thought STOP hi</think>Hi!<|im_end|>");
+        let first = seq[0];
+        let spec = StopSpec { token_seqs: vec![vec![first]], ..StopSpec::default() };
+        let (_, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            true,
+            false,
+            vec![eos],
+            None,
+            spec,
+        );
+        let (finish, _, _, stop, ids) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(ids.len(), 1, "token stop must fire on the first reasoning token");
+        assert!(stop.is_none());
+    }
+
+    #[test]
+    fn inkling2_and_mistral_stop_strings_ignore_reasoning() {
+        // Inkling2: reasoning-only stop does not fire; content stop does.
+        let tok = crate::test_tok::inkling2();
+        let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
+        let seq = tok.encode(
+            "<|message_model|><|content_thinking|>think STOP hello<|end_message|>\
+             <|message_model|><|content_text|>Hi!<|end_message|><|content_model_end_sampling|>",
+        );
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            false,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        assert_eq!(deltas.iter().map(|(c, _)| c.as_str()).collect::<String>(), "Hi!");
+        assert_eq!(deltas.iter().map(|(_, r)| r.as_str()).collect::<String>(), "think STOP hello");
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(content, "Hi!");
+        assert_eq!(reasoning, "think STOP hello");
+        assert!(stop.is_none());
+
+        let seq = tok.encode(
+            "<|message_model|><|content_thinking|>think STOP hello<|end_message|>\
+             <|message_model|><|content_text|>Hi! STOP world<|end_message|><|content_model_end_sampling|>",
+        );
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            false,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        assert_eq!(deltas.iter().map(|(c, _)| c.as_str()).collect::<String>(), "Hi! ");
+        assert_eq!(deltas.iter().map(|(_, r)| r.as_str()).collect::<String>(), "think STOP hello");
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(content, "Hi! ");
+        assert_eq!(reasoning, "think STOP hello");
+        assert_eq!(stop.as_deref(), Some("STOP"));
+
+        // Mistral: reasoning-only stop does not fire; content stop does.
+        let tok = crate::test_tok::mistral();
+        let eos = tok.special_token_id("</s>").unwrap();
+        let seq = tok.encode("[THINK]think STOP hello[/THINK]Hi!</s>");
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            false,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        assert_eq!(deltas.iter().map(|(c, _)| c.as_str()).collect::<String>(), "Hi!");
+        assert_eq!(deltas.iter().map(|(_, r)| r.as_str()).collect::<String>(), "think STOP hello");
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(content, "Hi!");
+        assert_eq!(reasoning, "think STOP hello");
+        assert!(stop.is_none());
+
+        let seq = tok.encode("[THINK]think STOP hello[/THINK]Hi! STOP world</s>");
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            false,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        assert_eq!(deltas.iter().map(|(c, _)| c.as_str()).collect::<String>(), "Hi! ");
+        assert_eq!(deltas.iter().map(|(_, r)| r.as_str()).collect::<String>(), "think STOP hello");
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(content, "Hi! ");
+        assert_eq!(reasoning, "think STOP hello");
+        assert_eq!(stop.as_deref(), Some("STOP"));
+
+        // Held content prefix before entering reasoning is flushed as content,
+        // and the stop cannot join across the reasoning block.
+        let seq = tok.encode("ST[THINK]x[/THINK]OP</s>");
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            false,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(streamed_content, "STOP");
+        assert_eq!(content, "STOP");
+        assert_eq!(streamed_reasoning, "x");
+        assert_eq!(reasoning, "x");
+        assert!(stop.is_none());
+
+        // An incomplete UTF-8 tail is flushed as lossy text at a phase boundary.
+        use std::collections::{HashMap, HashSet};
+        let specials: HashSet<u32> = tok.special_tokens().into_iter().map(|(_, id)| id).collect();
+        let single: HashMap<u8, u32> = (0..tok.vocab_size() as u32)
+            .filter(|id| !specials.contains(id))
+            .filter_map(|id| {
+                let b = tok.core().token_bytes(id)?;
+                (b.len() == 1).then_some((b[0], id))
+            })
+            .collect();
+        let bytes = |bs: &[u8]| -> Vec<u32> { bs.iter().map(|b| single[b]).collect() };
+        let think_o = tok.special_token_id("[THINK]").unwrap();
+        let think_c = tok.special_token_id("[/THINK]").unwrap();
+        let mut seq = bytes(b"A\xC3");
+        seq.push(think_o);
+        seq.extend(bytes(b"x"));
+        seq.push(think_c);
+        seq.extend(bytes(b"B"));
+        seq.push(eos);
+        let (deltas, done) = drive_with_stops(
+            tok.clone(),
+            &seq,
+            true,
+            false,
+            false,
+            vec![eos],
+            None,
+            stop_texts(&["STOP"]),
+        );
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let (finish, content, reasoning, stop, _) = stopped_done(done);
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(streamed_content, "A\u{FFFD}B");
+        assert_eq!(content, "A\u{FFFD}B");
+        assert_eq!(reasoning, "x");
+        assert!(stop.is_none());
     }
 
     #[test]

@@ -418,15 +418,16 @@ impl Api {
                     })
                     .collect();
                 let mut content = p.content.unwrap_or_default();
-                let mut reasoning = p.reasoning_content.unwrap_or(reasoning);
-                // the first occurrence is where it fired: the matcher saw every byte
+                let reasoning = p.reasoning_content.unwrap_or(reasoning);
+                // The parse reads whole tokens, so the token that carried the
+                // fired stop is still in `content`.  The decoder only matches a
+                // stop at the end of the visible segment, so remove that suffix
+                // (never touch reasoning).
                 if let Some(s) = stop.filter(|s| !s.is_empty()) {
-                    let keep = if req.include_stop_str_in_output == Some(true) { s.len() } else { 0 };
-                    if let Some(i) = reasoning.find(s) {
-                        reasoning.truncate(i + keep);
-                        content.clear();
-                    } else if let Some(i) = content.find(s) {
-                        content.truncate(i + keep);
+                    if req.include_stop_str_in_output != Some(true) {
+                        if let Some(stripped) = content.strip_suffix(s) {
+                            content = stripped.to_string();
+                        }
                     }
                 }
                 (content, reasoning, calls)
@@ -1464,6 +1465,40 @@ mod tests {
             assert!(consumes(grammar(switches.clone()), &answer), "the JSON message alone: {switches}");
             assert_eq!(consumes(grammar(switches.clone()), &thought), thinking, "a thinking message first: {switches}");
         }
+    }
+
+    #[test]
+    fn parse_chat_trims_only_content_suffix_and_never_reasoning() {
+        let tok = crate::test_tok::inkling2();
+        let api = test_api(tok.clone());
+        let ids = tok.encode(
+            "<|message_model|><|content_text|>AB<|end_message|>\
+             <|message_model|><|content_thinking|>hmm<|end_message|>\
+             <|message_model|><|content_text|> answer AB<|end_message|>\
+             <|content_model_end_sampling|>",
+        );
+        let req = ChatRequest { thinking_opened: false, ..Default::default() };
+        let (content, reasoning, calls) =
+            api.parse_chat(ids.clone(), "AB answer AB".into(), "hmm".into(), Some("AB"), &req);
+        assert_eq!(content, "AB answer ", "the first earlier AB must not be truncated");
+        assert_eq!(reasoning, "hmm");
+        assert!(calls.is_empty());
+
+        let req_keep = ChatRequest {
+            include_stop_str_in_output: Some(true),
+            thinking_opened: false,
+            ..Default::default()
+        };
+        let (content, reasoning, _) =
+            api.parse_chat(ids.clone(), "AB answer AB".into(), "hmm".into(), Some("AB"), &req_keep);
+        assert_eq!(content, "AB answer AB");
+        assert_eq!(reasoning, "hmm");
+
+        // A stop that only occurred in reasoning must not touch either field.
+        let (content, reasoning, _) =
+            api.parse_chat(ids, "AB answer AB".into(), "hmm".into(), Some("hmm"), &req);
+        assert_eq!(content, "AB answer AB");
+        assert_eq!(reasoning, "hmm");
     }
 
     #[test]
