@@ -16,12 +16,16 @@
    "value": 2.4244,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "cold_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.cold_resident_s": {
@@ -38,19 +42,23 @@
    "value": 8.2,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "cold_resident_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.decode_64k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -60,19 +68,23 @@
    "value": 27.265,
    "unit": "ms/token",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "decode_64k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.decode_8k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -82,13 +94,17 @@
    "value": 26.895,
    "unit": "ms/token",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "decode_8k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.fp8_cold_first_s": {
    "workload": "boot",
@@ -104,12 +120,16 @@
    "value": 2.3809,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b-fp8 --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b-fp8 && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "fp8_cold_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.fp8_cold_resident_s": {
@@ -126,19 +146,23 @@
    "value": 5.21,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b-fp8 --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b-fp8 && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "fp8_cold_resident_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.fp8_decode_64k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -148,19 +172,23 @@
    "value": 23.097,
    "unit": "ms/token",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "fp8_decode_64k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.fp8_decode_8k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -170,13 +198,17 @@
    "value": 22.737,
    "unit": "ms/token",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "fp8_decode_8k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.fp8_mixed_itl_mean_ms": {
    "workload": "mixed_load",
@@ -192,13 +224,22 @@
    "value": 209.3,
    "unit": "ms",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_mixed_itl_mean_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.fp8_mixed_itl_p99_ms": {
    "workload": "mixed_load",
@@ -214,13 +255,22 @@
    "value": 388.1,
    "unit": "ms",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_mixed_itl_p99_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.fp8_mixed_ttft_long_ms": {
    "workload": "mixed_load",
@@ -236,13 +286,22 @@
    "value": 27064.8,
    "unit": "ms",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_mixed_ttft_long_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.fp8_multi_1x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -258,13 +317,21 @@
    "value": 73.42,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_multi_1x_dflash_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_1x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -280,13 +347,21 @@
    "value": 66.2,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "fp8_multi_1x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -302,13 +377,21 @@
    "value": 44.9,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "fp8_multi_1x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_2x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -324,13 +407,22 @@
    "value": 102.59,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_multi_2x_dflash_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids",
+    "bench/prompts/code.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_2x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -346,13 +438,22 @@
    "value": 98.55,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "fp8_multi_2x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids",
+    "bench/prompts/code.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_2x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -368,13 +469,22 @@
    "value": 72.19,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "fp8_multi_2x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids",
+    "bench/prompts/code.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_4x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -390,13 +500,24 @@
    "value": 115.44,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_multi_4x_dflash_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_4x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -412,13 +533,24 @@
    "value": 110.75,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "fp8_multi_4x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -434,19 +566,30 @@
    "value": 103.21,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "fp8_multi_4x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.fp8_prefill_64k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -456,19 +599,23 @@
    "value": 5239.4,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "fp8_prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.fp8_prefill_8k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -478,13 +625,17 @@
    "value": 5500.8,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "fp8_prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.fp8_warm_first_s": {
    "workload": "boot",
@@ -500,12 +651,16 @@
    "value": 1.3409,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b-fp8 --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b-fp8 && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "fp8_warm_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.inkling_cold_first_s": {
@@ -522,12 +677,16 @@
    "value": 2.8666,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/inkling-2-mini --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/inkling-2-mini && tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "inkling_cold_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.inkling_cold_resident_s": {
@@ -544,19 +703,23 @@
    "value": 2.9,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/inkling-2-mini --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/inkling-2-mini && tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "inkling_cold_resident_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.inkling_decode_64k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -566,19 +729,23 @@
    "value": 36.48,
    "unit": "ms/token",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "inkling_decode_64k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.inkling_decode_8k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -588,13 +755,17 @@
    "value": 27.851,
    "unit": "ms/token",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "inkling_decode_8k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.inkling_mixed_itl_mean_ms": {
    "workload": "mixed_load",
@@ -610,13 +781,22 @@
    "value": 293.1,
    "unit": "ms",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
    "provenance": {
     "baseline_metric": "inkling_mixed_itl_mean_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.inkling_mixed_itl_p99_ms": {
    "workload": "mixed_load",
@@ -632,13 +812,22 @@
    "value": 600.0,
    "unit": "ms",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
    "provenance": {
     "baseline_metric": "inkling_mixed_itl_p99_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.inkling_mixed_ttft_long_ms": {
    "workload": "mixed_load",
@@ -654,13 +843,22 @@
    "value": 35662.8,
    "unit": "ms",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
    "provenance": {
     "baseline_metric": "inkling_mixed_ttft_long_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.inkling_multi_1x_dspark_tps": {
    "workload": "gate_prompt_set",
@@ -676,13 +874,21 @@
    "value": 39.85,
    "unit": "tok/s",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "inkling_multi_1x_dspark_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.inkling_multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -698,13 +904,21 @@
    "value": 38.49,
    "unit": "tok/s",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "inkling_multi_1x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.inkling_multi_4x_dspark_tps": {
    "workload": "gate_prompt_set",
@@ -720,13 +934,24 @@
    "value": 80.7,
    "unit": "tok/s",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "inkling_multi_4x_dspark_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.inkling_multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -742,19 +967,30 @@
    "value": 79.92,
    "unit": "tok/s",
    "revision": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "inkling_multi_4x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.inkling_prefill_64k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -764,19 +1000,23 @@
    "value": 2772.9,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "inkling_prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.inkling_prefill_8k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -786,13 +1026,17 @@
    "value": 3466.5,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "inkling_prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.inkling_warm_first_s": {
    "workload": "boot",
@@ -808,12 +1052,16 @@
    "value": 0.8655,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/inkling-2-mini --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/inkling-2-mini && tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "inkling_warm_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.mixed_itl_mean_ms": {
@@ -830,13 +1078,22 @@
    "value": 284.0,
    "unit": "ms",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "mixed_itl_mean_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.mixed_itl_p99_ms": {
    "workload": "mixed_load",
@@ -852,13 +1109,22 @@
    "value": 513.4,
    "unit": "ms",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "mixed_itl_p99_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.mixed_ttft_long_ms": {
    "workload": "mixed_load",
@@ -874,13 +1140,22 @@
    "value": 36398.0,
    "unit": "ms",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "mixed_ttft_long_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "056017456fe436f0162388abf620638cb1727510d87032f7262dfed6d7e27b00",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "bench/prompts/agent-edit-rs.ids",
+    "bench/prompts/agent-write.ids",
+    "bench/prompts/agent-fresh.ids"
+   ]
   },
   "baseline.multi_1x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -896,13 +1171,21 @@
    "value": 52.28,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "multi_1x_dflash_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_1x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -918,13 +1201,21 @@
    "value": 49.21,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "multi_1x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -940,13 +1231,21 @@
    "value": 38.08,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "multi_1x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_2x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -962,13 +1261,22 @@
    "value": 81.42,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "multi_2x_dflash_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids",
+    "bench/prompts/code.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_2x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -984,13 +1292,22 @@
    "value": 73.86,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "multi_2x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids",
+    "bench/prompts/code.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_2x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1006,13 +1323,22 @@
    "value": 55.27,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 2x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "multi_2x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/write.ids",
+    "bench/prompts/code.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_4x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -1028,13 +1354,24 @@
    "value": 87.55,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "multi_4x_dflash_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_4x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1050,13 +1387,24 @@
    "value": 81.0,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "multi_4x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1072,13 +1420,24 @@
    "value": 73.73,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "multi_4x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "bench/prompts/analyze.ids",
+    "bench/prompts/zh.ids",
+    "refdata/prompts/longdoc.ids",
+    "bench/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.nemochonk_cold_first_s": {
    "workload": "boot",
@@ -1094,12 +1453,16 @@
    "value": 8.6507,
    "unit": "s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/nemochonk-nano-95b-a7b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/nemochonk-nano-95b-a7b && tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "nemochonk_cold_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.nemochonk_cold_resident_s": {
@@ -1116,19 +1479,23 @@
    "value": 8.7,
    "unit": "s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/nemochonk-nano-95b-a7b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/nemochonk-nano-95b-a7b && tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "nemochonk_cold_resident_s",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.nemochonk_decode_4x8k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 4,
@@ -1138,19 +1505,23 @@
    "value": 11.803,
    "unit": "ms/token",
    "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 4 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "nemochonk_decode_4x8k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.nemochonk_decode_64k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -1160,19 +1531,23 @@
    "value": 34.327,
    "unit": "ms/token",
    "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "nemochonk_decode_64k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.nemochonk_decode_8k_ms": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -1182,13 +1557,17 @@
    "value": 33.894,
    "unit": "ms/token",
    "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "nemochonk_decode_8k_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.nemochonk_mixed_itl_mean_ms": {
    "workload": "mixed_load",
@@ -1204,13 +1583,22 @@
    "value": 296.1,
    "unit": "ms",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts refdata/nemochonk/prompts/agent-edit-rs.ids,refdata/nemochonk/prompts/agent-write.ids,refdata/nemochonk/prompts/agent-diff.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
    "provenance": {
     "baseline_metric": "nemochonk_mixed_itl_mean_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "cd88b3ca67fda88f75fbb736821776c6fe3cdc4ffbfed1dba3145fbf6a4c20c0",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/agent-edit-rs.ids",
+    "refdata/nemochonk/prompts/agent-write.ids",
+    "refdata/nemochonk/prompts/agent-diff.ids"
+   ]
   },
   "baseline.nemochonk_mixed_itl_p99_ms": {
    "workload": "mixed_load",
@@ -1226,13 +1614,22 @@
    "value": 587.7,
    "unit": "ms",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts refdata/nemochonk/prompts/agent-edit-rs.ids,refdata/nemochonk/prompts/agent-write.ids,refdata/nemochonk/prompts/agent-diff.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
    "provenance": {
     "baseline_metric": "nemochonk_mixed_itl_p99_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "cd88b3ca67fda88f75fbb736821776c6fe3cdc4ffbfed1dba3145fbf6a4c20c0",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/agent-edit-rs.ids",
+    "refdata/nemochonk/prompts/agent-write.ids",
+    "refdata/nemochonk/prompts/agent-diff.ids"
+   ]
   },
   "baseline.nemochonk_mixed_ttft_long_ms": {
    "workload": "mixed_load",
@@ -1248,13 +1645,22 @@
    "value": 38398.6,
    "unit": "ms",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts <models.toml mixed agents> --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --mixed --prompts refdata/nemochonk/prompts/agent-edit-rs.ids,refdata/nemochonk/prompts/agent-write.ids,refdata/nemochonk/prompts/agent-diff.ids --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2",
    "provenance": {
     "baseline_metric": "nemochonk_mixed_ttft_long_ms",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "cd88b3ca67fda88f75fbb736821776c6fe3cdc4ffbfed1dba3145fbf6a4c20c0",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; bench/models.toml [mixed] + mixed_drafter"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/agent-edit-rs.ids",
+    "refdata/nemochonk/prompts/agent-write.ids",
+    "refdata/nemochonk/prompts/agent-diff.ids"
+   ]
   },
   "baseline.nemochonk_multi_1x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1270,13 +1676,21 @@
    "value": 42.17,
    "unit": "tok/s",
    "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "nemochonk_multi_1x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "7212f478b7c363086be4d9d9e3a9d44c16c109cd10a6ef9822597cbfeddaa851",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.nemochonk_multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1292,13 +1706,21 @@
    "value": 30.11,
    "unit": "tok/s",
    "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 1x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "nemochonk_multi_1x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "7212f478b7c363086be4d9d9e3a9d44c16c109cd10a6ef9822597cbfeddaa851",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.nemochonk_multi_4x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1314,13 +1736,24 @@
    "value": 90.35,
    "unit": "tok/s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2 ",
    "provenance": {
     "baseline_metric": "nemochonk_multi_4x_mtp_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618e3c016bfeef55a7753f7d5d856c75a43b8f78b765107b88bf529bd2af93a4",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/analyze.ids",
+    "refdata/nemochonk/prompts/zh.ids",
+    "refdata/nemochonk/prompts/longdoc.ids",
+    "refdata/nemochonk/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.nemochonk_multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1336,19 +1769,30 @@
    "value": 82.33,
    "unit": "tok/s",
    "revision": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts <bench/models.toml prompt_sets 4x> --decode 256",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2 --spec-k 0",
    "provenance": {
     "baseline_metric": "nemochonk_multi_4x_plain_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "9228a7afc47b48dfa70c31a910a13a86d2af178a",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "618e3c016bfeef55a7753f7d5d856c75a43b8f78b765107b88bf529bd2af93a4",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "see command; engine settings from bench/models.toml"
+   },
+   "prompt_files": [
+    "refdata/nemochonk/prompts/analyze.ids",
+    "refdata/nemochonk/prompts/zh.ids",
+    "refdata/nemochonk/prompts/longdoc.ids",
+    "refdata/nemochonk/prompts/write.ids"
+   ],
+   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
   },
   "baseline.nemochonk_prefill_4x8k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 4,
@@ -1358,19 +1802,23 @@
    "value": 3917.2,
    "unit": "tok/s",
    "revision": "85658765c943a595b05bf93c5b60e5e268b43ed4",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "nemochonk_prefill_4x8k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "85658765c943a595b05bf93c5b60e5e268b43ed4",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.nemochonk_prefill_64k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -1380,19 +1828,23 @@
    "value": 3710.1,
    "unit": "tok/s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "nemochonk_prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.nemochonk_prefill_8k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -1402,13 +1854,17 @@
    "value": 3921.7,
    "unit": "tok/s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "nemochonk_prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.nemochonk_warm_first_s": {
    "workload": "boot",
@@ -1424,19 +1880,23 @@
    "value": 1.6875,
    "unit": "s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/nemochonk-nano-95b-a7b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/nemochonk-nano-95b-a7b && tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "nemochonk_warm_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "baseline.prefill_64k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -1446,19 +1906,23 @@
    "value": 5295.4,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.prefill_8k_tps": {
-   "workload": "long_context",
+   "workload": "legacy_synthetic_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
@@ -1468,13 +1932,17 @@
    "value": 5427.5,
    "unit": "tok/s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --spec-k 0 --wait-resident",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
    "provenance": {
     "baseline_metric": "prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
-   }
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+   },
+   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
   },
   "baseline.warm_first_s": {
    "workload": "boot",
@@ -1490,19 +1958,23 @@
    "value": 1.6452,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/coldboot 2048 \"0 1 2\"  # or ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident",
+   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
    "provenance": {
     "baseline_metric": "warm_first_s",
     "baseline_file": "bench/baseline.json",
     "commit": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-    "recorded": "2026-12-21T21:39:09"
+    "recorded": "2026-12-21T21:39:09",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "synthetic": true,
+    "note": "8-token boot probe; not a text workload",
+    "flags": "ctxbench boot probe"
    }
   },
   "nongate.headroom_inkling_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 4,
@@ -1520,14 +1992,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_inkling_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "fp8",
    "streams": 4,
@@ -1545,14 +2020,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_nemochonk_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "mtp",
    "kv": "bf16",
    "streams": 4,
@@ -1570,14 +2048,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_nemochonk_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 4,
@@ -1595,14 +2076,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_qwen_bf16_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
@@ -1620,14 +2104,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_qwen_bf16_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
@@ -1645,14 +2132,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_qwen_fp8_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
@@ -1670,14 +2160,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.headroom_qwen_fp8_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
@@ -1695,14 +2188,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.inkling_chat_1x_dspark_tps": {
    "workload": "short_chat",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 1,
@@ -1712,7 +2208,7 @@
    "value": 42.0,
    "unit": "tok/s",
    "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <32-token chat> --decode 128",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/agent-edit-rs.ids --decode 128 --repeat 2",
    "provenance": {
     "legacy_source": {
      "path": "docs/bench/inkling-2-mini.md",
@@ -1720,14 +2216,17 @@
     },
     "measured_label": "v0.8.1",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.inkling_chat_4x_dspark_tps": {
    "workload": "short_chat",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 4,
@@ -1737,7 +2236,7 @@
    "value": 132.9,
    "unit": "tok/s",
    "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts <32-token chat> --decode 128",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/agent-edit-rs.ids --decode 128 --repeat 2",
    "provenance": {
     "legacy_source": {
      "path": "docs/bench/inkling-2-mini.md",
@@ -1745,24 +2244,27 @@
     },
     "measured_label": "v0.8.1",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.inkling_ttft_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 69000,
+   "input_tokens": 69374,
    "output_tokens": 1,
    "value": 0.47,
    "unit": "s",
    "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,69000",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
      "path": "docs/bench/inkling-2-mini.md",
@@ -1770,24 +2272,27 @@
     },
     "measured_label": "v0.8.1",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.inkling_ttft_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 69000,
+   "input_tokens": 69374,
    "output_tokens": 1,
    "value": 29.61,
    "unit": "s",
    "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,69000",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
      "path": "docs/bench/inkling-2-mini.md",
@@ -1795,19 +2300,22 @@
     },
     "measured_label": "v0.8.1",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_inkling_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 4,
    "length": "max",
-   "input_tokens": 367141,
+   "input_tokens": 495616,
    "output_tokens": 0,
    "value": 524288,
    "unit": "tokens",
@@ -1820,14 +2328,18 @@
     },
     "measured_label": "96bff14",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+   "input_tokens_note": "legacy source states a 484k-token prompt (495,616 = 484*1024)"
   },
   "nongate.max_context_inkling_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dspark",
    "kv": "fp8",
    "streams": 4,
@@ -1845,14 +2357,17 @@
     },
     "measured_label": "c2cb4621",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_nemochonk_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "mtp",
    "kv": "bf16",
    "streams": 4,
@@ -1870,14 +2385,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_nemochonk_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 4,
@@ -1895,14 +2413,17 @@
     },
     "measured_label": "767864f4",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_qwen_bf16_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
@@ -1920,14 +2441,17 @@
     },
     "measured_label": "96bff14",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_qwen_bf16_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
@@ -1945,14 +2469,17 @@
     },
     "measured_label": "96bff14",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_qwen_fp8_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
@@ -1970,14 +2497,17 @@
     },
     "measured_label": "a32d9028",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.max_context_qwen_fp8_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
@@ -1995,19 +2525,22 @@
     },
     "measured_label": "96bff14",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.nemochonk_ttft_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 65536,
+   "input_tokens": 65856,
    "output_tokens": 1,
    "value": 0.31,
    "unit": "s",
@@ -2020,19 +2553,22 @@
     },
     "measured_label": "a25146e5",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.nemochonk_ttft_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "measured",
+   "status": "historical",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 65536,
+   "input_tokens": 65856,
    "output_tokens": 1,
    "value": 17.7,
    "unit": "s",
@@ -2045,14 +2581,17 @@
     },
     "measured_label": "a25146e5",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.qwen_ttft_bf16_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "auto",
    "kv": "bf16",
    "streams": 1,
@@ -2070,14 +2609,17 @@
     },
     "measured_label": "v0.7.0",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.qwen_ttft_bf16_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "measured",
+   "status": "historical",
    "drafter": "auto",
    "kv": "bf16",
    "streams": 1,
@@ -2095,14 +2637,17 @@
     },
     "measured_label": "v0.7.0",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.qwen_ttft_fp8_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "auto",
    "kv": "fp8",
    "streams": 1,
@@ -2120,14 +2665,17 @@
     },
     "measured_label": "v0.7.0",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   },
   "nongate.qwen_ttft_fp8_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "measured",
+   "status": "historical",
    "drafter": "auto",
    "kv": "fp8",
    "streams": 1,
@@ -2145,8 +2693,11 @@
     },
     "measured_label": "v0.7.0",
     "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained"
-   }
+    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
+    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
+    "reproducible": false
+   },
+   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
   }
  }
 }

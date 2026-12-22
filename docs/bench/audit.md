@@ -3,16 +3,16 @@
 
 Each current result mapped to its workload, mode, status, revision and legacy source.
 
-| result | workload | mode | model | status | revision | source |
+| result | workload | mode | model | status | revision | source / reason |
 |---|---|---|---|---|---|---|
 | `baseline.cold_first_s` | boot | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.cold_resident_s` | boot | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.decode_64k_ms` | long_context | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.decode_8k_ms` | long_context | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
+| `baseline.decode_64k_ms` | legacy_synthetic_context | regression | qwen_bf16 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.decode_8k_ms` | legacy_synthetic_context | regression | qwen_bf16 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.fp8_cold_first_s` | boot | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.fp8_cold_resident_s` | boot | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.fp8_decode_64k_ms` | long_context | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.fp8_decode_8k_ms` | long_context | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
+| `baseline.fp8_decode_64k_ms` | legacy_synthetic_context | regression | qwen_fp8 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.fp8_decode_8k_ms` | legacy_synthetic_context | regression | qwen_fp8 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.fp8_mixed_itl_mean_ms` | mixed_load | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.fp8_mixed_itl_p99_ms` | mixed_load | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.fp8_mixed_ttft_long_ms` | mixed_load | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
@@ -25,13 +25,13 @@ Each current result mapped to its workload, mode, status, revision and legacy so
 | `baseline.fp8_multi_4x_dflash_tps` | gate_prompt_set | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.fp8_multi_4x_mtp_tps` | gate_prompt_set | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.fp8_multi_4x_plain_tps` | gate_prompt_set | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.fp8_prefill_64k_tps` | long_context | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.fp8_prefill_8k_tps` | long_context | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
+| `baseline.fp8_prefill_64k_tps` | legacy_synthetic_context | regression | qwen_fp8 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.fp8_prefill_8k_tps` | legacy_synthetic_context | regression | qwen_fp8 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.fp8_warm_first_s` | boot | regression | qwen_fp8 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.inkling_cold_first_s` | boot | regression | inkling | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.inkling_cold_resident_s` | boot | regression | inkling | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.inkling_decode_64k_ms` | long_context | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
-| `baseline.inkling_decode_8k_ms` | long_context | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
+| `baseline.inkling_decode_64k_ms` | legacy_synthetic_context | regression | inkling | historical | 69f4ef910a77 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.inkling_decode_8k_ms` | legacy_synthetic_context | regression | inkling | historical | 69f4ef910a77 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
 | `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
 | `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
@@ -39,8 +39,8 @@ Each current result mapped to its workload, mode, status, revision and legacy so
 | `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
 | `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
 | `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | inkling | measured | 69f4ef910a77 | bench/baseline.json |
-| `baseline.inkling_prefill_64k_tps` | long_context | regression | inkling | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.inkling_prefill_8k_tps` | long_context | regression | inkling | measured | dd4561a51806 | bench/baseline.json |
+| `baseline.inkling_prefill_64k_tps` | legacy_synthetic_context | regression | inkling | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.inkling_prefill_8k_tps` | legacy_synthetic_context | regression | inkling | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.inkling_warm_first_s` | boot | regression | inkling | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.mixed_itl_mean_ms` | mixed_load | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.mixed_itl_p99_ms` | mixed_load | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
@@ -56,9 +56,9 @@ Each current result mapped to its workload, mode, status, revision and legacy so
 | `baseline.multi_4x_plain_tps` | gate_prompt_set | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
 | `baseline.nemochonk_cold_first_s` | boot | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
 | `baseline.nemochonk_cold_resident_s` | boot | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
-| `baseline.nemochonk_decode_4x8k_ms` | long_context | regression | nemochonk | measured | 9228a7afc47b | bench/baseline.json |
-| `baseline.nemochonk_decode_64k_ms` | long_context | regression | nemochonk | measured | 9228a7afc47b | bench/baseline.json |
-| `baseline.nemochonk_decode_8k_ms` | long_context | regression | nemochonk | measured | 9228a7afc47b | bench/baseline.json |
+| `baseline.nemochonk_decode_4x8k_ms` | legacy_synthetic_context | regression | nemochonk | historical | 9228a7afc47b | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.nemochonk_decode_64k_ms` | legacy_synthetic_context | regression | nemochonk | historical | 9228a7afc47b | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.nemochonk_decode_8k_ms` | legacy_synthetic_context | regression | nemochonk | historical | 9228a7afc47b | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.nemochonk_mixed_itl_mean_ms` | mixed_load | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
 | `baseline.nemochonk_mixed_itl_p99_ms` | mixed_load | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
 | `baseline.nemochonk_mixed_ttft_long_ms` | mixed_load | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
@@ -66,39 +66,39 @@ Each current result mapped to its workload, mode, status, revision and legacy so
 | `baseline.nemochonk_multi_1x_plain_tps` | gate_prompt_set | regression | nemochonk | measured | 9228a7afc47b | bench/baseline.json |
 | `baseline.nemochonk_multi_4x_mtp_tps` | gate_prompt_set | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
 | `baseline.nemochonk_multi_4x_plain_tps` | gate_prompt_set | regression | nemochonk | measured | 9228a7afc47b | bench/baseline.json |
-| `baseline.nemochonk_prefill_4x8k_tps` | long_context | regression | nemochonk | measured | 85658765c943 | bench/baseline.json |
-| `baseline.nemochonk_prefill_64k_tps` | long_context | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
-| `baseline.nemochonk_prefill_8k_tps` | long_context | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
+| `baseline.nemochonk_prefill_4x8k_tps` | legacy_synthetic_context | regression | nemochonk | historical | 85658765c943 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.nemochonk_prefill_64k_tps` | legacy_synthetic_context | regression | nemochonk | historical | 71155bf5764d | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.nemochonk_prefill_8k_tps` | legacy_synthetic_context | regression | nemochonk | historical | 71155bf5764d | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.nemochonk_warm_first_s` | boot | regression | nemochonk | measured | 71155bf5764d | bench/baseline.json |
-| `baseline.prefill_64k_tps` | long_context | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
-| `baseline.prefill_8k_tps` | long_context | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
+| `baseline.prefill_64k_tps` | legacy_synthetic_context | regression | qwen_bf16 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
+| `baseline.prefill_8k_tps` | legacy_synthetic_context | regression | qwen_bf16 | historical | dd4561a51806 | bench/baseline.json — legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh |
 | `baseline.warm_first_s` | boot | regression | qwen_bf16 | measured | dd4561a51806 | bench/baseline.json |
-| `nongate.headroom_inkling_bf16` | max_context | published | inkling | measured | 767864f4 | docs/bench/inkling-2-mini.md |
-| `nongate.headroom_inkling_fp8` | max_context | published | inkling | measured | 767864f4 | docs/bench/inkling-2-mini.md |
-| `nongate.headroom_nemochonk_bf16` | max_context | published | nemochonk | measured | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md |
-| `nongate.headroom_nemochonk_fp8` | max_context | published | nemochonk | measured | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md |
-| `nongate.headroom_qwen_bf16_bf16` | max_context | published | qwen_bf16 | measured | 767864f4 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.headroom_qwen_bf16_fp8` | max_context | published | qwen_bf16 | measured | 767864f4 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.headroom_qwen_fp8_bf16` | max_context | published | qwen_fp8 | measured | 767864f4 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.headroom_qwen_fp8_fp8` | max_context | published | qwen_fp8 | measured | 767864f4 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.inkling_chat_1x_dspark_tps` | short_chat | regression | inkling | measured | v0.8.1 | docs/bench/inkling-2-mini.md |
-| `nongate.inkling_chat_4x_dspark_tps` | short_chat | regression | inkling | measured | v0.8.1 | docs/bench/inkling-2-mini.md |
-| `nongate.inkling_ttft_cached` | conversation_short | regression | inkling | measured | v0.8.1 | docs/bench/inkling-2-mini.md |
-| `nongate.inkling_ttft_cold` | conversation_short | regression | inkling | measured | v0.8.1 | docs/bench/inkling-2-mini.md |
-| `nongate.max_context_inkling_bf16` | max_context | published | inkling | measured | 96bff14 | docs/bench/inkling-2-mini.md |
-| `nongate.max_context_inkling_fp8` | max_context | published | inkling | measured | c2cb4621 | docs/bench/inkling-2-mini.md |
-| `nongate.max_context_nemochonk_bf16` | max_context | published | nemochonk | measured | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md |
-| `nongate.max_context_nemochonk_fp8` | max_context | published | nemochonk | measured | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md |
-| `nongate.max_context_qwen_bf16_bf16` | max_context | published | qwen_bf16 | measured | 96bff14 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.max_context_qwen_bf16_fp8` | max_context | published | qwen_bf16 | measured | 96bff14 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.max_context_qwen_fp8_bf16` | max_context | published | qwen_fp8 | measured | a32d9028 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.max_context_qwen_fp8_fp8` | max_context | published | qwen_fp8 | measured | 96bff14 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.nemochonk_ttft_cached` | conversation_short | regression | nemochonk | measured | a25146e5 | docs/bench/nemochonk-nano-95b-a7b.md |
-| `nongate.nemochonk_ttft_cold` | conversation_short | regression | nemochonk | measured | a25146e5 | docs/bench/nemochonk-nano-95b-a7b.md |
-| `nongate.qwen_ttft_bf16_cached` | conversation_short | regression | qwen_bf16 | measured | v0.7.0 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.qwen_ttft_bf16_cold` | conversation_short | regression | qwen_bf16 | measured | v0.7.0 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.qwen_ttft_fp8_cached` | conversation_short | regression | qwen_fp8 | measured | v0.7.0 | docs/bench/qwen4-35b-a3b.md |
-| `nongate.qwen_ttft_fp8_cold` | conversation_short | regression | qwen_fp8 | measured | v0.7.0 | docs/bench/qwen4-35b-a3b.md |
+| `nongate.headroom_inkling_bf16` | max_context | published | inkling | historical | 767864f4 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_inkling_fp8` | max_context | published | inkling | historical | 767864f4 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_nemochonk_bf16` | max_context | published | nemochonk | historical | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_nemochonk_fp8` | max_context | published | nemochonk | historical | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_qwen_bf16_bf16` | max_context | published | qwen_bf16 | historical | 767864f4 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_qwen_bf16_fp8` | max_context | published | qwen_bf16 | historical | 767864f4 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_qwen_fp8_bf16` | max_context | published | qwen_fp8 | historical | 767864f4 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.headroom_qwen_fp8_fp8` | max_context | published | qwen_fp8 | historical | 767864f4 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.inkling_chat_1x_dspark_tps` | short_chat | regression | inkling | historical | v0.8.1 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.inkling_chat_4x_dspark_tps` | short_chat | regression | inkling | historical | v0.8.1 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.inkling_ttft_cached` | conversation_short | regression | inkling | historical | v0.8.1 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.inkling_ttft_cold` | conversation_short | regression | inkling | historical | v0.8.1 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_inkling_bf16` | max_context | published | inkling | historical | 96bff14 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_inkling_fp8` | max_context | published | inkling | historical | c2cb4621 | docs/bench/inkling-2-mini.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_nemochonk_bf16` | max_context | published | nemochonk | historical | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_nemochonk_fp8` | max_context | published | nemochonk | historical | 767864f4 | docs/bench/nemochonk-nano-95b-a7b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_qwen_bf16_bf16` | max_context | published | qwen_bf16 | historical | 96bff14 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_qwen_bf16_fp8` | max_context | published | qwen_bf16 | historical | 96bff14 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_qwen_fp8_bf16` | max_context | published | qwen_fp8 | historical | a32d9028 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.max_context_qwen_fp8_fp8` | max_context | published | qwen_fp8 | historical | 96bff14 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.nemochonk_ttft_cached` | conversation_short | regression | nemochonk | historical | a25146e5 | docs/bench/nemochonk-nano-95b-a7b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.nemochonk_ttft_cold` | conversation_short | regression | nemochonk | historical | a25146e5 | docs/bench/nemochonk-nano-95b-a7b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.qwen_ttft_bf16_cached` | conversation_short | regression | qwen_bf16 | historical | v0.7.0 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.qwen_ttft_bf16_cold` | conversation_short | regression | qwen_bf16 | historical | v0.7.0 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.qwen_ttft_fp8_cached` | conversation_short | regression | qwen_fp8 | historical | v0.7.0 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
+| `nongate.qwen_ttft_fp8_cold` | conversation_short | regression | qwen_fp8 | historical | v0.7.0 | docs/bench/qwen4-35b-a3b.md — legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required |
 
 Historical, unmeasured and unsupported cases are explicit in [`coverage.md`](coverage.md).
 Rows migrated from hand-maintained measurement docs retain their legacy source and command;

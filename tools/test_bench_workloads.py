@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the benchmark workload catalog, results schema and generated views (#145)."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -16,6 +17,7 @@ REAL_ROOT = os.path.dirname(HERE)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import bench_workloads as bw  # noqa: E402
+import gate_models as gm  # noqa: E402
 
 
 class BenchWorkloadsTest(unittest.TestCase):
@@ -28,11 +30,13 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertEqual(bw.check(REAL_ROOT), 0)
         cov = json.load(open(os.path.join(REAL_ROOT, "bench/coverage.json")))
         cells = cov["cells"]
-        self.assertEqual(cells["qwen_bf16|published|max|4"]["status"], "measured")
-        self.assertEqual(cells["qwen_bf16|regression|1m|1"]["status"], "unsupported")
-        self.assertEqual(cells["qwen_bf16|published|short|1"]["status"], "not measured")
-        self.assertIn("3-run", cells["qwen_bf16|published|short|1"]["reason"])
-        self.assertEqual(cells["inkling|pooled|32|32"]["status"], "not measured")
+        self.assertEqual(cells["qwen_bf16|published|max_context|max|4"]["status"], "historical")
+        self.assertEqual(cells["qwen_bf16|regression|long_context|1m|1"]["status"], "unsupported")
+        self.assertEqual(cells["qwen_bf16|published|short_chat|short|1"]["status"], "not measured")
+        self.assertIn("3-run", cells["qwen_bf16|published|short_chat|short|1"]["reason"])
+        self.assertEqual(cells["inkling|regression|mixed_load|64k|4"]["status"], "measured")
+        self.assertEqual(cells["inkling|regression|long_context|64k|4"]["status"], "not measured")
+        self.assertEqual(cells["inkling|pooled|short_chat|pooled|32"]["status"], "not measured")
 
     def test_results_trace_to_workloads_and_modes(self):
         res = json.load(open(os.path.join(REAL_ROOT, "bench/results.json")))["results"]
@@ -52,6 +56,44 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertEqual(res["baseline.decode_8k_ms"]["mode"], "regression")
         self.assertEqual(res["nongate.max_context_qwen_fp8_fp8"]["mode"], "published")
         self.assertEqual(res["baseline.multi_4x_dflash_tps"]["mode"], "regression")
+        self.assertEqual(res["baseline.decode_8k_ms"]["workload"], "legacy_synthetic_context")
+        self.assertEqual(res["baseline.decode_8k_ms"]["status"], "historical")
+        self.assertEqual(res["nongate.max_context_qwen_fp8_fp8"]["status"], "historical")
+        self.assertNotIn("<", res["baseline.multi_4x_dflash_tps"]["command"])
+        self.assertIn("--drafter dflash2", res["baseline.multi_4x_dflash_tps"]["command"])
+        self.assertIn("--spec-k 0", res["baseline.multi_4x_plain_tps"]["command"])
+        self.assertIn("--slots 4", res["baseline.nemochonk_decode_4x8k_ms"]["command"])
+        self.assertIn("--prompts", res["baseline.mixed_itl_p99_ms"]["command"])
+
+    def test_published_measured_requires_full_provenance(self):
+        w = bw.load_toml(REAL_ROOT, "bench/workloads.toml")
+        catalog = gm.load_models(REAL_ROOT)
+        baseline = bw.load_json(REAL_ROOT, "bench/baseline.json")
+        headlines = bw.load_toml(REAL_ROOT, "bench/headlines.toml")
+        doc = bw.load_json(REAL_ROOT, "bench/results.json")
+        r = doc["results"]["nongate.max_context_qwen_fp8_fp8"]
+        r["status"] = "measured"
+        r["value"] = 1048576
+        r["runs"] = 1
+        workloads = bw.validate_workloads(REAL_ROOT, w, catalog)
+        with self.assertRaises(bw.BenchError) as x:
+            bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
+        self.assertIn("at least 3 clean runs", str(x.exception))
+        r["runs"] = 3
+        r["provenance"] = {"hardware": w["modes"]["published"]["hardware"]}
+        with self.assertRaises(bw.BenchError) as x:
+            bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
+        self.assertIn("source_hash", str(x.exception))
+
+    def test_regression_suite_covers_baseline_workloads(self):
+        w = bw.load_toml(REAL_ROOT, "bench/workloads.toml")
+        res = bw.load_json(REAL_ROOT, "bench/results.json")["results"]
+        reg = set(w["suites"]["regression"]["workloads"])
+        for rid, r in res.items():
+            if rid.startswith("baseline."):
+                self.assertIn(r["workload"], reg, rid)
+        self.assertIn("short", w["coverage"]["gate_subset"])
+        self.assertTrue(pathlib.Path(REAL_ROOT, "docs/bench/sweeps.md").is_file())
 
     def test_materialize_long_is_deterministic(self):
         a = bw.materialize_long(REAL_ROOT, 500)
@@ -89,7 +131,7 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertEqual(bw.check(root), 0)
         cur = os.path.join(root, "docs/bench/current.md")
         text = pathlib.Path(cur).read_text()
-        pathlib.Path(cur).write_text(text.replace("qwen_bf16", "qwen_bf16_edited", 1))
+        pathlib.Path(cur).write_text(text.replace("Qwen4 BF16", "Qwen4 BF16 edited", 1))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(bw.check(root), 1)
         self.assertEqual(bw.write(root), 0)
@@ -99,8 +141,8 @@ class BenchWorkloadsTest(unittest.TestCase):
     def test_generated_views_have_markers_and_links(self):
         cur = pathlib.Path(REAL_ROOT, "docs/bench/current.md").read_text()
         self.assertTrue(cur.startswith(bw.GENERATED_HEADER))
-        for mid in bw.MODEL_ORDER:
-            self.assertIn(mid, cur)
+        for label in ("Qwen4 BF16", "Qwen4 FP8", "Inkling", "NemoChonk"):
+            self.assertIn(label, cur)
         for doc in bw.MODEL_DOCS.values():
             text = pathlib.Path(REAL_ROOT, doc).read_text()
             self.assertEqual(text.count(bw.START), 1)

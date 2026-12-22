@@ -2,8 +2,8 @@
 
 Current generated tables: [`current.md`](current.md) (per-model results from `bench/results.json`).
 Coverage and explicit gaps: [`coverage.md`](coverage.md). Audit: [`audit.md`](audit.md).
-Workload catalog: [`../bench/workloads.toml`](../../bench/workloads.toml). Refresh with
-`tools/bench_workloads --write` after recording results; `tools/readme-numbers --write` updates the README headline.
+Workload catalog: [`../bench/workloads.toml`](../../bench/workloads.toml). Sweep commands: [`sweeps.md`](sweeps.md).
+Refresh with `tools/bench_workloads.py --write` after recording results; `tools/readme-numbers --write` updates the README headline.
 
 | file | contents |
 |---|---|

@@ -65,6 +65,13 @@ def main(paths):
         print(e)
     if errors:
         return 1
+    if not paths:
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "bench_workloads.py"), "--check"],
+                           cwd=ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+            return 1
     print(f"docrefs: {refs} references, all resolve")
     return 0
 

@@ -122,7 +122,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         r = self.tree("status")
         rp = os.path.join(r, "bench/results.json")
         data = json.loads(pathlib.Path(rp).read_text())
-        data["results"]["nongate.headroom_qwen_fp8_bf16"]["status"] = "historical"
+        data["results"]["nongate.headroom_qwen_fp8_bf16"]["status"] = "not measured"
         pathlib.Path(rp).write_text(json.dumps(data))
         cases.append(("not measured status", r, "not measured"))
 

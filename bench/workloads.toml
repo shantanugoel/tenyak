@@ -5,17 +5,15 @@
 #   published   tenyak-serve with published preset flags for user-facing claims
 # Long contexts are built deterministically from committed token-id seeds (no
 # runtime downloads).  Published results require the median of three clean
-# quiet-window runs; other hardware is informational.  Coverage gaps are
-# generated explicitly into docs/bench/coverage.md from these definitions.
+# quiet-window runs; other hardware is informational.  Missing cells are
+# generated explicitly into bench/coverage.json and docs/bench/coverage.md.
 version = 1
 
 [modes.regression]
-runner = "binary benches (ctxbench, multibench, prefixbench)"
 purpose = "small fixed gate subset and component evidence"
 repeats = 2
 
 [modes.published]
-runner = "tenyak-serve with published preset flags"
 purpose = "user-facing headline throughput, TTFT and mixed-load claims"
 repeats = 3
 hardware = "canonical DGX Spark (GB10, CUDA 13)"
@@ -39,13 +37,25 @@ long_seeds = ["bench/prompts/ctx8k-a.ids", "bench/prompts/ctx8k-b.ids",
               "bench/prompts/ctx8k-c.ids", "bench/prompts/ctx8k-d.ids"]
 long_builder = "cycle_ids"
 
+[suites.regression]
+workloads = ["gate_prompt_set", "short_chat", "multi_turn_agent", "legacy_synthetic_context", "long_context", "mixed_load", "boot"]
+lengths = ["short", "8k", "64k"]
+streams = [1, 4]
+
+[suites.published]
+workloads = ["short_chat", "prose", "code", "structured_output", "multi_turn_agent",
+             "long_context", "mixed_load", "conversation_short", "max_context"]
+lengths = ["short", "2k", "8k", "32k", "64k", "128k", "max", "256k", "512k", "1m"]
+streams = [1, 4]
+
 [[workload]]
 id = "short_chat"
 category = "short_chat"
 runner = "multibench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["regression", "published"]
 streams = [1, 4]
-length = "short"
+lengths = ["short"]
 decode = 256
 prompts = ["bench/prompts/write.ids", "bench/prompts/code.ids", "bench/prompts/explain.ids",
            "bench/prompts/math.ids", "bench/prompts/analyze.ids", "bench/prompts/zh.ids"]
@@ -56,9 +66,10 @@ thinking = "checkpoint default"
 id = "prose"
 category = "prose"
 runner = "multibench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["published"]
 streams = [1, 4]
-length = "short"
+lengths = ["short"]
 decode = 256
 prompts = ["bench/prompts/explain.ids", "bench/prompts/write.ids"]
 sampling = "published preset defaults"
@@ -68,9 +79,10 @@ thinking = "checkpoint default"
 id = "code"
 category = "code"
 runner = "multibench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["published"]
 streams = [1, 4]
-length = "short"
+lengths = ["short"]
 decode = 256
 prompts = ["bench/prompts/code.ids", "bench/prompts/agent-edit-rs.ids"]
 sampling = "published preset defaults"
@@ -80,9 +92,10 @@ thinking = "checkpoint default"
 id = "structured_output"
 category = "structured"
 runner = "multibench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["published"]
 streams = [1, 4]
-length = "short"
+lengths = ["short"]
 decode = 256
 prompts = ["bench/prompts/structured.ids"]
 sampling = "published preset defaults"
@@ -92,9 +105,10 @@ thinking = "checkpoint default"
 id = "multi_turn_agent"
 category = "multi_turn_agent"
 runner = "multibench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["published", "regression"]
 streams = [1, 4]
-length = "short"
+lengths = ["short"]
 decode = 256
 prompts = ["bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-edit.ids",
            "bench/prompts/agent-diff.ids", "bench/prompts/agent-write.ids"]
@@ -107,7 +121,7 @@ category = "short_chat"
 runner = "multibench"
 modes = ["regression"]
 streams = [1, 2, 4]
-length = "short"
+lengths = ["short"]
 decode = 256
 prompts = ["bench/prompts/write.ids", "bench/prompts/code.ids", "bench/prompts/analyze.ids",
            "bench/prompts/zh.ids", "refdata/prompts/longdoc.ids"]
@@ -115,9 +129,22 @@ sampling = "greedy"
 thinking = "checkpoint default"
 
 [[workload]]
+id = "legacy_synthetic_context"
+category = "long_context"
+runner = "ctxbench (synthetic fallback; no --prompt)"
+modes = ["regression"]
+synthetic = true
+streams = [1, 4]
+lengths = ["8k", "64k"]
+decode = 256
+sampling = "greedy"
+thinking = "not applicable (synthetic token ids)"
+
+[[workload]]
 id = "long_context"
 category = "long_context"
 runner = "ctxbench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["regression", "published"]
 streams = [1, 4]
 lengths = ["2k", "8k", "32k", "64k", "128k", "max", "256k", "512k", "1m"]
@@ -132,6 +159,7 @@ thinking = "not applicable (fixed token ids)"
 id = "mixed_load"
 category = "mixed_load"
 runner = "multibench --mixed"
+published_runner = "tenyak-serve with published preset flags (mixed harness)"
 modes = ["regression", "published"]
 streams = [4]
 lengths = ["64k"]
@@ -150,8 +178,9 @@ id = "boot"
 category = "boot"
 runner = "ctxbench (coldcache / weight holder)"
 modes = ["regression"]
+synthetic = true
 streams = [1]
-length = "short"
+lengths = ["short"]
 decode = 1
 prompts = ["bench/prompts/write.ids"]
 sampling = "greedy"
@@ -161,6 +190,7 @@ thinking = "not applicable"
 id = "conversation_short"
 category = "multi_turn_agent"
 runner = "prefixbench"
+published_runner = "tenyak-serve with published preset flags"
 modes = ["regression", "published"]
 streams = [1]
 lengths = ["short", "8k", "32k", "64k"]
@@ -171,7 +201,8 @@ thinking = "checkpoint default"
 [[workload]]
 id = "max_context"
 category = "long_context"
-runner = "maxctx (tenyak-serve preset flags)"
+runner = "maxctx"
+published_runner = "tenyak-serve with published preset flags (maxctx harness)"
 modes = ["published"]
 streams = [4]
 lengths = ["max"]

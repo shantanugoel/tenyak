@@ -134,8 +134,10 @@ def validate(root, cfg, baseline, results):
         res = results.get(entry["result"])
         if not isinstance(res, dict):
             raise ReadmeError(f"bench/headlines.toml: {key}: result {entry['result']!r} not found in bench/results.json")
-        if res.get("status") != "measured":
-            raise ReadmeError(f"bench/headlines.toml: {key}: result status is {res.get('status')!r}, not measured")
+        if res.get("status") not in ("measured", "historical"):
+            raise ReadmeError(f"bench/headlines.toml: {key}: result status is {res.get('status')!r}, not measured or historical")
+        if res.get("status") == "historical" and not res.get("reason"):
+            raise ReadmeError(f"bench/results.json: {entry['result']}: historical result needs a reason")
         for f in ("workload", "mode", "revision", "command"):
             if not isinstance(res.get(f), str) or not res[f]:
                 raise ReadmeError(f"bench/results.json: {entry['result']}.{f} is required")
@@ -197,6 +199,9 @@ def validate(root, cfg, baseline, results):
                         raise ReadmeError(f"bench/headlines.toml: {ck}: baseline metric {k!r} not found")
                     if f"baseline.{k}" not in results:
                         raise ReadmeError(f"bench/headlines.toml: {ck}: baseline metric {k!r} has no bench/results.json entry")
+                    if results[f"baseline.{k}"].get("mode") != mode:
+                        raise ReadmeError(f"bench/headlines.toml: {ck}: baseline metric {k!r} mode "
+                                          f"{results[f'baseline.{k}'].get('mode')!r} != row mode {mode!r}")
                 if "set" in cell and not isinstance(cell["set"], str):
                     raise ReadmeError(f"bench/headlines.toml: {ck}.set must be a string")
                 if row.get("labels") and "set" not in cell:
@@ -208,6 +213,10 @@ def validate(root, cfg, baseline, results):
                 for n in names:
                     if n not in nongate:
                         raise ReadmeError(f"bench/headlines.toml: {ck}: nongate entry {n!r} not found")
+                    res = results[nongate[n]["result"]]
+                    if res.get("mode") != mode:
+                        raise ReadmeError(f"bench/headlines.toml: {ck}: nongate {n!r} mode "
+                                          f"{res.get('mode')!r} != row mode {mode!r}")
                 if "cold" in cell:
                     if form != "nongate" or cell["cold"] not in nongate:
                         raise ReadmeError(f"bench/headlines.toml: {ck}.cold must name a nongate entry beside one nongate")
@@ -298,7 +307,7 @@ def render_block(root, cfg, baseline, nongate, results):
     if regression:
         lines += ["**Regression gate (binary benches; `tools/gate` baseline)**", ""] + render_table(regression)
     if published:
-        lines += ["", "**Published presets (`tenyak-serve` with preset flags)**", ""] + render_table(published)
+        lines += ["", "**Published presets (`tenyak-serve` with preset flags; legacy cells historical until 3-run re-measurement)**", ""] + render_table(published)
     lines += ["", _provenance_line(baseline), END]
     return "\n".join(lines)
 
@@ -320,7 +329,9 @@ def _provenance_line(baseline):
         pcs = "; ".join(parts)
     else:
         pcs = "none (all at the baseline commit)"
-    return f"_Baseline `{str(top)[:9]}` recorded {date}; per-metric commits: {pcs}. Non-gate rows are backed by `bench/results.json`; coverage and gaps: `docs/bench/coverage.md`._"
+    return (f"_Baseline `{str(top)[:9]}` recorded {date}; per-metric commits: {pcs}. Non-gate rows are backed by "
+            "`bench/results.json`; rows marked `historical` there are legacy records pending re-measurement; "
+            "coverage and gaps: `docs/bench/coverage.md`._")
 
 
 def render(root, cfg=None, baseline=None, results=None):
