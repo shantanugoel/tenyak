@@ -2014,18 +2014,20 @@ class Gate:
         if not hasattr(self, "_inventory_cache"):
             self._inventory_cache = None
         if self._inventory_cache is None:
-            rows, metrics = {}, []
             cost = os.path.join(ROOT, "bench", "check-costs.json")
             try:
                 with open(cost, encoding="utf-8") as f:
-                    rows = json.load(f).get("check_rows", {})
+                    data = json.load(f)
+                rows = data.get("check_rows")
+                if data.get("complete") is not True or not isinstance(rows, dict):
+                    raise ValueError("check-costs.json is not a complete inventory")
             except (OSError, ValueError):
-                rows = {}
+                return None
             try:
                 with open(os.path.join(ROOT, "bench", "baseline.json"), encoding="utf-8") as f:
                     metrics = list(json.load(f).get("metrics", {}))
             except (OSError, ValueError):
-                metrics = []
+                return None
             self._inventory_cache = (rows, metrics)
         return self._inventory_cache
 
@@ -4231,31 +4233,42 @@ class Gate:
         scope = None
         if self.plan_meta:
             scope = dict(self.plan_meta)
-            inventory_rows, inventory_metrics = self._evidence_inventory()
+            inv = self._evidence_inventory()
             completed, missing_details = [], []
-            for c in scope.get("checks", []):
-                st = c.get("stage")
-                missing = []
-                if st == "perf" and c.get("metrics"):
-                    expected = [k for k in inventory_metrics
-                                if any(re.fullmatch(p, k) for p in c["metrics"])]
-                    missing = [f"metric {k}" for k in expected if k not in self.metrics]
-                if c.get("rows"):
-                    inv = inventory_rows.get(st)
-                    if inv is not None:
-                        expected_rows = [n for n in inv
-                                         if any(re.fullmatch(p, n) for p in c["rows"])]
+            if inv is None:
+                self.check("plan", "plan evidence inventory missing", False,
+                           "bench/check-costs.json is missing, partial or incomplete")
+                for c in scope.get("checks", []):
+                    missing_details.append((c.get("id"), c.get("stage"), "inventory missing"))
+            else:
+                inventory_rows, inventory_metrics = inv
+                for c in scope.get("checks", []):
+                    st = c.get("stage")
+                    missing = []
+                    if st == "perf" and c.get("metrics"):
+                        expected = [k for k in inventory_metrics
+                                    if any(re.fullmatch(p, k) for p in c["metrics"])]
+                        if not expected:
+                            missing.append("empty expected metric set")
+                        missing += [f"metric {k}" for k in expected if k not in self.metrics]
+                    if c.get("rows"):
+                        inv_rows = inventory_rows.get(st)
+                        if not inv_rows:
+                            missing.append(f"inventory has no rows for stage {st}")
+                            expected_rows = []
+                        else:
+                            expected_rows = [n for n in inv_rows
+                                             if any(re.fullmatch(p, n) for p in c["rows"])]
+                            if not expected_rows:
+                                missing.append("empty expected row set")
+                        executed = {n for stage, n, _, _ in self.checks if stage == st}
+                        missing += [f"{st} row {n}" for n in expected_rows if n not in executed]
+                    if missing:
+                        missing_details.append((c.get("id"), st, ", ".join(missing[:4])))
                     else:
-                        expected_rows = [p for p in c["rows"]
-                                         if not any(ch in p for ch in ".*?[](){}|\\^$+")]
-                    executed = {n for stage, n, _, _ in self.checks if stage == st}
-                    missing += [f"{st} row {n}" for n in expected_rows if n not in executed]
-                if missing:
-                    missing_details.append((c.get("id"), st, ", ".join(missing[:4])))
-                else:
-                    completed.append(c.get("id"))
-            for cid, st, detail in missing_details:
-                self.check(st or "plan", f"plan evidence missing: {cid}", False, detail[:110])
+                        completed.append(c.get("id"))
+                for cid, st, detail in missing_details:
+                    self.check(st or "plan", f"plan evidence missing: {cid}", False, detail[:110])
             scope["completed"] = completed
             scope["complete"] = bool(scope.get("complete")) and not missing_details
         # a held step whose rows do not look at rc must still fail the run

@@ -17,6 +17,7 @@ import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SNAPSHOT = "bench/check-costs.json"
+REQUIRED_STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "nemochonk", "perf")
 
 
 class CostError(Exception):
@@ -122,7 +123,15 @@ def summarize(d, path="", root=ROOT):
     for s in d["steps"]:
         names.setdefault(s["name"], set()).add(s["stage"])
     duplicates = sorted((n, sorted(st)) for n, st in names.items() if len(st) > 1)
+    check_rows = grouped_rows(d)
+    stage_names = set()
+    for k in stages:
+        stage_names.update(str(k).split("+"))
+    complete = (set(REQUIRED_STAGES) <= stage_names and
+                all(check_rows.get(st) for st in ("build", "unit", "fast", "correct", "exact", "fp8",
+                                                  "inkling", "nemochonk", "perf")))
     return {
+        "complete": complete,
         "source": path,
         "reference_revision": d.get("head", ""),
         "total_min": total,
@@ -131,7 +140,7 @@ def summarize(d, path="", root=ROOT):
                       for k, v in sorted(steps.items(), key=lambda kv: (-kv[1], kv[0]))[:50]],
         "steps_s": dict(sorted((k, round(v, 1)) for k, v in steps.items())),
         "entry_times_s": dict(sorted((k, round(v, 1)) for k, v in entries.items())),
-        "check_rows": grouped_rows(d),
+        "check_rows": check_rows,
         "duplicate_names_across_stages": [{"name": n, "stages": st} for n, st in duplicates],
         "check_count": len(d.get("checks", [])),
         "step_count": len(d["steps"]),
@@ -163,6 +172,9 @@ def main(argv=None):
         s = summarize(load(a.report), a.report)
         cmp = summarize(load(a.compare), a.compare) if a.compare else None
         if a.write:
+            if not s.get("complete"):
+                raise CostError("refusing to write costs from an incomplete report "
+                                "(it lacks required stages or check rows)")
             path = a.write if os.path.isabs(a.write) else os.path.join(ROOT, a.write)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:

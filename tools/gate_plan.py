@@ -174,7 +174,7 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
     else:
         chosen = []
         for e in all_entries:
-            if e["tier"] != "pr":
+            if e["tier"] not in ("pr", "full"):
                 continue
             hit = _entry_selected_for_paths(e, paths)
             if hit:
@@ -207,7 +207,7 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
                 "perf.qwen_bf16", "perf.qwen_fp8", "perf.inkling", "perf.nemochonk",
             )
             for e in all_entries:
-                if e["id"] in extra_ids and e["tier"] == "pr" and e["id"] not in chosen_ids:
+                if e["id"] in extra_ids and e["tier"] in ("pr", "full") and e["id"] not in chosen_ids:
                     chosen.append(e)
                     reasons[e["id"]] = "shared runtime/kernel escalation: " + ", ".join(shared_hits[:3])
 
@@ -241,12 +241,16 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
     # lane; the other stages run their selected entries serially.
     stage_estimates = {}
     estimates = {}
+    perf_parts = [x for x in entries if x["stage"] == "perf" and x["id"] != "perf.shared"]
     for e in chosen:
         m = measured.get(e["id"])
         st = e["stage"]
         # `fast` step totals overlap across parallel lanes; use its calibrated lane
         # estimate for feasibility while still reporting measured_s.
         v = float(m) if m is not None and st != "fast" else float(e["estimate_s"])
+        if e["id"] == "perf.shared" and m is None:
+            v = sum(float(measured.get(x["id"])) if measured.get(x["id"]) is not None
+                    else float(x["estimate_s"]) for x in perf_parts)
         estimates[e["id"]] = v
         if st == "fast":
             stage_estimates[st] = max(stage_estimates.get(st, 0.0), v)

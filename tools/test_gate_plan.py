@@ -119,6 +119,17 @@ class GatePlanTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("refusing to execute", r.stderr)
 
+    def test_kvpool_change_includes_pool_check(self):
+        p = self.plans(["crates/tenyak-engine/src/kvpool.rs"])
+        self.assertIn("correct.qwen.kvpool", {c["id"] for c in p["checks"]})
+
+    def test_benchmark_change_escalates_over_budget(self):
+        p = self.plans(["bench/baseline.json"])
+        self.assertTrue(p["requires_full_request"])
+        self.assertFalse(p["within_budget"])
+        shared = next(c for c in p["checks"] if c["id"] == "perf.shared")
+        self.assertGreater(shared["estimate_s"], 900)
+
     def test_shared_kernel_plan_escalates_all_models_and_sanitizer(self):
         p = self.plans(["crates/tenyak-engine/src/scheduler/mod.rs"])
         ids = [c["id"] for c in p["checks"]]
@@ -274,7 +285,8 @@ class GatePlanTest(unittest.TestCase):
                 "checks": [["unit", "x", True, "ok"]],
                 "steps": [{"stage": "unit", "name": "x", "secs": 60.0},
                           {"stage": "fast", "name": "x", "secs": 30.0}]}
-        json.dump(data, open(report, "w"))
+        with open(report, "w") as f:
+            json.dump(data, f)
         r = subprocess.run([sys.executable, os.path.join(REAL_ROOT, "tools", "gate-costs"), report, "--json"],
                            capture_output=True, text=True, cwd=REAL_ROOT)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -282,6 +294,13 @@ class GatePlanTest(unittest.TestCase):
         self.assertEqual(s["total_min"], 1.0)
         self.assertEqual(s["duplicate_names_across_stages"][0]["name"], "x")
         self.assertEqual(s["top_steps"][0]["secs"], 60.0)
+        # --write refuses a partial report inventory
+        out = os.path.join(self.tmp, "costs.json")
+        w = subprocess.run([sys.executable, os.path.join(REAL_ROOT, "tools", "gate-costs"),
+                            report, "--write", out], capture_output=True, text=True, cwd=REAL_ROOT)
+        self.assertEqual(w.returncode, 2)
+        self.assertIn("incomplete report", w.stderr)
+        self.assertFalse(os.path.exists(out))
 
 
 if __name__ == "__main__":

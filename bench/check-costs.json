@@ -1,4 +1,5 @@
 {
+ "complete": true,
  "source": "tmp/gate/runs/20261222-052954/report.json",
  "reference_revision": "39b3285b101bc30659747d0a1a3ffe8ff58fb2d8",
  "total_min": 106.0,
