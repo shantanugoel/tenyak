@@ -46,6 +46,8 @@ pub(crate) const HEAD_CAND: usize = 64;
 pub(crate) const HEAD_SVD_CAND: usize = 2048;
 pub(crate) const HEAD_CHUNKS: usize = 64;
 pub(crate) const HEAD_ROWS: usize = ROW_INVARIANT_MAX_T;
+const _: () = assert!(HEAD_CHUNKS == 64);
+const _: () = assert!(HEAD_CHUNKS * HEAD_CAND >= 2056);
 
 /// Rank of the two-stage low-rank SVD draft LM head (0 falls back to 4-bit).
 pub(crate) fn draft_head_rank(vocab: usize, hidden: usize) -> usize {
@@ -1251,14 +1253,21 @@ impl Engine {
             mtp.head_tok.copy_to_host(&mut t[..n]).map_err(|e| e.to_string())?;
             let mut p = vec![0f32; n];
             mtp.head_prob.copy_to_host(&mut p[..n]).map_err(|e| e.to_string())?;
-            let mut i = vec![0i32; n * HEAD_CAND];
+            let k_cand = if mtp.head_rank > 0 {
+                HEAD_SVD_CAND.min(cols)
+            } else {
+                HEAD_CAND
+            };
+            let mut i = vec![0i32; n * k_cand];
             mtp.cand_i.copy_to_host(&mut i[..]).map_err(|e| e.to_string())?;
-            let mut sc = vec![0f32; n * HEAD_CAND];
+            let mut sc = vec![0f32; n * k_cand];
             mtp.cand_scores.copy_to_host(&mut sc[..]).map_err(|e| e.to_string())?;
             toks.extend(t);
             probs.extend(p);
-            ids.extend(i);
-            scores.extend(sc);
+            for r in 0..n {
+                ids.extend_from_slice(&i[r * k_cand..r * k_cand + HEAD_CAND.min(k_cand)]);
+                scores.extend_from_slice(&sc[r * k_cand..r * k_cand + HEAD_CAND.min(k_cand)]);
+            }
             r0 += n;
         }
         Ok((toks, probs, scores, ids))
@@ -1871,17 +1880,19 @@ fn f32_to_bf16(v: f32) -> u16 {
     (bits.wrapping_add(round) >> 16) as u16
 }
 
-/// Modified Gram-Schmidt orthonormalization on `k` row vectors of length `dim`.
+/// Two-pass modified Gram-Schmidt orthonormalization on `k` row vectors of length `dim`.
 fn mgs_orthonormalize(q: &mut [f32], k: usize, dim: usize) {
     for i in 0..k {
-        for j in 0..i {
-            let mut dot = 0.0f64;
-            for d in 0..dim {
-                dot += (q[i * dim + d] as f64) * (q[j * dim + d] as f64);
-            }
-            let dot = dot as f32;
-            for d in 0..dim {
-                q[i * dim + d] -= dot * q[j * dim + d];
+        for _pass in 0..2 {
+            for j in 0..i {
+                let mut dot = 0.0f64;
+                for d in 0..dim {
+                    dot += (q[i * dim + d] as f64) * (q[j * dim + d] as f64);
+                }
+                let dot = dot as f32;
+                for d in 0..dim {
+                    q[i * dim + d] -= dot * q[j * dim + d];
+                }
             }
         }
         let mut n2 = 0.0f64;

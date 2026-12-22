@@ -2661,11 +2661,12 @@ void k_nemo_head_svd_score(const float *__restrict__ h_proj, const uint8_t *__re
         }
     }
 
+    const unsigned half_mask = (sub & 1) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         float v = acc[r];
 #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(half_mask, v, o);
         if (slane == 0) logits[(size_t)r * cols + col] = v * sc;
     }
 }
@@ -3074,6 +3075,15 @@ void k_nemo_svd_finalize(const int *__restrict__ cand_i, const float *__restrict
 
     const float ma = s_ma;
     const float M = fmaxf(ma, top_v);
+    if (!isfinite(M)) {
+        if (tid == 0) {
+            out_tok[row] = top_id;
+            out_prob[row] = isfinite(top_v) ? 0.f : (top_v > 0.f ? 1.f : 0.f);
+            if (out_alt_tok) out_alt_tok[row] = s_i[0];
+            if (out_alt_prob) out_alt_prob[row] = 0.f;
+        }
+        return;
+    }
     double zlane = 0.0;
     if (tid == 0 && ma > -INFINITY && !isnan(ma)) {
         zlane += (double)s_sa * exp((double)ma - (double)M);
@@ -3082,7 +3092,7 @@ void k_nemo_svd_finalize(const int *__restrict__ cand_i, const float *__restrict
         const int id = ci[j];
         if (id < 0) continue;
         const float v = cs[j];
-        if (!isnan(v)) zlane += exp((double)v - (double)M);
+        if (!isnan(v) && v > -INFINITY) zlane += exp((double)v - (double)M);
         const float a = cv[j];
         if (!isnan(a) && a > -INFINITY) zlane -= exp((double)a - (double)M);
     }
