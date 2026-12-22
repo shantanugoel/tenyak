@@ -3,7 +3,7 @@
 
 use std::io;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -15,8 +15,13 @@ use super::Api;
 /// How often a streaming response checks whether the client is still there.
 pub(super) const POLL: Duration = Duration::from_millis(50);
 
+/// How long a stream may stay silent before an SSE keep-alive comment.
+pub(super) const KEEPALIVE: Duration = Duration::from_secs(10);
+
 pub(super) enum Next {
     Event(Box<GenEvent>),
+    /// Nothing for a while: a keep-alive is due.
+    Idle,
     /// The client went away; the request has been cancelled.
     Gone,
     /// The event channel closed without a terminal event.
@@ -52,19 +57,67 @@ impl Api {
         }
     }
 
-    /// Wait for the next event in an SSE loop, finishing the chunked stream and
-    /// returning `None` if the client disconnected or the channel closed.
-    pub(super) fn stream_next_event(&self, conn: &mut Conn, id: u64, rx: &Receiver<GenEvent>) -> Option<GenEvent> {
-        match self.next_event(conn, id, rx) {
-            Next::Event(ev) => Some(*ev),
-            Next::Gone => {
-                self.worker.cancel(id);
-                let _ = conn.finish_chunked();
-                None
+    /// Wait for the next event, noticing a client that went away and a stream
+    /// that has been silent for `idle` since `last`.
+    pub(super) fn next_event_idle(
+        &self,
+        conn: &mut Conn,
+        id: u64,
+        rx: &Receiver<GenEvent>,
+        idle: Duration,
+        last: Instant,
+    ) -> Next {
+        loop {
+            let remaining = idle.saturating_sub(last.elapsed());
+            if remaining.is_zero() {
+                if conn.peer_gone() {
+                    self.worker.cancel(id);
+                    return Next::Gone;
+                }
+                return Next::Idle;
             }
-            Next::Closed => {
-                let _ = conn.finish_chunked();
-                None
+            match rx.recv_timeout(remaining.min(POLL)) {
+                Ok(ev) => return Next::Event(Box::new(ev)),
+                Err(RecvTimeoutError::Timeout) => {
+                    if conn.peer_gone() {
+                        self.worker.cancel(id);
+                        return Next::Gone;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Next::Closed,
+            }
+        }
+    }
+
+    /// Wait for the next event in an SSE loop, sending keep-alive comments
+    /// when the stream is silent for `idle`, and finishing the chunked stream
+    /// and returning `None` if the client disconnected or the channel closed.
+    pub(super) fn stream_next_event(
+        &self,
+        conn: &mut Conn,
+        id: u64,
+        rx: &Receiver<GenEvent>,
+        idle: Duration,
+        last: &mut Instant,
+    ) -> io::Result<Option<GenEvent>> {
+        loop {
+            match self.next_event_idle(conn, id, rx, idle, *last) {
+                Next::Event(ev) => {
+                    *last = Instant::now();
+                    return Ok(Some(*ev));
+                }
+                Next::Idle => {
+                    send_keepalive(conn)?;
+                    *last = Instant::now();
+                }
+                Next::Gone => {
+                    let _ = conn.finish_chunked();
+                    return Ok(None);
+                }
+                Next::Closed => {
+                    let _ = conn.finish_chunked();
+                    return Ok(None);
+                }
             }
         }
     }

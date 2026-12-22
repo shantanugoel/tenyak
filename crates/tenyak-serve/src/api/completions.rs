@@ -3,7 +3,7 @@
 
 use std::io;
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -133,7 +133,7 @@ impl Api {
         }
         if stream {
             let (id, rx) = submitted.pop().expect("one prompt");
-            self.stream_completion(conn, id, rx, &parsed, &prompts[0], strip_bos[0])
+            self.stream_completion(conn, id, rx, &parsed, &prompts[0], strip_bos[0], sse::KEEPALIVE)
                 .inspect_err(|_| self.worker.cancel(id))
         } else {
             self.complete_completion(conn, submitted, &parsed, &prompts, &strip_bos)
@@ -290,6 +290,7 @@ impl Api {
         req: &CompletionRequest,
         prompt: &[u32],
         strip_bos: bool,
+        idle: Duration,
     ) -> io::Result<()> {
         let id_str = self.next_id("cmpl");
         let n = req.choices.max(1);
@@ -346,8 +347,9 @@ impl Api {
         let mut timed_out = false;
         // set when the stream ended in an error event: no usage chunk then
         let mut failed = false;
+        let mut last = Instant::now();
         loop {
-            let Some(ev) = self.stream_next_event(conn, id, &rx) else {
+            let Some(ev) = self.stream_next_event(conn, id, &rx, idle, &mut last)? else {
                 return Ok(());
             };
             match ev {
@@ -611,5 +613,100 @@ impl CompletionRequest {
             echo: self.echo.unwrap_or(false),
             prompt: logprob_count(&self.prompt_logprobs, "prompt_logprobs")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::channel;
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::*;
+    use crate::images::NoImageProcessor;
+    use crate::worker::WorkerHandle;
+
+    #[test]
+    fn stream_completion_sends_keepalive_during_silence_and_finishes() {
+        let api = Api::new(
+            WorkerHandle::dummy(),
+            crate::test_tok::qwen4(),
+            "test-model".into(),
+            Arc::new(NoImageProcessor),
+        );
+        let mut req: CompletionRequest = serde_json::from_value(json!({
+            "prompt": "hi",
+            "stream": true
+        })).unwrap();
+        req.choices = 1;
+        req.prompt_tokens = 1;
+
+        let (tx, rx) = channel();
+        let (seen_tx, seen_rx) = channel();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let keepalive = b": keep-alive\n\n";
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut signalled = false;
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if !signalled && raw.windows(keepalive.len()).any(|w| w == keepalive) {
+                    seen_tx.send(()).expect("signal keep-alive");
+                    signalled = true;
+                }
+                if raw.ends_with(b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        let (server, _) = listener.accept().expect("accept");
+        let mut conn = Conn::new(server);
+
+        let feeder = thread::spawn(move || {
+            tx.send(GenEvent::Token {
+                index: 0,
+                token: 0,
+                content: "hello".into(),
+                reasoning: String::new(),
+                logprobs: Vec::new(),
+            }).expect("token");
+            let saw_keepalive = seen_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            tx.send(GenEvent::Done {
+                index: 0,
+                finish: Finish::Stop,
+                content: String::new(),
+                reasoning: String::new(),
+                completion_tokens: 1,
+                token_ids: vec![1],
+                tool_text: String::new(),
+                held_content: String::new(),
+                held_reasoning: String::new(),
+                stop: None,
+                cached_tokens: 0,
+                timings: Box::new(Timings::default()),
+                logprobs: Vec::new(),
+            }).expect("done");
+            saw_keepalive
+        });
+        api.stream_completion(&mut conn, 1, rx, &req, &[1], false, Duration::from_millis(40)).expect("stream");
+        drop(conn);
+        let saw_keepalive = feeder.join().expect("feeder");
+        let raw = client.join().expect("client");
+        assert!(saw_keepalive, "no keep-alive during silence: {raw}");
+        assert!(raw.contains(": keep-alive\n\n"), "no keep-alive during silence: {raw}");
+        assert!(raw.contains("\"text\":\"hello\""), "no text delta: {raw}");
+        assert!(raw.contains("\"finish_reason\":\"stop\""), "no finish chunk: {raw}");
+        assert!(raw.contains("data: [DONE]"), "no [DONE]: {raw}");
     }
 }

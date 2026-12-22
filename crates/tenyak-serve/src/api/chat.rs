@@ -6,7 +6,7 @@
 
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -23,7 +23,7 @@ use crate::logprobs::TokenLogprob;
 use crate::stop::StopSpec;
 use crate::video::{placeholder_ids, VideoOptions};
 
-use super::sse::{self, POLL};
+use super::sse;
 use super::{
     choice_count, error, logprob_count, parse_effort, parse_logit_bias, parse_stops, usage, Api,
     ChatDefaults, LogprobAsk, SamplingFields, StreamOptions,
@@ -113,7 +113,7 @@ impl Api {
         if parsed.stream.unwrap_or(false) {
             // a write that fails means the client is gone: stop generating
             // for it (cancelling a finished request does nothing)
-            self.stream_chat(conn, id, rx, &parsed).inspect_err(|_| self.worker.cancel(id))
+            self.stream_chat(conn, id, rx, &parsed, sse::KEEPALIVE).inspect_err(|_| self.worker.cancel(id))
         } else {
             self.complete_chat(conn, id, rx, &parsed)
         }
@@ -538,20 +538,15 @@ impl Api {
     ) -> io::Result<()> {
         let mut last = Instant::now();
         loop {
-            let ev = match rx.recv_timeout(POLL) {
-                Ok(ev) => ev,
-                Err(RecvTimeoutError::Timeout) => {
-                    if conn.peer_gone() {
-                        self.worker.cancel(id);
-                        return Ok(());
-                    }
-                    if last.elapsed() >= idle {
-                        emit(conn, Piece::Idle)?;
-                        last = Instant::now();
-                    }
+            let ev = match self.next_event_idle(conn, id, &rx, idle, last) {
+                sse::Next::Event(ev) => *ev,
+                sse::Next::Idle => {
+                    emit(conn, Piece::Idle)?;
+                    last = Instant::now();
                     continue;
                 }
-                Err(RecvTimeoutError::Disconnected) => {
+                sse::Next::Gone => return Ok(()),
+                sse::Next::Closed => {
                     return emit(conn, Piece::Failed("the engine stopped before finishing this request".into()));
                 }
             };
@@ -698,6 +693,7 @@ impl Api {
         id: u64,
         rx: Receiver<GenEvent>,
         req: &ChatRequest,
+        idle: Duration,
     ) -> io::Result<()> {
         let id_str = self.next_id("chatcmpl");
         let n = req.choices.max(1);
@@ -750,8 +746,9 @@ impl Api {
         let mut timed_out = false;
         // set when the stream ended in an error event: no usage chunk then
         let mut failed = false;
+        let mut last = Instant::now();
         loop {
-            let Some(ev) = self.stream_next_event(conn, id, &rx) else {
+            let Some(ev) = self.stream_next_event(conn, id, &rx, idle, &mut last)? else {
                 return Ok(());
             };
             match ev {
@@ -1595,6 +1592,93 @@ mod tests {
         assert!(chat(json!({"messages": [], "enable_thinking": false, "reasoning_effort": "high"}))
             .thinking(&none)
             .is_err());
+    }
+
+    #[test]
+    fn stream_chat_keeps_alive_while_a_tool_call_is_held_back() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        let tok = crate::test_tok::qwen4();
+        let api = test_api(tok.clone());
+        let mut req = chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }));
+        req.choices = 1;
+        req.prompt_tokens = 2;
+
+        let (tx, rx) = channel();
+        let (seen_tx, seen_rx) = channel();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let keepalive = b": keep-alive\n\n";
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut signalled = false;
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if !signalled && raw.windows(keepalive.len()).any(|w| w == keepalive) {
+                    seen_tx.send(()).expect("signal keep-alive");
+                    signalled = true;
+                }
+                if raw.ends_with(b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        let (server, _) = listener.accept().expect("accept");
+        let mut conn = Conn::new(server);
+
+        let tool_text = "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>".to_string();
+        let content = tool_text.clone();
+        let ids = tok.encode(&format!("{tool_text}<|im_end|>"));
+        let feeder = thread::spawn(move || {
+            tx.send(GenEvent::Token {
+                index: 0,
+                token: 0,
+                content: "ok".into(),
+                reasoning: String::new(),
+                logprobs: Vec::new(),
+            }).expect("token");
+            // No Token events while the tool call is buffered.
+            let saw_keepalive = seen_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            tx.send(GenEvent::Done {
+                index: 0,
+                finish: Finish::Stop,
+                content,
+                reasoning: String::new(),
+                completion_tokens: 2,
+                token_ids: ids,
+                tool_text,
+                held_content: String::new(),
+                held_reasoning: String::new(),
+                stop: None,
+                cached_tokens: 0,
+                timings: Box::new(Timings::default()),
+                logprobs: Vec::new(),
+            }).expect("done");
+            saw_keepalive
+        });
+        api.stream_chat(&mut conn, 1, rx, &req, Duration::from_millis(40)).expect("stream");
+        drop(conn);
+        let saw_keepalive = feeder.join().expect("feeder");
+        let raw = client.join().expect("client");
+        assert!(saw_keepalive, "no keep-alive during the buffered tool call: {raw}");
+        assert!(raw.contains(": keep-alive\n\n"), "no keep-alive during the buffered tool call: {raw}");
+        assert!(raw.contains("\"tool_calls\""), "no tool call delta: {raw}");
+        assert!(raw.contains("\"name\":\"f\""), "wrong tool call: {raw}");
+        assert!(raw.contains("\"finish_reason\":\"tool_calls\""), "not finished as tool_calls: {raw}");
+        assert!(raw.contains("data: [DONE]"), "no [DONE]: {raw}");
     }
 
     #[test]

@@ -38,9 +38,6 @@ use std::sync::Mutex;
 
 use super::*;
 
-/// How long a stream may stay silent before an SSE comment.
-const KEEPALIVE: Duration = Duration::from_secs(10);
-
 /// `--responses-store`'s default.
 pub(crate) const DEFAULT_KEPT: usize = 64;
 
@@ -203,7 +200,7 @@ impl Api {
         s.send(conn, "response.created", json!({"response": skeleton}))?;
         s.send(conn, "response.in_progress", json!({"response": skeleton}))?;
         let (mut reasoning, mut content) = (String::new(), String::new());
-        self.drive_chat(conn, id, rx, chat, KEEPALIVE, |conn, piece| match piece {
+        self.drive_chat(conn, id, rx, chat, super::sse::KEEPALIVE, |conn, piece| match piece {
             Piece::Idle => super::sse::send_keepalive(conn),
             Piece::Reasoning(t) => {
                 reasoning.push_str(&t);
