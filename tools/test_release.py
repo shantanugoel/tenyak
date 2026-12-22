@@ -79,6 +79,8 @@ class ReleaseTest(unittest.TestCase):
         details = {}
         rows = {r["id"]: r for r in gm.matrix_rows(self.catalog)}
         for pid in self.catalog["model_order"]:
+            if pid not in self.catalog["presets"]:
+                continue
             for q in self.catalog["presets"][pid]["quality"]:
                 for e in rows[q]["cells"][pid]["evidence"]:
                     if e[0] == "ref":
@@ -126,7 +128,7 @@ class ReleaseTest(unittest.TestCase):
             res = json.load(f)["results"]
         dirs = {}
         for pid in self.catalog["model_order"]:
-            if "perf" not in self.catalog["models"][pid]["stages"]:
+            if "perf" not in self.catalog["models"][pid]["stages"] or pid not in self.catalog["presets"]:
                 continue
             preset = self.catalog["presets"][pid]
             model = self.catalog["models"][pid]["path"]
@@ -205,6 +207,46 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("## Verdict: PASS", out)
         self.assertTrue(os.path.isfile(os.path.join(root, "out", "report.md")))
         self.assertTrue(os.path.isfile(os.path.join(root, "out", "report.json")))
+
+    def test_trial_model_without_preset_is_skipped(self):
+        """A marked no_preset trial validates through release's catalog load and is
+        skipped by the preset/performance report instead of crashing on presets[pid]."""
+        root = self.make_tree("trial")
+        path = os.path.join(root, "bench", "models.toml")
+        text = pathlib.Path(path).read_text()
+        text = text.replace('model_order = ["qwen_bf16", "qwen_fp8", "inkling", "nemochonk"]',
+                            'model_order = ["qwen_bf16", "qwen_trial", "qwen_fp8", "inkling", "nemochonk"]')
+        text = text.replace('perf_order = ["qwen_bf16", "inkling", "qwen_fp8", "nemochonk"]',
+                            'perf_order = ["qwen_bf16", "qwen_trial", "inkling", "qwen_fp8", "nemochonk"]')
+        text += """
+
+[models.qwen_trial]
+label = "Qwen4 trial"
+path = "models/qwen4-35b-a3b-trial"
+arch = "qwen4"
+tiny = "qwen"
+oracles = "qwen"
+prefix = "trial_"
+primary = false
+optional = false
+quantized = false
+no_preset = true
+stages = ["fast", "sanitize"]
+sets = ["1x"]
+prompt_source = "ids"
+drafters = ["plain"]
+kv_dtypes = ["bf16"]
+kv_rows = []
+holder = { gib = 0, tag = "", exact = false }
+"""
+        pathlib.Path(path).write_text(text)
+        self.git(root, "add", "bench/models.toml")
+        self.git(root, "commit", "-q", "-m", "trial model")
+        self.summaries = self.make_summaries(root, self.head(root))
+        rc, out, err = self.cli(root)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("skipping models with no preset or no perf stage: qwen_trial", out)
+        self.assertNotIn("qwen_trial", self.out_json(root)["presets"])
 
     def test_version_with_v_prefix_normalized(self):
         root = self.make_tree("version_v")

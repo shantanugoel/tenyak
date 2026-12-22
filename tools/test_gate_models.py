@@ -1645,6 +1645,195 @@ class GateModelsTest(unittest.TestCase):
         raw["perf_order"].insert(1, mid)
         return gm._validate(raw), mid
 
+    def trial_catalog(self, prompt_source="ids", prefix="trial_"):
+        """A marked trial checkpoint: no preset, no perf stage, reusing Qwen's recipes."""
+        raw = self.raw()
+        mid = "qwen_trial"
+        trial = dict(raw["models"]["qwen_bf16"])
+        for k in ("exact_stage", "kv_stage", "kv_spec_set"):
+            trial.pop(k, None)
+        trial.update(label="Qwen4 trial", path="models/qwen4-35b-a3b-trial", prefix=prefix,
+                     primary=False, optional=False, quantized=False, no_preset=True,
+                     stages=["fast", "sanitize"], kv_rows=[], holder={"gib": 0, "tag": "", "exact": False},
+                     prompt_source=prompt_source)
+        if prompt_source == "json":
+            trial.update(sets=["1x"], drafters=["plain"],
+                         prompt_files={"1x": ["bench/prompts/write.ids"]})
+        raw["models"][mid] = trial
+        raw["model_order"].insert(1, mid)
+        raw["perf_order"].insert(1, mid)
+        return gm._validate(raw), mid
+
+    def test_marked_trial_model_needs_no_preset(self):
+        """A `no_preset = true` trial entry validates without floors, projects safely,
+        keeps every existing row/evidence cell unchanged, and marks its performance
+        cells not applicable."""
+        base = self.catalog()
+        base_rows = {r["id"]: r for r in gm.matrix_rows(base)}
+        c, mid = self.trial_catalog()
+        self.assertTrue(c["models"][mid]["no_preset"])
+        self.assertNotIn(mid, c["presets"])
+        self.assertEqual(c["model_order"], ["qwen_bf16", mid, "qwen_fp8", "inkling", "nemochonk"])
+        self.assertEqual(c["perf_order"], ["qwen_bf16", mid, "inkling", "qwen_fp8", "nemochonk"])
+        self.assertEqual(gm.speed_keys(c, mid), [])
+        self.assertEqual(gm.boot_keys(c, mid), [])
+        with self.assertRaises(KeyError):
+            gm.speed_keys(c, "not_a_model")
+        rows = {r["id"]: r for r in gm.matrix_rows(c)}
+        self.assertEqual(sorted(rows), sorted(base_rows))
+        for rid, before in base_rows.items():
+            self.assertEqual(rows[rid]["label"], before["label"], rid)
+            for old_mid in base["model_order"]:
+                self.assertEqual(rows[rid]["cells"][old_mid], before["cells"][old_mid], f"{rid}/{old_mid}")
+        for rid in ("perf.decode_8k", "perf.multi.1x", "perf.mixed"):
+            self.assertEqual(rows[rid]["cells"][mid], {"evidence": [], "na": "no preset"}, rid)
+        projected = gate_module()._project(c)
+        self.assertIn("trial_", projected["MODELS"])
+        self.assertFalse([k for k in projected["MULTI_KEYS"] if k.startswith("trial_")])
+        self.assertFalse([k for k in projected["MIXED_KEYS"] if k.startswith("trial_")])
+        self.assertNotIn("trial_", projected["MIXED_AGENTS"])
+        self.assertIn(c["models"][mid]["path"], gm.required_paths(c))
+        gm.validate_tracked(REAL_ROOT, c)
+        cov = gm.coverage(c, [], [])
+        self.assertEqual(cov["models"], c["model_order"])
+        perf_mixed = next(r for r in cov["rows"] if r["id"] == "perf.mixed")
+        self.assertEqual(perf_mixed["cells"][mid], gm.NA)
+        self.assertEqual(perf_mixed["na"][mid], "no preset")
+
+    def test_trial_kv_formats_and_prefixes_do_not_leak_into_published_data(self):
+        """A presetless Inkling trial declaring nvfp4 adds no tiny evidence rows, and
+        a trial metric prefix never enters baseline tolerance classification."""
+        base = self.catalog()
+        base_rows = {r["id"]: r for r in gm.matrix_rows(base)}
+        raw = self.raw()
+        mid = "inkling_trial"
+        trial = dict(raw["models"]["inkling"])
+        for k in ("exact_stage", "kv_stage", "kv_spec_set"):
+            trial.pop(k, None)
+        trial.update(label="Inkling trial", path="models/inkling-2-mini-trial", prefix="inkling_trial_",
+                     primary=False, optional=False, quantized=False, no_preset=True,
+                     stages=["fast", "sanitize"], kv_dtypes=["bf16", "fp8", "nvfp4"], kv_rows=[],
+                     holder={"gib": 0, "tag": "", "exact": False}, prompt_source="ids",
+                     drafters=["plain"])
+        raw["models"][mid] = trial
+        raw["model_order"].insert(1, mid)
+        raw["perf_order"].insert(1, mid)
+        c = gm._validate(raw)
+        rows = {r["id"]: r for r in gm.matrix_rows(c)}
+        for rid in ("fast.tiny_graph", "fast.tiny_rowinv", "fast.tiny_detcheck"):
+            self.assertEqual(rows[rid]["cells"]["inkling"], base_rows[rid]["cells"]["inkling"], rid)
+        self.assertEqual(sorted(rows), sorted(base_rows))
+
+        c, mid = self.trial_catalog(prefix="decode_")
+        projected = gate_module()._project(c)
+        self.assertNotIn("decode_", projected["PREFIXES"])
+        self.assertIn("decode_", projected["MODELS"])
+        k = "decode_8k_ms"
+        kind = next((k[len(p):] for p in projected["PREFIXES"] if k.startswith(p)), k).split("_")[0]
+        self.assertEqual(kind, "decode")
+
+        # A trial-only prompt set adds no published matrix rows or release rows.
+        raw = self.raw()
+        raw["prompt_sets"]["3x"] = ["bench/prompts/write.ids", "bench/prompts/code.ids",
+                                      "bench/prompts/analyze.ids"]
+        trial = dict(raw["models"]["qwen_bf16"])
+        for k in ("exact_stage", "kv_stage", "kv_spec_set"):
+            trial.pop(k, None)
+        mid = "qwen_trial"
+        trial.update(label="Qwen4 trial", path="models/qwen4-35b-a3b-trial", prefix="trial_",
+                     primary=False, optional=False, quantized=False, no_preset=True,
+                     stages=["fast", "sanitize"], sets=["3x"], drafters=["plain"],
+                     kv_dtypes=["bf16"], kv_rows=[], holder={"gib": 0, "tag": "", "exact": False})
+        raw["models"][mid] = trial
+        raw["model_order"].insert(1, mid)
+        raw["perf_order"].insert(1, mid)
+        c = gm._validate(raw)
+        self.assertEqual(gm.set_names(c), gm.set_names(base))
+        self.assertNotIn("3x", gm.set_names(c))
+        self.assertEqual(sorted(r["id"] for r in gm.matrix_rows(c)), sorted(base_rows))
+
+    def test_trial_json_prompt_preflight_loads(self):
+        """A JSON-source trial (no preset, no mixed row) must not break gate's import-time
+        JSON prompt preflight, which indexes MIXED_AGENTS."""
+        c, mid = self.trial_catalog("json")
+        projected = gate_module()._project(c)
+        self.assertNotIn("trial_", projected["MIXED_AGENTS"])
+        with open(os.path.join(REAL_ROOT, gm.MANIFEST), encoding="utf-8") as f:
+            text = f.read()
+        text = text.replace('model_order = ["qwen_bf16", "qwen_fp8", "inkling", "nemochonk"]',
+                            'model_order = ["qwen_bf16", "qwen_trial", "qwen_fp8", "inkling", "nemochonk"]')
+        text = text.replace('perf_order = ["qwen_bf16", "inkling", "qwen_fp8", "nemochonk"]',
+                            'perf_order = ["qwen_bf16", "qwen_trial", "inkling", "qwen_fp8", "nemochonk"]')
+        text += """
+
+[models.qwen_trial]
+label = "Qwen4 trial"
+path = "models/qwen4-35b-a3b-trial"
+arch = "qwen4"
+tiny = "qwen"
+oracles = "qwen"
+prefix = "trial_"
+primary = false
+optional = false
+quantized = false
+no_preset = true
+stages = ["fast", "sanitize"]
+sets = ["1x"]
+prompt_source = "json"
+prompt_files = { 1x = ["bench/prompts/write.ids"] }
+drafters = ["plain"]
+kv_dtypes = ["bf16"]
+kv_rows = []
+holder = { gib = 0, tag = "", exact = false }
+"""
+        root = os.path.join(self.base, "trial-root")
+        os.makedirs(os.path.join(root, "bench"), exist_ok=True)
+        os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+        pathlib.Path(root, gm.MANIFEST).write_text(text)
+        for name in ("gate", "gate_models.py", "quiet_lock.py", "knob-policy.json"):
+            shutil.copy2(os.path.join(REAL_ROOT, "tools", name), os.path.join(root, "tools", name))
+        mod = gate_module(root)
+        self.assertEqual(mod.CATALOG["models"][mid]["no_preset"], True)
+        self.assertIn("trial_", mod._P["MODELS"])
+
+    def test_no_preset_marker_rejects_missing_conflicting_and_published(self):
+        raw = self.raw()
+        del raw["presets"]["inkling"]
+        self.assert_rejected(raw, "no_preset = true")
+
+        raw = self.raw()
+        raw["models"]["inkling"]["no_preset"] = "yes"
+        self.assert_rejected(raw, "models.inkling.no_preset")
+
+        raw = self.raw()
+        raw["models"]["qwen_bf16"]["no_preset"] = True
+        self.assert_rejected(raw, "models.qwen_bf16.no_preset")
+
+        raw = self.raw()
+        raw["models"]["inkling"]["no_preset"] = True
+        self.assert_rejected(raw, "models.inkling.no_preset")
+
+        # A marked trial that also carries a preset is contradictory.
+        raw = self.raw()
+        trial = dict(raw["models"]["qwen_bf16"])
+        for k in ("exact_stage", "kv_stage", "kv_spec_set"):
+            trial.pop(k, None)
+        mid = "qwen_trial"
+        trial.update(label="Qwen4 trial", path="models/qwen4-35b-a3b-trial", prefix="trial_",
+                     primary=False, optional=False, quantized=False, no_preset=True,
+                     stages=["fast", "sanitize"], kv_rows=[], holder={"gib": 0, "tag": "", "exact": False})
+        raw["models"][mid] = trial
+        raw["model_order"].insert(1, mid)
+        raw["perf_order"].insert(1, mid)
+        preset = dict(raw["presets"]["qwen_bf16"], model=mid, quality=["fast.tiny_forward"])
+        preset["decode"] = ["trial_decode_8k_ms", "trial_decode_64k_ms"]
+        preset["prefill"] = ["trial_prefill_8k_tps", "trial_prefill_64k_tps"]
+        preset["multibench"] = [f"trial_multi_{s}_{d}_tps" for s in ("4x", "2x", "1x")
+                                for d in ("plain", "mtp", "dflash")]
+        preset["mixed"] = ["trial_mixed_itl_p99_ms", "trial_mixed_itl_mean_ms", "trial_mixed_ttft_long_ms"]
+        raw["presets"][mid] = preset
+        self.assert_rejected(raw, "marked no_preset")
+
     def test_synthetic_model_reuses_a_recipe(self):
         """A new checkpoint that reuses an existing recipe needs no new row: it is
         discovered, gets its own metric prefix, keeps the prompt order and appears in
