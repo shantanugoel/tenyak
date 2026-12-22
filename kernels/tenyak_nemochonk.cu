@@ -1083,7 +1083,7 @@ __global__ __launch_bounds__(256) void k_nemo_repack_w2_q(const uint8_t *__restr
         const int k_in = tid & 31;
         const int col_b = (sub_bk << 4) + (k_in >> 1);
         const int k_odd = k_in & 1;
-        uint8_t out16[16];
+        __align__(16) uint8_t out16[16];
 #pragma unroll
         for (int p = 0; p < 16; ++p) {
             const uint8_t b0 = s_in[p << 1][col_b];

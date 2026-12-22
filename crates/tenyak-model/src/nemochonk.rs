@@ -2,7 +2,7 @@
 
 use std::path::Path;
 pub(crate) mod layout;
-pub use layout::NemoInventory;
+pub use layout::{w2_kmajor_eligible, NemoInventory};
 
 use serde_json::{json, Value};
 

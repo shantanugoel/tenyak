@@ -1257,8 +1257,8 @@ impl ModelStore {
             return Ok(false);
         };
         let mut lines = text.lines();
-        if lines.next() != Some("tenyak-hold v1") {
-            return Err(format!("{}: not a v1 manifest", path.display()));
+        if lines.next() != Some("tenyak-hold v2") {
+            return Err(format!("{}: not a v2 manifest", path.display()));
         }
         let mut pid = 0i32;
         let mut handle = [0u8; 64];
@@ -1386,7 +1386,7 @@ impl ModelStore {
             return Err(e);
         }
         let handle = arena.ipc_handle().map_err(|e| format!("cudaIpcGetMemHandle: {e}"))?;
-        let mut m = String::from("tenyak-hold v1\n");
+        let mut m = String::from("tenyak-hold v2\n");
         m += &format!("model {}\n", self.dir.display());
         m += &format!("pid {}\n", std::process::id());
         m += &format!("bytes {total}\n");
@@ -2154,6 +2154,7 @@ impl ModelStore {
         let need = chunk_e * expert_bytes;
         let need_alloc = stage.repack_buf.as_ref().is_none_or(|b| b.bytes() < need);
         if need_alloc {
+            stage.repack_buf = None;
             stage.repack_buf = Some(
                 DeviceBuf::new(need).map_err(|e| format!("{name}: repack scratch alloc: {e}"))?,
             );

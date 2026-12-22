@@ -438,12 +438,8 @@ impl MoeWorkspace {
                 self.experts,
             ),
         )?;
-        let use_sparse_w2 = self.latent.is_multiple_of(128) && (self.inter / 32) <= 128;
-        let split_k = if use_sparse_w2 && (self.inter / 32).is_multiple_of(4) {
-            4
-        } else {
-            1
-        };
+        let use_sparse_w2 = tenyak_model::nemochonk::w2_kmajor_eligible(self.latent, self.inter);
+        let split_k = if use_sparse_w2 { 4 } else { 1 };
         let act_mask_mut = if use_sparse_w2 {
             self.act_mask.as_ptr()
         } else {
@@ -591,7 +587,7 @@ impl MoeWorkspace {
                 self.experts,
             ),
         )?;
-        let w2_res = if self.latent.is_multiple_of(128) && self.inter.is_multiple_of(32) {
+        let w2_res = if tenyak_model::nemochonk::w2_kmajor_eligible(self.latent, self.inter) {
             nemochonk::expert_w2_kmajor_mxfp4(
                 stream,
                 self.mid_q.as_ptr(),

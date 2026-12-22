@@ -5,6 +5,10 @@ use crate::{Dtype, Piece, TensorInfo};
 
 use super::{NemoConfig, NemoFfn, NemoMixer};
 
+pub fn w2_kmajor_eligible(latent: usize, inter: usize) -> bool {
+    latent.is_multiple_of(128) && inter.is_multiple_of(256) && inter <= 4096
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Conversion {
     Fp8 { scale: Piece },
@@ -241,7 +245,7 @@ impl Layout<'_> {
                     pieces.extend_from_slice(&self.take(&name, &[rows, stride], Dtype::U8)?.pieces);
                 }
                 let out_name = format!("{p}experts.{proj}.{suffix}");
-                if proj == "w2" && l.is_multiple_of(128) && i.is_multiple_of(32) {
+                if proj == "w2" && w2_kmajor_eligible(l, i) {
                     let conv = if suffix == "weight" {
                         Conversion::W2KMajorWeight { n: l, k: i }
                     } else {
