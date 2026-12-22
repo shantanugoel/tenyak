@@ -658,17 +658,31 @@ mod tests {
         let marks = vec![
             Mark { name: "process_start", seq: 0, snap: start, driver_free: None },
             Mark { name: "cuda_init", seq: 0, snap: cuda_init, driver_free: None },
-            Mark { name: "engine_built", seq: 0, snap: base, driver_free: Some(700) },
+            Mark { name: "engine_built", seq: 2, snap: base, driver_free: Some(700) },
         ];
+        // A live allocation predating the fallback baseline stays in
+        // requested_total while its driver delta is outside the baseline; its
+        // negative owner slack must cancel the request rather than double-count.
+        let records = vec![Record {
+            ptr: 5,
+            requested: 30,
+            driver_delta: -30,
+            backing: Backing::Device,
+            owner: "model weights",
+            seq: 1,
+            live: true,
+        }];
         let mut now = snap(660, 100, 160, 10, 25, 7);
         now.active_file = Some(80);
         now.inactive_file = Some(40);
         now.k_reclaimable = Some(20);
         now.s_reclaimable = Some(10);
-        let rows = build_rows(&[], &marks, &[], now, Some(600));
+        let rows = build_rows(&records, &marks, &[("model weights", 30)], now, Some(600));
         let get = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
         assert_eq!(get("cuda_context_init"), Some(200));
         assert_eq!(get("untracked_driver"), Some(100));
+        assert_eq!(get("requested/model weights"), Some(30));
+        assert_eq!(get("slack/model weights"), Some(-30));
         // Deltas are from engine_built, not process_start; negative means the
         // reclaimable pools shrank and therefore add to the draw.
         assert_eq!(get("page_cache"), Some(-30));

@@ -397,13 +397,14 @@ diagnostic rows) and subtracts the reclaimable deltas once
 (`Active(file)+Inactive(file)` and `KReclaimable`, falling back to
 `Cached−Shmem` and `SReclaimable`) measured from the driver-free baseline
 (`cuda_init`, or the first mark with a driver free value); the steady residual
-is within 0.5 GiB. Negative per-owner driver slack is concurrent reclaim inside
-an allocation bracket, offset by those global reclaimable rows, not per-owner
-overhead. `R_boot` stays the whole-machine `MemAvailable` draw from start to
-minimum: the startup guard admits against live whole-machine `MemAvailable`, so
-a start-normalized value would omit admission risk; the start dependence seen
-in release runs is host background drift rather than driver reuse. `U` is
-unchanged.
+is within 0.5 GiB. Negative per-owner driver slack can include concurrent
+reclaim inside an allocation bracket (or other concurrent free-memory changes);
+it is accounted for by those global reclaimable rows, not per-owner overhead.
+`R_boot` stays the whole-machine `MemAvailable` draw from start to minimum: the
+startup guard admits against live whole-machine `MemAvailable`, so a
+start-normalized value would omit admission risk; the process-exit probe rules
+out driver reuse and supports host background drift as the explanation for the
+release-run start dependence. `U` is unchanged.
 
 ### 3.1 Loader
 
