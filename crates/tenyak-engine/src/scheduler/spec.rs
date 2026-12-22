@@ -176,6 +176,23 @@ fn geometric(q: f64, len: usize) -> Vec<f64> {
     (1..=len as i32).map(|i| q.powi(i)).collect()
 }
 
+/// Append `ext` continuation probabilities to a model draft's cumulative
+/// chain: `P(m + j) = P(m) * q^j`.
+fn append_stitched_chain(model: &[f64], q: f64, ext: usize) -> Vec<f64> {
+    let mut combined = model.to_vec();
+    let mut c = model.last().copied().unwrap_or(1.0);
+    for _ in 0..ext {
+        c *= q;
+        combined.push(c);
+    }
+    combined
+}
+
+/// `(extension drafted, extension accepted, join reached)` for a stitched step.
+fn stitch_counts(join: usize, drafted: usize, accepted: usize) -> Option<(usize, usize, bool)> {
+    (drafted > join).then(|| (drafted - join, accepted.saturating_sub(join), accepted >= join))
+}
+
 /// `TENYAK_DEBUG=spec-trace`: log every multi-sequence speculative step.
 fn spec_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -418,12 +435,7 @@ impl Scheduler {
                 };
                 if let Some(ext) = ext {
                     let chain = model.chain.as_ref().expect("checked above");
-                    let mut combined = chain.clone();
-                    let mut c = *chain.last().unwrap_or(&1.0);
-                    for _ in 0..ext.toks.len() {
-                        c *= q_stitch;
-                        combined.push(c);
-                    }
+                    let combined = append_stitched_chain(chain, q_stitch, ext.toks.len());
                     let eng = &self.engine;
                     let cost = |r: usize| eng.step_cost(r);
                     let (ks, v_combined) = plan_value(&[combined], m + ext.toks.len() + 1, cost);
@@ -503,12 +515,14 @@ impl Scheduler {
                 c.lookup_max_rows = c.lookup_max_rows.max(step.verified_rows as u64);
             }
             if let Some(join) = stitch_join {
-                if drafted > join {
+                if let Some((ext_drafted, ext_accepted, reached)) =
+                    stitch_counts(join, drafted, step.accepted)
+                {
                     let c = &mut self.spec_counts;
                     c.lookup_stitch_drafts += 1;
-                    c.lookup_stitch_tokens += (drafted - join) as u64;
-                    c.lookup_stitch_accepted += step.accepted.saturating_sub(join) as u64;
-                    if step.accepted >= join {
+                    c.lookup_stitch_tokens += ext_drafted as u64;
+                    c.lookup_stitch_accepted += ext_accepted as u64;
+                    if reached {
                         c.lookup_stitch_joins += 1;
                     }
                     if spec_trace() {
@@ -698,12 +712,7 @@ impl Scheduler {
                     (lk.propose_stitched(&drafts[j], max_ext, cfg.min), qj)
                 };
                 let Some(p) = ext else { continue };
-                let mut comb = chains[j].clone();
-                let mut c = *chains[j].last().unwrap_or(&1.0);
-                for _ in 0..p.toks.len() {
-                    c *= qj;
-                    comb.push(c);
-                }
+                let comb = append_stitched_chain(&chains[j], qj, p.toks.len());
                 let mut cand = chains.clone();
                 cand[j] = comb.clone();
                 let (ks_cand, v_cand) = plan_value(&cand, cap, cost);
@@ -802,19 +811,23 @@ impl Scheduler {
                     c.lookup_tokens += drafted as u64;
                     c.lookup_accepted += steps[j].accepted as u64;
                 }
-                if let Some(join) = stitch_join[j].filter(|&join| drafted > join) {
-                    let c = &mut self.spec_counts;
-                    c.lookup_stitch_drafts += 1;
-                    c.lookup_stitch_tokens += (drafted - join) as u64;
-                    c.lookup_stitch_accepted += steps[j].accepted.saturating_sub(join) as u64;
-                    if steps[j].accepted >= join {
-                        c.lookup_stitch_joins += 1;
-                    }
-                    if trace {
-                        eprintln!(
-                            "[spec-stitch] j={j} join={join} drafted={drafted} accepted={}",
-                            steps[j].accepted
-                        );
+                if let Some(join) = stitch_join[j] {
+                    if let Some((ext_drafted, ext_accepted, reached)) =
+                        stitch_counts(join, drafted, steps[j].accepted)
+                    {
+                        let c = &mut self.spec_counts;
+                        c.lookup_stitch_drafts += 1;
+                        c.lookup_stitch_tokens += ext_drafted as u64;
+                        c.lookup_stitch_accepted += ext_accepted as u64;
+                        if reached {
+                            c.lookup_stitch_joins += 1;
+                        }
+                        if trace {
+                            eprintln!(
+                                "[spec-stitch] j={j} join={join} drafted={drafted} accepted={}",
+                                steps[j].accepted
+                            );
+                        }
                     }
                 }
                 if let Some(h) = seq.hooks.as_mut() {
@@ -887,6 +900,20 @@ mod tests {
         // the MTP head needs a logits row beyond its draft
         assert_eq!(draft_len(3, 7, true, true, 4), 3);
         assert_eq!(draft_len(3, 7, true, true, 3), 0);
+    }
+
+    #[test]
+    fn stitched_chain_appends_conditional_probabilities_and_accounts_joins() {
+        let combined = append_stitched_chain(&[0.9, 0.8, 0.7], 0.5, 3);
+        assert_eq!(combined.len(), 6);
+        for (i, want) in [0.9, 0.8, 0.7, 0.35, 0.175, 0.0875].iter().enumerate() {
+            assert!((combined[i] - want).abs() < 1e-12, "i={i}: {}", combined[i]);
+        }
+        assert_eq!(stitch_counts(5, 5, 4), None, "no extension rows verified");
+        assert_eq!(stitch_counts(5, 10, 3), Some((5, 0, false)), "rejected before join");
+        assert_eq!(stitch_counts(5, 10, 5), Some((5, 0, true)), "join reached, first ext rejected");
+        assert_eq!(stitch_counts(5, 10, 7), Some((5, 2, true)), "later extension rejected");
+        assert_eq!(stitch_counts(5, 10, 10), Some((5, 5, true)), "full acceptance");
     }
 
     #[test]
