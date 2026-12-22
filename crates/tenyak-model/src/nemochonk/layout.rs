@@ -9,6 +9,8 @@ use super::{NemoConfig, NemoFfn, NemoMixer};
 pub(crate) enum Conversion {
     Fp8 { scale: Piece },
     Exponent,
+    W2KMajorWeight { n: usize, k: usize },
+    W2KMajorScale { n: usize, k: usize },
 }
 
 #[derive(Debug, Default)]
@@ -238,12 +240,16 @@ impl Layout<'_> {
                     let name = format!("{p}experts.{expert}.{proj}.{suffix}");
                     pieces.extend_from_slice(&self.take(&name, &[rows, stride], Dtype::U8)?.pieces);
                 }
-                self.emit(
-                    format!("{p}experts.{proj}.{suffix}"),
-                    vec![e, rows, stride],
-                    Dtype::U8,
-                    pieces,
-                );
+                let out_name = format!("{p}experts.{proj}.{suffix}");
+                if proj == "w2" && l.is_multiple_of(128) && i.is_multiple_of(32) {
+                    let conv = if suffix == "weight" {
+                        Conversion::W2KMajorWeight { n: l, k: i }
+                    } else {
+                        Conversion::W2KMajorScale { n: l, k: i }
+                    };
+                    self.conversions.insert(out_name.clone(), conv);
+                }
+                self.emit(out_name, vec![e, rows, stride], Dtype::U8, pieces);
             }
         }
         Ok(())

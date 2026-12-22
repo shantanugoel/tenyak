@@ -873,7 +873,8 @@ __global__ __launch_bounds__(RPB * 8) void k_nemo_experts_decode_w1(
     const ExpertPtrs *__restrict__ table, const int *__restrict__ dst2src,
     const int *__restrict__ pair_token, const int *__restrict__ list,
     const int *__restrict__ used_count, uint8_t *__restrict__ out_q,
-    uint8_t *__restrict__ out_s, float *__restrict__ raw, int n, int k, int max_used) {
+    uint8_t *__restrict__ out_s, uint32_t *__restrict__ act_mask, float *__restrict__ raw, int n,
+    int k, int max_used) {
     const int j = blockIdx.y;
     if (j >= max_used || j >= used_count[0]) return;
     const int e = list[3 * j];
@@ -1013,6 +1014,348 @@ __global__ __launch_bounds__(RPB * 8) void k_nemo_experts_decode_w1(
         *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(q32);
         *reinterpret_cast<uint4 *>(dst + 16) = *reinterpret_cast<const uint4 *>(q32 + 16);
         out_s[(size_t)orig * (n >> 5) + (col >> 5)] = e8;
+        if (act_mask) {
+            uint32_t mask = 0u;
+            if (e8 != 0) {
+#pragma unroll
+                for (int i = 0; i < 32; ++i) {
+                    if (q32[i] != 0) mask |= (1u << i);
+                }
+            }
+            act_mask[(size_t)orig * (n >> 5) + (col >> 5)] = mask;
+        }
+    }
+}
+
+__device__ __forceinline__ void nemo_cp_async_16_l2(void *smem_dst, const void *gmem_src) {
+    const unsigned d = (unsigned)__cvta_generic_to_shared(smem_dst);
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(d), "l"(gmem_src));
+}
+
+__device__ __forceinline__ void nemo_cp_async_16(void *smem_dst, const void *gmem_src) {
+    const unsigned d = (unsigned)__cvta_generic_to_shared(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(gmem_src));
+}
+
+__device__ __forceinline__ void nemo_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void nemo_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
+    const __half_raw h = __nv_cvt_fp8_to_halfraw(raw, __NV_E4M3);
+    return __half2float(*reinterpret_cast<const __half *>(&h));
+}
+
+template <int SN>
+__global__ __launch_bounds__(256) void k_nemo_repack_w2_q(const uint8_t *__restrict__ src,
+                                                          uint8_t *__restrict__ dst, int n,
+                                                          int k) {
+    // Process 8 consecutive bk blocks (128 contiguous bytes per N-row) in 32-row
+    // tiles so both global reads (128 B/row) and global writes (16 B/chunk) are
+    // 100% coalesced through 4 KiB shared memory.
+    const int num_stripes = n / SN;
+    const int num_bk = k >> 5;
+    const int bk8 = blockIdx.x / num_stripes;
+    const int st = blockIdx.x - bk8 * num_stripes;
+    const int e = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int bk0 = bk8 << 3;
+    constexpr int HALF_SN = SN >> 1;
+    const uint8_t *src_e = src + (size_t)e * n * (k >> 1);
+    uint8_t *dst_e = dst + (size_t)e * num_bk * num_stripes * (size_t)(32 * HALF_SN);
+
+    __align__(16) __shared__ uint8_t s_in[32][128];
+
+    for (int n_tile = 0; n_tile < SN; n_tile += 32) {
+        const int r = tid >> 3;
+        const int c16 = tid & 7;
+        const int n_abs = st * SN + n_tile + r;
+        *reinterpret_cast<uint4 *>(&s_in[r][c16 << 4]) = *reinterpret_cast<const uint4 *>(
+            src_e + (size_t)n_abs * (k >> 1) + (size_t)(bk0 << 4) + (c16 << 4));
+        __syncthreads();
+
+        const int sub_bk = tid >> 5;
+        const int k_in = tid & 31;
+        const int col_b = (sub_bk << 4) + (k_in >> 1);
+        const int k_odd = k_in & 1;
+        uint8_t out16[16];
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            const uint8_t b0 = s_in[p << 1][col_b];
+            const uint8_t b1 = s_in[(p << 1) + 1][col_b];
+            const uint8_t nib0 = k_odd ? (b0 >> 4) : (b0 & 0xfu);
+            const uint8_t nib1 = k_odd ? (b1 >> 4) : (b1 & 0xfu);
+            out16[p] = (uint8_t)(nib0 | (nib1 << 4));
+        }
+        const int bk = bk0 + sub_bk;
+        uint8_t *dst_blk =
+            dst_e + ((size_t)bk * num_stripes + st) * (size_t)(32 * HALF_SN) +
+            (size_t)k_in * HALF_SN + (n_tile >> 1);
+        *reinterpret_cast<uint4 *>(dst_blk) = *reinterpret_cast<const uint4 *>(out16);
+        __syncthreads();
+    }
+}
+
+template <int SN>
+__global__ __launch_bounds__(256) void k_nemo_repack_w2_s(const uint8_t *__restrict__ src,
+                                                         uint8_t *__restrict__ dst, int n, int k) {
+    const int num_stripes = n / SN;
+    const int num_bk = k >> 5;
+    const int st = blockIdx.x;
+    const int e = blockIdx.y;
+    const int tid = threadIdx.x;
+    const uint8_t *src_e = src + (size_t)e * n * num_bk;
+    uint8_t *dst_e = dst + (size_t)e * num_bk * num_stripes * (size_t)SN;
+
+    __align__(16) __shared__ uint8_t s_in[32][128];
+    for (int n_tile = 0; n_tile < SN; n_tile += 32) {
+        for (int idx = tid; idx < 32 * num_bk; idx += 256) {
+            const int r = idx / num_bk;
+            const int bk = idx - r * num_bk;
+            s_in[r][bk] = src_e[(size_t)(st * SN + n_tile + r) * num_bk + bk];
+        }
+        __syncthreads();
+        for (int idx = tid; idx < num_bk * 32; idx += 256) {
+            const int bk = idx >> 5;
+            const int r = idx & 31;
+            dst_e[((size_t)bk * num_stripes + st) * (size_t)SN + n_tile + r] = s_in[r][bk];
+        }
+        __syncthreads();
+    }
+}
+
+// Activation-sparse K-major decode W2: skips dead K-rows (exact 0.0 outputs of
+// clamped_relu2) with coalesced 16 B cp.async loads and deterministic split-K
+// matching the exact warp-butterfly reduction order of the dense kernel.
+// MIN_CNT..MAX_CNT filters each expert to the smallest register-footprint tier.
+template <int SN, int MIN_CNT, int MAX_CNT>
+__global__ __launch_bounds__(SN) void k_nemo_experts_decode_w2_sparse(
+    const uint8_t *__restrict__ mid_q, const uint8_t *__restrict__ mid_s,
+    const uint32_t *__restrict__ act_mask, const ExpertPtrs *__restrict__ table,
+    const int *__restrict__ dst2src, const int *__restrict__ list,
+    const int *__restrict__ used_count, float *__restrict__ out, int n, int k, int max_used,
+    int split_k) {
+    const int j = blockIdx.y;
+    if (j >= max_used || j >= used_count[0]) return;
+    const int e = list[3 * j];
+    const int start = list[3 * j + 1];
+    const int cnt = list[3 * j + 2];
+    if (cnt < MIN_CNT || cnt > MAX_CNT) return;
+
+    const int num_stripes = n / SN;
+    const int sp = blockIdx.x / num_stripes;
+    const int st = blockIdx.x - sp * num_stripes;
+    const int tid = threadIdx.x;
+    const int n_abs = st * SN + tid;
+    const int num_bk = k >> 5;
+
+    constexpr int HALF_SN = SN >> 1;
+    constexpr int C16_SHIFT = (SN == 256) ? 3 : 2;
+    constexpr int C16_MASK = (1 << C16_SHIFT) - 1;
+
+    __shared__ int s_pair[MAX_CNT];
+    __shared__ uint16_t s_live_bk[32];
+    __shared__ uint32_t s_live_msk[32];
+    __shared__ uint8_t s_live_lane[32];
+    __shared__ int s_n_live;
+    __align__(16) __shared__ uint8_t s_code[2][32][HALF_SN];
+    __align__(16) __shared__ uint8_t s_scale[2][SN];
+    __shared__ uint8_t s_x[2][MAX_CNT][32];
+    __shared__ uint8_t s_xs[2][MAX_CNT];
+
+    if (tid < cnt) s_pair[tid] = dst2src[start + tid];
+    __syncthreads();
+
+    __shared__ uint32_t s_jmask[32];
+    __shared__ uint16_t s_cand_bk[32];
+    __shared__ uint8_t s_cand_lane[32];
+    if (tid < 32) {
+        constexpr uint8_t kLaneOrd[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+        const int li_ord = tid >> 2;
+        const int pass = tid & 3;
+        const int lane_id = sp + (int)kLaneOrd[li_ord];
+        const int bk = lane_id + (pass << 5);
+        s_cand_bk[tid] = (uint16_t)bk;
+        s_cand_lane[tid] = (uint8_t)li_ord;
+        uint32_t msk = 0u;
+        if (bk < num_bk) {
+            for (int p = 0; p < cnt; ++p)
+                msk |= __ldg(act_mask + (size_t)s_pair[p] * num_bk + bk);
+        }
+        s_jmask[tid] = msk;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int nl = 0;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t m = s_jmask[i];
+            if (m != 0u) {
+                s_live_bk[nl] = s_cand_bk[i];
+                s_live_msk[nl] = m;
+                s_live_lane[nl] = s_cand_lane[i];
+                ++nl;
+            }
+        }
+        s_n_live = nl;
+    }
+    __syncthreads();
+
+    const int n_live = s_n_live;
+    if (n_live == 0) {
+        for (int p = 0; p < cnt; ++p) {
+            out[((size_t)s_pair[p] * split_k + sp) * n + n_abs] = 0.f;
+        }
+        return;
+    }
+
+    const ExpertPtrs ep = table[e];
+    const uint8_t *wq = ep.w2_q;
+    const uint8_t *ws = ep.w2_s;
+
+    auto issue_stage = [&](int buf, int bk, uint32_t live) {
+        const size_t blk_idx = (size_t)bk * num_stripes + st;
+        const uint8_t *wq_blk = wq + blk_idx * (size_t)(32 * HALF_SN);
+        const uint8_t *ws_blk = ws + blk_idx * (size_t)SN;
+        if (tid < (SN >> 4)) {
+            nemo_cp_async_16(&s_scale[buf][tid << 4], ws_blk + (tid << 4));
+        }
+        const int k_in = tid >> C16_SHIFT;
+        const int c16 = tid & C16_MASK;
+        if ((live >> k_in) & 1u) {
+            nemo_cp_async_16_l2(&s_code[buf][k_in][c16 << 4],
+                                wq_blk + (size_t)k_in * HALF_SN + (c16 << 4));
+        }
+        nemo_cp_async_commit();
+        for (int idx = tid; idx < cnt * 32; idx += SN) {
+            const int p = idx >> 5;
+            const int ki = idx & 31;
+            s_x[buf][p][ki] = ((live >> ki) & 1u)
+                                  ? __ldg(mid_q + (size_t)s_pair[p] * k + (bk << 5) + ki)
+                                  : 0u;
+        }
+        if (tid < cnt) {
+            s_xs[buf][tid] = __ldg(mid_s + (size_t)s_pair[tid] * num_bk + bk);
+        }
+    };
+
+    issue_stage(0, s_live_bk[0], s_live_msk[0]);
+    if (n_live > 1) issue_stage(1, s_live_bk[1], s_live_msk[1]);
+
+    const int byte_idx = tid >> 1;
+    const int is_hi = tid & 1;
+
+    if constexpr (MAX_CNT == 1) {
+        float lv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int li = 0; li < n_live; ++li) {
+            if (li + 1 < n_live) nemo_cp_async_wait<1>();
+            else nemo_cp_async_wait<0>();
+            __syncthreads();
+
+            const int buf = li & 1;
+            uint32_t m = s_live_msk[li];
+            const int lslot = (int)s_live_lane[li];
+            const float sp_sc = nemo::scale_product(s_xs[buf][0], s_scale[buf][tid]);
+            float blk_acc = 0.f;
+            while (m != 0u) {
+                const int k_in = __ffs(m) - 1;
+                m &= (m - 1u);
+                const uint8_t wb = s_code[buf][k_in][byte_idx];
+                const float wv = nemo::e2m1_value(is_hi ? (wb >> 4) : (wb & 0xfu));
+                const float xv = fp8_e4m3_to_f32(s_x[buf][0][k_in]);
+                blk_acc = fmaf(xv, wv, blk_acc);
+            }
+            lv[lslot] = fmaf(blk_acc, sp_sc, lv[lslot]);
+
+            __syncthreads();
+            if (li + 2 < n_live) {
+                issue_stage((li + 2) & 1, s_live_bk[li + 2], s_live_msk[li + 2]);
+            }
+        }
+        const float s0 = lv[0] + lv[1];
+        const float s1 = lv[2] + lv[3];
+        const float s2 = lv[4] + lv[5];
+        const float s3 = lv[6] + lv[7];
+        out[((size_t)s_pair[0] * split_k + sp) * n + n_abs] = (s0 + s1) + (s2 + s3);
+    } else {
+        float lane_acc[MAX_CNT];
+        float pair_acc[MAX_CNT];
+        float quad_acc[MAX_CNT];
+        float half_acc[MAX_CNT];
+#pragma unroll
+        for (int p = 0; p < MAX_CNT; ++p) {
+            lane_acc[p] = 0.f;
+            pair_acc[p] = 0.f;
+            quad_acc[p] = 0.f;
+            half_acc[p] = 0.f;
+        }
+        int cur_lane = 0;
+        auto advance_lane = [&](int target_lane) {
+            while (cur_lane < target_lane) {
+                if ((cur_lane & 1) == 0) {
+                    for (int p = 0; p < cnt; ++p) pair_acc[p] = lane_acc[p];
+                } else {
+                    const int pair_idx = cur_lane >> 1;
+                    if ((pair_idx & 1) == 0) {
+                        for (int p = 0; p < cnt; ++p) quad_acc[p] = pair_acc[p] + lane_acc[p];
+                    } else if ((pair_idx >> 1) == 0) {
+                        for (int p = 0; p < cnt; ++p)
+                            half_acc[p] = quad_acc[p] + (pair_acc[p] + lane_acc[p]);
+                    } else {
+                        for (int p = 0; p < cnt; ++p)
+                            half_acc[p] =
+                                half_acc[p] + (quad_acc[p] + (pair_acc[p] + lane_acc[p]));
+                    }
+                }
+                for (int p = 0; p < cnt; ++p) lane_acc[p] = 0.f;
+                ++cur_lane;
+            }
+        };
+
+        for (int li = 0; li < n_live; ++li) {
+            if (li + 1 < n_live) nemo_cp_async_wait<1>();
+            else nemo_cp_async_wait<0>();
+            __syncthreads();
+
+            const int buf = li & 1;
+            const int lslot = (int)s_live_lane[li];
+            if (lslot != cur_lane) advance_lane(lslot);
+
+            uint32_t m = s_live_msk[li];
+            const uint8_t wsv = s_scale[buf][tid];
+            float blk_acc[MAX_CNT];
+#pragma unroll
+            for (int p = 0; p < MAX_CNT; ++p) blk_acc[p] = 0.f;
+            while (m != 0u) {
+                const int k_in = __ffs(m) - 1;
+                m &= (m - 1u);
+                const uint8_t wb = s_code[buf][k_in][byte_idx];
+                const float wv = nemo::e2m1_value(is_hi ? (wb >> 4) : (wb & 0xfu));
+                for (int p = 0; p < cnt; ++p) {
+                    const uint8_t xc = s_x[buf][p][k_in];
+                    if (xc != 0u) {
+                        blk_acc[p] = fmaf(fp8_e4m3_to_f32(xc), wv, blk_acc[p]);
+                    }
+                }
+            }
+            for (int p = 0; p < cnt; ++p) {
+                lane_acc[p] = fmaf(blk_acc[p], nemo::scale_product(s_xs[buf][p], wsv), lane_acc[p]);
+            }
+
+            __syncthreads();
+            if (li + 2 < n_live) {
+                issue_stage((li + 2) & 1, s_live_bk[li + 2], s_live_msk[li + 2]);
+            }
+        }
+        advance_lane(8);
+        for (int p = 0; p < cnt; ++p) {
+            out[((size_t)s_pair[p] * split_k + sp) * n + n_abs] = half_acc[p];
+        }
     }
 }
 
@@ -1132,7 +1475,7 @@ __global__ __launch_bounds__(256) void k_nemo_moe_combine_norm(
     const float *__restrict__ y2, const int *__restrict__ src2dst,
     const float *__restrict__ topk_w, const bf16 *__restrict__ norm_w,
     float *__restrict__ latent_sum, bf16 *__restrict__ normed, int rows, int topk,
-    int latent) {
+    int latent, int split_k) {
     const int t = blockIdx.x;
     if (t >= rows) return;
     const int tid = threadIdx.x;
@@ -1145,7 +1488,22 @@ __global__ __launch_bounds__(256) void k_nemo_moe_combine_norm(
             const int p = t * topk + k;
             const int src = src2dst ? src2dst[p] : p;
             if (src < 0) continue;
-            const float prod = __fmul_rn(topk_w[p], y2[(size_t)src * latent + n]);
+            float val = 0.f;
+            if (split_k == 1) {
+                val = y2[(size_t)src * latent + n];
+            } else if (split_k == 4) {
+                const size_t base = (size_t)src * 4;
+                const float y0 = y2[(base + 0) * latent + n];
+                const float y1 = y2[(base + 1) * latent + n];
+                const float y2v = y2[(base + 2) * latent + n];
+                const float y3 = y2[(base + 3) * latent + n];
+                val = __fadd_rn(__fadd_rn(y0, y2v), __fadd_rn(y1, y3));
+            } else {
+                for (int sp = 0; sp < split_k; ++sp) {
+                    val = __fadd_rn(val, y2[((size_t)src * split_k + sp) * latent + n]);
+                }
+            }
+            const float prod = __fmul_rn(topk_w[p], val);
             acc = __fadd_rn(acc, prod);
         }
         if (latent_sum) latent_sum[(size_t)t * latent + n] = acc;
@@ -1426,32 +1784,93 @@ extern "C" int ty_nemo_stacked_split(const float *tmp, float *router, void *late
     return (int)cudaGetLastError();
 }
 
+extern "C" int ty_nemo_repack_w2_q(const void *src, void *dst, int experts, int n, int k,
+                                   void *stream) {
+    if (experts <= 0 || n <= 0 || k <= 0 || (k % 256) != 0 || (n % 128) != 0) return -1;
+    const int num_bk8 = k >> 8;
+    if ((n % 256) == 0) {
+        const dim3 grid(num_bk8 * (n / 256), experts);
+        k_nemo_repack_w2_q<256><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            (const uint8_t *)src, (uint8_t *)dst, n, k);
+    } else {
+        const dim3 grid(num_bk8 * (n / 128), experts);
+        k_nemo_repack_w2_q<128><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            (const uint8_t *)src, (uint8_t *)dst, n, k);
+    }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_repack_w2_s(const void *src, void *dst, int experts, int n, int k,
+                                   void *stream) {
+    if (experts <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (k >> 5) > 128 || (n % 128) != 0)
+        return -1;
+    if ((n % 256) == 0) {
+        const dim3 grid(n / 256, experts);
+        k_nemo_repack_w2_s<256><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            (const uint8_t *)src, (uint8_t *)dst, n, k);
+    } else {
+        const dim3 grid(n / 128, experts);
+        k_nemo_repack_w2_s<128><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            (const uint8_t *)src, (uint8_t *)dst, n, k);
+    }
+    return (int)cudaGetLastError();
+}
+
 extern "C" int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const void *table,
                                          const int *dst2src, const int *pair_token,
                                          const int *list, const int *used_count, void *out_q,
-                                         void *out_s, float *raw, int n, int k, int max_used,
-                                         void *stream) {
+                                         void *out_s, void *act_mask, float *raw, int n, int k,
+                                         int max_used, void *stream) {
     if (max_used <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (n % 32) != 0) return -1;
     constexpr int RPB = 32;
     const dim3 grid((n + RPB - 1) / RPB, max_used);
     if (raw)
         k_nemo_experts_decode_w1<true, RPB><<<grid, RPB * 8, 0, (cudaStream_t)stream>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src,
-            pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, raw, n, k,
-            max_used);
+            pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, (uint32_t *)act_mask,
+            raw, n, k, max_used);
     else
         k_nemo_experts_decode_w1<false, RPB><<<grid, RPB * 8, 0, (cudaStream_t)stream>>>(
             (const uint8_t *)xq, (const uint8_t *)xs, (const ExpertPtrs *)table, dst2src,
-            pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, raw, n, k,
-            max_used);
+            pair_token, list, used_count, (uint8_t *)out_q, (uint8_t *)out_s, (uint32_t *)act_mask,
+            raw, n, k, max_used);
     return (int)cudaGetLastError();
 }
 
-extern "C" int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *table,
+extern "C" int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s,
+                                         const void *act_mask, const void *table,
                                          const int *dst2src, const int *list,
                                          const int *used_count, float *out, int n, int k,
-                                         int max_used, void *stream) {
-    if (max_used <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (n % 32) != 0) return -1;
+                                         int max_used, int max_cnt, int split_k, void *stream) {
+    if (max_used <= 0 || n <= 0 || k <= 0 || (k % 32) != 0 || (n % 32) != 0 || split_k <= 0)
+        return -1;
+    if (act_mask && (n % 128) == 0 && (k >> 5) <= 128 && split_k == 4) {
+        auto launch = [&](auto sn_tag) {
+            constexpr int SN = decltype(sn_tag)::value;
+            const dim3 grid((n / SN) * split_k, max_used);
+            k_nemo_experts_decode_w2_sparse<SN, 1, 1><<<grid, SN, 0, (cudaStream_t)stream>>>(
+                (const uint8_t *)mid_q, (const uint8_t *)mid_s, (const uint32_t *)act_mask,
+                (const ExpertPtrs *)table, dst2src, list, used_count, out, n, k, max_used,
+                split_k);
+            if (max_cnt > 1) {
+                k_nemo_experts_decode_w2_sparse<SN, 2, 4><<<grid, SN, 0, (cudaStream_t)stream>>>(
+                    (const uint8_t *)mid_q, (const uint8_t *)mid_s, (const uint32_t *)act_mask,
+                    (const ExpertPtrs *)table, dst2src, list, used_count, out, n, k, max_used,
+                    split_k);
+            }
+            if (max_cnt > 4) {
+                k_nemo_experts_decode_w2_sparse<SN, 5, nemo::MaxDecodeRows>
+                    <<<grid, SN, 0, (cudaStream_t)stream>>>(
+                        (const uint8_t *)mid_q, (const uint8_t *)mid_s,
+                        (const uint32_t *)act_mask, (const ExpertPtrs *)table, dst2src, list,
+                        used_count, out, n, k, max_used, split_k);
+            }
+        };
+        if ((n % 256) == 0) launch(std::integral_constant<int, 256>{});
+        else launch(std::integral_constant<int, 128>{});
+        return (int)cudaGetLastError();
+    }
+    if (split_k != 1) return -1;
     constexpr int RPB = 32;
     const dim3 grid((n + RPB - 1) / RPB, max_used);
     k_nemo_experts_decode_w2<RPB><<<grid, RPB * 8, 0, (cudaStream_t)stream>>>(
@@ -1463,12 +1882,12 @@ extern "C" int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, c
 extern "C" int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst,
                                         const float *topk_w, const void *norm_w,
                                         float *latent_sum, void *normed, int rows, int topk,
-                                        int latent, void *stream) {
+                                        int latent, int split_k, void *stream) {
     if (rows <= 0) return 0;
-    if (topk <= 0 || latent <= 0) return -1;
+    if (topk <= 0 || latent <= 0 || split_k <= 0) return -1;
     k_nemo_moe_combine_norm<<<rows, 256, 0, (cudaStream_t)stream>>>(
         y2, src2dst, topk_w, (const bf16 *)norm_w, latent_sum, (bf16 *)normed, rows, topk,
-        latent);
+        latent, split_k);
     return (int)cudaGetLastError();
 }
 

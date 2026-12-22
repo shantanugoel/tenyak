@@ -87,16 +87,19 @@ int ty_nemo_stacked_split(const float *tmp, float *router, void *latent, int row
                           int latent_n, void *stream);
 int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair_token, int *list,
                          int *used_count, int rows, int topk, int experts, void *stream);
+int ty_nemo_repack_w2_q(const void *src, void *dst, int experts, int n, int k, void *stream);
+int ty_nemo_repack_w2_s(const void *src, void *dst, int experts, int n, int k, void *stream);
 int ty_nemo_experts_decode_w1(const void *xq, const void *xs, const void *table,
                               const int *dst2src, const int *pair_token, const int *list,
-                              const int *used_count, void *out_q, void *out_s, float *raw,
-                              int n, int k, int max_used, void *stream);
-int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *table,
-                              const int *dst2src, const int *list, const int *used_count,
-                              float *out, int n, int k, int max_used, void *stream);
+                              const int *used_count, void *out_q, void *out_s, void *act_mask,
+                              float *raw, int n, int k, int max_used, void *stream);
+int ty_nemo_experts_decode_w2(const void *mid_q, const void *mid_s, const void *act_mask,
+                              const void *table, const int *dst2src, const int *list,
+                              const int *used_count, float *out, int n, int k, int max_used,
+                              int max_cnt, int split_k, void *stream);
 int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *topk_w,
                              const void *norm_w, float *latent_sum, void *normed, int rows,
-                             int topk, int latent, void *stream);
+                             int topk, int latent, int split_k, void *stream);
 int ty_nemo_head_quantize(const void *w, void *q, void *s, int n, int k, void *stream);
 int ty_nemo_head_score(const void *x, const void *q, const void *s, float *logits, int rows,
                        int cols, int k, void *stream);
@@ -156,6 +159,9 @@ int ty_nemo_expert_w1_mxfp4(const void *xq, const void *xs, const void *table,
 int ty_nemo_expert_w2_mxfp4(const void *mid_q, const void *mid_s, const void *table,
                             const int *expert_offset, const int *expert_count, float *out,
                             int N, int K, int experts, void *stream);
+int ty_nemo_expert_w2_kmajor_mxfp4(const void *mid_q, const void *mid_s, const void *table,
+                                   const int *expert_offset, const int *expert_count, float *out,
+                                   int N, int K, int experts, void *stream);
 int ty_nemo_fp8_prefill_gemm(const void *xq, const void *xs, const void *wq, const void *ws,
                                void *out, int M, int N, int K, void *stream);
 
