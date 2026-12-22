@@ -29,7 +29,7 @@ full gate). Maintainers may request the full gate for high-risk or shared-runtim
 | serving/runtime feature/fix | `tools/gate pr` (serve API correctness + targeted mixed-load perf) | author/reviewer; maintainer if perf claim | state tested revision |
 | model-specific feature/fix | `tools/gate pr` (matching tiny/real correctness, exactness, targeted perf) | author / reviewer | list affected model/check IDs from plan |
 | exactness-preserving kernel optimization | bit-exact proof (`rowinv`/`detcheck`/saved reference) + `tools/ab` A/B evidence + `tools/gate pr` | maintainer reviews evidence | no baseline edit by author |
-| numerics-changing change | `NUMERICS_EPOCH` bump + `tools/gate ... --allow-drift` proof + `tools/gate pr`; maintainer-approved evidence | maintainer | see `docs/DEVELOPING.md` numerics section |
+| numerics-changing change | `NUMERICS_EPOCH` bump + `tools/gate ... --allow-drift` proof + `tools/gate pr`; maintainer-approved evidence | maintainer | see [`docs/archive/developing/verification-reference.md`](archive/developing/verification-reference.md#changes-allowed-to-round-differently) |
 | baseline/reference/floor change | maintainer approval; command, revision, before/after result and reason; `tools/gate` full/relevant evidence | independent maintainer (author cannot self-approve) | protected files list in `bench/checks.toml` |
 
 ## Exact command entry points

@@ -8,6 +8,8 @@ each feature in depth.
 
 ## Recipes
 
+Tested per-model launch configurations live in [`docs/recipes/`](recipes/README.md). Generic examples:
+
 ```bash
 # Many short chats at once: 32 slots sharing one 8 GiB KV budget
 tenyak-serve --model M --slots 32 --kv-cache-gb 8

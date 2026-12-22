@@ -61,6 +61,7 @@ from test_readme_numbers import ReadmeNumbersTest  # noqa: E402,F401  README hea
 from test_release import ReleaseTest  # noqa: E402,F401  the release report suite (#129)
 from test_gate_plan import GatePlanTest  # noqa: E402,F401  the check registry/planner suite (#267)
 from test_bench_workloads import BenchWorkloadsTest  # noqa: E402,F401  benchmark workload catalog/results suite (#145)
+from test_docrefs import DocrefsTest  # noqa: E402,F401  docs links/markers/budget checks (#266)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""
