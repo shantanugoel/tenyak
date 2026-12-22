@@ -386,6 +386,26 @@ record the startup residual `R_boot = draw −
 allocated slab − required_peak` (with `effective_peak` residual informational)
 and the memory/RSS breakdown.
 
+The runtime memory ledger (`TENYAK_DEBUG=mem-ledger`, #114/#208) compares the
+Steady rows with driver and host counters. On this GB10 host
+`cudaMemGetInfo().free` equals `/proc/meminfo` `MemFree` byte for byte, and
+device/pinned allocations return when a process exits: no measurable
+cross-process driver retention was found. The ledger therefore counts host
+anon, unreclaimable kernel/page-table growth and other concurrent changes once
+through `untracked_driver` (with `host_anon`/`kernel_mem` printed as
+diagnostic rows) and subtracts the reclaimable deltas once
+(`Active(file)+Inactive(file)` and `KReclaimable`, falling back to
+`Cached−Shmem` and `SReclaimable`) measured from the driver-free baseline
+(`cuda_init`, or the first mark with a driver free value); the steady residual
+is within 0.5 GiB. Negative per-owner driver slack can include concurrent
+reclaim inside an allocation bracket (or other concurrent free-memory changes);
+it is accounted for by those global reclaimable rows, not per-owner overhead.
+`R_boot` stays the whole-machine `MemAvailable` draw from start to minimum: the
+startup guard admits against live whole-machine `MemAvailable`, so a
+start-normalized value would omit admission risk; the process-exit probe rules
+out driver reuse and supports host background drift as the explanation for the
+release-run start dependence. `U` is unchanged.
+
 ### 3.1 Loader
 
 `crates/tenyak-model/src/store.rs`:
