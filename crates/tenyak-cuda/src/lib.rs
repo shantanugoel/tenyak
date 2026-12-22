@@ -98,6 +98,17 @@ extern "C" {
         n: c_int,
         k: c_int,
     ) -> c_int;
+    fn ty_lt_gemm_tn_bf16_f32(
+        lt: *mut LtHandle,
+        stream: *mut c_void,
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut f32,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        beta: f32,
+    ) -> c_int;
     fn ty_lt_gemm_bf16_bias(
         lt: *mut LtHandle,
         stream: *mut c_void,
@@ -717,6 +728,38 @@ impl Lt {
                 m as c_int,
                 n as c_int,
                 k as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+
+    /// `C_f32[m,n] = beta * C_f32[m,n] + A_bf16[k,m]^T * B_bf16[k,n]`, row-major, fp32 compute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_tn_bf16_f32(
+        &self,
+        stream: &Stream,
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        beta: f32,
+    ) -> CudaResult<()> {
+        let rc = unsafe {
+            ty_lt_gemm_tn_bf16_f32(
+                self.handle,
+                stream.as_ptr(),
+                a,
+                b,
+                c,
+                m as c_int,
+                n as c_int,
+                k as c_int,
+                beta,
             )
         };
         if rc != 0 {

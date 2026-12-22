@@ -271,6 +271,53 @@ extern "C" {
         k: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_nemo_head_svd_quant_u(
+        u_f32: *const f32,
+        u_fp8: *mut c_void,
+        u_scale: *mut f32,
+        rows: c_int,
+        rank: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_svd_project(
+        x: *const c_void,
+        v_r: *const c_void,
+        h_proj: *mut f32,
+        rows: c_int,
+        rank: c_int,
+        hidden: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_svd_score(
+        h_proj: *const f32,
+        u_fp8: *const c_void,
+        u_scale: *const f32,
+        logits: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        rank: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_nemo_head_svd_select_rescore(
+        logits: *const f32,
+        x: *const c_void,
+        w: *const c_void,
+        hist_buf: *mut c_int,
+        cand_i: *mut c_int,
+        cand_v: *mut f32,
+        cand_scores: *mut f32,
+        sm_m: *mut f32,
+        sm_s: *mut f32,
+        out_tok: *mut c_int,
+        out_prob: *mut f32,
+        out_alt_tok: *mut c_int,
+        out_alt_prob: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        h: c_int,
+        k_short: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_nemo_head_topk(
         logits: *const f32,
         part_v: *mut f32,
@@ -1728,6 +1775,122 @@ pub fn head_score(
             rows as c_int,
             cols as c_int,
             k as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn head_svd_quant_u(
+    stream: &Stream,
+    u_f32: *const f32,
+    u_fp8: *mut c_void,
+    u_scale: *mut f32,
+    rows: usize,
+    rank: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_svd_quant_u(
+            u_f32,
+            u_fp8,
+            u_scale,
+            rows as c_int,
+            rank as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+pub fn head_svd_project(
+    stream: &Stream,
+    x: *const c_void,
+    v_r: *const c_void,
+    h_proj: *mut f32,
+    rows: usize,
+    rank: usize,
+    hidden: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_svd_project(
+            x,
+            v_r,
+            h_proj,
+            rows as c_int,
+            rank as c_int,
+            hidden as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_svd_score(
+    stream: &Stream,
+    h_proj: *const f32,
+    u_fp8: *const c_void,
+    u_scale: *const f32,
+    logits: *mut f32,
+    rows: usize,
+    cols: usize,
+    rank: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_svd_score(
+            h_proj,
+            u_fp8,
+            u_scale,
+            logits,
+            rows as c_int,
+            cols as c_int,
+            rank as c_int,
+            stream.as_ptr(),
+        )
+    };
+    check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn head_svd_select_rescore(
+    stream: &Stream,
+    logits: *const f32,
+    x: *const c_void,
+    w: *const c_void,
+    hist_buf: *mut i32,
+    cand_i: *mut i32,
+    cand_v: *mut f32,
+    cand_scores: *mut f32,
+    sm_m: *mut f32,
+    sm_s: *mut f32,
+    out_tok: *mut i32,
+    out_prob: *mut f32,
+    out_alt_tok: *mut i32,
+    out_alt_prob: *mut f32,
+    rows: usize,
+    cols: usize,
+    h: usize,
+    k_short: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_nemo_head_svd_select_rescore(
+            logits,
+            x,
+            w,
+            hist_buf,
+            cand_i,
+            cand_v,
+            cand_scores,
+            sm_m,
+            sm_s,
+            out_tok,
+            out_prob,
+            out_alt_tok,
+            out_alt_prob,
+            rows as c_int,
+            cols as c_int,
+            h as c_int,
+            k_short as c_int,
             stream.as_ptr(),
         )
     };

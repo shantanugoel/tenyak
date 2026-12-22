@@ -632,6 +632,7 @@ impl NemoRunner {
                 slots,
                 mtp::max_rows(max_tokens),
                 plan,
+                lt,
                 stream,
             )?),
             None => ActiveDrafter::default(),

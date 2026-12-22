@@ -103,6 +103,17 @@ int ty_nemo_moe_combine_norm(const float *y2, const int *src2dst, const float *t
 int ty_nemo_head_quantize(const void *w, void *q, void *s, int n, int k, void *stream);
 int ty_nemo_head_score(const void *x, const void *q, const void *s, float *logits, int rows,
                        int cols, int k, void *stream);
+int ty_nemo_head_svd_quant_u(const float *u_f32, void *u_fp8, float *u_scale, int rows, int rank,
+                             void *stream);
+int ty_nemo_head_svd_project(const void *x, const void *v_r, float *h_proj, int rows, int rank,
+                             int hidden, void *stream);
+int ty_nemo_head_svd_score(const float *h_proj, const void *u_fp8, const float *u_scale,
+                           float *logits, int rows, int cols, int rank, void *stream);
+int ty_nemo_head_svd_select_rescore(const float *logits, const void *x, const void *w,
+                                    int *hist_buf, int *cand_i, float *cand_v, float *cand_scores,
+                                    float *sm_m, float *sm_s, int *out_tok, float *out_prob,
+                                    int *out_alt_tok, float *out_alt_prob, int rows, int cols,
+                                    int h, int k_short, void *stream);
 int ty_nemo_head_topk(const float *logits, float *part_v, int *part_i, float *part_m,
                       float *part_s, int *cand_i, float *cand_v, float *sm_m, float *sm_s,
                       int rows, int cols, void *stream);
@@ -756,6 +767,8 @@ int ty_lt_gemm_bf16_bias(TyLt *lt, void *stream, const void *A, const void *W, c
                          void *C, int m, int n, int k);
 int ty_lt_gemm_bf16_f32(TyLt *lt, void *stream, const void *A, const void *W, float *C, int m,
                         int n, int k);
+int ty_lt_gemm_tn_bf16_f32(TyLt *lt, void *stream, const void *A, const void *B, float *C, int m,
+                           int n, int k, float beta);
 /* The effective cuBLASLt picks, in order (host only; the prefix store's build
  * identity binds an entry to the picks it was computed with): the pins
  * (ty_lt_set_pins) in file order, then the cache's and this process's picks that

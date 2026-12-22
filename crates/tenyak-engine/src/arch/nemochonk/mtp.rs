@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::bufspec::{BufRow, BufTable};
-use tenyak_cuda::{dflash, nemochonk, ops, DeviceBuf, Stream};
+use tenyak_cuda::{dflash, nemochonk, ops, DeviceBuf, Lt, Stream};
 use tenyak_model::nemochonk::NemoConfig as C;
 use tenyak_model::ModelStore;
 
@@ -38,17 +38,31 @@ pub(crate) const DRAFT_PREFIX: usize = 131_072;
 /// agrees with it (measured 0.83-0.86 at depth 1, 0.63-0.70 deeper); scale the
 /// confidence before the shared planner weighs it.
 const CONF_CALIB: f64 = 0.6;
+const CONF_CALIB_SVD: f64 = 0.5;
 
 /// Candidate rows the low-bit head copy sends to the exact BF16 rescore, and
 /// the partial-top-k fan-out of that screen.
 pub(crate) const HEAD_CAND: usize = 64;
+pub(crate) const HEAD_SVD_CAND: usize = 2048;
 pub(crate) const HEAD_CHUNKS: usize = 64;
 pub(crate) const HEAD_ROWS: usize = ROW_INVARIANT_MAX_T;
+const _: () = assert!(HEAD_CHUNKS == 64);
+const _: () = assert!(HEAD_CHUNKS * HEAD_CAND >= 2056);
+
+/// Rank of the two-stage low-rank SVD draft LM head (0 falls back to 4-bit).
+pub(crate) fn draft_head_rank(vocab: usize, hidden: usize) -> usize {
+    if hidden >= 512 && vocab >= 4096 {
+        256
+    } else {
+        0
+    }
+}
 
 /// Every per-drafter buffer, in allocation order. Pure: no GPU, no environment.
 pub(crate) fn specs(cfg: &C, slots: usize, max_rows: usize) -> BufTable {
     let h = cfg.hidden;
     let rows = max_rows.max(1);
+    let rank = draft_head_rank(cfg.vocab, h);
     let mut rows_out = Vec::new();
     let mut push = |name: &'static str, n: usize| rows_out.push(BufRow::device(name, n.max(4)));
     push("pending", slots * h * 2);
@@ -77,18 +91,26 @@ pub(crate) fn specs(cfg: &C, slots: usize, max_rows: usize) -> BufTable {
     push("inp2h", rows * 2 * h * 2);
     push("quant_q", rows * 2 * h);
     push("quant_s", rows * (2 * h / 32));
-    // Draft head: the 4-bit copy of the BF16 output head built at load, then
-    // the screen, top-k and exact-rescore scratch.
+    // Draft head: either a compact low-rank FP8 SVD factor (V_r + U_fp8 + U_scale)
+    // or a 4-bit quantized copy of the BF16 output head, plus top-k and exact-rescore scratch.
     assert!(h >= 64 && h.is_multiple_of(64), "NemoChonk draft head needs hidden % 64 == 0");
-    push("head_q", cfg.vocab * (h / 2));
-    push("head_s", cfg.vocab * (h / 64) * size_of::<f32>());
+    if rank > 0 {
+        push("head_vr", rank * h * 2);
+        push("head_u_fp8", cfg.vocab * rank);
+        push("head_u_scale", cfg.vocab * size_of::<f32>());
+        push("head_h_proj", HEAD_ROWS * rank * size_of::<f32>());
+    } else {
+        push("head_q", cfg.vocab * (h / 2));
+        push("head_s", cfg.vocab * (h / 64) * size_of::<f32>());
+    }
+    let cand_cap = if rank > 0 { HEAD_SVD_CAND } else { HEAD_CAND };
     push("tk_part_v", HEAD_ROWS * HEAD_CHUNKS * HEAD_CAND * size_of::<f32>());
     push("tk_part_i", HEAD_ROWS * HEAD_CHUNKS * HEAD_CAND * size_of::<i32>());
     push("tk_part_m", HEAD_ROWS * HEAD_CHUNKS * size_of::<f32>());
     push("tk_part_s", HEAD_ROWS * HEAD_CHUNKS * size_of::<f32>());
-    push("cand_i", HEAD_ROWS * HEAD_CAND * size_of::<i32>());
-    push("cand_v", HEAD_ROWS * HEAD_CAND * size_of::<f32>());
-    push("cand_scores", HEAD_ROWS * HEAD_CAND * size_of::<f32>());
+    push("cand_i", HEAD_ROWS * cand_cap * size_of::<i32>());
+    push("cand_v", HEAD_ROWS * cand_cap * size_of::<f32>());
+    push("cand_scores", HEAD_ROWS * cand_cap * size_of::<f32>());
     push("sm_m", HEAD_ROWS * size_of::<f32>());
     push("sm_s", HEAD_ROWS * size_of::<f32>());
     push("head_tok", HEAD_ROWS * size_of::<i32>());
@@ -145,8 +167,13 @@ pub(crate) struct NemoMtp {
     pub(crate) sparse_w: SparseWeights,
     pub(crate) moe_w: MoeWeights,
     pub(crate) shared_w: FfnWeights,
-    pub(crate) head_q: DeviceBuf,
-    pub(crate) head_s: DeviceBuf,
+    pub(crate) head_rank: usize,
+    pub(crate) head_q: Option<DeviceBuf>,
+    pub(crate) head_s: Option<DeviceBuf>,
+    pub(crate) head_vr: Option<DeviceBuf>,
+    pub(crate) head_u_fp8: Option<DeviceBuf>,
+    pub(crate) head_u_scale: Option<DeviceBuf>,
+    pub(crate) head_h_proj: Option<DeviceBuf>,
     pub(crate) tk_part_v: DeviceBuf,
     pub(crate) tk_part_i: DeviceBuf,
     pub(crate) tk_part_m: DeviceBuf,
@@ -170,9 +197,11 @@ impl NemoMtp {
         slots: usize,
         max_rows: usize,
         sparse_plan: SparsePlan,
+        lt: &Lt,
         stream: &Stream,
     ) -> Result<Self, String> {
         let state = SparseBank::new(sparse_plan, "nemochonk MTP state")?;
+        let head_rank = draft_head_rank(cfg.vocab, cfg.hidden);
         let table = specs(cfg, slots, max_rows);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut alloc = |name: &'static str| {
@@ -200,8 +229,25 @@ impl NemoMtp {
         let inp2h = alloc("inp2h")?;
         let quant_q = alloc("quant_q")?;
         let quant_s = alloc("quant_s")?;
-        let head_q = alloc("head_q")?;
-        let head_s = alloc("head_s")?;
+        let (head_q, head_s, head_vr, head_u_fp8, head_u_scale, head_h_proj) = if head_rank > 0 {
+            (
+                None,
+                None,
+                Some(alloc("head_vr")?),
+                Some(alloc("head_u_fp8")?),
+                Some(alloc("head_u_scale")?),
+                Some(alloc("head_h_proj")?),
+            )
+        } else {
+            (
+                Some(alloc("head_q")?),
+                Some(alloc("head_s")?),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
         let tk_part_v = alloc("tk_part_v")?;
         let tk_part_i = alloc("tk_part_i")?;
         let tk_part_m = alloc("tk_part_m")?;
@@ -227,18 +273,32 @@ impl NemoMtp {
             return Err("NemoChonk MTP: output head shape differs from the config".into());
         }
         let head_ptr = store.device_ptr(head.weight)?;
-        nemochonk::head_quantize(
-            stream,
-            head_ptr,
-            head_q.as_ptr(),
-            head_s.as_ptr(),
-            cfg.vocab,
-            cfg.hidden,
-        )
-        .map_err(|e| format!("NemoChonk MTP head quantize: CUDA error {e}"))?;
-        stream
-            .sync()
-            .map_err(|e| format!("NemoChonk MTP head quantize sync: {e}"))?;
+        if head_rank > 0 {
+            build_svd_draft_head(
+                lt,
+                stream,
+                head_ptr,
+                cfg.vocab,
+                cfg.hidden,
+                head_rank,
+                head_vr.as_ref().unwrap(),
+                head_u_fp8.as_ref().unwrap(),
+                head_u_scale.as_ref().unwrap(),
+            )?;
+        } else {
+            nemochonk::head_quantize(
+                stream,
+                head_ptr,
+                head_q.as_ref().unwrap().as_ptr(),
+                head_s.as_ref().unwrap().as_ptr(),
+                cfg.vocab,
+                cfg.hidden,
+            )
+            .map_err(|e| format!("NemoChonk MTP head quantize: CUDA error {e}"))?;
+            stream
+                .sync()
+                .map_err(|e| format!("NemoChonk MTP head quantize sync: {e}"))?;
+        }
         Ok(Self {
             depth: cfg.mtp_depth.max(1),
             h: cfg.hidden,
@@ -282,8 +342,13 @@ impl NemoMtp {
             sparse_w,
             moe_w,
             shared_w,
+            head_rank,
             head_q,
             head_s,
+            head_vr,
+            head_u_fp8,
+            head_u_scale,
+            head_h_proj,
             tk_part_v,
             tk_part_i,
             tk_part_m,
@@ -343,13 +408,68 @@ impl NemoMtp {
             ));
         }
         let w = store.device_ptr(self.head_weight)?;
-        cuda("MTP head ", 
+        if self.head_rank > 0 {
+            let h_proj = self.head_h_proj.as_ref().unwrap().as_ptr() as *mut f32;
+            cuda(
+                "MTP head ",
+                "svd project",
+                nemochonk::head_svd_project(
+                    stream,
+                    hidden,
+                    self.head_vr.as_ref().unwrap().as_ptr(),
+                    h_proj,
+                    rows,
+                    self.head_rank,
+                    self.h,
+                ),
+            )?;
+            cuda(
+                "MTP head ",
+                "svd score",
+                nemochonk::head_svd_score(
+                    stream,
+                    h_proj,
+                    self.head_u_fp8.as_ref().unwrap().as_ptr(),
+                    self.head_u_scale.as_ref().unwrap().as_ptr() as *const f32,
+                    logits,
+                    rows,
+                    cols,
+                    self.head_rank,
+                ),
+            )?;
+            return cuda(
+                "MTP head ",
+                "svd select/rescore",
+                nemochonk::head_svd_select_rescore(
+                    stream,
+                    logits,
+                    hidden,
+                    w,
+                    self.tk_part_i.as_ptr().cast(),
+                    self.cand_i.as_ptr().cast(),
+                    self.cand_v.as_ptr().cast(),
+                    self.cand_scores.as_ptr().cast(),
+                    self.tk_part_m.as_ptr().cast(),
+                    self.tk_part_s.as_ptr().cast(),
+                    out_tok,
+                    out_prob,
+                    out_alt_tok,
+                    out_alt_prob,
+                    rows,
+                    cols,
+                    self.h,
+                    HEAD_SVD_CAND.min(cols),
+                ),
+            );
+        }
+        cuda(
+            "MTP head ",
             "score",
             nemochonk::head_score(
                 stream,
                 hidden,
-                self.head_q.as_ptr(),
-                self.head_s.as_ptr(),
+                self.head_q.as_ref().unwrap().as_ptr(),
+                self.head_s.as_ref().unwrap().as_ptr(),
                 logits,
                 rows,
                 cols,
@@ -1133,14 +1253,21 @@ impl Engine {
             mtp.head_tok.copy_to_host(&mut t[..n]).map_err(|e| e.to_string())?;
             let mut p = vec![0f32; n];
             mtp.head_prob.copy_to_host(&mut p[..n]).map_err(|e| e.to_string())?;
-            let mut i = vec![0i32; n * HEAD_CAND];
+            let k_cand = if mtp.head_rank > 0 {
+                HEAD_SVD_CAND.min(cols)
+            } else {
+                HEAD_CAND
+            };
+            let mut i = vec![0i32; n * k_cand];
             mtp.cand_i.copy_to_host(&mut i[..]).map_err(|e| e.to_string())?;
-            let mut sc = vec![0f32; n * HEAD_CAND];
+            let mut sc = vec![0f32; n * k_cand];
             mtp.cand_scores.copy_to_host(&mut sc[..]).map_err(|e| e.to_string())?;
             toks.extend(t);
             probs.extend(p);
-            ids.extend(i);
-            scores.extend(sc);
+            for r in 0..n {
+                ids.extend_from_slice(&i[r * k_cand..r * k_cand + HEAD_CAND.min(k_cand)]);
+                scores.extend_from_slice(&sc[r * k_cand..r * k_cand + HEAD_CAND.min(k_cand)]);
+            }
             r0 += n;
         }
         Ok((toks, probs, scores, ids))
@@ -1186,7 +1313,12 @@ impl Engine {
                 ROW_INVARIANT_MAX_T
             ));
         }
-        let calib = calib * CONF_CALIB;
+        let head_calib = if self.nemo_mtp()?.head_rank > 0 {
+            CONF_CALIB_SVD
+        } else {
+            CONF_CALIB
+        };
+        let calib = calib * head_calib;
         let mut drafts = vec![Vec::<u32>::new(); n_items];
         let mut chains = vec![Vec::<f64>::new(); n_items];
         let mut alts: Vec<Option<(u32, f64)>> = vec![None; n_items];
@@ -1739,5 +1871,263 @@ impl Engine {
         }
         Ok(())
     }
+}
 
+#[inline]
+fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let round = ((bits >> 16) & 1).wrapping_add(0x7fff);
+    (bits.wrapping_add(round) >> 16) as u16
+}
+
+/// Two-pass modified Gram-Schmidt orthonormalization on `k` row vectors of length `dim`.
+fn mgs_orthonormalize(q: &mut [f32], k: usize, dim: usize) {
+    for i in 0..k {
+        for _pass in 0..2 {
+            for j in 0..i {
+                let mut dot = 0.0f64;
+                for d in 0..dim {
+                    dot += (q[i * dim + d] as f64) * (q[j * dim + d] as f64);
+                }
+                let dot = dot as f32;
+                for d in 0..dim {
+                    q[i * dim + d] -= dot * q[j * dim + d];
+                }
+            }
+        }
+        let mut n2 = 0.0f64;
+        for d in 0..dim {
+            let v = q[i * dim + d] as f64;
+            n2 += v * v;
+        }
+        let inv = if n2 > 1e-24 { (1.0 / n2.sqrt()) as f32 } else { 0.0 };
+        for d in 0..dim {
+            q[i * dim + d] *= inv;
+        }
+    }
+}
+
+/// Cyclic Jacobi eigendecomposition of symmetric `k x k` matrix `g`, returning
+/// the top `rank` eigenvectors as a `[rank, k]` row-major f64 matrix.
+fn jacobi_top_k(g_in: &[f32], k: usize, rank: usize) -> Vec<f64> {
+    let mut a: Vec<f64> = g_in.iter().map(|&v| v as f64).collect();
+    // Symmetrize for numerical hygiene.
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let avg = 0.5 * (a[i * k + j] + a[j * k + i]);
+            a[i * k + j] = avg;
+            a[j * k + i] = avg;
+        }
+    }
+    let mut v = vec![0.0f64; k * k];
+    for i in 0..k {
+        v[i * k + i] = 1.0;
+    }
+    for _sweep in 0..24 {
+        let mut max_off = 0.0f64;
+        for p in 0..k {
+            for q in (p + 1)..k {
+                let apq = a[p * k + q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= 1e-12 {
+                    continue;
+                }
+                let app = a[p * k + p];
+                let aqq = a[q * k + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p * k + p] = app - t * apq;
+                a[q * k + q] = aqq + t * apq;
+                a[p * k + q] = 0.0;
+                a[q * k + p] = 0.0;
+                for r in 0..k {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = a[r * k + p];
+                    let arq = a[r * k + q];
+                    let nrp = c * arp - s * arq;
+                    let nrq = s * arp + c * arq;
+                    a[r * k + p] = nrp;
+                    a[p * k + r] = nrp;
+                    a[r * k + q] = nrq;
+                    a[q * k + r] = nrq;
+                }
+                for r in 0..k {
+                    let vrp = v[r * k + p];
+                    let vrq = v[r * k + q];
+                    v[r * k + p] = c * vrp - s * vrq;
+                    v[r * k + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if max_off <= 1e-9 {
+            break;
+        }
+    }
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&i, &j| {
+        a[j * k + j]
+            .partial_cmp(&a[i * k + i])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut out = vec![0.0f64; rank * k];
+    for (r_idx, &col) in order.iter().take(rank).enumerate() {
+        for i in 0..k {
+            out[r_idx * k + i] = v[i * k + col];
+        }
+    }
+    out
+}
+
+/// Build the compact low-rank FP8 SVD draft head (`V_r [rank, h]` BF16,
+/// `U_fp8 [vocab, rank]` FP8, `U_scale [vocab]` FP32) on GPU in ~100 ms.
+#[allow(clippy::too_many_arguments)]
+fn build_svd_draft_head(
+    lt: &Lt,
+    stream: &Stream,
+    head_ptr: *const c_void,
+    vocab: usize,
+    hidden: usize,
+    rank: usize,
+    vr_buf: &DeviceBuf,
+    u_fp8_buf: &DeviceBuf,
+    u_scale_buf: &DeviceBuf,
+) -> Result<(), String> {
+    let k = (rank + 16).min(hidden).min(vocab);
+    let chunk = vocab.min(32768);
+    let d_q = DeviceBuf::new(k * hidden * 2)
+        .map_err(|e| format!("NemoChonk MTP SVD alloc Q: {e}"))?;
+    let d_y = DeviceBuf::new(chunk * k * 2)
+        .map_err(|e| format!("NemoChonk MTP SVD alloc Y: {e}"))?;
+    let d_acc = DeviceBuf::new(k * hidden * 4)
+        .map_err(|e| format!("NemoChonk MTP SVD alloc acc: {e}"))?;
+    let d_g = DeviceBuf::new(k * k * 4)
+        .map_err(|e| format!("NemoChonk MTP SVD alloc G: {e}"))?;
+    let d_u = DeviceBuf::new(chunk * rank * 4)
+        .map_err(|e| format!("NemoChonk MTP SVD alloc U: {e}"))?;
+
+    // Deterministic Rademacher initial basis Omega [k, hidden].
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let scale = 1.0f32 / (hidden as f32).sqrt();
+    let mut q_f32 = vec![0.0f32; k * hidden];
+    for v in &mut q_f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        *v = if (rng & 1) == 0 { scale } else { -scale };
+    }
+    let mut q_bf16: Vec<u16> = q_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+    d_q.copy_from_host(&q_bf16)
+        .map_err(|e| format!("NemoChonk MTP SVD upload Omega: {e}"))?;
+
+    // Two power iterations of Q <- orth(W^T (W Q)).
+    for _ in 0..2 {
+        for r0 in (0..vocab).step_by(chunk) {
+            let nr = (vocab - r0).min(chunk);
+            let w_chunk = unsafe { (head_ptr as *const u8).add(r0 * hidden * 2) as *const c_void };
+            lt.gemm_bf16_raw(stream, w_chunk, d_q.as_ptr(), d_y.as_ptr(), nr, k, hidden)
+                .map_err(|e| format!("NemoChonk MTP SVD W*Q: CUDA error {e}"))?;
+            let beta = if r0 == 0 { 0.0f32 } else { 1.0f32 };
+            lt.gemm_tn_bf16_f32(
+                stream,
+                d_y.as_ptr(),
+                w_chunk,
+                d_acc.as_ptr() as *mut f32,
+                k,
+                hidden,
+                nr,
+                beta,
+            )
+            .map_err(|e| format!("NemoChonk MTP SVD W^T*Y: CUDA error {e}"))?;
+        }
+        stream
+            .sync()
+            .map_err(|e| format!("NemoChonk MTP SVD power sync: {e}"))?;
+        d_acc
+            .copy_to_host(&mut q_f32)
+            .map_err(|e| format!("NemoChonk MTP SVD copy Q: {e}"))?;
+        mgs_orthonormalize(&mut q_f32, k, hidden);
+        for (dst, &src) in q_bf16.iter_mut().zip(&q_f32) {
+            *dst = f32_to_bf16(src);
+        }
+        d_q.copy_from_host(&q_bf16)
+            .map_err(|e| format!("NemoChonk MTP SVD upload Q: {e}"))?;
+    }
+
+    // Gram matrix G = (W Q)^T (W Q) [k, k].
+    for r0 in (0..vocab).step_by(chunk) {
+        let nr = (vocab - r0).min(chunk);
+        let w_chunk = unsafe { (head_ptr as *const u8).add(r0 * hidden * 2) as *const c_void };
+        lt.gemm_bf16_raw(stream, w_chunk, d_q.as_ptr(), d_y.as_ptr(), nr, k, hidden)
+            .map_err(|e| format!("NemoChonk MTP SVD Gram W*Q: CUDA error {e}"))?;
+        let beta = if r0 == 0 { 0.0f32 } else { 1.0f32 };
+        lt.gemm_tn_bf16_f32(
+            stream,
+            d_y.as_ptr(),
+            d_y.as_ptr(),
+            d_g.as_ptr() as *mut f32,
+            k,
+            k,
+            nr,
+            beta,
+        )
+        .map_err(|e| format!("NemoChonk MTP SVD Gram Y^T*Y: CUDA error {e}"))?;
+    }
+    stream
+        .sync()
+        .map_err(|e| format!("NemoChonk MTP SVD Gram sync: {e}"))?;
+    let mut g_f32 = vec![0.0f32; k * k];
+    d_g.copy_to_host(&mut g_f32)
+        .map_err(|e| format!("NemoChonk MTP SVD copy G: {e}"))?;
+
+    // Top-rank right singular vectors V_r [rank, hidden] = E_r @ Q.
+    let e_r = jacobi_top_k(&g_f32, k, rank);
+    let mut vr_bf16 = vec![0u16; rank * hidden];
+    for r_idx in 0..rank {
+        let er_row = &e_r[r_idx * k..(r_idx + 1) * k];
+        for d in 0..hidden {
+            let mut sum = 0.0f64;
+            for j in 0..k {
+                sum += er_row[j] * (q_f32[j * hidden + d] as f64);
+            }
+            vr_bf16[r_idx * hidden + d] = f32_to_bf16(sum as f32);
+        }
+    }
+    vr_buf
+        .copy_from_host(&vr_bf16)
+        .map_err(|e| format!("NemoChonk MTP SVD upload Vr: {e}"))?;
+
+    // Project U = W @ V_r^T in chunks and quantize rows to FP8 E4M3 + FP32 scale.
+    for r0 in (0..vocab).step_by(chunk) {
+        let nr = (vocab - r0).min(chunk);
+        let w_chunk = unsafe { (head_ptr as *const u8).add(r0 * hidden * 2) as *const c_void };
+        lt.gemm_bf16_f32(
+            stream,
+            w_chunk,
+            vr_buf.as_ptr(),
+            d_u.as_ptr() as *mut f32,
+            nr,
+            rank,
+            hidden,
+        )
+        .map_err(|e| format!("NemoChonk MTP SVD U=W*Vr: CUDA error {e}"))?;
+        let u_dst = unsafe { (u_fp8_buf.as_ptr() as *mut u8).add(r0 * rank) as *mut c_void };
+        let s_dst = unsafe { (u_scale_buf.as_ptr() as *mut f32).add(r0) };
+        nemochonk::head_svd_quant_u(stream, d_u.as_ptr() as *const f32, u_dst, s_dst, nr, rank)
+            .map_err(|e| format!("NemoChonk MTP SVD quant U: CUDA error {e}"))?;
+    }
+    stream
+        .sync()
+        .map_err(|e| format!("NemoChonk MTP SVD sync: {e}"))?;
+    Ok(())
 }
