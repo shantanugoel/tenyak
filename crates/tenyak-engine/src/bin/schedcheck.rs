@@ -827,7 +827,7 @@ fn main() {
                     } else {
                         hi += ds;
                     }
-                    if live == 1 && ds > 0 {
+                    if live == 1 {
                         saw1 = true;
                     }
                 }
