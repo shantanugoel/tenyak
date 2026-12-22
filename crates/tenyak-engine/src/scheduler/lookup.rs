@@ -17,6 +17,8 @@
 //! one with the same hash; it is built on the first proposal and extended
 //! incrementally by [`Lookup::sync`], so there is no hook in the commit paths.
 
+use std::sync::OnceLock;
+
 /// Tokens hashed for the index; also the least a match can be.
 const NGRAM: usize = 4;
 /// Candidates examined per proposal (newest first).
@@ -64,6 +66,13 @@ impl LookupCfg {
         let default = arch.caps().prompt_lookup == tenyak_model::PromptLookup::Default;
         Self { on: value.map_or(default, |v| v != "0"), ..Self::OFF }
     }
+}
+
+/// Experimental opt-in: stitch a history continuation onto a DFlash2 draft
+/// (`TENYAK_LOOKUP_STITCH=1`; requires `TENYAK_LOOKUP` and DFlash2).
+pub(super) fn stitch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TENYAK_LOOKUP_STITCH").as_deref() == Ok("1"))
 }
 
 const _: () = assert!(LookupCfg::OFF.min >= NGRAM);
@@ -204,6 +213,69 @@ impl Lookup {
             toks.push(if idx < n { self.hist[idx] } else { toks[idx - n] });
         }
         Some(Proposal { toks, match_len: best_len })
+    }
+
+    /// Search the synthetic suffix of `history + drafts` in the history and
+    /// return only the continuation tokens after the match.  The match may
+    /// extend backward across the proposal/context boundary; a synthetic query
+    /// matching the current history end has no continuation and is rejected.
+    /// Equal longest matches that disagree on the next token are ambiguous and
+    /// decline the extension.  Never mutates the persistent index with the
+    /// draft tokens.
+    pub fn propose_stitched(&mut self, drafts: &[u32], max_ext: usize, min_match: usize) -> Option<Proposal> {
+        let n = self.hist.len();
+        let total = n.checked_add(drafts.len())?;
+        if max_ext == 0 || drafts.is_empty() || total < NGRAM {
+            return None;
+        }
+        self.index();
+        let token_at = |i: usize| if i < n { self.hist[i] } else { drafts[i - n] };
+        let mut query = [0u32; NGRAM];
+        for (i, slot) in query.iter_mut().enumerate() {
+            *slot = token_at(total - NGRAM + i);
+        }
+        let b = hash(&query) as usize & self.mask;
+        let mut cand = self.head[b];
+        let (mut best_len, mut best_pos, mut best_next) = (0usize, None, None);
+        let mut ambiguous = false;
+        let mut tried = 0;
+        while cand != 0 && tried < CHAIN {
+            let p = cand as usize - 1;
+            if p + NGRAM < n && self.hist[p..p + NGRAM] == query {
+                let mut l = 0;
+                while l < MAX_MATCH
+                    && l < p + NGRAM
+                    && self.hist[p + NGRAM - 1 - l] == token_at(total - 1 - l)
+                {
+                    l += 1;
+                }
+                let next = self.hist[p + NGRAM];
+                if l > best_len {
+                    best_len = l;
+                    best_pos = Some(p);
+                    best_next = Some(next);
+                    ambiguous = false;
+                } else if l == best_len && l > 0 && best_next != Some(next) {
+                    ambiguous = true;
+                }
+            }
+            cand = self.prev[p];
+            tried += 1;
+        }
+        if ambiguous || best_len < min_match.max(NGRAM) {
+            return None;
+        }
+        let p = best_pos?;
+        let start = p + NGRAM;
+        let avail = n.saturating_sub(start);
+        let take = max_ext.min(avail);
+        if take == 0 {
+            return None;
+        }
+        Some(Proposal {
+            toks: self.hist[start..start + take].to_vec(),
+            match_len: best_len,
+        })
     }
 
     /// Per-token acceptance of lookup drafts so far, in `[0.05, 0.99]`.
@@ -401,6 +473,77 @@ mod tests {
         let p = lk.propose(4, 6).expect("the planted repeat");
         assert_eq!(p.toks, tail[8..12].to_vec());
         assert!(p.match_len >= 8);
+    }
+
+    #[test]
+    fn stitching_extends_a_model_tail_with_history_continuation() {
+        // source occurrence: [1,2,3,4] followed by [5,6,7,92,93]
+        let hist: Vec<u32> = vec![90, 91, 1, 2, 3, 4, 5, 6, 7, 92, 93];
+        let drafts = vec![9, 1, 2, 3, 4];
+        let mut lk = Lookup::new(hist.clone(), 0);
+        let n = lk.len();
+        let p = lk.propose_stitched(&drafts, 3, 4).expect("matched tail");
+        assert_eq!(p.toks, vec![5, 6, 7]);
+        assert_eq!(p.match_len, 4);
+        assert_eq!(lk.len(), n, "draft tokens must not enter the persistent index");
+        assert!(lk.propose_stitched(&drafts, 3, 6).is_none(), "min match still applies");
+        let mut fresh = Lookup::new(hist, 0);
+        assert_eq!(fresh.propose_stitched(&drafts, 3, 4).map(|x| x.toks), Some(vec![5, 6, 7]));
+    }
+
+    #[test]
+    fn stitching_uses_recent_context_for_a_short_proposal() {
+        // history ends in [7,8]; with draft [9,10] the synthetic tail is
+        // [7,8,9,10], which occurred at the start followed by [11,12,...].
+        let hist: Vec<u32> = vec![7, 8, 9, 10, 11, 12, 1, 2, 7, 8];
+        let mut lk = Lookup::new(hist, 0);
+        let p = lk.propose_stitched(&[9, 10], 2, 4).expect("context+draft match");
+        assert_eq!(p.toks, vec![11, 12]);
+        assert_eq!(p.match_len, 4);
+    }
+
+    #[test]
+    fn stitching_declines_ambiguous_or_unterminated_matches() {
+        // equal backward matches [1,2,3,4] followed by conflicting 7 vs 8
+        let hist: Vec<u32> = vec![90, 1, 2, 3, 4, 7, 91, 1, 2, 3, 4, 8, 92, 93];
+        let mut lk = Lookup::new(hist, 0);
+        assert!(lk.propose_stitched(&[1, 2, 3, 4], 4, 4).is_none());
+        // identical next tokens are not ambiguous
+        let same: Vec<u32> = vec![90, 1, 2, 3, 4, 7, 91, 1, 2, 3, 4, 7, 92, 93];
+        let mut lk = Lookup::new(same, 0);
+        let p = lk.propose_stitched(&[1, 2, 3, 4], 4, 4).expect("identical extension");
+        assert_eq!(p.toks[0], 7);
+        // a match at the end of history has no continuation to return
+        let mut lk = Lookup::new(vec![9, 1, 2, 3, 4], 0);
+        assert!(lk.propose_stitched(&[1, 2, 3, 4], 4, 4).is_none());
+        let mut lk = Lookup::new(vec![1, 2, 3, 4], 0);
+        assert!(lk.propose_stitched(&[1, 2, 3, 4], 4, 4).is_none());
+    }
+
+    #[test]
+    fn stitching_follows_incremental_sync_and_resume() {
+        let mut lk = Lookup::new(vec![1, 2, 3, 4, 9, 9], 0);
+        let first = lk.propose_stitched(&[1, 2, 3, 4], 4, 4).expect("initial extension").toks;
+        assert_eq!(first, vec![9, 9]);
+        lk.sync(&[9, 9, 5]);
+        let after = lk.propose_stitched(&[1, 2, 3, 4], 4, 4).expect("synced extension").toks;
+        let mut fresh = Lookup::new(vec![1, 2, 3, 4, 9, 9, 9, 9, 5], 0);
+        let want = fresh.propose_stitched(&[1, 2, 3, 4], 4, 4).expect("fresh extension").toks;
+        assert_eq!(after, want);
+        // A resumed request whose prompt already holds its first generated token
+        // must index that token only once after sync.
+        let mut resumed = Lookup::new(vec![1, 2, 3, 4, 9, 9, 9, 9], 2);
+        resumed.sync(&[9, 9, 5]);
+        assert_eq!(resumed.len(), 9);
+        assert_eq!(resumed.len(), fresh.len());
+    }
+
+    #[test]
+    fn stitching_does_not_periodically_wrap_past_the_history() {
+        let hist: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
+        let mut lk = Lookup::new(hist, 0);
+        let p = lk.propose_stitched(&[2, 3, 4, 5], 10, 4).expect("tail match");
+        assert_eq!(p.toks, vec![6], "only real history continuation");
     }
 
     #[test]

@@ -451,6 +451,18 @@ fn main() {
                 lookup = Some((lookup_drafts, lookup_tokens, lookup_accepted));
             }
         }
+        {
+            let c = sched.spec_counts();
+            let (sd, st, sa, sj) = (
+                c.lookup_stitch_drafts - c0.lookup_stitch_drafts,
+                c.lookup_stitch_tokens - c0.lookup_stitch_tokens,
+                c.lookup_stitch_accepted - c0.lookup_stitch_accepted,
+                c.lookup_stitch_joins - c0.lookup_stitch_joins,
+            );
+            if sd > 0 || sj > 0 {
+                println!("  stitch: joins {sj} drafts {sd} tokens {st} accepted {sa}");
+            }
+        }
         let kv_snap = if let Some(b) = sched.engine().kv_budget() {
             let g = |x: usize| x as f64 / (1u64 << 30) as f64;
             let k = sched.kv_counts();

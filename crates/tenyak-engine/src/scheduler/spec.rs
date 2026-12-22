@@ -1,6 +1,6 @@
 use knobs::Ns;
 
-use super::lookup::{Lookup, LookupCfg, Proposal};
+use super::lookup::{Lookup, LookupCfg, Proposal, stitch_on};
 use super::{Live, Scheduler, StepReport};
 
 const DRAFT_PREFIX_MAX_SHARE: f32 = 0.05;
@@ -198,6 +198,13 @@ pub struct SpecCounts {
     pub lookup_drafts: u64,
     pub lookup_tokens: u64,
     pub lookup_accepted: u64,
+    /// The stitched part of a DFlash2 draft (ordinary lookup and model parts
+    /// are reported separately): proposals with verified extension rows,
+    /// extension rows verified, extension rows accepted, and joins reached.
+    pub lookup_stitch_drafts: u64,
+    pub lookup_stitch_tokens: u64,
+    pub lookup_stitch_accepted: u64,
+    pub lookup_stitch_joins: u64,
     /// Most rows a single-sequence step with a lookup draft verified (a
     /// maximum, not a sum: the check that the wide verify really ran).
     pub lookup_max_rows: u64,
@@ -337,11 +344,13 @@ impl Scheduler {
         let kl = if self.live[i].lookup.is_some() { self.lookup_width(slot, left) } else { 0 };
         let mut proposal: Option<Proposal> = None;
         let mut q = 0.0f64;
+        let mut lookup_ready = false;
         if kl > 0 {
             let seq = &mut self.live[i];
             if let Some(lk) = seq.lookup.as_mut() {
                 lk.sync(&seq.generated);
                 if !lk.cooling() {
+                    lookup_ready = true;
                     proposal = lk.propose(kl, cfg.min);
                     q = lk.q() as f64;
                 }
@@ -357,6 +366,7 @@ impl Scheduler {
         let mut drafts = model.drafts.clone();
         let mut head_valid = drafts.len();
         let mut used_lookup = false;
+        let mut stitch_join: Option<usize> = None;
         if let Some(p) = proposal {
             let eng = &self.engine;
             let cost = |r: usize| eng.step_cost(r);
@@ -384,11 +394,57 @@ impl Scheduler {
                 used_lookup = true;
             }
         }
+        // ---- suffix tail stitching: extend a model draft with history ------
+        if !used_lookup
+            && cfg.on
+            && lookup_ready
+            && kl > 0
+            && stitch_on()
+            && self.engine.drafter_caps().name == crate::spec::DrafterCaps::DFLASH2
+        {
+            let m = model.drafts.len();
+            if m > 0 && model.chain.as_ref().is_some_and(|c| c.len() >= m) {
+                let max_ext = kl.saturating_sub(m);
+                let mut q_stitch = 0.0f64;
+                let ext = if max_ext > 0 {
+                    if let Some(lk) = self.live[i].lookup.as_mut() {
+                        q_stitch = lk.q() as f64;
+                        lk.propose_stitched(&model.drafts, max_ext, cfg.min)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(ext) = ext {
+                    let chain = model.chain.as_ref().expect("checked above");
+                    let mut combined = chain.clone();
+                    let mut c = *chain.last().unwrap_or(&1.0);
+                    for _ in 0..ext.toks.len() {
+                        c *= q_stitch;
+                        combined.push(c);
+                    }
+                    let eng = &self.engine;
+                    let cost = |r: usize| eng.step_cost(r);
+                    let (ks, v_combined) = plan_value(&[combined], m + ext.toks.len() + 1, cost);
+                    let expect_m: f64 = chain.iter().sum();
+                    let v_model = (1.0 + expect_m) / cost(m + 1);
+                    if ks[0] > m && v_combined > v_model {
+                        let take = (ks[0] - m).min(ext.toks.len());
+                        drafts = model.drafts.clone();
+                        drafts.extend_from_slice(&ext.toks[..take]);
+                        head_valid = drafts.iter().zip(&model.drafts).take_while(|(a, b)| a == b).count();
+                        stitch_join = Some(m);
+                    }
+                }
+            }
+        }
         let greedy = self.live[i].hooks.is_none() && !self.live[i].prompt_logits;
         let base = self.engine.seq_len(slot);
         let tree = if greedy
             && knobs::ns::flag(Ns::Debug, "spec-tree")
             && !used_lookup
+            && stitch_join.is_none()
             && model.mtp
             && !drafts.is_empty()
         {
@@ -446,12 +502,31 @@ impl Scheduler {
                 c.lookup_accepted += step.accepted as u64;
                 c.lookup_max_rows = c.lookup_max_rows.max(step.verified_rows as u64);
             }
+            if let Some(join) = stitch_join {
+                if drafted > join {
+                    let c = &mut self.spec_counts;
+                    c.lookup_stitch_drafts += 1;
+                    c.lookup_stitch_tokens += (drafted - join) as u64;
+                    c.lookup_stitch_accepted += step.accepted.saturating_sub(join) as u64;
+                    if step.accepted >= join {
+                        c.lookup_stitch_joins += 1;
+                    }
+                    if spec_trace() {
+                        eprintln!(
+                            "[spec-stitch] join={join} drafted={drafted} accepted={}",
+                            step.accepted
+                        );
+                    }
+                }
+            }
             if let Some(h) = self.live[i].hooks.as_mut() {
                 h.on_spec(drafted, step.accepted);
             }
         }
         if let Some(lk) = self.live[i].lookup.as_mut() {
-            if used_lookup {
+            if let Some(join) = stitch_join.filter(|&join| drafted > join) {
+                lk.note_model(step.accepted.min(join));
+            } else if used_lookup {
                 lk.note_lookup(drafted, step.accepted);
             } else {
                 lk.note_model(step.accepted);
@@ -511,35 +586,6 @@ impl Scheduler {
             })
             .collect();
 
-        // ---- prompt lookup proposals ----------------------------------------
-        let cfg = self.lookup_cfg;
-        let mut props: Vec<Option<Proposal>> = vec![None; n];
-        let mut lq = vec![0.0f64; n];
-        if cfg.on {
-            for j in 0..n {
-                if kmax[j] == 0 {
-                    continue;
-                }
-                let (slot, left) = {
-                    let seq = &self.live[idx[j]];
-                    (seq.slot, seq.max_new_tokens.saturating_sub(seq.generated.len()))
-                };
-                let kl = if self.live[idx[j]].lookup.is_some() { self.lookup_width(slot, left) } else { 0 };
-                if kl == 0 {
-                    continue;
-                }
-                let seq = &mut self.live[idx[j]];
-                if let Some(lk) = seq.lookup.as_mut() {
-                    lk.sync(&seq.generated);
-                    if lk.cooling() {
-                        continue;
-                    }
-                    props[j] = lk.propose(kl, cfg.min);
-                    lq[j] = lk.q() as f64;
-                }
-            }
-        }
-
         // ---- draft ---------------------------------------------------------
         let calib = spec_calib();
         let seq_slots: Vec<usize> = idx.iter().map(|&i| self.live[i].slot).collect();
@@ -561,11 +607,42 @@ impl Scheduler {
             cols,
             calib,
         )?;
+        let mut chains = chains;
+
+        // ---- prompt lookup proposals (after drafting, sharing its sync) ----
+        let cfg = self.lookup_cfg;
+        let mut props: Vec<Option<Proposal>> = vec![None; n];
+        let mut lq = vec![0.0f64; n];
+        let mut lookup_ready = vec![false; n];
+        if cfg.on {
+            for j in 0..n {
+                if kmax[j] == 0 {
+                    continue;
+                }
+                let (slot, left) = {
+                    let seq = &self.live[idx[j]];
+                    (seq.slot, seq.max_new_tokens.saturating_sub(seq.generated.len()))
+                };
+                let kl = if self.live[idx[j]].lookup.is_some() { self.lookup_width(slot, left) } else { 0 };
+                if kl == 0 {
+                    continue;
+                }
+                let seq = &mut self.live[idx[j]];
+                if let Some(lk) = seq.lookup.as_mut() {
+                    lk.sync(&seq.generated);
+                    if lk.cooling() {
+                        continue;
+                    }
+                    lookup_ready[j] = true;
+                    props[j] = lk.propose(kl, cfg.min);
+                    lq[j] = lk.q() as f64;
+                }
+            }
+        }
 
         // ---- which sequences verify a lookup draft: each one whose draft
         // raises the plan's expected tokens per millisecond (or is a sure
         // thing) --------------------------------------------------------------
-        let mut chains = chains;
         let mut used_lookup = vec![false; n];
         let mut head_valid: Vec<Option<usize>> = vec![None; n];
         if props.iter().any(Option::is_some) {
@@ -584,6 +661,58 @@ impl Scheduler {
                     drafts[j] = p.toks.clone();
                     chains[j] = lchain;
                     used_lookup[j] = true;
+                }
+            }
+        }
+
+        // ---- suffix tail stitching: extend model drafts with history --------
+        let mut stitch_join: Vec<Option<usize>> = vec![None; n];
+        if cfg.on
+            && stitch_on()
+            && self.engine.drafter_caps().name == crate::spec::DrafterCaps::DFLASH2
+        {
+            let eng = &self.engine;
+            let cost = |r: usize| eng.step_cost(r);
+            let mut cur = plan_value(&chains, cap, cost);
+            for j in 0..n {
+                if used_lookup[j] || !lookup_ready[j] || kmax[j] == 0 || drafts[j].is_empty() {
+                    continue;
+                }
+                let m = drafts[j].len();
+                if chains[j].len() < m {
+                    continue;
+                }
+                let (slot, left) = {
+                    let seq = &self.live[idx[j]];
+                    (seq.slot, seq.max_new_tokens.saturating_sub(seq.generated.len()))
+                };
+                let kl = self.lookup_width(slot, left);
+                let max_ext = kl.saturating_sub(m);
+                if max_ext == 0 {
+                    continue;
+                }
+                let (ext, qj) = {
+                    let seq = &mut self.live[idx[j]];
+                    let Some(lk) = seq.lookup.as_mut() else { continue };
+                    let qj = lk.q() as f64;
+                    (lk.propose_stitched(&drafts[j], max_ext, cfg.min), qj)
+                };
+                let Some(p) = ext else { continue };
+                let mut comb = chains[j].clone();
+                let mut c = *chains[j].last().unwrap_or(&1.0);
+                for _ in 0..p.toks.len() {
+                    c *= qj;
+                    comb.push(c);
+                }
+                let mut cand = chains.clone();
+                cand[j] = comb.clone();
+                let (ks_cand, v_cand) = plan_value(&cand, cap, cost);
+                if ks_cand[j] > m && v_cand > cur.1 {
+                    drafts[j].extend_from_slice(&p.toks);
+                    head_valid[j] = Some(m);
+                    chains[j] = comb;
+                    stitch_join[j] = Some(m);
+                    cur = (ks_cand, v_cand);
                 }
             }
         }
@@ -673,12 +802,29 @@ impl Scheduler {
                     c.lookup_tokens += drafted as u64;
                     c.lookup_accepted += steps[j].accepted as u64;
                 }
+                if let Some(join) = stitch_join[j].filter(|&join| drafted > join) {
+                    let c = &mut self.spec_counts;
+                    c.lookup_stitch_drafts += 1;
+                    c.lookup_stitch_tokens += (drafted - join) as u64;
+                    c.lookup_stitch_accepted += steps[j].accepted.saturating_sub(join) as u64;
+                    if steps[j].accepted >= join {
+                        c.lookup_stitch_joins += 1;
+                    }
+                    if trace {
+                        eprintln!(
+                            "[spec-stitch] j={j} join={join} drafted={drafted} accepted={}",
+                            steps[j].accepted
+                        );
+                    }
+                }
                 if let Some(h) = seq.hooks.as_mut() {
                     h.on_spec(drafted, steps[j].accepted);
                 }
             }
             if let Some(lk) = seq.lookup.as_mut() {
-                if used_lookup[j] {
+                if let Some(join) = stitch_join[j].filter(|&join| drafted > join) {
+                    lk.note_model(steps[j].accepted.min(join));
+                } else if used_lookup[j] {
                     lk.note_lookup(drafted, steps[j].accepted);
                 } else if kmax[j] > 0 {
                     lk.note_model(steps[j].accepted);
