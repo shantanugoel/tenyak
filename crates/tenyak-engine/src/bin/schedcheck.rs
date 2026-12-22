@@ -820,12 +820,14 @@ fn main() {
                     sc.step().expect("drain step");
                     let ds = sc.spec_stats().0 - before;
                     if live <= 12 {
-                        saw12 = true;
+                        if live == 12 && ds > 0 {
+                            saw12 = true;
+                        }
                         lo += ds;
                     } else {
                         hi += ds;
                     }
-                    if live == 1 {
+                    if live == 1 && ds > 0 {
                         saw1 = true;
                     }
                 }
@@ -873,7 +875,7 @@ fn main() {
             };
             let (s12, d12) = run_side(12);
             let (s13, d13) = run_side(13);
-            if s12 == 0 || d12 == 0 || s13 != 0 {
+            if s12 == 0 || d12 == 0 || s13 != 0 || d13 == 0 {
                 ok = false;
                 println!(
                     "FAIL multi-spec alongside prefill gate: 12 decoders spec={s12} decode_only={d12}; 13 decoders spec={s13} decode_only={d13}"
