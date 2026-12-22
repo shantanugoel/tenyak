@@ -193,15 +193,15 @@ def check_gate_report(root, gate_run):
             raise Refuse(f"{rel}: planned full run is missing completed check id(s): {', '.join(missing_ids[:8])}")
         # Verify the report's actual rows and metrics, not only the declared IDs.
         try:
-            with open(os.path.join(root, "bench", "check-costs.json"), encoding="utf-8") as f:
+            with open(os.path.join(root, "bench", "check-inventory.json"), encoding="utf-8") as f:
                 costs = json.load(f)
-            if costs.get("complete") is not True:
-                raise ValueError("check-costs.json is not a complete inventory")
-            inventory = costs.get("check_rows", {})
+            if costs.get("schema_version") != 1 or not isinstance(costs.get("rows"), dict):
+                raise ValueError("check-inventory.json is not a valid inventory")
+            inventory = costs.get("rows", {})
             with open(os.path.join(root, "bench", "baseline.json"), encoding="utf-8") as f:
                 baseline_keys = list(json.load(f).get("metrics", {}))
         except (OSError, ValueError) as x:
-            raise Refuse(f"bench/check-costs.json or bench/baseline.json: {x}") from None
+            raise Refuse(f"bench/check-inventory.json or bench/baseline.json: {x}") from None
         check_rows = {(c[0], c[1]) for c in report.get("checks", []) if isinstance(c, (list, tuple)) and len(c) >= 2}
         metric_keys = set(report.get("metrics", {}))
         missing_ev = []

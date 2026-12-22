@@ -20,6 +20,7 @@ protected = [
   "bench/models.toml",
   "bench/headlines.toml",
   "bench/check-costs.json",
+  "bench/check-inventory.json",
   "tools/oracle/goldens/**",
   "refdata/**",
 ]

@@ -2014,13 +2014,13 @@ class Gate:
         if not hasattr(self, "_inventory_cache"):
             self._inventory_cache = None
         if self._inventory_cache is None:
-            cost = os.path.join(ROOT, "bench", "check-costs.json")
+            inv = os.path.join(ROOT, "bench", "check-inventory.json")
             try:
-                with open(cost, encoding="utf-8") as f:
+                with open(inv, encoding="utf-8") as f:
                     data = json.load(f)
-                rows = data.get("check_rows")
-                if data.get("complete") is not True or not isinstance(rows, dict):
-                    raise ValueError("check-costs.json is not a complete inventory")
+                rows = data.get("rows")
+                if data.get("schema_version") != 1 or not isinstance(rows, dict) or not rows:
+                    raise ValueError("check-inventory.json is not a complete inventory")
             except (OSError, ValueError):
                 return None
             try:
@@ -4237,7 +4237,7 @@ class Gate:
             completed, missing_details = [], []
             if inv is None:
                 self.check("plan", "plan evidence inventory missing", False,
-                           "bench/check-costs.json is missing, partial or incomplete")
+                           "bench/check-inventory.json is missing or invalid")
                 for c in scope.get("checks", []):
                     missing_details.append((c.get("id"), c.get("stage"), "inventory missing"))
             else:

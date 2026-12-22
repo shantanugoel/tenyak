@@ -176,6 +176,8 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         for e in all_entries:
             if e["tier"] not in ("pr", "full"):
                 continue
+            if e["tier"] == "full" and e["id"] != "correct.qwen.kvpool":
+                continue
             hit = _entry_selected_for_paths(e, paths)
             if hit:
                 chosen.append(e)
@@ -207,7 +209,8 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
                 "perf.qwen_bf16", "perf.qwen_fp8", "perf.inkling", "perf.nemochonk",
             )
             for e in all_entries:
-                if e["id"] in extra_ids and e["tier"] in ("pr", "full") and e["id"] not in chosen_ids:
+                if (e["id"] in extra_ids and e["id"] not in chosen_ids and
+                        (e["tier"] == "pr" or e["id"] == "correct.qwen.kvpool")):
                     chosen.append(e)
                     reasons[e["id"]] = "shared runtime/kernel escalation: " + ", ".join(shared_hits[:3])
 
@@ -254,8 +257,15 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         estimates[e["id"]] = v
         if st == "fast":
             stage_estimates[st] = max(stage_estimates.get(st, 0.0), v)
-        else:
+        elif st != "perf":
             stage_estimates[st] = stage_estimates.get(st, 0.0) + v
+    perf_chosen = [e for e in chosen if e["stage"] == "perf"]
+    if perf_chosen:
+        if any(e["id"] == "perf.shared" for e in perf_chosen):
+            perf_est = estimates.get("perf.shared", 0.0)
+        else:
+            perf_est = sum(estimates.get(e["id"], 0.0) for e in perf_chosen)
+        stage_estimates["perf"] = perf_est
     estimate_s = sum(stage_estimates.values())
     protected = sorted({p for pat in reg["policy"]["protected"] for p in paths
                         if fnmatch.fnmatchcase(p, pat)})

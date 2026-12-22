@@ -175,6 +175,23 @@ def main(argv=None):
             if not s.get("complete"):
                 raise CostError("refusing to write costs from an incomplete report "
                                 "(it lacks required stages or check rows)")
+            raw = load(a.report)
+            scope = raw.get("scope")
+            if isinstance(scope, dict) and not scope.get("complete"):
+                raise CostError("refusing to write costs from a partial planned report")
+            inv_path = os.path.join(ROOT, "bench", "check-inventory.json")
+            try:
+                with open(inv_path, encoding="utf-8") as f:
+                    expected = json.load(f).get("rows", {})
+            except (OSError, ValueError) as x:
+                raise CostError(f"bench/check-inventory.json: {x}") from None
+            missing = []
+            for st, names in expected.items():
+                got = set(s.get("check_rows", {}).get(st, []))
+                missing += [f"{st}:{n}" for n in names if n not in got]
+            if missing:
+                raise CostError("refusing to write costs: report is missing expected check rows: "
+                                + ", ".join(missing[:6]))
             path = a.write if os.path.isabs(a.write) else os.path.join(ROOT, a.write)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:

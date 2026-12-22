@@ -54,7 +54,7 @@ class ReleaseTest(unittest.TestCase):
     def make_tree(self, name="root"):
         root = os.path.join(self.tmp, name)
         for rel in ("bench/models.toml", "bench/baseline.json", "bench/headlines.toml", "bench/checks.toml",
-                    "bench/check-costs.json"):
+                    "bench/check-costs.json", "bench/check-inventory.json"):
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             shutil.copy2(os.path.join(REAL_ROOT, rel), os.path.join(root, rel))
         os.makedirs(os.path.join(root, "tools"), exist_ok=True)
