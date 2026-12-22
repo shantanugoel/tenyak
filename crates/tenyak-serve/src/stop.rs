@@ -61,6 +61,10 @@ pub struct StreamDecoder {
     /// How many bytes have been handed out as deltas.
     emitted: usize,
     hit: Option<StopHit>,
+    /// Whether string stops are active in the current segment.  Reasoning
+    /// segments detokenise and stream normally but only token stops can end
+    /// them.
+    text_stops_enabled: bool,
 }
 
 impl StreamDecoder {
@@ -72,7 +76,13 @@ impl StreamDecoder {
             bytes: Vec::new(),
             emitted: 0,
             hit: None,
+            text_stops_enabled: true,
         }
+    }
+
+    /// Enable or disable string-stop matching for the current segment.
+    pub fn set_text_stops(&mut self, enabled: bool) {
+        self.text_stops_enabled = enabled;
     }
 
     pub fn tokens(&self) -> &[u32] {
@@ -157,6 +167,16 @@ impl StreamDecoder {
         tail
     }
 
+    /// Flush the current segment and set string-stop matching for the next
+    /// one (reasoning segments must disable it).  Token stops stay active.
+    pub fn flush_segment_for(&mut self, text_stops_enabled: bool) -> String {
+        let tail = self.flush_segment();
+        if self.hit.is_none() {
+            self.text_stops_enabled = text_stops_enabled;
+        }
+        tail
+    }
+
     fn text_end(&self) -> usize {
         match self.hit {
             Some(hit) if !self.stops.include_stop => self.bytes.len() - hit.bytes,
@@ -198,19 +218,21 @@ impl StreamDecoder {
                 }
             }
         }
-        // Strings: a suffix of the raw bytes.
-        for text in &self.stops.texts {
-            let t = text.as_bytes();
-            if t.is_empty() || t.len() > self.bytes.len() {
-                continue;
-            }
-            if self.bytes[self.bytes.len() - t.len()..] == *t {
-                let hit = StopHit {
-                    kind: StopKind::Text,
-                    bytes: t.len(),
-                };
-                if best.is_none_or(|b| hit.bytes > b.bytes) {
-                    best = Some(hit);
+        // Strings: a suffix of the raw bytes, only while active in this phase.
+        if self.text_stops_enabled {
+            for text in &self.stops.texts {
+                let t = text.as_bytes();
+                if t.is_empty() || t.len() > self.bytes.len() {
+                    continue;
+                }
+                if self.bytes[self.bytes.len() - t.len()..] == *t {
+                    let hit = StopHit {
+                        kind: StopKind::Text,
+                        bytes: t.len(),
+                    };
+                    if best.is_none_or(|b| hit.bytes > b.bytes) {
+                        best = Some(hit);
+                    }
                 }
             }
         }
@@ -222,13 +244,15 @@ impl StreamDecoder {
     fn holdback(&self, complete: usize) -> usize {
         let mut hold = 0usize;
         let buf = &self.bytes[..complete];
-        for text in &self.stops.texts {
-            let t = text.as_bytes();
-            let max = t.len().saturating_sub(1).min(buf.len());
-            for k in (1..=max).rev() {
-                if buf[buf.len() - k..] == t[..k] {
-                    hold = hold.max(k);
-                    break;
+        if self.text_stops_enabled {
+            for text in &self.stops.texts {
+                let t = text.as_bytes();
+                let max = t.len().saturating_sub(1).min(buf.len());
+                for k in (1..=max).rev() {
+                    if buf[buf.len() - k..] == t[..k] {
+                        hold = hold.max(k);
+                        break;
+                    }
                 }
             }
         }
@@ -383,6 +407,45 @@ mod tests {
             d.push(id);
         }
         assert_eq!(d.text(), "hi STOP");
+    }
+
+    #[test]
+    fn disabled_text_stops_stream_text_but_token_stops_still_fire() {
+        let t = tok();
+        let ids = t.encode("hello STOP world");
+        let stop_at = ids.len() - t.encode(" world").len();
+        let mut d = StreamDecoder::new(t.clone(), spec(&["STOP"]));
+        d.set_text_stops(false);
+        let mut sent = String::new();
+        for &id in &ids[..stop_at] {
+            let (delta, hit) = d.push(id);
+            assert!(hit.is_none(), "text stop fired while disabled");
+            sent.push_str(&delta);
+        }
+        let prefix = t.decode(&ids[..stop_at]);
+        assert_eq!(sent, prefix);
+        assert_eq!(d.text(), prefix);
+
+        let n = t.encode(" STOP").len();
+        let stop_ids = ids[stop_at - n..stop_at].to_vec();
+        let mut d = StreamDecoder::new(
+            t.clone(),
+            StopSpec {
+                token_seqs: vec![stop_ids],
+                texts: vec!["STOP".into()],
+                include_stop: false,
+            },
+        );
+        d.set_text_stops(false);
+        let mut hit = None;
+        for &id in &ids[..stop_at] {
+            let (_, h) = d.push(id);
+            if h.is_some() {
+                hit = h;
+                break;
+            }
+        }
+        assert_eq!(hit.map(|h| h.kind), Some(StopKind::TokenSeq));
     }
 
     #[test]

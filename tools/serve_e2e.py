@@ -340,6 +340,8 @@ def main():
             run(base, profile)
             if profile["key"] == "nemochonk":
                 run_nemochonk(base, profile)
+            else:
+                run_stop_scoping(base, profile)
         run_metrics(base, args.tiny, profile)
         run_shared_system(base, args.tiny, profile)
         # after the metrics checks, which want histograms with empty buckets
@@ -614,6 +616,70 @@ def message_text(m):
     return (m.get("content") or "") if isinstance(m.get("content"), str) else ""
 
 
+def run_stop_scoping(base, profile):
+    """Stop strings are dormant inside reasoning and cut visible content,
+    streamed and whole, for the non-Mistral real formats (Mistral has its
+    own checks in run_nemochonk)."""
+    q = user("What is 17 * 23? Answer with just the number.")
+    high = profile["think_high"]
+    s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 512, "temperature": 0, **high})
+    if s != 200:
+        check(f"stops ({profile['key']}): baseline high request", False, str(r)[:200])
+        return
+    m = r["choices"][0]["message"]
+    reason = m.get("reasoning_content") or ""
+    answer = message_text(m)
+    _, tok = call(base, "/tokenize", {"prompt": reason, "return_token_strs": True})
+    strs = tok.get("token_strs") or []
+    stop = next((x for x in strs[:max(1, len(strs) // 2)]
+                 if x and len(x.strip()) >= 2 and x in reason and x not in answer and not x.isspace()), None)
+    check(f"stops ({profile['key']}): found a token-aligned reasoning-only stop string",
+          stop is not None and answer != "", repr(reason[:120]))
+    if stop is None or not answer:
+        return
+    for stream in (False, True):
+        s2, r2 = call(base, "/v1/chat/completions",
+                      {"messages": q, "max_tokens": 512, "temperature": 0, "stop": [stop],
+                       "stream": stream, **high}, stream=stream)
+        if stream:
+            content = joined(r2, "content") if s2 == 200 else None
+            reasoning = joined(r2, "reasoning_content") if s2 == 200 else None
+            fins = [c["choices"][0].get("finish_reason") for c in r2
+                    if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+            ok = s2 == 200 and content == answer and reasoning == reason and fins == ["stop"]
+            detail = f"{s2} finish={fins} content={content!r} vs {answer!r} reasoning_eq={reasoning == reason}"
+        else:
+            m2 = r2["choices"][0]["message"] if s2 == 200 else {}
+            content = message_text(m2)
+            reasoning = m2.get("reasoning_content") or ""
+            fin = r2["choices"][0].get("finish_reason") if s2 == 200 else None
+            ok = s2 == 200 and content == answer and reasoning == reason and fin == "stop"
+            detail = f"{s2} finish={fin} content={content!r} vs {answer!r} reasoning_eq={reasoning == reason}"
+        check(f"stops ({profile['key']}, {'streamed' if stream else 'whole'}): "
+              "a reasoning-only stop does not fire and the full answer matches", ok, detail)
+    # The complete answer is a token-aligned content stop: it cuts at the end.
+    for stream in (False, True):
+        s2, r2 = call(base, "/v1/chat/completions",
+                      {"messages": q, "max_tokens": 512, "temperature": 0, "stop": [answer],
+                       "stream": stream, **high}, stream=stream)
+        if stream:
+            content = joined(r2, "content") if s2 == 200 else None
+            reasoning = joined(r2, "reasoning_content") if s2 == 200 else None
+            fins = [c["choices"][0].get("finish_reason") for c in r2
+                    if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
+            ok = s2 == 200 and content == "" and reasoning == reason and fins == ["stop"]
+            detail = f"{s2} finish={fins} content={content!r} reasoning_eq={reasoning == reason}"
+        else:
+            m2 = r2["choices"][0]["message"] if s2 == 200 else {}
+            content = message_text(m2)
+            reasoning = m2.get("reasoning_content") or ""
+            fin = r2["choices"][0].get("finish_reason") if s2 == 200 else None
+            ok = s2 == 200 and content == "" and reasoning == reason and fin == "stop"
+            detail = f"{s2} finish={fin} content={content!r} reasoning_eq={reasoning == reason}"
+        check(f"stops ({profile['key']}, {'streamed' if stream else 'whole'}): "
+              "a stop in content still cuts and keeps reasoning", ok, detail)
+
+
 def run_nemochonk(base, profile):
     """The NemoChonk real-checkpoint protocol checks: low/high/max reasoning,
     stream parity, earlier-turn reasoning against the mistral-common reference,
@@ -862,30 +928,79 @@ def run_nemochonk(base, profile):
     if base_high:
         _, mh, _ = base_high
         reason = mh.get("reasoning_content") or ""
+        baseline_content = message_text(mh)
         _, tok = call(base, "/tokenize", {"prompt": reason, "return_token_strs": True})
         strs = tok.get("token_strs") or []
         stop = next((x for x in strs[:max(1, len(strs) // 2)]
-                     if x and len(x.strip()) >= 2 and x in reason and not x.isspace()), None)
-        check("nemo stop inside reasoning: found a token-aligned stop string", stop is not None, repr(reason[:120]))
-        if stop is not None:
+                     if x and len(x.strip()) >= 2 and x in reason and x not in baseline_content and not x.isspace()), None)
+        check("nemo stop inside reasoning: found a token-aligned reasoning-only stop string",
+              stop is not None and baseline_content != "", repr(reason[:120]))
+        if stop is not None and baseline_content:
             s, r = call(base, "/v1/chat/completions",
-                        {"messages": q, "max_tokens": 256, "temperature": 0, "stop": [stop], **high})
+                        {"messages": q, "max_tokens": 512, "temperature": 0, "stop": [stop], **high})
             ms = r["choices"][0]["message"] if s == 200 else {}
             fin = r["choices"][0].get("finish_reason") if s == 200 else None
             s2, ch = call(base, "/v1/chat/completions",
-                          {"messages": q, "max_tokens": 256, "temperature": 0, "stop": [stop], "stream": True, **high},
+                          {"messages": q, "max_tokens": 512, "temperature": 0, "stop": [stop], "stream": True, **high},
                           stream=True)
             sc = joined(ch, "content") if s2 == 200 else None
             sr = joined(ch, "reasoning_content") if s2 == 200 else None
             sfin = [c["choices"][0].get("finish_reason") for c in ch
                     if s2 == 200 and c.get("choices") and c["choices"][0].get("finish_reason")]
             rtext = ms.get("reasoning_content") or ""
-            check("nemo stop inside reasoning: cuts the reasoning before the stop, no content, streaming matches",
+            check("nemo stop inside reasoning: does not fire, full reasoning and answer returned, streaming matches",
                   s == s2 == 200 and fin == "stop" and sfin == ["stop"]
-                  and stop not in rtext and len(rtext) < len(reason)
-                  and (ms.get("content") or "") == "" and (sc or "") == "" and sr == rtext,
-                  f"{s}/{s2} stop={stop!r} finish={fin}/{sfin} reasoning_len={len(rtext)}<{len(reason)} "
-                  f"content={ms.get('content')!r}/{sc!r} stream_eq={sr == rtext}")
+                  and rtext == reason and (ms.get("content") or "") == baseline_content
+                  and sc == baseline_content and sr == reason,
+                  f"{s}/{s2} stop={stop!r} finish={fin}/{sfin} reasoning_len={len(rtext)}=={len(reason)} "
+                  f"content={ms.get('content')!r} vs {baseline_content!r} stream_eq={sc == baseline_content and sr == reason}")
+
+            # Anthropic stop_sequences must use the same scoping, streamed and whole.
+            anth_body = {"model": "claude-any-name", "max_tokens": 512, "temperature": 0,
+                         "output_config": {"effort": "high"}, "messages": q}
+            s3, _, r3 = anth(base, "/v1/messages", {**anth_body, "stop_sequences": [stop]})
+            blocks = r3.get("content", []) if isinstance(r3, dict) else []
+            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            thinking = "".join(b.get("thinking", "") for b in blocks if b.get("type") == "thinking")
+            st = Stream(base, "/v1/messages", {**anth_body, "stop_sequences": [stop]}, key=None,
+                        headers={"x-api-key": KEY})
+            st.ended.wait(120)
+            md = next((d for _, d in st.named if d.get("type") == "message_delta"), {})
+            sthinking = "".join(d.get("delta", {}).get("thinking", "") for _, d in st.named
+                                if d.get("type") == "content_block_delta")
+            kinds = [d.get("type") for _, d in st.named]
+            check("nemo /v1/messages stop_sequences inside reasoning: full answer, end_turn, null stop_sequence, streamed matches",
+                  s3 == st.status == 200 and r3.get("stop_reason") == "end_turn"
+                  and isinstance(r3, dict) and "stop_sequence" in r3 and r3["stop_sequence"] is None
+                  and text == baseline_content and thinking == reason
+                  and kinds and kinds[-1] == "message_stop" and messages_text(st.named) == baseline_content
+                  and sthinking == reason and md.get("delta", {}).get("stop_reason") == "end_turn"
+                  and "stop_sequence" in md.get("delta", {})
+                  and md["delta"]["stop_sequence"] is None,
+                  f"{s3}/{st.status} stop_reason={r3.get('stop_reason') if isinstance(r3, dict) else r3} "
+                  f"stop_sequence={r3.get('stop_sequence') if isinstance(r3, dict) else None} text={text!r} "
+                  f"stream_text={messages_text(st.named)!r} thinking_eq={thinking == reason}/{sthinking == reason}")
+
+            s4, _, r4 = anth(base, "/v1/messages", {**anth_body, "stop_sequences": [baseline_content]})
+            blocks = r4.get("content", []) if isinstance(r4, dict) else []
+            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            thinking4 = "".join(b.get("thinking", "") for b in blocks if b.get("type") == "thinking")
+            st2 = Stream(base, "/v1/messages", {**anth_body, "stop_sequences": [baseline_content]},
+                         key=None, headers={"x-api-key": KEY})
+            st2.ended.wait(120)
+            md2 = next((d for _, d in st2.named if d.get("type") == "message_delta"), {})
+            sthinking2 = "".join(d.get("delta", {}).get("thinking", "") for _, d in st2.named
+                                 if d.get("type") == "content_block_delta")
+            kinds2 = [d.get("type") for _, d in st2.named]
+            check("nemo /v1/messages stop_sequences in content: stop_sequence names the match, cuts text, keeps thinking, streamed matches",
+                  s4 == st2.status == 200 and r4.get("stop_reason") == "stop_sequence"
+                  and r4.get("stop_sequence") == baseline_content and text == "" and thinking4 == reason
+                  and kinds2 and kinds2[-1] == "message_stop" and messages_text(st2.named) == ""
+                  and sthinking2 == reason and md2.get("delta", {}).get("stop_reason") == "stop_sequence"
+                  and md2.get("delta", {}).get("stop_sequence") == baseline_content,
+                  f"{s4}/{st2.status} stop_reason={r4.get('stop_reason') if isinstance(r4, dict) else r4} "
+                  f"stop_sequence={r4.get('stop_sequence') if isinstance(r4, dict) else None} text={text!r} "
+                  f"stream_text={messages_text(st2.named)!r} thinking_eq={thinking4 == reason}/{sthinking2 == reason}")
 
     # ---- image input: base64, one and several, streaming, follow-up -------------
     if profile["vision"]:
