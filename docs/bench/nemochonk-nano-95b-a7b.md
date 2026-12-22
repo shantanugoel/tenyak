@@ -10,16 +10,16 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
-| `baseline.nemochonk_cold_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.8861 | s | 9db2373a66ae |
-| `baseline.nemochonk_cold_resident_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.94 | s | 9db2373a66ae |
-| `baseline.nemochonk_warm_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 1.8504 | s | 9db2373a66ae |
-| `baseline.nemochonk_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 1 | short | 42 | 256 | 42.08 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_multi_1x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 1 | short | 42 | 256 | 30.02 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 4 | short | 7224 | 256 | 92.43 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_multi_4x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 4 | short | 7224 | 256 | 82.16 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_mixed_itl_mean_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 292.7 | ms | 9db2373a66ae |
-| `baseline.nemochonk_mixed_itl_p99_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 583.8 | ms | 9db2373a66ae |
-| `baseline.nemochonk_mixed_ttft_long_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 37977.1 | ms | 9db2373a66ae |
+| `baseline.nemochonk_cold_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.9388 | s | 8bc84099d05c |
+| `baseline.nemochonk_cold_resident_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.99 | s | 8bc84099d05c |
+| `baseline.nemochonk_warm_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 2.8517 | s | 8bc84099d05c |
+| `baseline.nemochonk_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 1 | short | 42 | 256 | 46.54 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_multi_1x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 1 | short | 42 | 256 | 33.06 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 4 | short | 7224 | 256 | 101.58 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_multi_4x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 4 | short | 7224 | 256 | 92.14 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_mixed_itl_mean_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 291.4 | ms | 8bc84099d05c |
+| `baseline.nemochonk_mixed_itl_p99_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 584.2 | ms | 8bc84099d05c |
+| `baseline.nemochonk_mixed_ttft_long_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 37779 | ms | 8bc84099d05c |
 <!-- /bench-current -->
 
 ## Method and reproduction

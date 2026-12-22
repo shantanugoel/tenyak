@@ -27,10 +27,10 @@ sweeps are not measured yet. Every model × mode × length × stream cell is exp
 
 | model | cold boot, every weight on the device | 1-stream decode, best drafter | 4-stream decode, total | prefill, 8k / 64k | next-turn TTFT, cached, about 64k history |
 |---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B FP8 | 5.2 s | **73.3 tok/s** (gate 1x) | **115.0 tok/s** (gate 4x) | 5,543 / 5,235 tok/s (historical) | **0.21 s** (cold: 13.3 s) (historical) |
-| Qwen4-35B-A3B BF16 | 8.2 s | 52.1 tok/s (gate 1x) | 87.5 tok/s (gate 4x) | 5,401 / 5,299 tok/s (historical) | 0.30 s (cold: 13.4 s) (historical) |
-| Inkling-2-Mini | 3.0 s | 42.0 tok/s (32-token chat, v0.8.1) (historical) | 132.9 tok/s (32-token chat, v0.8.1) (historical) | 3,468 / 2,771 tok/s (historical) | 0.47 s (cold: 29.6 s) (historical) |
-| NemoChonk-Nano-95B-A7B | 8.9 s | 42.1 tok/s (gate 1x) | 92.4 tok/s (gate 4x) | 3,933 / 3,734 tok/s (historical) | 0.31 s (cold: 17.7 s) (historical) |
+| Qwen4-35B-A3B FP8 | 5.2 s | **73.4 tok/s** (gate 1x) | **115.1 tok/s** (gate 4x) | 5,489 / 5,245 tok/s (historical) | **0.21 s** (cold: 13.3 s) (historical) |
+| Qwen4-35B-A3B BF16 | 8.2 s | 52.1 tok/s (gate 1x) | 87.7 tok/s (gate 4x) | 5,420 / 5,308 tok/s (historical) | 0.30 s (cold: 13.4 s) (historical) |
+| Inkling-2-Mini | 3.0 s | 42.0 tok/s (32-token chat, v0.8.1) (historical) | 132.9 tok/s (32-token chat, v0.8.1) (historical) | 3,472 / 2,769 tok/s (historical) | 0.47 s (cold: 29.6 s) (historical) |
+| NemoChonk-Nano-95B-A7B | 9.0 s | 46.5 tok/s (gate 1x) | 101.6 tok/s (gate 4x) | 3,896 / 3,697 tok/s (historical) | 0.31 s (cold: 17.7 s) (historical) |
 
 **Published presets (`tenyak-serve` with preset flags; legacy cells historical until 3-run re-measurement)**
 
@@ -41,7 +41,7 @@ sweeps are not measured yet. Every model × mode × length × stream cell is exp
 | Inkling-2-Mini | 512k (historical) | 1M (historical) | 10.8 / 8.6 GiB (historical) |
 | NemoChonk-Nano-95B-A7B | 768k (historical) | 1M (historical) | 16.0 / 22.9 GiB (historical) |
 
-_Baseline `9db2373a6` recorded 2026-12-22; per-metric commits: none (all at the baseline commit). Non-gate rows are backed by `bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; coverage and gaps: `docs/bench/coverage.md`._
+_Baseline `8bc84099d` recorded 2026-12-23; per-metric commits: none (all at the baseline commit). Non-gate rows are backed by `bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; coverage and gaps: `docs/bench/coverage.md`._
 <!-- /headline -->
 
 Speculative decoding is exact (token-identical to plain) except a request still prefilling beside decoders,

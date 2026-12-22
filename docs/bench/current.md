@@ -10,71 +10,71 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
-| `baseline.cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.4364 | s | 9db2373a66ae |
-| `baseline.cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 8.21 | s | 9db2373a66ae |
-| `baseline.warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 1.6317 | s | 9db2373a66ae |
-| `baseline.multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 52.09 | tok/s | 9db2373a66ae |
-| `baseline.multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 1 | short | 51 | 256 | 49.03 | tok/s | 9db2373a66ae |
-| `baseline.multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 37.85 | tok/s | 9db2373a66ae |
-| `baseline.multi_2x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 2 | short | 118 | 256 | 81.3 | tok/s | 9db2373a66ae |
-| `baseline.multi_2x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 2 | short | 118 | 256 | 73.56 | tok/s | 9db2373a66ae |
-| `baseline.multi_2x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 2 | short | 118 | 256 | 55.02 | tok/s | 9db2373a66ae |
-| `baseline.multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 87.49 | tok/s | 9db2373a66ae |
-| `baseline.multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 4 | short | 7196 | 256 | 80.91 | tok/s | 9db2373a66ae |
-| `baseline.multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 73.54 | tok/s | 9db2373a66ae |
-| `baseline.mixed_itl_mean_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 283 | ms | 9db2373a66ae |
-| `baseline.mixed_itl_p99_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 511.6 | ms | 9db2373a66ae |
-| `baseline.mixed_ttft_long_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 36369.8 | ms | 9db2373a66ae |
+| `baseline.cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.4282 | s | 8bc84099d05c |
+| `baseline.cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 8.24 | s | 8bc84099d05c |
+| `baseline.warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 1.6735 | s | 8bc84099d05c |
+| `baseline.multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 52.05 | tok/s | 8bc84099d05c |
+| `baseline.multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 1 | short | 51 | 256 | 49 | tok/s | 8bc84099d05c |
+| `baseline.multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 37.76 | tok/s | 8bc84099d05c |
+| `baseline.multi_2x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 2 | short | 118 | 256 | 81.41 | tok/s | 8bc84099d05c |
+| `baseline.multi_2x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 2 | short | 118 | 256 | 73.51 | tok/s | 8bc84099d05c |
+| `baseline.multi_2x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 2 | short | 118 | 256 | 55.04 | tok/s | 8bc84099d05c |
+| `baseline.multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 87.7 | tok/s | 8bc84099d05c |
+| `baseline.multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 4 | short | 7196 | 256 | 80.71 | tok/s | 8bc84099d05c |
+| `baseline.multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 73.49 | tok/s | 8bc84099d05c |
+| `baseline.mixed_itl_mean_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 282.8 | ms | 8bc84099d05c |
+| `baseline.mixed_itl_p99_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 512.2 | ms | 8bc84099d05c |
+| `baseline.mixed_ttft_long_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 36346.4 | ms | 8bc84099d05c |
 
 ### Qwen4 FP8 — current measured results
 Generated from `bench/results.json`; measured rows only (historical and gap entries are in `audit.md` and `coverage.md`).
 
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
-| `baseline.fp8_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.3768 | s | 9db2373a66ae |
-| `baseline.fp8_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 5.2 | s | 9db2373a66ae |
-| `baseline.fp8_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 1.31 | s | 9db2373a66ae |
-| `baseline.fp8_multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 73.3 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 1 | short | 51 | 256 | 66.05 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 44.77 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_2x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 2 | short | 118 | 256 | 102.43 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_2x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 2 | short | 118 | 256 | 98.03 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_2x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 2 | short | 118 | 256 | 71.99 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 114.99 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 4 | short | 7196 | 256 | 109.89 | tok/s | 9db2373a66ae |
-| `baseline.fp8_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 102.9 | tok/s | 9db2373a66ae |
-| `baseline.fp8_mixed_itl_mean_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 208.7 | ms | 9db2373a66ae |
-| `baseline.fp8_mixed_itl_p99_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 387.4 | ms | 9db2373a66ae |
-| `baseline.fp8_mixed_ttft_long_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 26976.6 | ms | 9db2373a66ae |
+| `baseline.fp8_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.3498 | s | 8bc84099d05c |
+| `baseline.fp8_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 5.18 | s | 8bc84099d05c |
+| `baseline.fp8_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 1.3795 | s | 8bc84099d05c |
+| `baseline.fp8_multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 73.38 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 1 | short | 51 | 256 | 66.1 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 44.82 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_2x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 2 | short | 118 | 256 | 102.22 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_2x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 2 | short | 118 | 256 | 97.97 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_2x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 2 | short | 118 | 256 | 71.95 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 115.08 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 4 | short | 7196 | 256 | 110.17 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 102.9 | tok/s | 8bc84099d05c |
+| `baseline.fp8_mixed_itl_mean_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 209.1 | ms | 8bc84099d05c |
+| `baseline.fp8_mixed_itl_p99_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 389.4 | ms | 8bc84099d05c |
+| `baseline.fp8_mixed_ttft_long_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 27037.9 | ms | 8bc84099d05c |
 
 ### Inkling — current measured results
 Generated from `bench/results.json`; measured rows only (historical and gap entries are in `audit.md` and `coverage.md`).
 
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
-| `baseline.inkling_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.9389 | s | 9db2373a66ae |
-| `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.98 | s | 9db2373a66ae |
-| `baseline.inkling_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 0.9708 | s | 9db2373a66ae |
-| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.77 | tok/s | 9db2373a66ae |
-| `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 45 | 256 | 38.26 | tok/s | 9db2373a66ae |
-| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.52 | tok/s | 9db2373a66ae |
-| `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7671 | 256 | 79.72 | tok/s | 9db2373a66ae |
-| `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 293.6 | ms | 9db2373a66ae |
-| `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 599.9 | ms | 9db2373a66ae |
-| `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 35728.9 | ms | 9db2373a66ae |
+| `baseline.inkling_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.939 | s | 8bc84099d05c |
+| `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.98 | s | 8bc84099d05c |
+| `baseline.inkling_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 0.9839 | s | 8bc84099d05c |
+| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.75 | tok/s | 8bc84099d05c |
+| `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 45 | 256 | 38.28 | tok/s | 8bc84099d05c |
+| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.45 | tok/s | 8bc84099d05c |
+| `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7671 | 256 | 79.66 | tok/s | 8bc84099d05c |
+| `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 293.7 | ms | 8bc84099d05c |
+| `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 601.2 | ms | 8bc84099d05c |
+| `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 35694.7 | ms | 8bc84099d05c |
 
 ### NemoChonk Nano 95B A7B — current measured results
 Generated from `bench/results.json`; measured rows only (historical and gap entries are in `audit.md` and `coverage.md`).
 
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
-| `baseline.nemochonk_cold_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.8861 | s | 9db2373a66ae |
-| `baseline.nemochonk_cold_resident_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.94 | s | 9db2373a66ae |
-| `baseline.nemochonk_warm_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 1.8504 | s | 9db2373a66ae |
-| `baseline.nemochonk_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 1 | short | 42 | 256 | 42.08 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_multi_1x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 1 | short | 42 | 256 | 30.02 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 4 | short | 7224 | 256 | 92.43 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_multi_4x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 4 | short | 7224 | 256 | 82.16 | tok/s | 9db2373a66ae |
-| `baseline.nemochonk_mixed_itl_mean_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 292.7 | ms | 9db2373a66ae |
-| `baseline.nemochonk_mixed_itl_p99_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 583.8 | ms | 9db2373a66ae |
-| `baseline.nemochonk_mixed_ttft_long_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 37977.1 | ms | 9db2373a66ae |
+| `baseline.nemochonk_cold_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.9388 | s | 8bc84099d05c |
+| `baseline.nemochonk_cold_resident_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 8.99 | s | 8bc84099d05c |
+| `baseline.nemochonk_warm_first_s` | boot | regression | off | fp8 | 1 | short | 8 | 1 | 2.8517 | s | 8bc84099d05c |
+| `baseline.nemochonk_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 1 | short | 42 | 256 | 46.54 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_multi_1x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 1 | short | 42 | 256 | 33.06 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | fp8 | 4 | short | 7224 | 256 | 101.58 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_multi_4x_plain_tps` | gate_prompt_set | regression | plain | fp8 | 4 | short | 7224 | 256 | 92.14 | tok/s | 8bc84099d05c |
+| `baseline.nemochonk_mixed_itl_mean_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 291.4 | ms | 8bc84099d05c |
+| `baseline.nemochonk_mixed_itl_p99_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 584.2 | ms | 8bc84099d05c |
+| `baseline.nemochonk_mixed_ttft_long_ms` | mixed_load | regression | mtp | fp8 | 4 | 64k | 65536 | 32 | 37779 | ms | 8bc84099d05c |
