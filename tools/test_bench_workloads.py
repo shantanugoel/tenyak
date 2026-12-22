@@ -41,6 +41,10 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertEqual(c["status"], "measured")
         self.assertEqual(c["required_drafters"], ["plain", "mtp", "dflash"])
         self.assertEqual(c["missing_drafters"], [])
+        catalog = gm.load_models(REAL_ROOT)
+        self.assertEqual(bw.expected_kvs(catalog, "qwen_bf16", "long_context", "512k"), ["fp8"])
+        self.assertEqual(bw.unsupported_kvs(catalog, "qwen_bf16", "long_context", "512k"), ["bf16"])
+        self.assertEqual(bw.expected_kvs(catalog, "qwen_bf16", "long_context", "max"), ["bf16", "fp8"])
 
     def test_results_trace_to_workloads_and_modes(self):
         res = json.load(open(os.path.join(REAL_ROOT, "bench/results.json")))["results"]

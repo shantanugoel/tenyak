@@ -33,6 +33,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "inkling|published|code|short|4": {
@@ -58,6 +59,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "inkling|published|conversation_short|32k|1": {
@@ -85,6 +87,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|published|conversation_short|64k|1": {
@@ -112,6 +115,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|published|conversation_short|8k|1": {
@@ -139,6 +143,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|published|conversation_short|short|1": {
@@ -166,6 +171,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|published|long_context|128k|1": {
@@ -193,6 +199,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|128k|4": {
@@ -220,6 +227,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|1m|1": {
@@ -230,7 +238,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -241,12 +248,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "inkling|published|long_context|1m|4": {
@@ -257,7 +266,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -268,12 +276,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "inkling|published|long_context|256k|1": {
@@ -301,6 +311,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|256k|4": {
@@ -328,6 +339,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|2k|1": {
@@ -355,6 +367,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|2k|4": {
@@ -382,6 +395,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|32k|1": {
@@ -409,6 +423,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|32k|4": {
@@ -436,6 +451,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|512k|1": {
@@ -463,6 +479,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|512k|4": {
@@ -490,6 +507,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|64k|1": {
@@ -517,6 +535,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|64k|4": {
@@ -544,6 +563,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|8k|1": {
@@ -571,6 +591,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|8k|4": {
@@ -598,6 +619,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|max|1": {
@@ -625,6 +647,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|long_context|max|4": {
@@ -652,6 +675,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|published|max_context|max|4": {
@@ -684,6 +708,7 @@
    ],
    "status": "historical",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "max_context"
   },
   "inkling|published|mixed_load|64k|4": {
@@ -709,6 +734,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "inkling|published|multi_turn_agent|short|1": {
@@ -734,6 +760,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "inkling|published|multi_turn_agent|short|4": {
@@ -759,6 +786,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "inkling|published|prose|short|1": {
@@ -784,6 +812,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "inkling|published|prose|short|4": {
@@ -809,6 +838,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "inkling|published|short_chat|short|1": {
@@ -834,6 +864,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "inkling|published|short_chat|short|4": {
@@ -859,6 +890,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "inkling|published|structured_output|short|1": {
@@ -884,6 +916,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "inkling|published|structured_output|short|4": {
@@ -909,6 +942,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "inkling|regression|boot|short|1": {
@@ -937,6 +971,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "boot"
   },
   "inkling|regression|conversation_short|32k|1": {
@@ -962,6 +997,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|regression|conversation_short|64k|1": {
@@ -990,6 +1026,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|regression|conversation_short|8k|1": {
@@ -1015,6 +1052,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|regression|conversation_short|short|1": {
@@ -1040,6 +1078,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "inkling|regression|gate_prompt_set|short|1": {
@@ -1072,6 +1111,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "inkling|regression|gate_prompt_set|short|2": {
@@ -1097,6 +1137,7 @@
    "results": [],
    "status": "not measured",
    "streams": 2,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "inkling|regression|gate_prompt_set|short|4": {
@@ -1129,6 +1170,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "inkling|regression|legacy_synthetic_context|64k|1": {
@@ -1157,6 +1199,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "inkling|regression|legacy_synthetic_context|64k|4": {
@@ -1182,6 +1225,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "inkling|regression|legacy_synthetic_context|8k|1": {
@@ -1210,6 +1254,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "inkling|regression|legacy_synthetic_context|8k|4": {
@@ -1235,6 +1280,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "inkling|regression|long_context|128k|1": {
@@ -1260,6 +1306,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|128k|4": {
@@ -1285,6 +1332,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|1m|1": {
@@ -1294,7 +1342,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -1304,12 +1351,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "inkling|regression|long_context|1m|4": {
@@ -1319,7 +1368,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -1329,12 +1377,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "inkling|regression|long_context|256k|1": {
@@ -1360,6 +1410,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|256k|4": {
@@ -1385,6 +1436,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|2k|1": {
@@ -1410,6 +1462,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|2k|4": {
@@ -1435,6 +1488,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|32k|1": {
@@ -1460,6 +1514,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|32k|4": {
@@ -1485,6 +1540,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|512k|1": {
@@ -1510,6 +1566,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|512k|4": {
@@ -1535,6 +1592,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|64k|1": {
@@ -1560,6 +1618,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|64k|4": {
@@ -1585,6 +1644,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|8k|1": {
@@ -1610,6 +1670,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|8k|4": {
@@ -1635,6 +1696,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|max|1": {
@@ -1660,6 +1722,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|long_context|max|4": {
@@ -1685,6 +1748,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "inkling|regression|mixed_load|64k|4": {
@@ -1713,6 +1777,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "inkling|regression|multi_turn_agent|short|1": {
@@ -1738,6 +1803,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "inkling|regression|multi_turn_agent|short|4": {
@@ -1763,6 +1829,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "inkling|regression|short_chat|short|1": {
@@ -1790,6 +1857,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "inkling|regression|short_chat|short|4": {
@@ -1817,6 +1885,7 @@
    ],
    "status": "historical",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "nemochonk|pooled|32": {
@@ -1852,6 +1921,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "nemochonk|published|code|short|4": {
@@ -1877,6 +1947,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "nemochonk|published|conversation_short|32k|1": {
@@ -1904,6 +1975,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|published|conversation_short|64k|1": {
@@ -1931,6 +2003,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|published|conversation_short|8k|1": {
@@ -1958,6 +2031,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|published|conversation_short|short|1": {
@@ -1985,6 +2059,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|published|long_context|128k|1": {
@@ -2012,6 +2087,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|128k|4": {
@@ -2039,6 +2115,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|1m|1": {
@@ -2049,7 +2126,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -2060,12 +2136,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|1m|4": {
@@ -2076,7 +2154,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -2087,12 +2164,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|256k|1": {
@@ -2120,6 +2199,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|256k|4": {
@@ -2147,6 +2227,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|2k|1": {
@@ -2174,6 +2255,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|2k|4": {
@@ -2201,6 +2283,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|32k|1": {
@@ -2228,6 +2311,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|32k|4": {
@@ -2255,6 +2339,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|512k|1": {
@@ -2282,6 +2367,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|512k|4": {
@@ -2309,6 +2395,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|64k|1": {
@@ -2336,6 +2423,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|64k|4": {
@@ -2363,6 +2451,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|8k|1": {
@@ -2390,6 +2479,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|8k|4": {
@@ -2417,6 +2507,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|max|1": {
@@ -2444,6 +2535,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|long_context|max|4": {
@@ -2471,6 +2563,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|published|max_context|max|4": {
@@ -2503,6 +2596,7 @@
    ],
    "status": "historical",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "max_context"
   },
   "nemochonk|published|mixed_load|64k|4": {
@@ -2528,6 +2622,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "nemochonk|published|multi_turn_agent|short|1": {
@@ -2553,6 +2648,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "nemochonk|published|multi_turn_agent|short|4": {
@@ -2578,6 +2674,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "nemochonk|published|prose|short|1": {
@@ -2603,6 +2700,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "nemochonk|published|prose|short|4": {
@@ -2628,6 +2726,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "nemochonk|published|short_chat|short|1": {
@@ -2653,6 +2752,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "nemochonk|published|short_chat|short|4": {
@@ -2678,6 +2778,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "nemochonk|published|structured_output|short|1": {
@@ -2703,6 +2804,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "nemochonk|published|structured_output|short|4": {
@@ -2728,6 +2830,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "nemochonk|regression|boot|short|1": {
@@ -2756,6 +2859,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "boot"
   },
   "nemochonk|regression|conversation_short|32k|1": {
@@ -2781,6 +2885,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|regression|conversation_short|64k|1": {
@@ -2809,6 +2914,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|regression|conversation_short|8k|1": {
@@ -2834,6 +2940,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|regression|conversation_short|short|1": {
@@ -2859,6 +2966,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "nemochonk|regression|gate_prompt_set|short|1": {
@@ -2891,6 +2999,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "nemochonk|regression|gate_prompt_set|short|2": {
@@ -2916,6 +3025,7 @@
    "results": [],
    "status": "not measured",
    "streams": 2,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "nemochonk|regression|gate_prompt_set|short|4": {
@@ -2948,6 +3058,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "nemochonk|regression|legacy_synthetic_context|64k|1": {
@@ -2976,6 +3087,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "nemochonk|regression|legacy_synthetic_context|64k|4": {
@@ -3001,6 +3113,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "nemochonk|regression|legacy_synthetic_context|8k|1": {
@@ -3029,6 +3142,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "nemochonk|regression|legacy_synthetic_context|8k|4": {
@@ -3057,6 +3171,7 @@
    ],
    "status": "historical",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "nemochonk|regression|long_context|128k|1": {
@@ -3082,6 +3197,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|128k|4": {
@@ -3107,6 +3223,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|1m|1": {
@@ -3116,7 +3233,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -3126,12 +3242,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|1m|4": {
@@ -3141,7 +3259,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -3151,12 +3268,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|256k|1": {
@@ -3182,6 +3301,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|256k|4": {
@@ -3207,6 +3327,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|2k|1": {
@@ -3232,6 +3353,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|2k|4": {
@@ -3257,6 +3379,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|32k|1": {
@@ -3282,6 +3405,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|32k|4": {
@@ -3307,6 +3431,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|512k|1": {
@@ -3332,6 +3457,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|512k|4": {
@@ -3357,6 +3483,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|64k|1": {
@@ -3382,6 +3509,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|64k|4": {
@@ -3407,6 +3535,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|8k|1": {
@@ -3432,6 +3561,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|8k|4": {
@@ -3457,6 +3587,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|max|1": {
@@ -3482,6 +3613,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|max|4": {
@@ -3507,6 +3639,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|mixed_load|64k|4": {
@@ -3535,6 +3668,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "nemochonk|regression|multi_turn_agent|short|1": {
@@ -3560,6 +3694,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "nemochonk|regression|multi_turn_agent|short|4": {
@@ -3585,6 +3720,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "nemochonk|regression|short_chat|short|1": {
@@ -3610,6 +3746,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "nemochonk|regression|short_chat|short|4": {
@@ -3635,6 +3772,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_bf16|pooled|32": {
@@ -3670,6 +3808,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "qwen_bf16|published|code|short|4": {
@@ -3695,6 +3834,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "qwen_bf16|published|conversation_short|32k|1": {
@@ -3722,6 +3862,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|published|conversation_short|64k|1": {
@@ -3749,6 +3890,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|published|conversation_short|8k|1": {
@@ -3776,6 +3918,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|published|conversation_short|short|1": {
@@ -3803,6 +3946,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|published|long_context|128k|1": {
@@ -3830,6 +3974,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|128k|4": {
@@ -3857,6 +4002,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|1m|1": {
@@ -3866,10 +4012,7 @@
     "dflash",
     "plain"
    ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_kv": [],
    "mode": "published",
    "model": "qwen_bf16",
    "reason": "exceeds published max context 589824",
@@ -3877,13 +4020,14 @@
     "dflash",
     "plain"
    ],
-   "required_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "required_kv": [],
    "results": [],
    "status": "unsupported",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16",
+    "fp8"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|1m|4": {
@@ -3893,10 +4037,7 @@
     "dflash",
     "plain"
    ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_kv": [],
    "mode": "published",
    "model": "qwen_bf16",
    "reason": "exceeds published max context 589824",
@@ -3904,13 +4045,14 @@
     "dflash",
     "plain"
    ],
-   "required_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "required_kv": [],
    "results": [],
    "status": "unsupported",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16",
+    "fp8"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|256k|1": {
@@ -3938,6 +4080,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|256k|4": {
@@ -3965,6 +4108,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|2k|1": {
@@ -3992,6 +4136,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|2k|4": {
@@ -4019,6 +4164,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|32k|1": {
@@ -4046,6 +4192,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|32k|4": {
@@ -4073,6 +4220,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|512k|1": {
@@ -4083,7 +4231,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -4094,12 +4241,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|512k|4": {
@@ -4110,7 +4259,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -4121,12 +4269,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|64k|1": {
@@ -4154,6 +4304,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|64k|4": {
@@ -4181,6 +4332,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|8k|1": {
@@ -4208,6 +4360,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|8k|4": {
@@ -4235,6 +4388,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|max|1": {
@@ -4262,6 +4416,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|long_context|max|4": {
@@ -4289,6 +4444,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|published|max_context|max|4": {
@@ -4321,6 +4477,7 @@
    ],
    "status": "historical",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "max_context"
   },
   "qwen_bf16|published|mixed_load|64k|4": {
@@ -4346,6 +4503,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "qwen_bf16|published|multi_turn_agent|short|1": {
@@ -4371,6 +4529,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_bf16|published|multi_turn_agent|short|4": {
@@ -4396,6 +4555,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_bf16|published|prose|short|1": {
@@ -4421,6 +4581,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "qwen_bf16|published|prose|short|4": {
@@ -4446,6 +4607,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "qwen_bf16|published|short_chat|short|1": {
@@ -4471,6 +4633,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_bf16|published|short_chat|short|4": {
@@ -4496,6 +4659,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_bf16|published|structured_output|short|1": {
@@ -4521,6 +4685,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "qwen_bf16|published|structured_output|short|4": {
@@ -4546,6 +4711,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "qwen_bf16|regression|boot|short|1": {
@@ -4574,6 +4740,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "boot"
   },
   "qwen_bf16|regression|conversation_short|32k|1": {
@@ -4599,6 +4766,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|regression|conversation_short|64k|1": {
@@ -4627,6 +4795,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|regression|conversation_short|8k|1": {
@@ -4652,6 +4821,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|regression|conversation_short|short|1": {
@@ -4677,6 +4847,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_bf16|regression|gate_prompt_set|short|1": {
@@ -4715,6 +4886,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "qwen_bf16|regression|gate_prompt_set|short|2": {
@@ -4753,6 +4925,7 @@
    ],
    "status": "measured",
    "streams": 2,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "qwen_bf16|regression|gate_prompt_set|short|4": {
@@ -4791,6 +4964,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "qwen_bf16|regression|legacy_synthetic_context|64k|1": {
@@ -4819,6 +4993,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_bf16|regression|legacy_synthetic_context|64k|4": {
@@ -4844,6 +5019,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_bf16|regression|legacy_synthetic_context|8k|1": {
@@ -4872,6 +5048,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_bf16|regression|legacy_synthetic_context|8k|4": {
@@ -4897,6 +5074,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_bf16|regression|long_context|128k|1": {
@@ -4922,6 +5100,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|128k|4": {
@@ -4947,6 +5126,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|1m|1": {
@@ -4955,23 +5135,21 @@
    "missing_drafters": [
     "off"
    ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_kv": [],
    "mode": "regression",
    "model": "qwen_bf16",
    "reason": "exceeds published max context 589824",
    "required_drafters": [
     "off"
    ],
-   "required_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "required_kv": [],
    "results": [],
    "status": "unsupported",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16",
+    "fp8"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|1m|4": {
@@ -4980,23 +5158,21 @@
    "missing_drafters": [
     "off"
    ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_kv": [],
    "mode": "regression",
    "model": "qwen_bf16",
    "reason": "exceeds published max context 589824",
    "required_drafters": [
     "off"
    ],
-   "required_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "required_kv": [],
    "results": [],
    "status": "unsupported",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16",
+    "fp8"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|256k|1": {
@@ -5022,6 +5198,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|256k|4": {
@@ -5047,6 +5224,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|2k|1": {
@@ -5072,6 +5250,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|2k|4": {
@@ -5097,6 +5276,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|32k|1": {
@@ -5122,6 +5302,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|32k|4": {
@@ -5147,6 +5328,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|512k|1": {
@@ -5156,7 +5338,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -5166,12 +5347,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|512k|4": {
@@ -5181,7 +5364,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -5191,12 +5373,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|64k|1": {
@@ -5222,6 +5406,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|64k|4": {
@@ -5247,6 +5432,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|8k|1": {
@@ -5272,6 +5458,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|8k|4": {
@@ -5297,6 +5484,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|max|1": {
@@ -5322,6 +5510,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|long_context|max|4": {
@@ -5347,6 +5536,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_bf16|regression|mixed_load|64k|4": {
@@ -5375,6 +5565,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "qwen_bf16|regression|multi_turn_agent|short|1": {
@@ -5402,6 +5593,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_bf16|regression|multi_turn_agent|short|4": {
@@ -5429,6 +5621,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_bf16|regression|short_chat|short|1": {
@@ -5456,6 +5649,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_bf16|regression|short_chat|short|4": {
@@ -5483,6 +5677,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_fp8|pooled|32": {
@@ -5518,6 +5713,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "qwen_fp8|published|code|short|4": {
@@ -5543,6 +5739,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "code"
   },
   "qwen_fp8|published|conversation_short|32k|1": {
@@ -5570,6 +5767,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|published|conversation_short|64k|1": {
@@ -5597,6 +5795,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|published|conversation_short|8k|1": {
@@ -5624,6 +5823,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|published|conversation_short|short|1": {
@@ -5651,6 +5851,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|published|long_context|128k|1": {
@@ -5678,6 +5879,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|128k|4": {
@@ -5705,6 +5907,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|1m|1": {
@@ -5715,7 +5918,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -5726,12 +5928,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|1m|4": {
@@ -5742,7 +5946,6 @@
     "plain"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "published",
@@ -5753,12 +5956,14 @@
     "plain"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|256k|1": {
@@ -5786,6 +5991,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|256k|4": {
@@ -5813,6 +6019,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|2k|1": {
@@ -5840,6 +6047,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|2k|4": {
@@ -5867,6 +6075,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|32k|1": {
@@ -5894,6 +6103,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|32k|4": {
@@ -5921,6 +6131,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|512k|1": {
@@ -5948,6 +6159,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|512k|4": {
@@ -5975,6 +6187,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|64k|1": {
@@ -6002,6 +6215,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|64k|4": {
@@ -6029,6 +6243,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|8k|1": {
@@ -6056,6 +6271,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|8k|4": {
@@ -6083,6 +6299,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|max|1": {
@@ -6110,6 +6327,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|long_context|max|4": {
@@ -6137,6 +6355,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|published|max_context|max|4": {
@@ -6169,6 +6388,7 @@
    ],
    "status": "historical",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "max_context"
   },
   "qwen_fp8|published|mixed_load|64k|4": {
@@ -6194,6 +6414,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "qwen_fp8|published|multi_turn_agent|short|1": {
@@ -6219,6 +6440,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_fp8|published|multi_turn_agent|short|4": {
@@ -6244,6 +6466,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_fp8|published|prose|short|1": {
@@ -6269,6 +6492,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "qwen_fp8|published|prose|short|4": {
@@ -6294,6 +6518,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "prose"
   },
   "qwen_fp8|published|short_chat|short|1": {
@@ -6319,6 +6544,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_fp8|published|short_chat|short|4": {
@@ -6344,6 +6570,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_fp8|published|structured_output|short|1": {
@@ -6369,6 +6596,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "qwen_fp8|published|structured_output|short|4": {
@@ -6394,6 +6622,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "structured_output"
   },
   "qwen_fp8|regression|boot|short|1": {
@@ -6422,6 +6651,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "boot"
   },
   "qwen_fp8|regression|conversation_short|32k|1": {
@@ -6447,6 +6677,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|regression|conversation_short|64k|1": {
@@ -6475,6 +6706,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|regression|conversation_short|8k|1": {
@@ -6500,6 +6732,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|regression|conversation_short|short|1": {
@@ -6525,6 +6758,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "conversation_short"
   },
   "qwen_fp8|regression|gate_prompt_set|short|1": {
@@ -6563,6 +6797,7 @@
    ],
    "status": "measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "qwen_fp8|regression|gate_prompt_set|short|2": {
@@ -6601,6 +6836,7 @@
    ],
    "status": "measured",
    "streams": 2,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "qwen_fp8|regression|gate_prompt_set|short|4": {
@@ -6639,6 +6875,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "gate_prompt_set"
   },
   "qwen_fp8|regression|legacy_synthetic_context|64k|1": {
@@ -6667,6 +6904,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_fp8|regression|legacy_synthetic_context|64k|4": {
@@ -6692,6 +6930,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_fp8|regression|legacy_synthetic_context|8k|1": {
@@ -6720,6 +6959,7 @@
    ],
    "status": "historical",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_fp8|regression|legacy_synthetic_context|8k|4": {
@@ -6745,6 +6985,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
   },
   "qwen_fp8|regression|long_context|128k|1": {
@@ -6770,6 +7011,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|128k|4": {
@@ -6795,6 +7037,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|1m|1": {
@@ -6804,7 +7047,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -6814,12 +7056,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|1m|4": {
@@ -6829,7 +7073,6 @@
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
@@ -6839,12 +7082,14 @@
     "off"
    ],
    "required_kv": [
-    "bf16",
     "fp8"
    ],
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [
+    "bf16"
+   ],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|256k|1": {
@@ -6870,6 +7115,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|256k|4": {
@@ -6895,6 +7141,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|2k|1": {
@@ -6920,6 +7167,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|2k|4": {
@@ -6945,6 +7193,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|32k|1": {
@@ -6970,6 +7219,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|32k|4": {
@@ -6995,6 +7245,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|512k|1": {
@@ -7020,6 +7271,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|512k|4": {
@@ -7045,6 +7297,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|64k|1": {
@@ -7070,6 +7323,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|64k|4": {
@@ -7095,6 +7349,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|8k|1": {
@@ -7120,6 +7375,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|8k|4": {
@@ -7145,6 +7401,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|max|1": {
@@ -7170,6 +7427,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|long_context|max|4": {
@@ -7195,6 +7453,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "long_context"
   },
   "qwen_fp8|regression|mixed_load|64k|4": {
@@ -7223,6 +7482,7 @@
    ],
    "status": "measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "mixed_load"
   },
   "qwen_fp8|regression|multi_turn_agent|short|1": {
@@ -7250,6 +7510,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_fp8|regression|multi_turn_agent|short|4": {
@@ -7277,6 +7538,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "multi_turn_agent"
   },
   "qwen_fp8|regression|short_chat|short|1": {
@@ -7304,6 +7566,7 @@
    "results": [],
    "status": "not measured",
    "streams": 1,
+   "unsupported_kv": [],
    "workload": "short_chat"
   },
   "qwen_fp8|regression|short_chat|short|4": {
@@ -7331,6 +7594,7 @@
    "results": [],
    "status": "not measured",
    "streams": 4,
+   "unsupported_kv": [],
    "workload": "short_chat"
   }
  },

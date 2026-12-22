@@ -286,11 +286,32 @@ def expected_drafters(catalog, mid, wid, mode):
     return []
 
 
-def expected_kvs(catalog, mid, wid):
+def expected_kvs(catalog, mid, wid, length):
     model = catalog["models"][mid]
     if wid in ("long_context", "legacy_synthetic_context", "max_context", "conversation_short"):
-        return [dt for dt in model["kv_dtypes"] if dt in ("bf16", "fp8")]
+        maxes = catalog["presets"][mid]["max_context_tokens"]
+        out = []
+        for dt in model["kv_dtypes"]:
+            if dt not in ("bf16", "fp8"):
+                continue
+            if length in LENGTH_TOKENS:
+                if maxes.get(dt, 0) >= LENGTH_TOKENS[length]:
+                    out.append(dt)
+            elif dt in maxes:
+                out.append(dt)
+        return out
     return ["fp8"] if mid == "nemochonk" else ["bf16"]
+
+
+def unsupported_kvs(catalog, mid, wid, length):
+    model = catalog["models"][mid]
+    if wid not in ("long_context", "legacy_synthetic_context", "max_context", "conversation_short"):
+        return []
+    if length not in LENGTH_TOKENS:
+        return []
+    maxes = catalog["presets"][mid]["max_context_tokens"]
+    return [dt for dt in model["kv_dtypes"] if dt in ("bf16", "fp8")
+            and maxes.get(dt, 0) < LENGTH_TOKENS[length]]
 
 
 def coverage_data(w, catalog, results):
@@ -314,13 +335,30 @@ def coverage_data(w, catalog, results):
                                  and r["status"] in ("measured", "historical")]
                         measured = sorted(rid for rid in match if results[rid]["status"] == "measured")
                         historical = sorted(rid for rid in match if results[rid]["status"] == "historical")
-                        got_drafters = sorted({results[rid]["drafter"] for rid in measured})
-                        missing_drafters = sorted(set(required) - set(got_drafters))
-                        req_kv = expected_kvs(catalog, mid, wid)
+                        by_drafter = {}
+                        for rid in measured:
+                            by_drafter.setdefault(results[rid]["drafter"], []).append(rid)
+                        missing_drafters = sorted(set(required) - set(by_drafter))
+                        req_kv = expected_kvs(catalog, mid, wid, length)
                         got_kv = sorted({results[rid]["kv"] for rid in measured})
                         missing_kv = sorted(set(req_kv) - set(got_kv))
+                        unsupported_kv = unsupported_kvs(catalog, mid, wid, length)
                         variants = sorted({(results[rid]["drafter"], results[rid]["kv"]) for rid in measured})
-                        if measured and not missing_drafters and not missing_kv:
+                        # Plain and recommended records must be comparable: same tokenized
+                        # inputs/source and the same KV configuration, not just both present.
+                        comparable = True
+                        if measured and not missing_drafters and "plain" in by_drafter and len(required) > 1:
+                            sigs = set()
+                            for drafter in required:
+                                for rid in by_drafter[drafter]:
+                                    r = results[rid]
+                                    prov = r.get("provenance", {})
+                                    sig = (r.get("kv"), r.get("input_tokens"),
+                                           tuple(r.get("per_stream_input_tokens", [])),
+                                           prov.get("source_hash"))
+                                    sigs.add(sig)
+                            comparable = len(sigs) == 1
+                        if measured and not missing_drafters and not missing_kv and comparable:
                             status, reason, ids = "measured", "measured result(s) recorded", measured
                         elif measured:
                             status = "partial"
@@ -329,6 +367,8 @@ def coverage_data(w, catalog, results):
                                 bits.append("missing drafter(s): " + ", ".join(missing_drafters))
                             if missing_kv:
                                 bits.append("missing KV variant(s): " + ", ".join(missing_kv))
+                            if not comparable:
+                                bits.append("plain/recommended inputs or KV differ")
                             reason = "; ".join(bits)
                             ids = measured
                         elif historical:
@@ -353,6 +393,7 @@ def coverage_data(w, catalog, results):
                             "streams": stream, "status": status, "reason": reason,
                             "required_drafters": required, "missing_drafters": missing_drafters,
                             "required_kv": req_kv, "missing_kv": missing_kv,
+                            "unsupported_kv": unsupported_kv,
                             "measured_variants": [{"drafter": d, "kv": kv} for d, kv in variants],
                             "results": ids,
                         }
