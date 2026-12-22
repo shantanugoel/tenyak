@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import statistics
 import sys
 import tomllib
 
@@ -196,7 +197,8 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
             v = r.get(f)
             if not isinstance(v, int) or isinstance(v, bool) or v < 0:
                 raise BenchError(f"{key}.{f}: must be a non-negative integer")
-        if r["streams"] not in wl.get("streams", [1, 2, 4]):
+        if (r["streams"] not in wl.get("streams", [1, 2, 4])
+                and r["streams"] not in w.get("coverage", {}).get("pooled_streams", [])):
             raise BenchError(f"{key}.streams: {r['streams']} not declared by workload {r['workload']}")
         prov = r.get("provenance")
         if not isinstance(prov, dict) or not prov:
@@ -205,6 +207,8 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
             if not isinstance(r.get("reason"), str) or not r["reason"].strip():
                 raise BenchError(f"{key}.reason: historical results require a reason")
         if r["status"] == "measured":
+            if not r["revision"].strip() or not r["command"].strip():
+                raise BenchError(f"{key}: measured result needs non-empty revision and command")
             if not isinstance(r.get("value"), (int, float)) or isinstance(r.get("value"), bool):
                 raise BenchError(f"{key}.value: measured result needs a number")
             if r["unit"] in ("tok/s", "ms", "ms/token", "s") and r["input_tokens"] <= 0:
@@ -214,16 +218,31 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
                     raise BenchError(f"{key}.runs: published measured result needs at least 3 clean runs")
                 if prov.get("hardware") != pub_hw:
                     raise BenchError(f"{key}.provenance.hardware: must be canonical {pub_hw!r}")
+                if prov.get("quiet_window") is not True:
+                    raise BenchError(f"{key}.provenance.quiet_window: must be true for published results")
                 if not (isinstance(prov.get("source_hash"), str) and re.fullmatch(r"[0-9a-f]{64}", prov["source_hash"])):
                     raise BenchError(f"{key}.provenance.source_hash: needs a 64-hex source hash")
                 for f in ("tokenizer", "flags"):
                     if not prov.get(f):
                         raise BenchError(f"{key}.provenance.{f}: is required for published results")
+                samples = prov.get("samples")
+                if not isinstance(samples, list) or len(samples) < r["runs"]:
+                    raise BenchError(f"{key}.provenance.samples: needs one numeric entry per run")
+                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in samples):
+                    raise BenchError(f"{key}.provenance.samples: every sample must be a number")
                 summary = prov.get("summary")
-                if not isinstance(summary, dict) or not all(k in summary for k in ("median", "spread")):
-                    raise BenchError(f"{key}.provenance.summary: needs median and spread")
-                if not isinstance(prov.get("samples"), list) or len(prov["samples"]) < r["runs"]:
-                    raise BenchError(f"{key}.provenance.samples: needs one entry per run")
+                if not isinstance(summary, dict) or not all(isinstance(summary.get(k), (int, float))
+                                                            and not isinstance(summary.get(k), bool)
+                                                            for k in ("median", "spread")):
+                    raise BenchError(f"{key}.provenance.summary: needs numeric median and spread")
+                med = statistics.median(samples)
+                spread = max(samples) - min(samples)
+                if abs(summary["median"] - med) > 1e-6 * max(1.0, abs(med)):
+                    raise BenchError(f"{key}.provenance.summary.median: {summary['median']} != samples median {med}")
+                if abs(summary["spread"] - spread) > 1e-6 * max(1.0, abs(spread)):
+                    raise BenchError(f"{key}.provenance.summary.spread: {summary['spread']} != sample range {spread}")
+                if abs(float(r["value"]) - med) > 1e-6 * max(1.0, abs(med)):
+                    raise BenchError(f"{key}.value: {r['value']} != samples median {med}")
             else:
                 if not (prov.get("synthetic") or (isinstance(prov.get("source_hash"), str)
                                                   and re.fullmatch(r"[0-9a-f]{64}", prov["source_hash"]))):
@@ -243,6 +262,22 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
     return results
 
 
+def expected_drafters(catalog, mid, wid, mode):
+    model = catalog["models"][mid]
+    rec = catalog["presets"][mid].get("mixed_drafter", "")
+    if wid in ("long_context", "legacy_synthetic_context", "boot"):
+        return ["off"]
+    if wid == "gate_prompt_set":
+        return list(model["drafters"])
+    if wid in ("mixed_load", "max_context", "conversation_short"):
+        return [rec] if rec else []
+    if wid in ("short_chat", "multi_turn_agent"):
+        return list(model["drafters"]) if mode == "regression" else ([rec] if rec else [])
+    if wid in ("prose", "code", "structured_output"):
+        return [rec] if rec else []
+    return []
+
+
 def coverage_data(w, catalog, results):
     cov = w["coverage"]
     lengths_order = list(cov["lengths"]) + list(cov["extended"])
@@ -255,22 +290,30 @@ def coverage_data(w, catalog, results):
             preset = catalog["presets"][mid]
             max_ctx = max(preset["max_context_tokens"].values())
             for mode in wid_spec["modes"]:
+                required = expected_drafters(catalog, mid, wid, mode)
                 for length in wid_spec["lengths"]:
                     for stream in wid_spec["streams"]:
-                        measured = [rid for rid, r in results.items()
-                                    if r["model"] == mid and r["workload"] == wid and r["mode"] == mode
-                                    and r["length"] == length and r["streams"] == stream
-                                    and r["status"] == "measured"]
-                        historical = [rid for rid, r in results.items()
-                                      if r["model"] == mid and r["workload"] == wid and r["mode"] == mode
-                                      and r["length"] == length and r["streams"] == stream
-                                      and r["status"] == "historical"]
-                        if measured:
-                            status, reason, ids = "measured", "measured result(s) recorded", sorted(measured)
+                        match = [rid for rid, r in results.items()
+                                 if r["model"] == mid and r["workload"] == wid and r["mode"] == mode
+                                 and r["length"] == length and r["streams"] == stream
+                                 and r["status"] in ("measured", "historical")]
+                        measured = sorted(rid for rid in match if results[rid]["status"] == "measured")
+                        historical = sorted(rid for rid in match if results[rid]["status"] == "historical")
+                        got_drafters = sorted({results[rid]["drafter"] for rid in measured})
+                        missing_drafters = sorted(set(required) - set(got_drafters))
+                        variants = sorted({(results[rid]["drafter"], results[rid]["kv"]) for rid in measured})
+                        if measured and not missing_drafters:
+                            status, reason, ids = "measured", "measured result(s) recorded", measured
+                        elif measured:
+                            status = "partial"
+                            reason = "missing drafter(s): " + ", ".join(missing_drafters)
+                            ids = measured
                         elif historical:
                             status = "historical"
-                            reason = results[sorted(historical)[0]].get("reason", "legacy measurement; re-measure required")
-                            ids = sorted(historical)
+                            reason = results[historical[0]].get("reason", "legacy measurement; re-measure required")
+                            if missing_drafters:
+                                reason += "; missing drafter(s): " + ", ".join(missing_drafters)
+                            ids = historical
                         elif length in LENGTH_TOKENS and LENGTH_TOKENS[length] > max_ctx:
                             status, reason, ids = "unsupported", f"exceeds published max context {max_ctx}", []
                         else:
@@ -284,16 +327,26 @@ def coverage_data(w, catalog, results):
                             ids = []
                         cells[f"{mid}|{mode}|{wid}|{length}|{stream}"] = {
                             "model": mid, "mode": mode, "workload": wid, "length": length,
-                            "streams": stream, "status": status, "reason": reason, "results": ids,
+                            "streams": stream, "status": status, "reason": reason,
+                            "required_drafters": required, "missing_drafters": missing_drafters,
+                            "measured_variants": [{"drafter": d, "kv": kv} for d, kv in variants],
+                            "results": ids,
                         }
-        for mid in MODEL_ORDER:
-            for stream in cov["pooled_streams"]:
-                cells[f"{mid}|pooled|{wid}|pooled|{stream}"] = {
-                    "model": mid, "mode": "pooled", "workload": wid, "length": "pooled", "streams": stream,
-                    "status": "not measured",
-                    "reason": "32-stream pooled-KV sweep not recorded in current results",
-                    "results": [],
-                }
+    for mid in MODEL_ORDER:
+        for stream in cov["pooled_streams"]:
+            hits = sorted((rid for rid, r in results.items()
+                           if r["model"] == mid and r["streams"] == stream
+                           and r["status"] in ("measured", "historical")))
+            measured = [rid for rid in hits if results[rid]["status"] == "measured"]
+            cells[f"{mid}|pooled|{stream}"] = {
+                "model": mid, "mode": "pooled", "workload": "pooled", "length": "pooled",
+                "streams": stream,
+                "status": "measured" if measured else ("historical" if hits else "not measured"),
+                "reason": "measured" if measured else (
+                    results[hits[0]].get("reason", "legacy") if hits else
+                    "32-stream pooled-KV sweep not recorded in current results"),
+                "results": measured or hits,
+            }
     return {
         "schema_version": 1,
         "lengths": lengths_order,
@@ -354,7 +407,7 @@ def render_current(results, catalog):
 
 def render_coverage(cov, catalog):
     lines = [GENERATED_HEADER, "# Benchmark coverage", "",
-             "Every model × mode × workload × length × stream cell is explicit: `measured`, `historical`, `not measured` or `unsupported`.",
+             "Every model × mode × workload × length × stream cell is explicit: `measured`, `partial` (missing required drafter), `historical`, `not measured` or `unsupported`.",
              "Machine-readable reasons: [`../bench/coverage.json`](../../bench/coverage.json).", ""]
     for mode in ("regression", "published"):
         lines += [f"## {mode}", ""]
@@ -373,13 +426,12 @@ def render_coverage(cov, catalog):
                         cells.append(c["status"])
                     lines.append(f"| {mid} | {stream} | " + " | ".join(cells) + " |")
             lines.append("")
-    lines += ["## pooled 32-stream KV", "", "| workload | model | streams | status | reason |",
-              "|---|---|---:|---|---|"]
-    for wl in cov["workloads"]:
-        for mid in MODEL_ORDER:
-            for stream in cov["pooled_streams"]:
-                c = cov["cells"][f"{mid}|pooled|{wl['id']}|pooled|{stream}"]
-                lines.append(f"| {wl['id']} | {mid} | {stream} | {c['status']} | {c['reason']} |")
+    lines += ["## pooled 32-stream KV", "", "| model | streams | status | reason |",
+              "|---|---:|---|---|"]
+    for mid in MODEL_ORDER:
+        for stream in cov["pooled_streams"]:
+            c = cov["cells"][f"{mid}|pooled|{stream}"]
+            lines.append(f"| {mid} | {stream} | {c['status']} | {c['reason']} |")
     lines += ["", "Reasons for `historical`, `not measured` and `unsupported` cells are stored per cell in `bench/coverage.json`."]
     return "\n".join(lines).rstrip() + "\n"
 

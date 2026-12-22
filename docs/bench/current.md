@@ -55,10 +55,10 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 | `baseline.inkling_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.8666 | s | dd4561a51806 |
 | `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.9 | s | dd4561a51806 |
 | `baseline.inkling_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 0.8655 | s | dd4561a51806 |
-| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 51 | 256 | 39.85 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 38.49 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7196 | 256 | 80.7 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 79.92 | tok/s | 69f4ef910a77 |
+| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.85 | tok/s | 69f4ef910a77 |
+| `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 45 | 256 | 38.49 | tok/s | 69f4ef910a77 |
+| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.7 | tok/s | 69f4ef910a77 |
+| `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7671 | 256 | 79.92 | tok/s | 69f4ef910a77 |
 | `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 293.1 | ms | 69f4ef910a77 |
 | `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 600 | ms | 69f4ef910a77 |
 | `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 35662.8 | ms | 69f4ef910a77 |

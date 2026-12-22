@@ -36,7 +36,11 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertIn("3-run", cells["qwen_bf16|published|short_chat|short|1"]["reason"])
         self.assertEqual(cells["inkling|regression|mixed_load|64k|4"]["status"], "measured")
         self.assertEqual(cells["inkling|regression|long_context|64k|4"]["status"], "not measured")
-        self.assertEqual(cells["inkling|pooled|short_chat|pooled|32"]["status"], "not measured")
+        self.assertEqual(cells["inkling|pooled|32"]["status"], "not measured")
+        c = cells["qwen_bf16|regression|gate_prompt_set|short|1"]
+        self.assertEqual(c["status"], "measured")
+        self.assertEqual(c["required_drafters"], ["plain", "mtp", "dflash"])
+        self.assertEqual(c["missing_drafters"], [])
 
     def test_results_trace_to_workloads_and_modes(self):
         res = json.load(open(os.path.join(REAL_ROOT, "bench/results.json")))["results"]
@@ -80,10 +84,24 @@ class BenchWorkloadsTest(unittest.TestCase):
             bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
         self.assertIn("at least 3 clean runs", str(x.exception))
         r["runs"] = 3
-        r["provenance"] = {"hardware": w["modes"]["published"]["hardware"]}
+        r["provenance"] = {"hardware": w["modes"]["published"]["hardware"], "quiet_window": True}
         with self.assertRaises(bw.BenchError) as x:
             bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
         self.assertIn("source_hash", str(x.exception))
+        # samples must be real numbers and match the claimed median/spread/value
+        r["revision"] = "rev1"
+        r["command"] = "tenyak-serve ..."
+        r["provenance"] = {"hardware": w["modes"]["published"]["hardware"], "quiet_window": True,
+                           "source_hash": "a" * 64, "tokenizer": "tok", "flags": {"slots": 4},
+                           "samples": [None, None, None], "summary": {"median": None, "spread": None}}
+        with self.assertRaises(bw.BenchError) as x:
+            bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
+        self.assertIn("sample must be a number", str(x.exception))
+        r["provenance"].update({"samples": [1.0, 2.0, 3.0], "summary": {"median": 2.0, "spread": 2.0}})
+        r["value"] = 99.0
+        with self.assertRaises(bw.BenchError) as x:
+            bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)
+        self.assertIn("!= samples median", str(x.exception))
 
     def test_regression_suite_covers_baseline_workloads(self):
         w = bw.load_toml(REAL_ROOT, "bench/workloads.toml")

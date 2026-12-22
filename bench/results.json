@@ -326,12 +326,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51
+   ]
   },
   "baseline.fp8_multi_1x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -356,12 +362,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51
+   ]
   },
   "baseline.fp8_multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -386,12 +398,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51
+   ]
   },
   "baseline.fp8_multi_2x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -416,13 +434,21 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids",
+     "bench/prompts/code.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids",
     "bench/prompts/code.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51,
+    67
+   ]
   },
   "baseline.fp8_multi_2x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -447,13 +473,21 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids",
+     "bench/prompts/code.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids",
     "bench/prompts/code.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51,
+    67
+   ]
   },
   "baseline.fp8_multi_2x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -478,13 +512,21 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids",
+     "bench/prompts/code.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids",
     "bench/prompts/code.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51,
+    67
+   ]
   },
   "baseline.fp8_multi_4x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -509,7 +551,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.ids",
+     "bench/prompts/zh.ids",
+     "refdata/prompts/longdoc.ids",
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -517,7 +565,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    49,
+    49,
+    7047,
+    51
+   ]
   },
   "baseline.fp8_multi_4x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -542,7 +596,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.ids",
+     "bench/prompts/zh.ids",
+     "refdata/prompts/longdoc.ids",
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -550,7 +610,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    49,
+    49,
+    7047,
+    51
+   ]
   },
   "baseline.fp8_multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -575,7 +641,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.ids",
+     "bench/prompts/zh.ids",
+     "refdata/prompts/longdoc.ids",
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -583,7 +655,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    49,
+    49,
+    7047,
+    51
+   ]
   },
   "baseline.fp8_prefill_64k_tps": {
    "workload": "legacy_synthetic_context",
@@ -651,7 +729,7 @@
    "value": 1.3409,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b-fp8 && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/qwen4-35b-a3b-fp8 > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
    "provenance": {
     "baseline_metric": "fp8_warm_first_s",
     "baseline_file": "bench/baseline.json",
@@ -869,7 +947,7 @@
    "kv": "bf16",
    "streams": 1,
    "length": "short",
-   "input_tokens": 51,
+   "input_tokens": 45,
    "output_tokens": 256,
    "value": 39.85,
    "unit": "tok/s",
@@ -881,14 +959,20 @@
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
     "recorded": "2026-12-21T21:39:09",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "source_hash": "2f22cbf629c0c4fd046bf00b0942ae0fe5e5ca28219d6c5a8eddff1baaf6e605",
     "tokenizer": "Inkling-2 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.json"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    45
+   ]
   },
   "baseline.inkling_multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -899,7 +983,7 @@
    "kv": "bf16",
    "streams": 1,
    "length": "short",
-   "input_tokens": 51,
+   "input_tokens": 45,
    "output_tokens": 256,
    "value": 38.49,
    "unit": "tok/s",
@@ -911,14 +995,20 @@
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
     "recorded": "2026-12-21T21:39:09",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
+    "source_hash": "2f22cbf629c0c4fd046bf00b0942ae0fe5e5ca28219d6c5a8eddff1baaf6e605",
     "tokenizer": "Inkling-2 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.json"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    45
+   ]
   },
   "baseline.inkling_multi_4x_dspark_tps": {
    "workload": "gate_prompt_set",
@@ -929,7 +1019,7 @@
    "kv": "bf16",
    "streams": 4,
    "length": "short",
-   "input_tokens": 7196,
+   "input_tokens": 7671,
    "output_tokens": 256,
    "value": 80.7,
    "unit": "tok/s",
@@ -941,9 +1031,15 @@
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
     "recorded": "2026-12-21T21:39:09",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "source_hash": "fb0f258a4ac7611697d6ab2410d13dcd7ecd482fdef1906fa6b6e6e6cec55fc2",
     "tokenizer": "Inkling-2 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.json",
+     "bench/prompts/zh.json",
+     "refdata/prompts/longdoc.json",
+     "bench/prompts/write.json"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -951,7 +1047,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    40,
+    53,
+    7533,
+    45
+   ]
   },
   "baseline.inkling_multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -962,7 +1064,7 @@
    "kv": "bf16",
    "streams": 4,
    "length": "short",
-   "input_tokens": 7196,
+   "input_tokens": 7671,
    "output_tokens": 256,
    "value": 79.92,
    "unit": "tok/s",
@@ -974,9 +1076,15 @@
     "commit": "69f4ef910a778344963b1218d98f4d9fb7f6d97c",
     "recorded": "2026-12-21T21:39:09",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
+    "source_hash": "fb0f258a4ac7611697d6ab2410d13dcd7ecd482fdef1906fa6b6e6e6cec55fc2",
     "tokenizer": "Inkling-2 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.json",
+     "bench/prompts/zh.json",
+     "refdata/prompts/longdoc.json",
+     "bench/prompts/write.json"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -984,7 +1092,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    40,
+    53,
+    7533,
+    45
+   ]
   },
   "baseline.inkling_prefill_64k_tps": {
    "workload": "legacy_synthetic_context",
@@ -1052,7 +1166,7 @@
    "value": 0.8655,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/inkling-2-mini && tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/inkling-2-mini > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
    "provenance": {
     "baseline_metric": "inkling_warm_first_s",
     "baseline_file": "bench/baseline.json",
@@ -1180,12 +1294,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51
+   ]
   },
   "baseline.multi_1x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1210,12 +1330,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51
+   ]
   },
   "baseline.multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1240,12 +1366,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51
+   ]
   },
   "baseline.multi_2x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -1270,13 +1402,21 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids",
+     "bench/prompts/code.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids",
     "bench/prompts/code.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51,
+    67
+   ]
   },
   "baseline.multi_2x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1301,13 +1441,21 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids",
+     "bench/prompts/code.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids",
     "bench/prompts/code.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51,
+    67
+   ]
   },
   "baseline.multi_2x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1332,13 +1480,21 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "aa0cf9cae486c4bbca6b776d4d48844354ccd6e15a6b181e8022b0d13de3bdca",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/write.ids",
+     "bench/prompts/code.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/write.ids",
     "bench/prompts/code.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    51,
+    67
+   ]
   },
   "baseline.multi_4x_dflash_tps": {
    "workload": "gate_prompt_set",
@@ -1363,7 +1519,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.ids",
+     "bench/prompts/zh.ids",
+     "refdata/prompts/longdoc.ids",
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -1371,7 +1533,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    49,
+    49,
+    7047,
+    51
+   ]
   },
   "baseline.multi_4x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1396,7 +1564,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.ids",
+     "bench/prompts/zh.ids",
+     "refdata/prompts/longdoc.ids",
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -1404,7 +1578,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    49,
+    49,
+    7047,
+    51
+   ]
   },
   "baseline.multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1429,7 +1609,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "bench/prompts/analyze.ids",
+     "bench/prompts/zh.ids",
+     "refdata/prompts/longdoc.ids",
+     "bench/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -1437,7 +1623,13 @@
     "refdata/prompts/longdoc.ids",
     "bench/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    49,
+    49,
+    7047,
+    51
+   ]
   },
   "baseline.nemochonk_cold_first_s": {
    "workload": "boot",
@@ -1685,12 +1877,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "7212f478b7c363086be4d9d9e3a9d44c16c109cd10a6ef9822597cbfeddaa851",
     "tokenizer": "NemoChonk byte-level tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "refdata/nemochonk/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "refdata/nemochonk/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    42
+   ]
   },
   "baseline.nemochonk_multi_1x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1715,12 +1913,18 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "7212f478b7c363086be4d9d9e3a9d44c16c109cd10a6ef9822597cbfeddaa851",
     "tokenizer": "NemoChonk byte-level tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "refdata/nemochonk/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "refdata/nemochonk/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    42
+   ]
   },
   "baseline.nemochonk_multi_4x_mtp_tps": {
    "workload": "gate_prompt_set",
@@ -1745,7 +1949,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618e3c016bfeef55a7753f7d5d856c75a43b8f78b765107b88bf529bd2af93a4",
     "tokenizer": "NemoChonk byte-level tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "refdata/nemochonk/prompts/analyze.ids",
+     "refdata/nemochonk/prompts/zh.ids",
+     "refdata/nemochonk/prompts/longdoc.ids",
+     "refdata/nemochonk/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "refdata/nemochonk/prompts/analyze.ids",
@@ -1753,7 +1963,13 @@
     "refdata/nemochonk/prompts/longdoc.ids",
     "refdata/nemochonk/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    40,
+    54,
+    7088,
+    42
+   ]
   },
   "baseline.nemochonk_multi_4x_plain_tps": {
    "workload": "gate_prompt_set",
@@ -1778,7 +1994,13 @@
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618e3c016bfeef55a7753f7d5d856c75a43b8f78b765107b88bf529bd2af93a4",
     "tokenizer": "NemoChonk byte-level tokenizer",
-    "flags": "see command; engine settings from bench/models.toml"
+    "flags": "see command; engine settings from bench/models.toml",
+    "tokenized_source_files": [
+     "refdata/nemochonk/prompts/analyze.ids",
+     "refdata/nemochonk/prompts/zh.ids",
+     "refdata/nemochonk/prompts/longdoc.ids",
+     "refdata/nemochonk/prompts/write.ids"
+    ]
    },
    "prompt_files": [
     "refdata/nemochonk/prompts/analyze.ids",
@@ -1786,7 +2008,13 @@
     "refdata/nemochonk/prompts/longdoc.ids",
     "refdata/nemochonk/prompts/write.ids"
    ],
-   "input_tokens_note": "sum of per-stream prompt token ids; per-stream files listed in prompt_files"
+   "input_tokens_note": "measured per-stream token lengths; total is their sum (heterogeneous prompts are not concatenated)",
+   "per_stream_input_tokens": [
+    40,
+    54,
+    7088,
+    42
+   ]
   },
   "baseline.nemochonk_prefill_4x8k_tps": {
    "workload": "legacy_synthetic_context",
@@ -1880,7 +2108,7 @@
    "value": 1.6875,
    "unit": "s",
    "revision": "71155bf5764d8e84c07c165df5fd04bd993d2163",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/nemochonk-nano-95b-a7b && tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/nemochonk-nano-95b-a7b > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
    "provenance": {
     "baseline_metric": "nemochonk_warm_first_s",
     "baseline_file": "bench/baseline.json",
@@ -1958,7 +2186,7 @@
    "value": 1.6452,
    "unit": "s",
    "revision": "dd4561a51806aa96898717e92ca5214cd0cc560e",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "command": "tools/gpu --exclusive bash -c './target/release/tenyak-hold models/qwen4-35b-a3b > tmp/hold.log 2>&1 & H=$!; until grep -q \"resident in\" tmp/hold.log 2>/dev/null; do sleep 0.5; done; for i in 1 2 3; do ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1; done; kill $H'",
    "provenance": {
     "baseline_metric": "warm_first_s",
     "baseline_file": "bench/baseline.json",

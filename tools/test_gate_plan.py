@@ -111,6 +111,9 @@ class GatePlanTest(unittest.TestCase):
         self.assertIsNotNone(perf["measured_s"])
         self.assertEqual(perf["estimate_s"], perf["measured_s"])
         self.assertTrue(q["within_budget"])
+        self.assertIn("multi_4x_dflash_tps", q["selected_metrics"])
+        self.assertTrue(any(k.startswith("multi_1x_") for k in q["selected_metrics"]))
+        self.assertFalse(any(k.startswith("multi_2x_") for k in q["selected_metrics"]))
 
     def test_over_budget_pr_refuses_before_running(self):
         cmd = [sys.executable, os.path.join(REAL_ROOT, "tools", "gate"), "pr",

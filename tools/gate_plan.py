@@ -139,13 +139,35 @@ def _entry_selected_for_paths(entry, paths):
 
 
 def _metric_keys(root, entry):
-    """Concrete baseline metric keys matched by this entry's metric patterns."""
+    """Concrete baseline metric keys matched by this entry's metric patterns.
+
+    For PR-tier perf groups the selection is intersected with the regression suite
+    and its gate dimensions in bench/workloads.toml, so the routine plan runs only
+    the declared 1x/4x/length subset and full plans keep all metrics.
+    """
     try:
         with open(os.path.join(root, "bench", "baseline.json"), encoding="utf-8") as f:
             metrics = json.load(f).get("metrics", {})
     except (OSError, ValueError):
         metrics = {}
-    return [k for k in sorted(metrics) if any(re.fullmatch(p, k) for p in entry["metrics"])]
+    keys = [k for k in sorted(metrics) if any(re.fullmatch(p, k) for p in entry["metrics"])]
+    if entry.get("stage") != "perf" or entry.get("tier") != "pr":
+        return keys
+    try:
+        with open(os.path.join(root, "bench", "results.json"), encoding="utf-8") as f:
+            results = json.load(f).get("results", {})
+        with open(os.path.join(root, "bench", "workloads.toml"), "rb") as f:
+            suites = tomllib.load(f)["suites"]["regression"]
+    except (OSError, ValueError, KeyError, tomllib.TOMLDecodeError):
+        return keys
+    out = []
+    for k in keys:
+        r = results.get(f"baseline.{k}", {})
+        if (r.get("workload") in suites.get("workloads", [])
+                and r.get("length") in suites.get("lengths", [])
+                and r.get("streams") in suites.get("streams", [])):
+            out.append(k)
+    return out
 
 
 def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=False):

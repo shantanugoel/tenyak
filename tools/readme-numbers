@@ -243,7 +243,9 @@ def render_block(root, cfg, baseline, nongate, results):
             numeric = Decimal(str(raw[0])) if len(raw) == 1 else None
             label = f" (gate {cell['set']})" if row.get("labels") and cell.get("set") else ""
             group = f"gate {cell['set']}" if cell.get("set") else rid
-            return {"main": text, "numeric": numeric, "label": label, "group": group, "cold": None}
+            hist = any(results[f"baseline.{k}"].get("status") == "historical" for k in keys)
+            return {"main": text, "numeric": numeric, "label": label, "group": group,
+                    "cold": None, "historical": hist}
         names = [cell["nongate"]] if "nongate" in cell else cell["nongates"]
         entries = [nongate[n] for n in names]
         res_list = [results[e["result"]] for e in entries]
@@ -255,7 +257,8 @@ def render_block(root, cfg, baseline, nongate, results):
             if row.get("labels") and e.get("prompt_set"):
                 label = f" ({e['prompt_set']}, {r['revision']})"
             return {"main": e["display"], "numeric": _nongate_num(r), "label": label,
-                    "group": e.get("prompt_set") or rid, "cold": cold}
+                    "group": e.get("prompt_set") or rid, "cold": cold,
+                    "historical": r.get("status") == "historical"}
         text = " / ".join(e["display"] for e in entries)
         label = ""
         if row.get("labels") and len(entries) == 1 and entries[0].get("prompt_set"):
@@ -263,7 +266,8 @@ def render_block(root, cfg, baseline, nongate, results):
             label = f" ({e['prompt_set']}, {res_list[0]['revision']})"
         numeric = _nongate_num(res_list[0]) if len(entries) == 1 and res_list[0].get("unit") != "tokens" else None
         group = entries[0].get("prompt_set") or rid if len(entries) == 1 else rid
-        return {"main": text, "numeric": numeric, "label": label, "group": group, "cold": None}
+        return {"main": text, "numeric": numeric, "label": label, "group": group, "cold": None,
+                "historical": any(r.get("status") == "historical" for r in res_list)}
 
     def render_table(row_ids):
         table = ["| | " + " | ".join(c["label"] for c in cols) + " |",
@@ -297,7 +301,7 @@ def render_block(root, cfg, baseline, nongate, results):
                     rendered = f"{main} (cold: {cold})"
                 else:
                     rendered = main
-                cells.append(rendered + ci["label"])
+                cells.append(rendered + ci["label"] + (" (historical)" if ci["historical"] else ""))
             table.append("| " + row["label"] + " | " + " | ".join(cells) + " |")
         return table
 
@@ -330,7 +334,7 @@ def _provenance_line(baseline):
     else:
         pcs = "none (all at the baseline commit)"
     return (f"_Baseline `{str(top)[:9]}` recorded {date}; per-metric commits: {pcs}. Non-gate rows are backed by "
-            "`bench/results.json`; rows marked `historical` there are legacy records pending re-measurement; "
+            "`bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; "
             "coverage and gaps: `docs/bench/coverage.md`._")
 
 
