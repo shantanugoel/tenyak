@@ -8,6 +8,8 @@ use tenyak_cuda::bufspec::{check_drift, observe_device, BufBacking, BufObservati
 use tenyak_cuda::DeviceBuf;
 use tenyak_model::TextConfig;
 
+use crate::dense_kv::DenseKvConfig;
+
 pub struct Qwen4Workspace {
     pub max_tokens: usize,
 
@@ -509,6 +511,198 @@ impl Qwen4Workspace {
     }
 }
 
+/// Bytes of every buffer of a [`DenseKvWorkspace`], pure arithmetic: no GPU,
+/// no allocation.  It contains only the dense full-attention GQA rows, with
+/// no Qwen4 HC/GDN/QSA/MoE/PLE rows or aliases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseKvWorkspaceSizes {
+    pub hidden: usize,
+    pub normed: usize,
+    pub q: usize,
+    pub k: usize,
+    pub v: usize,
+    pub attn: usize,
+    pub block_out: usize,
+    pub mlp_gate: usize,
+    pub mlp_up: usize,
+    pub token_ids: usize,
+    pub positions: usize,
+    pub slots: usize,
+    pub group_start: usize,
+    pub group_slot: usize,
+    pub logits: usize,
+    pub logits_in: usize,
+    pub row_idx: usize,
+}
+
+impl DenseKvWorkspaceSizes {
+    fn bf(rows: usize, cols: usize, what: &str) -> Result<usize, String> {
+        rows.checked_mul(cols)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| format!("dense-KV workspace {what} overflows usize"))
+    }
+
+    fn i32s(n: usize, what: &str) -> Result<usize, String> {
+        n.checked_mul(4).ok_or_else(|| format!("dense-KV workspace {what} overflows usize"))
+    }
+
+    pub fn new(cfg: &DenseKvConfig, max_tokens: usize, logits_rows: usize) -> Result<Self, String> {
+        cfg.validate()?;
+        if max_tokens == 0 || logits_rows == 0 {
+            return Err("dense-KV workspace needs positive max_tokens and logits_rows".into());
+        }
+        let t = max_tokens;
+        let h = cfg.hidden_size;
+        let q_dim = cfg.q_dim()?;
+        let kv_dim = cfg.kv_dim()?;
+        let inter = cfg.intermediate_size;
+        Ok(Self {
+            hidden: Self::bf(t, h, "hidden")?,
+            normed: Self::bf(t, h, "normed")?,
+            q: Self::bf(t, q_dim, "q")?,
+            k: Self::bf(t, kv_dim, "k")?,
+            v: Self::bf(t, kv_dim, "v")?,
+            attn: Self::bf(t, q_dim, "attn")?,
+            block_out: Self::bf(t, h, "block_out")?,
+            mlp_gate: Self::bf(t, inter, "mlp_gate")?,
+            mlp_up: Self::bf(t, inter, "mlp_up")?,
+            token_ids: Self::i32s(t, "token_ids")?,
+            positions: Self::i32s(t, "positions")?,
+            slots: Self::i32s(t, "slots")?,
+            group_start: Self::i32s(t, "group_start")?,
+            group_slot: Self::i32s(t, "group_slot")?,
+            logits: Self::bf(logits_rows, cfg.vocab_size, "logits")?,
+            logits_in: Self::bf(logits_rows, h, "logits_in")?,
+            row_idx: Self::i32s(logits_rows, "row_idx")?,
+        })
+    }
+
+    /// The ordered requests [`DenseKvWorkspace::new`] allocates from.
+    pub fn specs(&self) -> [BufRow; 17] {
+        [
+            BufRow::device("hidden", self.hidden),
+            BufRow::device("normed", self.normed),
+            BufRow::device("q", self.q),
+            BufRow::device("k", self.k),
+            BufRow::device("v", self.v),
+            BufRow::device("attn", self.attn),
+            BufRow::device("block_out", self.block_out),
+            BufRow::device("mlp_gate", self.mlp_gate),
+            BufRow::device("mlp_up", self.mlp_up),
+            BufRow::device("token_ids", self.token_ids),
+            BufRow::device("positions", self.positions),
+            BufRow::device("slots", self.slots),
+            BufRow::device("group_start", self.group_start),
+            BufRow::device("group_slot", self.group_slot),
+            BufRow::device("logits", self.logits),
+            BufRow::device("logits_in", self.logits_in),
+            BufRow::device("row_idx", self.row_idx),
+        ]
+    }
+
+    pub fn owned_total(&self) -> Result<usize, String> {
+        BufTable::from_array("dense kv workspace", self.specs())
+            .total(BufBacking::Device)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The dense full-attention GQA activation workspace (issue #237).
+pub struct DenseKvWorkspace {
+    pub max_tokens: usize,
+    pub logits_rows: usize,
+    pub hidden: DeviceBuf,
+    pub normed: DeviceBuf,
+    pub q: DeviceBuf,
+    pub k: DeviceBuf,
+    pub v: DeviceBuf,
+    pub attn: DeviceBuf,
+    pub block_out: DeviceBuf,
+    pub mlp_gate: DeviceBuf,
+    pub mlp_up: DeviceBuf,
+    pub token_ids: DeviceBuf,
+    pub positions: DeviceBuf,
+    pub slots: DeviceBuf,
+    pub group_start: DeviceBuf,
+    pub group_slot: DeviceBuf,
+    pub logits: DeviceBuf,
+    pub logits_in: DeviceBuf,
+    pub row_idx: DeviceBuf,
+}
+
+impl DenseKvWorkspace {
+    pub fn new(cfg: &DenseKvConfig, max_tokens: usize, logits_rows: usize) -> Result<Self, String> {
+        let sz = DenseKvWorkspaceSizes::new(cfg, max_tokens, logits_rows)?;
+        let table = BufTable::from_array("dense kv workspace", sz.specs());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut d = |name: &'static str| -> Result<DeviceBuf, String> {
+            let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
+            DeviceBuf::new(bytes).map_err(|e| format!("alloc {name} ({bytes} bytes): {e}"))
+        };
+        let ws = Self {
+            max_tokens,
+            logits_rows,
+            hidden: d("hidden")?,
+            normed: d("normed")?,
+            q: d("q")?,
+            k: d("k")?,
+            v: d("v")?,
+            attn: d("attn")?,
+            block_out: d("block_out")?,
+            mlp_gate: d("mlp_gate")?,
+            mlp_up: d("mlp_up")?,
+            token_ids: d("token_ids")?,
+            positions: d("positions")?,
+            slots: d("slots")?,
+            group_start: d("group_start")?,
+            group_slot: d("group_slot")?,
+            logits: d("logits")?,
+            logits_in: d("logits_in")?,
+            row_idx: d("row_idx")?,
+        };
+        cur.finish().map_err(|e| e.to_string())?;
+        check_drift("dense kv workspace", table.rows(), &ws.observations()).map_err(|e| e.to_string())?;
+        Ok(ws)
+    }
+
+    pub fn observations(&self) -> Vec<BufObservation> {
+        self.buffers()
+            .into_iter()
+            .map(|(name, buf)| observe_device(name, None, buf, None))
+            .collect()
+    }
+
+    pub fn buffers(&self) -> [(&'static str, &DeviceBuf); 17] {
+        [
+            ("hidden", &self.hidden),
+            ("normed", &self.normed),
+            ("q", &self.q),
+            ("k", &self.k),
+            ("v", &self.v),
+            ("attn", &self.attn),
+            ("block_out", &self.block_out),
+            ("mlp_gate", &self.mlp_gate),
+            ("mlp_up", &self.mlp_up),
+            ("token_ids", &self.token_ids),
+            ("positions", &self.positions),
+            ("slots", &self.slots),
+            ("group_start", &self.group_start),
+            ("group_slot", &self.group_slot),
+            ("logits", &self.logits),
+            ("logits_in", &self.logits_in),
+            ("row_idx", &self.row_idx),
+        ]
+    }
+
+    pub fn plan_bytes(cfg: &DenseKvConfig, max_tokens: usize, logits_rows: usize) -> Result<usize, String> {
+        DenseKvWorkspaceSizes::new(cfg, max_tokens, logits_rows)?.owned_total()
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.buffers().iter().map(|(_, b)| b.bytes()).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! CPU only.  `Qwen4Workspace::new` checks the plan against what it allocated on
@@ -616,5 +810,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_workspace_rows_are_positive_and_match_arithmetic() {
+        let cfg = crate::dense_kv::test_config();
+        let names = [
+            "hidden", "normed", "q", "k", "v", "attn", "block_out", "mlp_gate", "mlp_up",
+            "token_ids", "positions", "slots", "group_start", "group_slot", "logits", "logits_in", "row_idx",
+        ];
+        for t in [1, 8, 2048] {
+            for rows in [1, 16] {
+                let ctx = format!("dense t={t} rows={rows}");
+                let sz = DenseKvWorkspaceSizes::new(&cfg, t, rows).unwrap();
+                let table = BufTable::from_array("dense kv workspace", sz.specs());
+                table.validate().unwrap();
+                let specs = table.rows();
+                assert_eq!(specs.len(), names.len(), "{ctx}");
+                for (row, name) in specs.iter().zip(names) {
+                    assert_eq!(row.spec.name, name, "{ctx}");
+                    assert!(row.spec.bytes > 0, "{ctx}: {name} has zero bytes");
+                    assert_eq!(row.backing, BufBacking::Device, "{ctx}");
+                    assert!(!row.is_alias(), "{ctx}");
+                }
+                let h = cfg.hidden_size;
+                let q_dim = cfg.q_dim().unwrap();
+                let kv_dim = cfg.kv_dim().unwrap();
+                let inter = cfg.intermediate_size;
+                let want = 2 * (t * (3 * h + 2 * q_dim + 2 * kv_dim + 2 * inter)
+                    + rows * h + rows * cfg.vocab_size)
+                    + 5 * t * 4 + rows * 4;
+                assert_eq!(table.total(BufBacking::Device).unwrap(), want, "{ctx}");
+                assert_eq!(sz.owned_total().unwrap(), want, "{ctx}");
+                assert_eq!(DenseKvWorkspace::plan_bytes(&cfg, t, rows).unwrap(), want, "{ctx}");
+                assert!(sz.q != sz.hidden, "dependency: hidden differs from q_dim in this fixture");
+                let mut cur = table.cursor().unwrap();
+                for (name, bytes) in names.iter().zip([
+                    sz.hidden, sz.normed, sz.q, sz.k, sz.v, sz.attn, sz.block_out, sz.mlp_gate, sz.mlp_up,
+                    sz.token_ids, sz.positions, sz.slots, sz.group_start, sz.group_slot,
+                    sz.logits, sz.logits_in, sz.row_idx,
+                ]) {
+                    assert_eq!(cur.next_device(name, None).unwrap(), bytes, "{ctx}: {name}");
+                }
+                cur.finish().unwrap();
+            }
+        }
+        assert!(DenseKvWorkspaceSizes::new(&cfg, 0, 1).is_err());
+        assert!(DenseKvWorkspaceSizes::new(&cfg, 1, 0).is_err());
+        let mut bad = cfg;
+        bad.hidden_size = 0;
+        assert!(DenseKvWorkspaceSizes::new(&bad, 1, 1).is_err());
     }
 }

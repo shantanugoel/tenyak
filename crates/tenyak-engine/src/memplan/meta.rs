@@ -215,6 +215,7 @@ pub fn collect_inputs(
                 DrafterInfo::Off
             }
         }
+        PlanArch::DenseKv => DrafterInfo::Off,
     };
 
     let warmable = store.warmable_bytes();
@@ -252,6 +253,7 @@ pub fn collect_inputs(
             let dense_rows = st.packer_rows_dense().rows().to_vec();
             CodedInfo { requested: !dense_rows.is_empty(), both_rows: dense_rows.clone(), dense_rows }
         }
+        PlanArch::DenseKv => CodedInfo::none(),
     };
 
     let mut assumptions = req.assumptions.clone();
@@ -294,6 +296,7 @@ pub fn collect_inputs(
         coded,
         qwen,
         inkling,
+        dense: None,
         nemo,
         nemo_vision,
         assumptions,

@@ -27,14 +27,32 @@ impl RopeTable {
         Self::with_extra(cfg, stream, max_pos, 0)
     }
 
+    /// A table from explicit `(rotary_dim, rope_theta)` geometry, for models
+    /// whose config is not a [`TextConfig`] (issue #237).
+    pub fn new_for(rotary_dim: usize, theta: f64, stream: &Stream, max_pos: usize) -> Result<Self, String> {
+        Self::with_extra_for(rotary_dim, theta, stream, max_pos, 0)
+    }
+
     /// The two ordered requests the table allocates: `cos`, then `sin`, each
     /// `(max_pos + extra) * rotary_dim * 4` bytes.  Pure: no GPU, no allocation.
     pub fn specs(cfg: &TextConfig, max_pos: usize, extra: usize) -> Result<[BufRow; 2], String> {
-        let rotary_dim = cfg.rotary_dim();
+        Self::specs_for(cfg.rotary_dim(), max_pos, extra)
+    }
+
+    /// [`RopeTable::specs`] for an explicit rotary width.
+    pub fn specs_for(rotary_dim: usize, max_pos: usize, extra: usize) -> Result<[BufRow; 2], String> {
         if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
             return Err(format!("bad rotary_dim {rotary_dim}"));
         }
-        let bytes = (max_pos + extra) * rotary_dim * 4;
+        let rows = max_pos
+            .checked_add(extra)
+            .ok_or_else(|| "rope table row count overflows usize".to_string())?;
+        let elements = rows
+            .checked_mul(rotary_dim)
+            .ok_or_else(|| "rope table element count overflows usize".to_string())?;
+        let bytes = elements
+            .checked_mul(4)
+            .ok_or_else(|| "rope table bytes overflow usize".to_string())?;
         Ok([BufRow::device("rope_cos", bytes), BufRow::device("rope_sin", bytes)])
     }
 
@@ -43,11 +61,29 @@ impl RopeTable {
     /// token's T, H and W positions differ, so its cos/sin is not any row of
     /// the plain table.
     pub fn with_extra(cfg: &TextConfig, stream: &Stream, max_pos: usize, extra: usize) -> Result<Self, String> {
-        let rotary_dim = cfg.rotary_dim();
-        let table = BufTable::from_array("rope table", Self::specs(cfg, max_pos, extra)?);
+        Self::with_extra_for(
+            cfg.rotary_dim(),
+            cfg.rope_parameters.rope_theta,
+            stream,
+            max_pos,
+            extra,
+        )
+    }
+
+    /// [`RopeTable::with_extra`] for explicit `(rotary_dim, rope_theta)` geometry.
+    pub fn with_extra_for(
+        rotary_dim: usize,
+        theta: f64,
+        stream: &Stream,
+        max_pos: usize,
+        extra: usize,
+    ) -> Result<Self, String> {
+        let table = BufTable::from_array("rope table", Self::specs_for(rotary_dim, max_pos, extra)?);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(format!("rope table theta must be finite and positive, not {theta}"));
+        }
         let half = rotary_dim / 2;
-        let theta = cfg.rope_parameters.rope_theta;
 
         // inv_freq[i] = 1 / theta^(2i / rotary_dim), computed in f64 then
         // narrowed, which is what torch does with a float32 arange.
@@ -243,6 +279,13 @@ mod tests {
         assert_eq!(&axes[..7], &[0, 1, 2, 0, 1, 2, 0]);
         // above 3 * 10 only T and H remain: 30 is T, 31 is H
         assert_eq!(&axes[29..], &[2, 0, 1]);
+    }
+
+    #[test]
+    fn explicit_specs_reject_overflow() {
+        assert!(RopeTable::specs_for(16, usize::MAX, 0).is_err());
+        assert!(RopeTable::specs_for(usize::MAX - 1, 2, 1).is_err());
+        assert!(RopeTable::specs_for(16, 1, 1).is_ok());
     }
 
     #[test]

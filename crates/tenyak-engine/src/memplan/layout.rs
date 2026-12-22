@@ -8,7 +8,8 @@ use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
 
 use crate::arch::qwen4::mtp::mtp_head_specs;
 use crate::arch::qwen4::dflash::dflash_rows;
-use crate::memplan::model::{CandidateKind, PlanArch, PlanError, PlanInputs};
+use crate::memguard::MarginPolicy;
+use crate::memplan::model::{CandidateKind, DrafterInfo, PlanArch, PlanError, PlanInputs};
 use crate::memplan::plan::{
     make_phase, make_substep, Confidence, Ledger, Lifetime, Phase, PhaseKind, PlanBacking, PlannedRow, RowKind,
 };
@@ -17,9 +18,9 @@ use crate::prefix;
 use crate::arch::inkling2::runner::{
     self as inkling_runner, workspace_rows as inkling_workspace_rows, Inkling2StatePlan,
 };
-use crate::state::{self, Qwen4StatePlan};
+use crate::state::{self, DenseKvStatePlan, Qwen4StatePlan};
 use crate::vision::TowerConfig;
-use crate::workspace::Qwen4WorkspaceSizes;
+use crate::workspace::{DenseKvWorkspaceSizes, Qwen4WorkspaceSizes};
 
 use crate::arch::nemochonk::state::SparsePlan as NemoSparsePlan;
 use crate::arch::nemochonk::StatePlan as NemoStatePlan;
@@ -56,6 +57,7 @@ pub enum KvSlotModel {
         state: Inkling2StatePlan,
         dspark: Option<crate::arch::inkling2::dspark::DsparkStatePlan>,
     },
+    DenseKv { state: DenseKvStatePlan },
 }
 
 impl KvSlotModel {
@@ -76,6 +78,7 @@ impl KvSlotModel {
                 let draft = dspark.map_or(0, |d| d.kv_fresh(end) as u64);
                 trunk + draft
             }
+            KvSlotModel::DenseKv { state } => state.kv_fresh(end) as u64,
         }
     }
 
@@ -85,6 +88,7 @@ impl KvSlotModel {
             KvSlotModel::NemoChonk { state, .. } => state.max_len,
             KvSlotModel::Qwen { state, .. } => state.max_len,
             KvSlotModel::Inkling { state, .. } => state.max_len,
+            KvSlotModel::DenseKv { state } => state.max_len,
         }
     }
 }
@@ -193,6 +197,7 @@ pub fn build_layout(inputs: &PlanInputs, nemo_screen: bool) -> Result<LayoutFact
         PlanArch::Qwen4Moe => build_qwen(inputs),
         PlanArch::Inkling2Loop => build_inkling(inputs),
         PlanArch::NemoChonk => build_nemochonk(inputs, nemo_screen),
+        PlanArch::DenseKv => build_dense_kv(inputs),
     }
 }
 
@@ -1016,6 +1021,331 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         lazy_extra_bytes,
         both_slab_bytes,
         both_pack_bytes,
+        prefix_snapshot_seg: pre_seg,
+        prefix_snapshot_bytes: pre_bytes,
+        disk_ring_bytes: ring_bytes,
+        prefix_prepared_extra_bytes: 0,
+        prefix_prepared_snap_extra_bytes: 0,
+        ram_store_max: ram_requested,
+        prefix_info: inputs.prefix.clone(),
+        warmable_for_coding: if inputs.weights.imported { 0 } else { inputs.weights.warmable },
+    })
+}
+
+// --------------------------------------------------------------- Dense-KV
+
+fn build_dense_kv(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
+    let invalid = PlanError::Invalid;
+    let cfg = inputs
+        .dense
+        .as_ref()
+        .ok_or_else(|| invalid("Dense-KV plan needs DenseKvConfig".into()))?;
+    cfg.validate().map_err(invalid)?;
+    if inputs.slots == 0 || inputs.max_len == 0 || inputs.max_tokens == 0 || inputs.logits_rows == 0 {
+        return Err(invalid(
+            "Dense-KV plan needs positive slots, max_len, max_tokens and logits_rows".into(),
+        ));
+    }
+    if inputs.vision.is_some() {
+        return Err(invalid("Dense-KV plan has no vision tower".into()));
+    }
+    if !matches!(inputs.drafter, DrafterInfo::Off) {
+        return Err(invalid("Dense-KV plan has no drafter".into()));
+    }
+    if inputs.coded.requested || !inputs.coded.dense_rows.is_empty() || !inputs.coded.both_rows.is_empty() {
+        return Err(invalid("Dense-KV plan has no coded weight packer".into()));
+    }
+    let paged = inputs.kv_pool.is_some();
+    if paged && inputs.granularity == 0 {
+        return Err(invalid("paged KV cache needs a VMM granularity".into()));
+    }
+    let g = if paged { inputs.granularity as usize } else { 1 };
+    let state_plan = DenseKvStatePlan::with_granularity(
+        cfg,
+        inputs.slots,
+        inputs.max_len,
+        paged,
+        inputs.kv_dtype,
+        g,
+    )
+    .map_err(invalid)?;
+    let layout_max_len = state_plan.max_len;
+    let kv_slot = paged.then_some(KvSlotModel::DenseKv { state: state_plan });
+    let kv_reach = if paged {
+        checked_mul(
+            inputs.slots as u64,
+            state_plan.kv_fresh(layout_max_len) as u64,
+            "Dense-KV KV reach",
+        )
+        .map_err(invalid)?
+    } else {
+        0
+    };
+    let kv_counted = if paged { inputs.kv_pool.unwrap_or(0).min(kv_reach) } else { 0 };
+    let mut ledger = Ledger::new();
+
+    let remaining = inputs.weights.warmable.saturating_sub(inputs.weights.resident);
+    let weights_id = (remaining > 0).then(|| {
+        ledger.add(
+            "model weights",
+            "weights",
+            PlanBacking::Device,
+            remaining,
+            1,
+            0,
+            Lifetime::Boot,
+            RowKind::Required,
+            false,
+        )
+    });
+
+    let state_table = BufTable::from_array("dense kv state", state_plan.specs());
+    let mut state_ids = ledger
+        .add_table("dense kv state", &state_table, Lifetime::Boot, RowKind::Required, false)
+        .map_err(invalid)?;
+    if paged && kv_counted > 0 {
+        state_ids.push(ledger.add(
+            "dense kv pool",
+            "mapped_reachable",
+            PlanBacking::Map,
+            kv_counted,
+            1,
+            0,
+            Lifetime::Boot,
+            RowKind::Required,
+            false,
+        ));
+    }
+
+    let ws_sizes = DenseKvWorkspaceSizes::new(cfg, inputs.max_tokens, inputs.logits_rows).map_err(invalid)?;
+    let ws_table = BufTable::from_array("dense kv workspace", ws_sizes.specs());
+    let ws_device = ws_table
+        .total(BufBacking::Device)
+        .map_err(|e| invalid(e.to_string()))
+        .and_then(|v| u64::try_from(v).map_err(|_| invalid("Dense-KV workspace bytes exceed u64".into())))?;
+    let ws_ids = ledger
+        .add_table("dense kv workspace", &ws_table, Lifetime::Boot, RowKind::Required, false)
+        .map_err(invalid)?;
+
+    let rope_table = BufTable::from_array(
+        "rope table",
+        crate::rope::RopeTable::specs_for(cfg.rotary_dim, layout_max_len, 0).map_err(invalid)?,
+    );
+    let rope_ids = ledger
+        .add_table("rope table", &rope_table, Lifetime::Boot, RowKind::Required, false)
+        .map_err(invalid)?;
+
+    let raw_snap = state_plan.snapshot_bytes() as u64;
+    let snap_seg = align_up(raw_snap.max(4), 256).map_err(invalid)?;
+    let snap_id = ledger.add(
+        "rollback snapshot",
+        "snap_buf",
+        PlanBacking::Device,
+        snap_seg,
+        1,
+        0,
+        Lifetime::Boot,
+        RowKind::Required,
+        false,
+    );
+
+    let lt_table = tenyak_cuda::Lt::specs(64).ok_or_else(|| invalid("Lt(64) overflow".into()))?;
+    let lt_ids = ledger
+        .add_table("lt workspace", &lt_table, Lifetime::Boot, RowKind::Required, false)
+        .map_err(invalid)?;
+    let init_stage_id = ledger.add(
+        "logits staging",
+        "logits_stage",
+        PlanBacking::Pinned,
+        4096,
+        1,
+        0,
+        Lifetime::Boot,
+        RowKind::Required,
+        false,
+    );
+    let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs).map_err(invalid)?;
+    let mut staging_ids = worker_stage_ids.clone();
+    staging_ids.extend(fg_stage_ids.iter().copied());
+
+    let raw_prefix_snap = if inputs.prefix.is_none() { 0 } else { raw_snap };
+    let (pre_ids, ring_ids, pre_seg, pre_bytes, ring_bytes) =
+        add_pre_prefix(&mut ledger, inputs, raw_prefix_snap).map_err(invalid)?;
+    let ram_requested = crate::memplan::model::normalize_prefix_ram(
+        inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested),
+    )?;
+    if ram_requested > 0 {
+        ledger.add(
+            "prefix store arena",
+            "arena",
+            PlanBacking::Device,
+            ram_requested,
+            1,
+            0,
+            Lifetime::Steady,
+            RowKind::OptionalRam,
+            false,
+        );
+    }
+
+    let mut base_ids: Vec<usize> = Vec::new();
+    if let Some(id) = weights_id {
+        base_ids.push(id);
+    }
+    base_ids.extend(state_ids.iter().copied());
+    base_ids.extend(ws_ids.iter().copied());
+    base_ids.extend(rope_ids.iter().copied());
+    base_ids.push(snap_id);
+    base_ids.extend(lt_ids.iter().copied());
+    base_ids.push(init_stage_id);
+    let base_total = ledger.totals(&base_ids).map_err(invalid)?.bytes;
+
+    let stage_rows = inputs.logits_rows.max(1) as u64;
+    let stage_new_bytes = checked_mul(stage_rows, cfg.vocab_size as u64, "logits staging growth")
+        .and_then(|v| checked_mul(v, 2, "logits staging growth"))
+        .map_err(invalid)?;
+    let stage_new_id = (stage_new_bytes > 4096).then(|| {
+        ledger.add(
+            "logits staging",
+            "logits_stage_grown",
+            PlanBacking::Pinned,
+            stage_new_bytes,
+            1,
+            0,
+            Lifetime::LongPrefill,
+            RowKind::RequiredLazy,
+            false,
+        )
+    });
+    // A grow still holds the previous allocation until the new one succeeds;
+    // the largest reachable previous allocation is max(4096, (rows-1)*vocab*2).
+    let stage_prior_bytes = checked_mul(stage_rows.saturating_sub(1), cfg.vocab_size as u64,
+                                        "logits staging prior")
+        .and_then(|v| checked_mul(v, 2, "logits staging prior"))
+        .map_err(invalid)?
+        .max(4096);
+    let stage_prior_id = (stage_new_id.is_some() && stage_prior_bytes > 4096).then(|| {
+        ledger.add(
+            "logits staging",
+            "logits_stage_prior",
+            PlanBacking::Pinned,
+            stage_prior_bytes,
+            1,
+            0,
+            Lifetime::LongPrefill,
+            RowKind::RequiredLazy,
+            true,
+        )
+    });
+
+    let mut long_base = base_ids.clone();
+    long_base.extend(staging_ids.iter().copied());
+    long_base.extend(pre_ids.iter().copied());
+    long_base.extend(ring_ids.iter().copied());
+    let mut long_final = long_base.clone();
+    if let Some(grown) = stage_new_id {
+        long_final = variant(&long_base, &[init_stage_id], &[grown]);
+    }
+
+    let mut phases = Vec::new();
+    let mut warm_load = base_ids.clone();
+    warm_load.extend(staging_ids.iter().copied());
+    let mut boot_substeps = vec![make_substep(&ledger, "warm load", warm_load.clone(), base_total).map_err(invalid)?];
+    if !pre_ids.is_empty() || !ring_ids.is_empty() {
+        let mut attach = warm_load;
+        attach.extend(pre_ids.iter().copied());
+        attach.extend(ring_ids.iter().copied());
+        boot_substeps.push(make_substep(&ledger, "attachments", attach, base_total).map_err(invalid)?);
+    }
+    phases.push(make_phase(PhaseKind::Boot, boot_substeps).map_err(invalid)?);
+
+    let mut warm_ids = base_ids.clone();
+    warm_ids.extend(staging_ids.iter().copied());
+    warm_ids.extend(pre_ids.iter().copied());
+    warm_ids.extend(ring_ids.iter().copied());
+    phases.push(
+        make_phase(
+            PhaseKind::Warm,
+            vec![make_substep(&ledger, "loading", warm_ids, base_total).map_err(invalid)?],
+        )
+        .map_err(invalid)?,
+    );
+
+    let mut steady_ids = base_ids.clone();
+    steady_ids.extend(fg_stage_ids.iter().copied());
+    steady_ids.extend(pre_ids.iter().copied());
+    steady_ids.extend(ring_ids.iter().copied());
+    phases.push(
+        make_phase(
+            PhaseKind::Steady,
+            vec![make_substep(&ledger, "steady", steady_ids, base_total).map_err(invalid)?],
+        )
+        .map_err(invalid)?,
+    );
+
+    let mut long_substeps = Vec::new();
+    if let Some(grown) = stage_new_id {
+        let mut growth = long_base.clone();
+        if let Some(prior) = stage_prior_id {
+            growth = variant(&long_base, &[init_stage_id], &[grown, prior]);
+        } else {
+            growth.push(grown);
+        }
+        long_substeps.push(make_substep(&ledger, "logits stage growth", growth, base_total).map_err(invalid)?);
+    }
+    long_substeps.push(make_substep(&ledger, "long prefill", long_final.clone(), base_total).map_err(invalid)?);
+    phases.push(make_phase(PhaseKind::LongPrefill, long_substeps).map_err(invalid)?);
+
+    let mut required_peak = 0u64;
+    phases = phase_by_peak(phases, &mut required_peak).map_err(invalid)?;
+
+    let long_phase = phases.iter().find(|p| p.kind == PhaseKind::LongPrefill).unwrap();
+    let long_peak_rows = &long_phase.substeps[long_phase.peak].rows;
+    let pack_ids = variant(long_peak_rows, &worker_stage_ids, &[]);
+    let pack_base_bytes = ledger.totals(&pack_ids).map_err(invalid)?.bytes;
+    let mut attach_workers = base_ids.clone();
+    attach_workers.extend(staging_ids.iter().copied());
+    attach_workers.extend(pre_ids.iter().copied());
+    attach_workers.extend(ring_ids.iter().copied());
+    let attach_workers_bytes = ledger.totals(&attach_workers).map_err(invalid)?.bytes;
+    let ram_base_bytes = pack_base_bytes.max(attach_workers_bytes);
+
+    let state_bytes = u64::try_from(state_plan.device_bytes())
+        .map_err(|_| invalid("Dense-KV state bytes exceed u64".into()))?;
+    let warm_claim_without_slab = checked_add(state_bytes, kv_counted, "Dense-KV warmer claim")
+        .and_then(|v| checked_add(v, ws_device, "Dense-KV warmer claim"))
+        .and_then(|v| checked_add(v, MarginPolicy::DEFAULT.optional_floor, "Dense-KV warmer claim"))
+        .map_err(invalid)?;
+    let long_peak_bytes = phases
+        .iter()
+        .find(|p| p.kind == PhaseKind::LongPrefill)
+        .map_or(0, |p| p.peak_bytes);
+    let steady_attach_bytes = phases
+        .iter()
+        .find(|p| p.kind == PhaseKind::Steady)
+        .map_or(0, |p| p.peak_bytes);
+    let worker_bytes = ledger.totals(&worker_stage_ids).map_err(invalid)?.bytes;
+    let lazy_extra_bytes = long_peak_bytes
+        .checked_sub(worker_bytes)
+        .and_then(|v| v.checked_sub(steady_attach_bytes))
+        .ok_or_else(|| invalid("Dense-KV lazy growth underflows phase peak".into()))?;
+
+    Ok(LayoutFacts {
+        ledger,
+        phases,
+        layout_max_len,
+        base_bytes: base_total,
+        warm_claim_without_slab,
+        kv_counted,
+        kv_slot,
+        required_peak,
+        pack_base_bytes,
+        ram_base_bytes,
+        dense_slab_bytes: 0,
+        dense_pack_bytes: 0,
+        lazy_extra_bytes,
+        both_slab_bytes: 0,
+        both_pack_bytes: 0,
         prefix_snapshot_seg: pre_seg,
         prefix_snapshot_bytes: pre_bytes,
         disk_ring_bytes: ring_bytes,

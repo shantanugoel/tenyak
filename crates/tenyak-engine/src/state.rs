@@ -30,6 +30,7 @@ use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::{ArchConfig, ModelConfig, TextConfig};
 
+use crate::dense_kv::{checked_next_multiple_of, DenseKvConfig};
 use crate::slots::{ResetScope, SlotCx, SlotState};
 
 /// A `[n_layer, slots, ...]` buffer plus the size of one `(layer, slot)` slice.
@@ -436,15 +437,34 @@ pub fn qsa_rows(s: &QsaBankSlices, layers: usize, slots: usize, paged: bool, g: 
 /// The three ordered requests a dense KV-only bank allocates: `kv_k`, `kv_v`
 /// (reservations when paged) and `kv_len`.
 pub fn dense_rows(kv_per: usize, n_layers: usize, slots: usize, paged: bool, g: usize) -> [BufRow; 3] {
+    dense_rows_checked(kv_per, n_layers, slots, paged, g)
+        .unwrap_or_else(|e| panic!("dense_rows: {e}"))
+}
+
+pub(crate) fn dense_rows_checked(
+    kv_per: usize,
+    n_layers: usize,
+    slots: usize,
+    paged: bool,
+    g: usize,
+) -> Result<[BufRow; 3], String> {
+    let pairs = n_layers
+        .checked_mul(slots)
+        .ok_or_else(|| "dense rows layers * slots overflows usize".to_string())?;
+    let kv_bytes = pairs
+        .checked_mul(kv_per)
+        .ok_or_else(|| "dense rows KV bytes overflow usize".to_string())?;
+    let len_bytes = pairs
+        .checked_mul(4)
+        .ok_or_else(|| "dense rows kv_len bytes overflow usize".to_string())?;
     let positional = |name: &'static str| {
-        let bytes = n_layers * slots * kv_per;
         if paged {
-            BufRow::reserve(name, bytes.max(g.max(1)))
+            BufRow::reserve(name, kv_bytes.max(g.max(1)))
         } else {
-            BufRow::device(name, bytes)
+            BufRow::device(name, kv_bytes)
         }
     };
-    [positional("kv_k"), positional("kv_v"), BufRow::device("kv_len", n_layers * slots * 4)]
+    Ok([positional("kv_k"), positional("kv_v"), BufRow::device("kv_len", len_bytes)])
 }
 
 impl KvBank {
@@ -1729,6 +1749,404 @@ impl Qwen4StateSnapshot {
     }
 }
 
+/// Pure layout of a dense full-attention KV-only state pool (issue #237).
+///
+/// Unlike [`Qwen4StatePlan`] it has no DeltaNet recurrence, PLE conv or QSA
+/// sparse indexer: the only state is the K/V cache and one `kv_len` per
+/// layer.  Its [`DenseKvStatePlan::specs`] are the three rows `kv_k`, `kv_v`
+/// and `kv_len` from [`dense_rows`], all positive for a positive geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseKvStatePlan {
+    pub slots: usize,
+    /// `max_len`, after the paged layout's rounding (`KvBank::paged_max_len_g`).
+    pub max_len: usize,
+    pub paged: bool,
+    pub kv_dtype: KvDtype,
+    /// Bytes of one token's row of `kv_k` (and of `kv_v`).
+    pub kv_row: usize,
+    pub n_layers: usize,
+    /// One `(layer, slot)` slice of `kv_k` (and of `kv_v`): `max_len` rows,
+    /// whole pages when paged.
+    pub kv_per: usize,
+    pub kv_len_per: usize,
+    /// The VMM granularity the layout was made for (read by `kv_fresh` only).
+    pub granularity: usize,
+}
+
+impl DenseKvStatePlan {
+    /// The plan for a VMM granularity `g` (pure; only a paged plan reads it).
+    /// A paged plan with `g == 0` is refused, as [`KvBank::new_dense`] does.
+    pub fn with_granularity(
+        cfg: &DenseKvConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+        g: usize,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+        if slots == 0 || max_len == 0 {
+            return Err("dense-KV state needs a positive slot count and context length".into());
+        }
+        if slots > 1_000_000 || max_len > 1 << 30 {
+            return Err("dense-KV state dimensions are out of range".into());
+        }
+        if paged && g == 0 {
+            return Err("kv_k: the CUDA virtual memory API is not available".into());
+        }
+        if paged && (!g.is_power_of_two() || g > 1 << 30) {
+            return Err("dense-KV paged KV needs a power-of-two granularity up to 1 GiB".into());
+        }
+        let kv_row = kv_row_bytes(cfg.num_key_value_heads, cfg.head_dim, kv_dtype)?;
+        let max_len = if paged {
+            KvBank::paged_max_len_g(cfg.num_key_value_heads, cfg.head_dim, max_len, g)
+        } else {
+            max_len
+        };
+        let raw_slice = max_len
+            .checked_mul(kv_row)
+            .ok_or_else(|| "dense-KV KV slice bytes overflow usize".to_string())?;
+        let kv_per = if paged {
+            checked_next_multiple_of(raw_slice, g)
+                .ok_or_else(|| "dense-KV KV slice rounding overflows usize".to_string())?
+        } else {
+            raw_slice
+        };
+        let pairs = cfg
+            .num_hidden_layers
+            .checked_mul(slots)
+            .ok_or_else(|| "dense-KV layers * slots overflows usize".to_string())?;
+        let _snapshot = cfg
+            .num_hidden_layers
+            .checked_mul(4)
+            .ok_or_else(|| "dense-KV snapshot bytes overflow usize".to_string())?;
+        let _per_token = cfg
+            .num_hidden_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(kv_row))
+            .ok_or_else(|| "dense-KV per-slot bytes overflow usize".to_string())?;
+        let kv_len = pairs
+            .checked_mul(4)
+            .ok_or_else(|| "dense-KV kv_len bytes overflow usize".to_string())?;
+        let kv_total = pairs
+            .checked_mul(kv_per)
+            .ok_or_else(|| "dense-KV state KV bytes overflow usize".to_string())?;
+        if !paged {
+            let _ = kv_total
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(kv_len))
+                .ok_or_else(|| "dense-KV state device bytes overflow usize".to_string())?;
+        }
+        Ok(Self {
+            slots,
+            max_len,
+            paged,
+            kv_dtype,
+            kv_row,
+            n_layers: cfg.num_hidden_layers,
+            kv_per,
+            kv_len_per: 4,
+            granularity: g,
+        })
+    }
+
+    /// The plan the engine allocates: a paged one reads the driver's granularity.
+    pub fn new(
+        cfg: &DenseKvConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        Self::with_granularity(cfg, slots, max_len, paged, kv_dtype, if paged { VmmRange::granularity() } else { 1 })
+    }
+
+    /// The ordered requests [`DenseKvStatePool::build_from`] allocates from:
+    /// `kv_k`, `kv_v` and `kv_len` (the dense KV-only bank).
+    pub fn specs(&self) -> [BufRow; 3] {
+        dense_rows_checked(self.kv_per, self.n_layers, self.slots, self.paged, self.granularity.max(1))
+            .expect("DenseKvStatePlan validated at construction")
+    }
+
+    /// Bytes the pool holds at construction: dense K/V and all `kv_len`, or
+    /// just the `kv_len` rows for a paged pool (reservations back on demand).
+    pub fn device_bytes(&self) -> usize {
+        let kv_len = self.n_layers * self.slots * self.kv_len_per;
+        if self.paged {
+            kv_len
+        } else {
+            kv_len + self.n_layers * self.slots * 2 * self.kv_per
+        }
+    }
+
+    /// Bytes one sequence costs, split into the fixed part and the per-token
+    /// part (the fixed part excludes `kv_len`, matching `KvBank`).
+    pub fn per_slot_bytes(&self) -> (usize, usize) {
+        (0, self.n_layers * 2 * self.kv_row)
+    }
+
+    /// Bytes of one slot's snapshot: one i32 `kv_len` per layer.
+    pub fn snapshot_bytes(&self) -> usize {
+        (self.n_layers * self.kv_len_per).max(4)
+    }
+
+    /// Bytes a slot with nothing backed maps to write rows below `end` (0
+    /// when dense): the page-rounded K/V rows, including the bank's
+    /// speculative [`KV_PAD`].
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.paged {
+            return 0;
+        }
+        let rows = end.saturating_add(KV_PAD).min(self.max_len);
+        let kv = rows.checked_mul(self.kv_row).unwrap_or(self.kv_per);
+        let r = checked_next_multiple_of(kv, self.granularity.max(1))
+            .unwrap_or(self.kv_per)
+            .min(self.kv_per);
+        self.n_layers.saturating_mul(2).saturating_mul(r)
+    }
+}
+
+/// A dense full-attention KV-only state pool (issue #237): the shared dense
+/// [`KvBank`] plus per-slot sequence lengths.  No GDN/PLE/indexer buffers.
+pub struct DenseKvStatePool {
+    pub slots: usize,
+    pub max_len: usize,
+    pub paged: bool,
+    pub kv_dtype: KvDtype,
+    pub kv_row: usize,
+    pub bank: KvBank,
+    pub seq_len: Vec<usize>,
+}
+
+impl DenseKvStatePool {
+    pub fn new(
+        cfg: &DenseKvConfig,
+        slots: usize,
+        max_len: usize,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        Self::build_from(&DenseKvStatePlan::new(cfg, slots, max_len, false, kv_dtype)?)
+    }
+
+    pub fn new_paged(
+        cfg: &DenseKvConfig,
+        slots: usize,
+        max_len: usize,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        Self::build_from(&DenseKvStatePlan::new(cfg, slots, max_len, true, kv_dtype)?)
+    }
+
+    /// What [`DenseKvStatePool::new`] (or `paged`, `new_paged`) would allocate,
+    /// without allocating or touching the GPU.
+    pub fn plan(
+        cfg: &DenseKvConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<DenseKvStatePlan, String> {
+        DenseKvStatePlan::new(cfg, slots, max_len, paged, kv_dtype)
+    }
+
+    pub fn plan_bytes(
+        cfg: &DenseKvConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<usize, String> {
+        Ok(Self::plan(cfg, slots, max_len, paged, kv_dtype)?.device_bytes())
+    }
+
+    /// Allocate the pool `plan` describes from its ordered request table and
+    /// check that the allocation matches both the table and the plan.
+    pub fn build_from(plan: &DenseKvStatePlan) -> Result<Self, String> {
+        if plan.paged && plan.granularity != VmmRange::granularity() {
+            return Err(format!(
+                "dense kv state plan drift: paged granularity {} != driver granularity {}",
+                plan.granularity,
+                VmmRange::granularity()
+            ));
+        }
+        let table = BufTable::from_array("dense kv state", plan.specs());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let bank = KvBank::from_dense_cursor(
+            &mut cur,
+            plan.kv_per,
+            plan.n_layers,
+            plan.slots,
+            plan.max_len,
+            plan.kv_row,
+            plan.paged,
+            plan.kv_dtype,
+        )?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let pool = Self {
+            slots: plan.slots,
+            max_len: plan.max_len,
+            paged: plan.paged,
+            kv_dtype: plan.kv_dtype,
+            kv_row: plan.kv_row,
+            bank,
+            seq_len: vec![0; plan.slots],
+        };
+        check_drift("dense kv state", table.rows(), &pool.observations()).map_err(|e| e.to_string())?;
+        pool.check_plan(plan)?;
+        Ok(pool)
+    }
+
+    pub fn observations(&self) -> Vec<BufObservation> {
+        [("kv_k", &self.bank.kv_k), ("kv_v", &self.bank.kv_v), ("kv_len", &self.bank.kv_len)]
+            .into_iter()
+            .map(|(name, l)| {
+                observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None)
+            })
+            .collect()
+    }
+
+    pub fn buffers(&self) -> [(&'static str, BufBacking, usize, *mut c_void); 3] {
+        [
+            ("kv_k", self.bank.kv_k.backing(), self.bank.kv_k.requested_bytes(), self.bank.kv_k.base()),
+            ("kv_v", self.bank.kv_v.backing(), self.bank.kv_v.requested_bytes(), self.bank.kv_v.base()),
+            ("kv_len", self.bank.kv_len.backing(), self.bank.kv_len.requested_bytes(), self.bank.kv_len.base()),
+        ]
+    }
+
+    fn check_plan(&self, plan: &DenseKvStatePlan) -> Result<(), String> {
+        let snap = self.snapshot_bytes(0);
+        let ok = self.slots == plan.slots
+            && self.max_len == plan.max_len
+            && self.paged == plan.paged
+            && self.kv_dtype == plan.kv_dtype
+            && self.kv_row == plan.kv_row
+            && self.bank.layers == plan.n_layers
+            && self.bank.kv_slot_bytes() == plan.kv_per
+            && self.bank.kv_len.per == plan.kv_len_per
+            && self.device_bytes() == plan.device_bytes()
+            && self.per_slot_bytes() == plan.per_slot_bytes()
+            && snap == plan.snapshot_bytes()
+            && (!plan.paged || plan.granularity == VmmRange::granularity())
+            && [0, plan.max_len].iter().all(|&e| self.kv_fresh(e) == plan.kv_fresh(e));
+        if ok {
+            return Ok(());
+        }
+        Err(format!(
+            "dense kv state plan drifted from the pool: device {} / {}, per slot {:?} / {:?}, snapshot {} / {snap}, max_len {} / {}, kv slice {} / {}, layers {} / {}",
+            plan.device_bytes(), self.device_bytes(), plan.per_slot_bytes(), self.per_slot_bytes(),
+            plan.snapshot_bytes(), plan.max_len, self.max_len, plan.kv_per,
+            self.bank.kv_slot_bytes(), plan.n_layers, self.bank.layers,
+        ))
+    }
+
+    pub fn kv_k_layer(&self, layer: usize) -> *mut c_void {
+        self.bank.kv_k_layer(layer)
+    }
+
+    pub fn kv_v_layer(&self, layer: usize) -> *mut c_void {
+        self.bank.kv_v_layer(layer)
+    }
+
+    pub fn kv_len_layer(&self, layer: usize) -> *mut i32 {
+        self.bank.kv_len_layer(layer)
+    }
+
+    pub fn kv_slot_bytes(&self) -> usize {
+        self.bank.kv_slot_bytes()
+    }
+
+    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
+        self.bank.kv_need(slot, end)
+    }
+
+    pub fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
+        self.bank.kv_commit(slot, end)
+    }
+
+    pub fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        self.bank.kv_trim(slot, keep)
+    }
+
+    pub fn kv_committed(&self, slot: usize) -> usize {
+        self.bank.kv_committed(slot)
+    }
+
+    pub fn kv_rows(&self, slot: usize) -> usize {
+        self.bank.kv_rows(slot)
+    }
+
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        self.bank.kv_fresh(end)
+    }
+
+    pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
+        self.bank.reset_slot(slot)
+    }
+
+    pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
+        self.bank.reset_slot_state(slot)
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.bank.device_bytes()
+    }
+
+    pub fn per_slot_bytes(&self) -> (usize, usize) {
+        (self.bank.fixed_per_slot_bytes(), self.bank.per_token_bytes())
+    }
+
+    pub fn snapshot_bytes(&self, slot: usize) -> usize {
+        self.pieces(slot).iter().map(|(_, n)| n).sum::<usize>().max(4)
+    }
+
+    pub(crate) fn pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v = Vec::new();
+        self.bank.append_running_pieces(slot, &mut v);
+        v
+    }
+
+    pub(crate) fn positional(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.bank.positional(slot, r, true, false)
+    }
+}
+
+impl PrefixState for DenseKvStatePool {
+    fn pieces_at(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        self.pieces(slot)
+    }
+    fn kv_ranges(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        self.positional(slot, r)
+    }
+    fn idx_ranges(&self, _slot: usize, _r: usize) -> Vec<(*mut c_void, usize)> {
+        Vec::new()
+    }
+    fn kv_token_bytes(&self) -> usize {
+        self.bank.layers * 2 * self.kv_row
+    }
+    fn skip_recurrent_pieces(&self) -> usize {
+        0
+    }
+}
+
+impl SlotState for DenseKvStatePool {
+    fn claim(&mut self, slot: usize, keep: bool, _cx: &SlotCx) {
+        if !keep {
+            self.seq_len[slot] = 0;
+        }
+    }
+
+    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
+        match scope {
+            ResetScope::All => self.reset_slot(slot),
+            ResetScope::State => self.reset_slot_state(slot),
+        }
+    }
+
+    fn free(&mut self, slot: usize) {
+        self.seq_len[slot] = 0;
+    }
+}
+
 /// Bytes of one `(layer, slot)` slice of KV rows: `max_len` rows, rounded
 /// up to whole pages when paged (a no-op for bf16, whose paged `max_len` is
 /// already a whole number of pages).  Pure: the caller passes the VMM
@@ -1982,5 +2400,79 @@ mod tests {
             }
         }
         assert!(n > 100, "{n} cases");
+    }
+
+    #[test]
+    fn dense_kv_state_plan_specs_and_accounting() {
+        let cfg = crate::dense_kv::test_config();
+        let mut n = 0;
+        for dt in KvDtype::ALL {
+            let row = kv_row_bytes(cfg.num_key_value_heads, cfg.head_dim, dt).unwrap();
+            for (paged, g) in [(false, 1), (true, 64 << 10), (true, 2 << 20)] {
+                for len in [1, 4097, 65536] {
+                    let p = DenseKvStatePlan::with_granularity(&cfg, 2, len, paged, dt, g).unwrap();
+                    let rows = p.specs();
+                    assert_eq!(rows.iter().map(|r| r.spec.name).collect::<Vec<_>>(),
+                               ["kv_k", "kv_v", "kv_len"]);
+                    assert!(rows.iter().all(|r| r.spec.bytes > 0), "zero row in {p:?}");
+                    let table = BufTable::from_array("dense kv state", rows);
+                    table.validate().unwrap();
+                    let max_len = if paged {
+                        KvBank::paged_max_len_g(cfg.num_key_value_heads, cfg.head_dim, len, g)
+                    } else {
+                        len
+                    };
+                    let kv_per = kv_slice_bytes_g(max_len, row, paged, g);
+                    assert_eq!(p.max_len, max_len);
+                    assert_eq!(p.kv_row, row);
+                    assert_eq!(p.kv_per, kv_per);
+                    assert_eq!(p.per_slot_bytes(), (0, cfg.num_hidden_layers * 2 * row));
+                    assert_eq!(p.snapshot_bytes(), cfg.num_hidden_layers * 4);
+                    let device = cfg.num_hidden_layers * 2 * 4
+                        + if paged { 0 } else { cfg.num_hidden_layers * 2 * 2 * kv_per };
+                    assert_eq!(p.device_bytes(), device);
+                    assert_eq!(table.total(BufBacking::Device).unwrap(), device);
+                    if paged {
+                        let r = table.rows();
+                        assert_eq!(r[0].backing, BufBacking::Reserve);
+                        assert_eq!(r[1].backing, BufBacking::Reserve);
+                        assert_eq!(r[2].backing, BufBacking::Device);
+                        let fresh = |end: usize| {
+                            let bytes = ((end + KV_PAD).min(max_len) * row)
+                                .next_multiple_of(g)
+                                .min(kv_per);
+                            cfg.num_hidden_layers * 2 * bytes
+                        };
+                        for end in [0, 1, 4096, max_len] {
+                            assert_eq!(p.kv_fresh(end), fresh(end), "kv_fresh({end})");
+                        }
+                    } else {
+                        assert!(table.rows().iter().all(|r| r.backing == BufBacking::Device));
+                        assert_eq!(p.kv_fresh(4096), 0);
+                    }
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 20, "{n} cases");
+        assert!(DenseKvStatePlan::with_granularity(&cfg, 2, 4096, true, KvDtype::Bf16, 0)
+            .unwrap_err().contains("virtual memory API"));
+        assert!(DenseKvStatePlan::with_granularity(&cfg, 0, 4096, false, KvDtype::Bf16, 1).is_err());
+        assert!(DenseKvStatePlan::with_granularity(&cfg, 2, 0, false, KvDtype::Bf16, 1).is_err());
+        assert!(DenseKvStatePlan::with_granularity(&cfg, 2, 1 << 57, false, KvDtype::Bf16, 1).is_err());
+        let mut huge = cfg.clone();
+        huge.num_hidden_layers = 1 << 27;
+        assert!(DenseKvStatePlan::with_granularity(
+            &huge, 1, 1 << 30, true, KvDtype::Bf16, 64 << 10,
+        ).is_err(), "paged aggregate reservation overflow");
+        // A paged plan built for another granularity is refused before allocating.
+        let driver_g = VmmRange::granularity();
+        let other_g = if driver_g == 64 << 10 { 2 << 20 } else { 64 << 10 };
+        let wrong_g = DenseKvStatePlan::with_granularity(&cfg, 2, 4096, true, KvDtype::Bf16, other_g).unwrap();
+        let err = match DenseKvStatePool::build_from(&wrong_g) {
+            Err(e) => e,
+            Ok(_) => panic!("a paged plan for another granularity must be refused"),
+        };
+        assert!(err.contains("granularity"), "{err}");
     }
 }

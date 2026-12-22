@@ -19,6 +19,8 @@ pub mod model;
 pub mod plan;
 pub mod report;
 
+pub use crate::dense_kv::DenseKvConfig;
+pub use crate::state::{DenseKvStatePlan, DenseKvStatePool};
 pub use model::{
     AutoOff, CandidateCheck, CodedInfo, DflashInfo, DrafterInfo, EffectiveChoices, GranularitySource,
     InklingInfo, MemoryMinima, MemoryPlan, MemorySnapshot, PlanArch, PlanError, PlanInputs, PrefixInfo,

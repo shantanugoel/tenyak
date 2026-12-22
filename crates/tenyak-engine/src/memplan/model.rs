@@ -11,6 +11,7 @@ use tenyak_model::{
     Inkling2MtpConfig, Inkling2TextConfig, Inkling2VisionConfig, TextConfig, VisionConfig,
 };
 
+use crate::dense_kv::DenseKvConfig;
 use crate::memguard::{gib128, MarginPolicy};
 use crate::memplan::plan::{Phase, PhaseKind, PlannedRow};
 use crate::memplan::layout;
@@ -21,6 +22,8 @@ pub enum PlanArch {
     Qwen4Moe,
     Inkling2Loop,
     NemoChonk,
+    /// A dense, full-attention KV model with its own state/workspace rows (issue #237).
+    DenseKv,
 }
 
 impl PlanArch {
@@ -29,6 +32,7 @@ impl PlanArch {
             PlanArch::Qwen4Moe => "Qwen4",
             PlanArch::Inkling2Loop => "Inkling-2",
             PlanArch::NemoChonk => "NemoChonk",
+            PlanArch::DenseKv => "Dense-KV",
         }
     }
 }
@@ -206,6 +210,7 @@ pub struct PlanInputs {
     pub coded: CodedInfo,
     pub qwen: Option<QwenInfo>,
     pub inkling: Option<InklingInfo>,
+    pub dense: Option<DenseKvConfig>,
     pub nemo: Option<tenyak_model::nemochonk::NemoConfig>,
     pub nemo_vision: Option<tenyak_model::NemoVisionConfig>,
     /// Assumptions printed with the report (e.g. cold CLI has no holder).
@@ -219,10 +224,11 @@ impl PlanInputs {
                 PlanArch::Qwen4Moe => self.qwen.as_ref().is_some_and(|q| q.has_mtp),
                 PlanArch::NemoChonk => self.nemo.as_ref().is_some_and(|n| n.mtp_layers > 0),
                 PlanArch::Inkling2Loop => self.inkling.as_ref().is_some_and(|i| i.mtp.is_some() && i.has_fuse),
+                PlanArch::DenseKv => false,
             },
             DrafterInfo::Dflash2(d) => match self.arch {
                 PlanArch::Qwen4Moe => d.include_mtp && self.qwen.as_ref().is_some_and(|q| q.has_mtp),
-                PlanArch::Inkling2Loop | PlanArch::NemoChonk => false,
+                PlanArch::Inkling2Loop | PlanArch::NemoChonk | PlanArch::DenseKv => false,
             },
             DrafterInfo::Off => false,
         }
