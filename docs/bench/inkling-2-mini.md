@@ -10,16 +10,16 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
-| `baseline.inkling_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.8666 | s | dd4561a51806 |
-| `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.9 | s | dd4561a51806 |
-| `baseline.inkling_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 0.8655 | s | dd4561a51806 |
-| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.85 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 45 | 256 | 38.49 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.7 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7671 | 256 | 79.92 | tok/s | 69f4ef910a77 |
-| `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 293.1 | ms | 69f4ef910a77 |
-| `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 600 | ms | 69f4ef910a77 |
-| `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 35662.8 | ms | 69f4ef910a77 |
+| `baseline.inkling_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.9389 | s | 9db2373a66ae |
+| `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.98 | s | 9db2373a66ae |
+| `baseline.inkling_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 0.9708 | s | 9db2373a66ae |
+| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.77 | tok/s | 9db2373a66ae |
+| `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 45 | 256 | 38.26 | tok/s | 9db2373a66ae |
+| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.52 | tok/s | 9db2373a66ae |
+| `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7671 | 256 | 79.72 | tok/s | 9db2373a66ae |
+| `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 293.6 | ms | 9db2373a66ae |
+| `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 599.9 | ms | 9db2373a66ae |
+| `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 35728.9 | ms | 9db2373a66ae |
 <!-- /bench-current -->
 
 ## Method and reproduction

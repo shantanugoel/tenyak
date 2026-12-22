@@ -77,20 +77,23 @@ class ReadmeNumbersTest(unittest.TestCase):
                     gate_cells += 1
                     metrics += len(cell["metrics"])
         self.assertEqual((gate_cells, metrics), (14, 18))
-        self.assertIn("5,428", readme)
-        self.assertIn("**73.4 tok/s** (gate 1x)", readme)
-        self.assertIn("52.3 tok/s (gate 1x)", readme)
-        self.assertIn("42.0 tok/s (32-token chat, v0.8.1)", readme)
-        self.assertIn("**115.4 tok/s** (gate 4x)", readme)
-        self.assertIn("132.9 tok/s (32-token chat, v0.8.1)", readme)
+        b = baseline["metrics"]
+        def f(k, nd=1, th=False):
+            return RN.fmt_num(b[k]["value"], nd, th)
+        self.assertIn(f("prefill_8k_tps", 0, True), readme)
+        self.assertIn(f"**{f('fp8_multi_1x_dflash_tps')} tok/s** (gate 1x)", readme)
+        self.assertIn(f"{f('multi_1x_dflash_tps')} tok/s (gate 1x)", readme)
+        self.assertIn("42.0 tok/s (32-token chat, v0.8.1) (historical)", readme)
+        self.assertIn(f"**{f('fp8_multi_4x_dflash_tps')} tok/s** (gate 4x)", readme)
+        self.assertIn("132.9 tok/s (32-token chat, v0.8.1) (historical)", readme)
         self.assertNotIn("**132.9 tok/s**", readme)
         for name, e in cfg["nongate"].items():
             self.assertIn(e["display"], readme, name)
         self.assertIn("13.0 / 20.9 GiB", readme)
         self.assertIn("9.6 / 9.9 GiB", readme)
-        self.assertIn("**0.21 s** (cold: 13.3 s)", readme)
-        recorded = json.load(open(os.path.join(REAL_ROOT, "bench/baseline.json")))["recorded"].split("T")[0]
-        self.assertIn(f"_Baseline `96bff14af` recorded {recorded}; per-metric commits:", readme)
+        self.assertIn("**0.21 s** (cold: 13.3 s) (historical)", readme)
+        recorded = baseline["recorded"].split("T")[0]
+        self.assertIn(f"_Baseline `{baseline['commit'][:9]}` recorded {recorded}; per-metric commits:", readme)
 
     def test_rounding_is_half_up(self):
         self.assertEqual(RN.fmt_num(5426.5, 0, True), "5,427")
@@ -108,7 +111,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertEqual(len(diff), 1)
         self.assertIn("| 1-stream decode", diff[0][0])
         self.assertIn("**80.0 tok/s** (gate 1x)", diff[0][1])
-        self.assertIn("**73.4 tok/s** (gate 1x)", diff[0][0])
+        old = RN.fmt_num(baseline["metrics"]["fp8_multi_1x_dflash_tps"]["value"], 1)
+        self.assertIn(f"**{old} tok/s** (gate 1x)", diff[0][0])
 
     def test_result_source_and_display_failures(self):
         cases = []
@@ -164,7 +168,10 @@ class ReadmeNumbersTest(unittest.TestCase):
     def test_hand_edit_in_generated_region_fails_check(self):
         root = self.tree()
         readme = self.read(root, "README.md")
-        bad = readme.replace("5,428", "5,429", 1)
+        b = json.load(open(os.path.join(REAL_ROOT, "bench/baseline.json")))["metrics"]
+        old = RN.fmt_num(b["prefill_8k_tps"]["value"], 0, True)
+        new = RN.fmt_num(b["prefill_8k_tps"]["value"] + 1, 0, True)
+        bad = readme.replace(old, new, 1)
         self.assertNotEqual(bad, readme)
         self.write(root, "README.md", bad)
         out = io.StringIO()
@@ -174,8 +181,8 @@ class ReadmeNumbersTest(unittest.TestCase):
         diff = out.getvalue()
         self.assertIn("-", diff)
         self.assertIn("+", diff)
-        self.assertIn("5,429", diff)
-        self.assertIn("5,428", diff)
+        self.assertIn(new, diff)
+        self.assertIn(old, diff)
 
     def test_check_write_round_trip(self):
         root = self.tree()

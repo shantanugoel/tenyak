@@ -40,7 +40,7 @@ class GatePlanTest(unittest.TestCase):
                 self.assertTrue(e["disposition"], e["id"])
         self.assertTrue(any(e["tier"] == "full" for e in entries))
         self.assertTrue(any(e["tier"] == "manual" for e in entries))
-        self.assertEqual(self.reg["reference_revision"], "39b3285b101bc30659747d0a1a3ffe8ff58fb2d8")
+        self.assertEqual(self.reg["reference_revision"], "9db2373a66ae237ec30b084c11136ab5c0ce49a5")
 
     def test_every_current_row_and_metric_is_covered(self):
         """No silent coverage gap: every row the gate builders produce and every

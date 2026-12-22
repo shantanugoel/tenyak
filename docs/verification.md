@@ -21,7 +21,7 @@ full gate). Maintainers may request the full gate for high-risk or shared-runtim
 
 ## Cost baseline and comparison
 
-Reference full gate on `39b3285b` (verified full PASS): **106.1 min**, 353 steps, 305 check rows; stage/step
+Reference full gate on `9db2373a` (verified full PASS, default environment, clean tree): **106.3 min**, 353 steps, 305 check rows; stage/step
 costs and per-check totals are in `bench/check-costs.json` (regenerate only from a complete report with
 `tools/gate-costs REPORT --write bench/check-costs.json`). `tools/gate plan` consumes those measured per-entry
 costs for feasibility and refuses automatic over-budget PR execution; `tools/gate` reports stage, step and

@@ -27,10 +27,10 @@ sweeps are not measured yet. Every model × mode × length × stream cell is exp
 
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini | NemoChonk-Nano-95B-A7B |
 |---|---:|---:|---:|---:|
-| cold boot, every weight on the device | 5.2 s | 8.2 s | 2.9 s | 8.7 s |
-| 1-stream decode, best drafter | **73.4 tok/s** (gate 1x) | 52.3 tok/s (gate 1x) | 42.0 tok/s (32-token chat, v0.8.1) (historical) | 42.2 tok/s (gate 1x) |
-| 4-stream decode, total | **115.4 tok/s** (gate 4x) | 87.6 tok/s (gate 4x) | 132.9 tok/s (32-token chat, v0.8.1) (historical) | 90.4 tok/s (gate 4x) |
-| prefill, 8k / 64k | 5,501 / 5,239 tok/s (historical) | 5,428 / 5,295 tok/s (historical) | 3,467 / 2,773 tok/s (historical) | 3,922 / 3,710 tok/s (historical) |
+| cold boot, every weight on the device | 5.2 s | 8.2 s | 3.0 s | 8.9 s |
+| 1-stream decode, best drafter | **73.3 tok/s** (gate 1x) | 52.1 tok/s (gate 1x) | 42.0 tok/s (32-token chat, v0.8.1) (historical) | 42.1 tok/s (gate 1x) |
+| 4-stream decode, total | **115.0 tok/s** (gate 4x) | 87.5 tok/s (gate 4x) | 132.9 tok/s (32-token chat, v0.8.1) (historical) | 92.4 tok/s (gate 4x) |
+| prefill, 8k / 64k | 5,543 / 5,235 tok/s (historical) | 5,401 / 5,299 tok/s (historical) | 3,468 / 2,771 tok/s (historical) | 3,933 / 3,734 tok/s (historical) |
 | next-turn TTFT, cached, about 64k history | **0.21 s** (cold: 13.3 s) (historical) | 0.30 s (cold: 13.4 s) (historical) | 0.47 s (cold: 29.6 s) (historical) | 0.31 s (cold: 17.7 s) (historical) |
 
 **Published presets (`tenyak-serve` with preset flags; legacy cells historical until 3-run re-measurement)**
@@ -41,7 +41,7 @@ sweeps are not measured yet. Every model × mode × length × stream cell is exp
 | max context per slot, 4 slots, fp8 KV | 1M (historical) | 576k (historical) | 1M (historical) | 1M (historical) |
 | memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 13.0 / 20.9 GiB (historical) | 9.6 / 9.9 GiB (historical) | 10.8 / 8.6 GiB (historical) | 16.0 / 22.9 GiB (historical) |
 
-_Baseline `96bff14af` recorded 2026-12-21; per-metric commits: `69f4ef910`: `inkling_decode_64k_ms`, `inkling_decode_8k_ms`, `inkling_mixed_itl_mean_ms`, `inkling_mixed_itl_p99_ms`, `inkling_mixed_ttft_long_ms`, `inkling_multi_1x_dspark_tps`, `inkling_multi_1x_plain_tps`, `inkling_multi_4x_dspark_tps`, `inkling_multi_4x_plain_tps`; `71155bf57`: `nemochonk_cold_first_s`, `nemochonk_cold_resident_s`, `nemochonk_mixed_itl_mean_ms`, `nemochonk_mixed_itl_p99_ms`, `nemochonk_mixed_ttft_long_ms`, `nemochonk_multi_4x_mtp_tps`, `nemochonk_prefill_64k_tps`, `nemochonk_prefill_8k_tps`, `nemochonk_warm_first_s`; `85658765c`: `nemochonk_prefill_4x8k_tps`; `9228a7afc`: `nemochonk_decode_4x8k_ms`, `nemochonk_decode_64k_ms`, `nemochonk_decode_8k_ms`, `nemochonk_multi_1x_mtp_tps`, `nemochonk_multi_1x_plain_tps`, `nemochonk_multi_4x_plain_tps`; `dd4561a51`: `cold_first_s`, `cold_resident_s`, `decode_64k_ms`, `decode_8k_ms`, `fp8_cold_first_s`, `fp8_cold_resident_s`, `fp8_decode_64k_ms`, `fp8_decode_8k_ms`, `fp8_mixed_itl_mean_ms`, `fp8_mixed_itl_p99_ms`, `fp8_mixed_ttft_long_ms`, `fp8_multi_1x_dflash_tps`, `fp8_multi_1x_mtp_tps`, `fp8_multi_1x_plain_tps`, `fp8_multi_2x_dflash_tps`, `fp8_multi_2x_mtp_tps`, `fp8_multi_2x_plain_tps`, `fp8_multi_4x_dflash_tps`, `fp8_multi_4x_mtp_tps`, `fp8_multi_4x_plain_tps`, `fp8_prefill_64k_tps`, `fp8_prefill_8k_tps`, `fp8_warm_first_s`, `inkling_cold_first_s`, `inkling_cold_resident_s`, `inkling_prefill_64k_tps`, `inkling_prefill_8k_tps`, `inkling_warm_first_s`, `mixed_itl_mean_ms`, `mixed_itl_p99_ms`, `mixed_ttft_long_ms`, `multi_1x_dflash_tps`, `multi_1x_mtp_tps`, `multi_1x_plain_tps`, `multi_2x_dflash_tps`, `multi_2x_mtp_tps`, `multi_2x_plain_tps`, `multi_4x_dflash_tps`, `multi_4x_mtp_tps`, `multi_4x_plain_tps`, `prefill_64k_tps`, `prefill_8k_tps`, `warm_first_s`. Non-gate rows are backed by `bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; coverage and gaps: `docs/bench/coverage.md`._
+_Baseline `9db2373a6` recorded 2026-12-22; per-metric commits: none (all at the baseline commit). Non-gate rows are backed by `bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; coverage and gaps: `docs/bench/coverage.md`._
 <!-- /headline -->
 
 Speculative decoding is exact (token-identical to plain) except a request still prefilling beside decoders,
