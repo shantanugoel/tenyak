@@ -149,7 +149,9 @@ class BenchWorkloadsTest(unittest.TestCase):
                  "bench/models.toml", "bench/headlines.toml", "bench/coverage.json",
                  "docs/bench/current.md", "docs/bench/coverage.md", "docs/bench/audit.md",
                  "docs/bench/qwen4-35b-a3b.md", "docs/bench/inkling-2-mini.md",
-                 "docs/bench/nemochonk-nano-95b-a7b.md")
+                 "docs/bench/nemochonk-nano-95b-a7b.md",
+                 "docs/archive/bench/qwen4-35b-a3b.md", "docs/archive/bench/inkling-2-mini.md",
+                 "docs/archive/bench/nemochonk-nano-95b-a7b.md")
         for rel in files:
             dst = os.path.join(root, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)

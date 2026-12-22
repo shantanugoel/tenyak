@@ -19,6 +19,17 @@ full gate). Maintainers may request the full gate for high-risk or shared-runtim
 - Unknown ownership defaults to broad checks; shared kernel/runtime paths select all affected models plus the
   relevant sanitizer checks and may explicitly escalate over budget.
 
+## Cost baseline and comparison
+
+Reference full gate on `39b3285b` (verified full PASS): **106.1 min**, 353 steps, 305 check rows; stage/step
+costs and per-check totals are in `bench/check-costs.json` (regenerate only from a complete report with
+`tools/gate-costs REPORT --write bench/check-costs.json`). `tools/gate plan` consumes those measured per-entry
+costs for feasibility and refuses automatic over-budget PR execution; `tools/gate` reports stage, step and
+per-registry-ID `check_times` timings in `report.json`. Compare before/after runs with
+`tools/gate-costs NEW_REPORT --compare OLD_REPORT`. Full gate/sweep refreshes run only on maintainer request or
+release; representative PR plan slices are checked against the budgets above (normal 900 s, shared-kernel
+1800 s, full 7200 s) and never drop required evidence silently.
+
 ## Change-class matrix
 
 | change class | required evidence | who verifies | notes |

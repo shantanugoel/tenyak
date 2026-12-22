@@ -207,6 +207,18 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
         if r["status"] == "historical":
             if not isinstance(r.get("reason"), str) or not r["reason"].strip():
                 raise BenchError(f"{key}.reason: historical results require a reason")
+        legacy = prov.get("legacy_source")
+        if isinstance(legacy, dict):
+            lp, anchor = legacy.get("path"), legacy.get("anchor")
+            if not isinstance(lp, str) or not isinstance(anchor, str) or not lp or not anchor:
+                raise BenchError(f"{key}.provenance.legacy_source: needs path and anchor")
+            full = os.path.join(root, lp)
+            if not os.path.isfile(full):
+                raise BenchError(f"{key}.provenance.legacy_source.path: missing {lp}")
+            with open(full, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            if text.count(anchor) != 1:
+                raise BenchError(f"{key}.provenance.legacy_source.anchor: occurs {text.count(anchor)}x in {lp}, not once")
         if r["status"] == "measured":
             if not r["revision"].strip() or not r["command"].strip():
                 raise BenchError(f"{key}: measured result needs non-empty revision and command")

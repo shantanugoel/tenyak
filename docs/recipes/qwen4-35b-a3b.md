@@ -13,7 +13,9 @@ Downloads (disk: ~60 GB FP8, ~120 GB BF16; optional DFlash2 ~0.74 GiB):
 
 ```bash
 pip install -U huggingface_hub
-hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir models/qwen4-35b-a3b-fp8
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir models/qwen4-35b-a3b-fp8   # Recommended FP8
+# or for the BF16 variant:
+# hf download Qwen/Qwen4-35B-A3B --local-dir models/qwen4-35b-a3b
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/dflash2
 ```
 
@@ -46,6 +48,7 @@ Trade-offs:
 Use when you need the unquantised checkpoint (67.7 GiB resident; same DFlash2 download optional):
 
 ```bash
+hf download Qwen/Qwen4-35B-A3B --local-dir models/qwen4-35b-a3b
 tools/gpu --exclusive ./target/release/tenyak-serve \
   --model models/qwen4-35b-a3b --slots 4 --max-len 327680 \
   --drafter auto --prefix-store-dir ~/.cache/tenyak/prefix-store --prefix-store-gb 128
@@ -56,14 +59,24 @@ Verified maxima: 4 × 320k with bf16 KV, or 4 × 576k with `--kv-cache-dtype fp8
 
 ## Quick check
 
+FP8 recommended configuration:
+
 ```bash
 ./target/release/tenyak-serve --model models/qwen4-35b-a3b-fp8 --slots 4 --max-len 524288 \
-  --drafter auto --print-options   # confirm slots/max_len/drafter/kv/prefix in the printed spec
+  --drafter auto --prefix-store-dir ~/.cache/tenyak/prefix-store --prefix-store-gb 128 \
+  --print-options   # confirm slots/max_len/drafter/kv/prefix in the printed spec
 curl -s localhost:8080/health | python3 -m json.tool
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0}'
 ```
 
-Tested 2026-12-22 on commit `3320f3dc` on a DGX Spark (GB10, CUDA 13): `--print-options` matched the recipe
-flags and a sample chat request returned a valid completion. Measured evidence is in `bench/results.json`;
+BF16 variant:
+
+```bash
+./target/release/tenyak-serve --model models/qwen4-35b-a3b --slots 4 --max-len 327680 \
+  --drafter auto --prefix-store-dir ~/.cache/tenyak/prefix-store --prefix-store-gb 128 \
+  --print-options
+```
+
+Tested 2026-12-22 on code at commit `9b9220ac` with the exact recommended flags (including `--prefix-store-gb 128`) on a DGX Spark (GB10, CUDA 13): the server became ready and a sample chat request returned HTTP 200. Measured evidence is in `bench/results.json`;
 published headline/TTFT sweeps are explicit gaps in `docs/bench/coverage.md` until re-measured.

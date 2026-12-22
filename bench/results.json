@@ -2215,7 +2215,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| bf16 | 512k (524,288) | 767864f4 | 116.56 | **10.83**"
     },
     "measured_label": "767864f4",
@@ -2243,7 +2243,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| fp8 | 1M (model max) | 767864f4 | 116.45 | **8.63**"
     },
     "measured_label": "767864f4",
@@ -2271,7 +2271,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
      "anchor": "| bf16 | 768k (786,432) | 116.42 | **16.01**"
     },
     "measured_label": "767864f4",
@@ -2299,7 +2299,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
      "anchor": "| fp8 (default) | 1M (model max) | 115.64 | **22.92**"
     },
     "measured_label": "767864f4",
@@ -2327,7 +2327,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| BF16 | bf16 | 320k (327,680) | 767864f4 | 116.34 | **9.56**"
     },
     "measured_label": "767864f4",
@@ -2355,7 +2355,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| BF16 | fp8 | 576k (589,824) | 767864f4 | 116.48 | **9.93**"
     },
     "measured_label": "767864f4",
@@ -2383,7 +2383,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"
     },
     "measured_label": "767864f4",
@@ -2411,7 +2411,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| FP8 | fp8 | 1M (model max) | 767864f4 | 116.56 | **20.91**"
     },
     "measured_label": "767864f4",
@@ -2439,7 +2439,7 @@
    "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/agent-edit-rs.ids --decode 128 --repeat 2",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| DSpark MTP | **42.0 tok/s** (23.8 ms/token) | **132.9 tok/s** (61.7 ms/step) |"
     },
     "measured_label": "v0.8.1",
@@ -2467,7 +2467,7 @@
    "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/agent-edit-rs.ids --decode 128 --repeat 2",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |"
     },
     "measured_label": "v0.8.1",
@@ -2495,7 +2495,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |"
     },
     "measured_label": "v0.8.1",
@@ -2523,7 +2523,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |"
     },
     "measured_label": "v0.8.1",
@@ -2551,7 +2551,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94**"
     },
     "measured_label": "96bff14",
@@ -2580,7 +2580,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/inkling-2-mini.md",
+     "path": "docs/archive/bench/inkling-2-mini.md",
      "anchor": "| fp8 | 1M (model max) | 103.7 / 18.0 | **11.13**"
     },
     "measured_label": "c2cb4621",
@@ -2608,7 +2608,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
      "anchor": "| bf16 | 768k (786,432) | 116.42 | **16.01** / long | dense | 554,128 / 381 |"
     },
     "measured_label": "767864f4",
@@ -2636,7 +2636,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
      "anchor": "| fp8 (default) | 1M (model max) | 115.64 | **22.92** / long | dense | 728,083 / 537 |"
     },
     "measured_label": "767864f4",
@@ -2664,7 +2664,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5"
     },
     "measured_label": "96bff14",
@@ -2692,7 +2692,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| BF16 | fp8 | 576k (589,824) | 99.9 / 21.8"
     },
     "measured_label": "96bff14",
@@ -2720,7 +2720,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"
     },
     "measured_label": "a32d9028",
@@ -2748,7 +2748,7 @@
    "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| FP8 | fp8 | 1M (model max) | 90.6 / 31.1"
     },
     "measured_label": "96bff14",
@@ -2776,7 +2776,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
      "anchor": "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |"
     },
     "measured_label": "a25146e5",
@@ -2804,7 +2804,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/nemochonk-nano-95b-a7b.md",
+     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
      "anchor": "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |"
     },
     "measured_label": "a25146e5",
@@ -2832,7 +2832,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
     },
     "measured_label": "v0.7.0",
@@ -2860,7 +2860,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
     },
     "measured_label": "v0.7.0",
@@ -2888,7 +2888,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
     },
     "measured_label": "v0.7.0",
@@ -2916,7 +2916,7 @@
    "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 8192,32000,65536",
    "provenance": {
     "legacy_source": {
-     "path": "docs/bench/qwen4-35b-a3b.md",
+     "path": "docs/archive/bench/qwen4-35b-a3b.md",
      "anchor": "| RAM prefix store, 6 convs on 4 slots, 4k / 8k / 32k / 64k | 0.30 / 0.33 / 0.36 / 0.36 | **0.22 / 0.23 / 0.26 / 0.27** | 0.9 / 1.7 / 6.5 / 13.3 |"
     },
     "measured_label": "v0.7.0",

@@ -42,12 +42,12 @@ Trade-offs:
 
 ```bash
 ./target/release/tenyak-serve --model models/inkling-2-mini --slots 4 --max-len 393216 \
-  --drafter auto --print-options
+  --drafter auto --prefix-store-dir ~/.cache/tenyak/prefix-store --prefix-store-gb 128 \
+  --print-options
 curl -s localhost:8080/health | python3 -m json.tool
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0}'
 ```
 
-Tested 2026-12-22 on commit `3320f3dc` on a DGX Spark (GB10, CUDA 13): `--print-options` matched the recipe
-flags and a sample chat request returned a valid completion. Published headline/TTFT sweeps remain explicit gaps
+Tested 2026-12-22 on code at commit `9b9220ac` with the exact recommended flags (including `--prefix-store-gb 128`) on a DGX Spark (GB10, CUDA 13): the server became ready and a sample chat request returned HTTP 200. Published headline/TTFT sweeps remain explicit gaps
 in `docs/bench/coverage.md`.
