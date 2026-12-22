@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{BufBacking, BufRow, BufTable};
 use tenyak_cuda::nemochonk::{self, ResidualRead, ResidualWrite};
-use tenyak_cuda::{ops, DeviceBuf};
+use tenyak_cuda::{ops, DeviceBuf, Event, Stream};
 use tenyak_model::config::ArchConfig;
 use tenyak_model::nemochonk::{NemoConfig as C, NemoFfn, NemoMixer};
 use tenyak_model::{ModelConfig, ModelStore};
@@ -435,6 +435,9 @@ pub struct NemoRunner {
     pub(crate) ws: Workspace,
     pub(crate) drafter: ActiveDrafter,
     pub(crate) coded: CodedState,
+    moe_stream: Stream,
+    moe_start_ev: Event,
+    moe_done_ev: Event,
     pub(crate) vision: Option<NemoVisionTower>,
     vision_config: Option<tenyak_model::NemoVisionConfig>,
     pub(crate) image_token_id: Option<u64>,
@@ -643,6 +646,12 @@ impl NemoRunner {
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
         }
+        let moe_stream = Stream::new_nonblocking()
+            .map_err(|e| format!("NemoChonk MoE side stream: CUDA error {e}"))?;
+        let moe_start_ev =
+            Event::new().map_err(|e| format!("NemoChonk MoE start event: CUDA error {e}"))?;
+        let moe_done_ev =
+            Event::new().map_err(|e| format!("NemoChonk MoE done event: CUDA error {e}"))?;
         Ok(Self {
             cfg: (**cfg).clone(),
             blocks,
@@ -653,6 +662,9 @@ impl NemoRunner {
             ws,
             drafter,
             coded,
+            moe_stream,
+            moe_start_ev,
+            moe_done_ev,
             expert_tables_ready: false,
             capture_stream_tail: false,
             last_rows: 0,
@@ -1168,106 +1180,167 @@ impl NemoRunner {
         let update = self.ws.update.as_ptr();
         let spec = &self.cfg.blocks[i];
         let block = &self.blocks[i];
-        self.mixer(rt, batch, i, bank)?;
-        self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
-        let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
-        if let Some((ffn_read, ffn_write)) = &block.ffn {
-            self.residual(rt, t, mixer_write, ffn_read, None, input)?;
-            self.cap(
-                rt,
-                &format!("block.{i}.streams_after_mixer"),
-                self.ws.streams.as_ptr(),
-                t * C::STREAMS * h,
+        let overlap_moe = batch.origin.is_none()
+            && matches!(spec.ffn, Some(NemoFfn::Moe))
+            && self.ws.moe.is_some()
+            && shortcut != input;
+        if overlap_moe {
+            let moe = self.ws.moe.as_ref().unwrap();
+            let weights = block.moe.as_ref().unwrap();
+            let table = block.expert_table.as_ref().unwrap();
+            let coded_input = self.coded.get(weights.input);
+            let coded_up = self.coded.get(weights.up).map(|cm| (rt.lt.as_ref(), cm));
+            self.moe_start_ev
+                .record(s)
+                .map_err(|e| format!("NemoChonk MoE start record: CUDA error {e}"))?;
+            self.moe_stream
+                .wait_event(&self.moe_start_ev)
+                .map_err(|e| format!("NemoChonk MoE stream wait: CUDA error {e}"))?;
+            let moe_res = moe.routed_decode(
+                &self.moe_stream,
+                &rt.store,
+                weights,
+                coded_input,
+                coded_up,
+                table,
+                shortcut,
+                t,
             );
-            self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
-            let extra = match spec.ffn.expect("FFN connection") {
-                NemoFfn::Dense(_) => ptr::null_mut(),
-                NemoFfn::Moe => {
-                    let moe = self.ws.moe.as_ref().unwrap();
-                    let weights = block.moe.as_ref().unwrap();
-                    let table = block.expert_table.as_ref().unwrap();
-                    if batch.origin.is_some() {
-                        moe.routed_prefill(s, &rt.lt, &rt.store, weights, table, shortcut, t)?;
-                    } else {
-                        let coded_input = self.coded.get(weights.input);
-                        let coded_up = self.coded.get(weights.up).map(|cm| (rt.lt.as_ref(), cm));
-                        moe.routed_decode(
-                            s,
-                            &rt.store,
-                            weights,
-                            coded_input,
-                            coded_up,
-                            table,
-                            shortcut,
-                            t,
-                        )?;
-                    }
-                    if !self.capture_stream_tail {
-                        rt.cap_f32(
-                            &format!("block.{i}.router_logits"),
-                            moe.router_logits.as_ptr(),
-                            t * self.cfg.experts,
-                        );
-                        rt.cap_i32(
-                            &format!("block.{i}.topk_ids"),
-                            moe.topk_ids.as_ptr(),
-                            t * self.cfg.expert_topk,
-                        );
-                        rt.cap_f32(
-                            &format!("block.{i}.topk_weights"),
-                            moe.topk_weights.as_ptr(),
-                            t * self.cfg.expert_topk,
-                        );
-                        self.cap(
-                            rt,
-                            &format!("block.{i}.routed_input"),
-                            moe.latent_in.as_ptr(),
-                            t * self.cfg.expert_latent,
-                        );
-                        rt.cap_f32(
-                            &format!("block.{i}.routed_weighted"),
-                            moe.latent_sum.as_ptr(),
-                            t * self.cfg.expert_latent,
-                        );
-                        self.cap(
-                            rt,
-                            &format!("block.{i}.routed_output"),
-                            moe.routed_out.as_ptr(),
-                            t * h,
-                        );
-                    }
-                    moe.routed_out.as_ptr()
-                }
-            };
-            let weights = block.ffn_w.as_ref().unwrap();
-            let ffn = self.ws.ffn.as_ref().unwrap();
-            if batch.origin.is_some() {
-                ffn.prefill(s, &rt.store, weights, input, update, t)?;
-            } else {
-                ffn.decode(s, &rt.store, weights, input, update, t)?;
+            let done_res = self
+                .moe_done_ev
+                .record(&self.moe_stream)
+                .map_err(|e| format!("NemoChonk MoE done record: CUDA error {e}"));
+            if let Err(e) = moe_res.and(done_res) {
+                let _ = self.moe_done_ev.record(&self.moe_stream);
+                let _ = s.wait_event(&self.moe_done_ev);
+                return Err(e);
             }
-            rt.gmark(Stage::Moe);
-            let capture = if extra.is_null() {
-                "mlp_output"
+        }
+        let main_res = (|| -> Result<(), String> {
+            self.mixer(rt, batch, i, bank)?;
+            self.cap(rt, &format!("block.{i}.mixer_out"), update, t * h);
+            let mixer_write = Some(block.mixer_write.launch(rt, update, ptr::null())?);
+            if let Some((ffn_read, ffn_write)) = &block.ffn {
+                self.residual(rt, t, mixer_write, ffn_read, None, input)?;
+                self.cap(
+                    rt,
+                    &format!("block.{i}.streams_after_mixer"),
+                    self.ws.streams.as_ptr(),
+                    t * C::STREAMS * h,
+                );
+                self.cap(rt, &format!("block.{i}.ffn_input"), input, t * h);
+                let extra = match spec.ffn.expect("FFN connection") {
+                    NemoFfn::Dense(_) => ptr::null_mut(),
+                    NemoFfn::Moe => {
+                        let moe = self.ws.moe.as_ref().unwrap();
+                        if !overlap_moe {
+                            let weights = block.moe.as_ref().unwrap();
+                            let table = block.expert_table.as_ref().unwrap();
+                            if batch.origin.is_some() {
+                                moe.routed_prefill(
+                                    s,
+                                    &rt.lt,
+                                    &rt.store,
+                                    weights,
+                                    table,
+                                    shortcut,
+                                    t,
+                                )?;
+                            } else {
+                                let coded_input = self.coded.get(weights.input);
+                                let coded_up =
+                                    self.coded.get(weights.up).map(|cm| (rt.lt.as_ref(), cm));
+                                moe.routed_decode(
+                                    s,
+                                    &rt.store,
+                                    weights,
+                                    coded_input,
+                                    coded_up,
+                                    table,
+                                    shortcut,
+                                    t,
+                                )?;
+                            }
+                        }
+                        moe.routed_out.as_ptr()
+                    }
+                };
+                let weights = block.ffn_w.as_ref().unwrap();
+                let ffn = self.ws.ffn.as_ref().unwrap();
+                if batch.origin.is_some() {
+                    ffn.prefill(s, &rt.store, weights, input, update, t)?;
+                } else {
+                    ffn.decode(s, &rt.store, weights, input, update, t)?;
+                }
+                if overlap_moe {
+                    s.wait_event(&self.moe_done_ev)
+                        .map_err(|e| format!("NemoChonk MoE join wait: CUDA error {e}"))?;
+                }
+                if matches!(spec.ffn, Some(NemoFfn::Moe)) && !self.capture_stream_tail {
+                    let moe = self.ws.moe.as_ref().unwrap();
+                    rt.cap_f32(
+                        &format!("block.{i}.router_logits"),
+                        moe.router_logits.as_ptr(),
+                        t * self.cfg.experts,
+                    );
+                    rt.cap_i32(
+                        &format!("block.{i}.topk_ids"),
+                        moe.topk_ids.as_ptr(),
+                        t * self.cfg.expert_topk,
+                    );
+                    rt.cap_f32(
+                        &format!("block.{i}.topk_weights"),
+                        moe.topk_weights.as_ptr(),
+                        t * self.cfg.expert_topk,
+                    );
+                    self.cap(
+                        rt,
+                        &format!("block.{i}.routed_input"),
+                        moe.latent_in.as_ptr(),
+                        t * self.cfg.expert_latent,
+                    );
+                    rt.cap_f32(
+                        &format!("block.{i}.routed_weighted"),
+                        moe.latent_sum.as_ptr(),
+                        t * self.cfg.expert_latent,
+                    );
+                    self.cap(
+                        rt,
+                        &format!("block.{i}.routed_output"),
+                        moe.routed_out.as_ptr(),
+                        t * h,
+                    );
+                }
+                rt.gmark(Stage::Moe);
+                let capture = if extra.is_null() {
+                    "mlp_output"
+                } else {
+                    "shared_output"
+                };
+                self.cap(rt, &format!("block.{i}.{capture}"), update, t * h);
+                self.next_reads(rt, batch, i + 1, Some(ffn_write.launch(rt, update, extra)?))?;
+                self.cap(
+                    rt,
+                    &format!("block.{i}.streams_after_ffn"),
+                    self.ws.streams.as_ptr(),
+                    t * C::STREAMS * h,
+                );
             } else {
-                "shared_output"
-            };
-            self.cap(rt, &format!("block.{i}.{capture}"), update, t * h);
-            self.next_reads(rt, batch, i + 1, Some(ffn_write.launch(rt, update, extra)?))?;
-            self.cap(
-                rt,
-                &format!("block.{i}.streams_after_ffn"),
-                self.ws.streams.as_ptr(),
-                t * C::STREAMS * h,
-            );
-        } else {
-            self.next_reads(rt, batch, i + 1, mixer_write)?;
-            self.cap(
-                rt,
-                &format!("block.{i}.streams_after_mixer"),
-                self.ws.streams.as_ptr(),
-                t * C::STREAMS * h,
-            );
+                self.next_reads(rt, batch, i + 1, mixer_write)?;
+                self.cap(
+                    rt,
+                    &format!("block.{i}.streams_after_mixer"),
+                    self.ws.streams.as_ptr(),
+                    t * C::STREAMS * h,
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = main_res {
+            if overlap_moe {
+                let _ = s.wait_event(&self.moe_done_ev);
+            }
+            return Err(e);
         }
         Ok(())
     }
