@@ -795,6 +795,98 @@ fn main() {
         }
     }
 
+    // ---- multi-speculation concurrency gate (#147) ---------------------
+    // With 17 sequences, only the <=12 drain tail is in the row-invariant
+    // multi-spec range with four spare rows.  Crossing 16->13->12->1 must
+    // resume speculation and keep MTP state synchronized (spec == plain).
+    // With a prefill in flight, the decode-only dispatch must speculate with
+    // 12 decoders and not with 13.
+    if !dry && !spec_only {
+        let e = checkkit::build(checkkit::options(model_dir, 64, 17, 64, 17)).expect("engine");
+        let caps = e.drafter_caps();
+        if caps.max_k == 0 {
+            println!("multi-spec concurrency gate: the checkpoint has no drafter, skipped");
+        } else {
+            let mut eng = Some(e);
+            let mut run_drain = |spec: bool| -> (Vec<Vec<u32>>, u64, u64, bool, bool) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), 64, 64).expect("scheduler");
+                sc.set_speculative(spec as usize);
+                let ps: Vec<Vec<u32>> = (0..17).map(|i| prompt(40 + i, 2, vocab)).collect();
+                let ids: Vec<u64> = ps.iter().enumerate().map(|(i, p)| sc.submit(p.clone(), 20 - i)).collect();
+                let (mut lo, mut hi, mut saw12, mut saw1) = (0u64, 0u64, false, false);
+                while !sc.is_idle() {
+                    let before = sc.spec_stats().0;
+                    let live = sc.running();
+                    sc.step().expect("drain step");
+                    let ds = sc.spec_stats().0 - before;
+                    if live <= 12 {
+                        saw12 = true;
+                        lo += ds;
+                    } else {
+                        hi += ds;
+                    }
+                    if live == 1 {
+                        saw1 = true;
+                    }
+                }
+                let done = sc.take_finished();
+                let outs = ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+                eng = Some(sc.into_engine());
+                (outs, lo, hi, saw12, saw1)
+            };
+            let (want, _, _, _, _) = run_drain(false);
+            let (got, lo, hi, saw12, saw1) = run_drain(true);
+            if got != want || lo == 0 || hi != 0 || !saw12 || !saw1 {
+                ok = false;
+                println!(
+                    "FAIL multi-spec drain gate: lo_steps={lo} hi_steps={hi} saw_live12={saw12} saw_live1={saw1} tokens_equal={}",
+                    got == want
+                );
+            } else {
+                println!("multi-spec concurrency gate: drain 16->13->12->1 resumes speculation (lo={lo}, hi={hi}) and equals plain decoding");
+            }
+
+            let mut run_side = |decoders: usize| -> (u64, u64) {
+                std::env::set_var("TENYAK_DECODE_STEPS", "1");
+                let mut sc = Scheduler::new(eng.take().unwrap(), 32, 4).expect("scheduler");
+                sc.set_speculative(1);
+                for i in 0..decoders {
+                    sc.submit(prompt(70 + i, 2, vocab), 24);
+                }
+                let long = sc.submit(prompt(60, 24, vocab), 1);
+                let (mut decode_only, mut spec) = (0u64, 0u64);
+                let mut prefilling = true;
+                while !sc.is_idle() {
+                    let before = sc.spec_stats().0;
+                    let r = sc.step().expect("mixed step");
+                    if prefilling && r.decoding > 0 && r.prefilling == 0 {
+                        decode_only += 1;
+                        spec += sc.spec_stats().0 - before;
+                    }
+                    if prefilling && r.emitted.iter().any(|(id, _)| *id == long) {
+                        prefilling = false;
+                    }
+                }
+                eng = Some(sc.into_engine());
+                std::env::remove_var("TENYAK_DECODE_STEPS");
+                (spec, decode_only)
+            };
+            let (s12, d12) = run_side(12);
+            let (s13, d13) = run_side(13);
+            if s12 == 0 || d12 == 0 || s13 != 0 {
+                ok = false;
+                println!(
+                    "FAIL multi-spec alongside prefill gate: 12 decoders spec={s12} decode_only={d12}; 13 decoders spec={s13} decode_only={d13}"
+                );
+            } else {
+                println!(
+                    "multi-spec concurrency gate: alongside prefill, 12 decoders speculate ({s12} steps) and 13 do not ({s13} steps)"
+                );
+            }
+            drop(eng);
+        }
+    }
+
     // ---- error paths ---------------------------------------------------
     let engine = checkkit::build(checkkit::options(model_dir, row_budget, slots, max_len, slots)).expect("engine");
     if Scheduler::new(engine, row_budget + 1, prefill_chunk).is_ok() {

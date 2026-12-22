@@ -83,6 +83,18 @@ pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
 pub const SPEC_MAX_ROWS: usize = crate::ROW_INVARIANT_MAX_T;
 const _: () = assert!(SPEC_MAX_ROWS <= crate::arch::inkling2::dspark::SWA_RING_SLACK);
 
+/// Multi-sequence verification needs at least this many spare rows beyond one
+/// per sequence.  With one or two spare rows the draft/sync and verified-row
+/// cost exceeds the expected accepted tokens (measured on Qwen4 BF16, #147);
+/// the planner may still allocate fewer than this capacity.
+pub(super) const MULTI_SPEC_MIN_DRAFT_ROWS: usize = 4;
+
+/// Whether a verify over `n` sequences fits `cap` rows with enough spare
+/// draft capacity to pay for multi-sequence speculation.
+pub(super) fn spec_multi_fits(n: usize, cap: usize) -> bool {
+    n >= 2 && cap.saturating_sub(n) >= MULTI_SPEC_MIN_DRAFT_ROWS
+}
+
 /// Longest draft a speculative step may use; the engine must keep
 /// `SPEC_MAX_K + 1` logits rows for it.
 pub const SPEC_MAX_K: usize = 7;
@@ -691,6 +703,26 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_sequence_speculation_needs_four_spare_rows() {
+        for n in [0, 1] {
+            assert!(!spec_multi_fits(n, 16));
+        }
+        for n in [2, 12] {
+            assert!(spec_multi_fits(n, 16), "n={n}");
+        }
+        for n in [13, 15, 16, 17] {
+            assert!(!spec_multi_fits(n, 16), "n={n}");
+        }
+        assert!(spec_multi_fits(2, 6));
+        assert!(!spec_multi_fits(2, 5));
+        assert!(!spec_multi_fits(8, 10));
+        assert!(spec_multi_fits(8, 12));
+        assert!(!spec_multi_fits(12, 14));
+        assert!(spec_multi_fits(12, 16));
+        assert!(!spec_multi_fits(20, 16));
+    }
 
     #[test]
     fn the_default_dflash_block_needs_its_logits_rows() {
