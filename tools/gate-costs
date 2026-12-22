@@ -46,7 +46,65 @@ def entry_for(reg, stage, name):
     for e in reg:
         if e.get("stage") == stage and any(re.fullmatch(p, name) for p in e.get("match", [])):
             return e["id"]
+    ids = {e["id"] for e in reg}
+    # direct entries whose step labels are not report-row names
+    if stage == "unit":
+        if name.startswith(("quiet", "knob", "maxctx")):
+            return "unit.tools" if "unit.tools" in ids else None
+        if name.startswith("doc references"):
+            return "docs.references" if "docs.references" in ids else None
+        return "unit.core" if "unit.core" in ids else None
+    if stage == "build":
+        return "build.cargo" if "build.cargo" in ids else None
+    if stage == "perf":
+        if name.startswith("mixed"):
+            return "serve.perf" if "serve.perf" in ids else None
+        if name.startswith(("ctxbench", "cold", "warm", "coldcache")):
+            pid = "nemochonk" if "nemochonk" in name else "inkling" if "inkling" in name else \
+                  "qwen_fp8" if "fp8" in name else "qwen_bf16"
+            cid = f"perf.{pid}"
+            return cid if cid in ids else None
+    if stage == "correct":
+        if name.startswith(("nllcheck", "multibench")):
+            return "correct.qwen.kv" if "correct.qwen.kv" in ids else None
+        if name.startswith(("vision", "mmcheck")):
+            return "correct.qwen.vision" if "correct.qwen.vision" in ids else None
+        if name.startswith(("schedcheck", "structcheck", "logprobcheck")):
+            return "correct.qwen.spec" if "correct.qwen.spec" in ids else None
+        if name.startswith(("prefixcheck", "forkcheck")):
+            return "correct.qwen.prefix" if "correct.qwen.prefix" in ids else None
+        return "correct.qwen.arch" if "correct.qwen.arch" in ids else None
+    if stage == "exact":
+        return "exact.qwen" if "exact.qwen" in ids else None
+    if stage == "fp8":
+        return "fp8.checkpoint" if "fp8.checkpoint" in ids else None
+    if stage == "inkling":
+        if name.startswith(("plain", "dspark", "multibench")):
+            return "inkling.exact" if "inkling.exact" in ids else None
+        if name.startswith(("nllcheck", "decode experts")):
+            return "inkling.kv" if "inkling.kv" in ids else None
+        if name.startswith(("inkling store", "inkling GPU")):
+            return "inkling.cargo" if "inkling.cargo" in ids else None
+        if name.startswith(("prefixcheck", "forkcheck")):
+            return "inkling.prefix" if "inkling.prefix" in ids else None
+        return "inkling.correct" if "inkling.correct" in ids else None
+    if stage == "nemochonk":
+        if name.startswith(("plain", "mtp", "multibench")):
+            return "nemochonk.exact" if "nemochonk.exact" in ids else None
+        if name.startswith(("prefixcheck", "forkcheck", "schedcheck", "serve_e2e")):
+            return "nemochonk.long" if "nemochonk.long" in ids else None
+        return "nemochonk.correct" if "nemochonk.correct" in ids else None
+    if stage == "cpu":
+        return "cpu.grammar" if name.startswith("grammarcheck") else "cpu.media"
     return None
+
+
+def grouped_rows(d):
+    out = {}
+    for c in d.get("checks", []):
+        if isinstance(c, (list, tuple)) and len(c) >= 2:
+            out.setdefault(c[0], []).append(c[1])
+    return {k: sorted(set(v)) for k, v in sorted(out.items())}
 
 
 def summarize(d, path="", root=ROOT):
@@ -73,6 +131,7 @@ def summarize(d, path="", root=ROOT):
                       for k, v in sorted(steps.items(), key=lambda kv: (-kv[1], kv[0]))[:50]],
         "steps_s": dict(sorted((k, round(v, 1)) for k, v in steps.items())),
         "entry_times_s": dict(sorted((k, round(v, 1)) for k, v in entries.items())),
+        "check_rows": grouped_rows(d),
         "duplicate_names_across_stages": [{"name": n, "stages": st} for n, st in duplicates],
         "check_count": len(d.get("checks", [])),
         "step_count": len(d["steps"]),

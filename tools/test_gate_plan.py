@@ -94,6 +94,31 @@ class GatePlanTest(unittest.TestCase):
         self.assertTrue(p["within_budget"])
         self.assertTrue(all(c["reason"] for c in p["checks"]))
 
+    def test_golden_ownership_follows_model(self):
+        p = self.plans(["tools/oracle/goldens/tiny-inkling2-bf16-w4a4/forward.safetensors"])
+        ids = {c["id"] for c in p["checks"]}
+        self.assertIn("fast.inkling", ids)
+        self.assertNotIn("fast.qwen", ids)
+        p2 = self.plans(["tools/oracle/goldens/tiny-bf16/forward.safetensors"])
+        self.assertIn("fast.qwen", {c["id"] for c in p2["checks"]})
+        self.assertNotIn("fast.inkling", {c["id"] for c in p2["checks"]})
+
+    def test_tooling_plan_selects_build_and_measured_costs_feed_feasibility(self):
+        p = self.plans(["tools/release"])
+        self.assertIn("build.cargo", {c["id"] for c in p["checks"]})
+        q = self.plans(["crates/tenyak-engine/src/arch/qwen4/runner.rs"])
+        perf = next(c for c in q["checks"] if c["id"] == "perf.qwen_bf16")
+        self.assertIsNotNone(perf["measured_s"])
+        self.assertEqual(perf["estimate_s"], perf["measured_s"])
+        self.assertTrue(q["within_budget"])
+
+    def test_over_budget_pr_refuses_before_running(self):
+        cmd = [sys.executable, os.path.join(REAL_ROOT, "tools", "gate"), "pr",
+               "--paths", "kernels/ty_common.cuh", "--run"]
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=REAL_ROOT)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("refusing to execute", r.stderr)
+
     def test_shared_kernel_plan_escalates_all_models_and_sanitizer(self):
         p = self.plans(["crates/tenyak-engine/src/scheduler/mod.rs"])
         ids = [c["id"] for c in p["checks"]]

@@ -2010,6 +2010,25 @@ class Gate:
             return True
         return any(re.fullmatch(p, name) for p in pats)
 
+    def _evidence_inventory(self):
+        if not hasattr(self, "_inventory_cache"):
+            self._inventory_cache = None
+        if self._inventory_cache is None:
+            rows, metrics = {}, []
+            cost = os.path.join(ROOT, "bench", "check-costs.json")
+            try:
+                with open(cost, encoding="utf-8") as f:
+                    rows = json.load(f).get("check_rows", {})
+            except (OSError, ValueError):
+                rows = {}
+            try:
+                with open(os.path.join(ROOT, "bench", "baseline.json"), encoding="utf-8") as f:
+                    metrics = list(json.load(f).get("metrics", {}))
+            except (OSError, ValueError):
+                metrics = []
+            self._inventory_cache = (rows, metrics)
+        return self._inventory_cache
+
     def _registry_entries(self):
         if self._registry_cache is None:
             try:
@@ -3345,10 +3364,19 @@ class Gate:
                         self.check(stage, f"plain {s} vs reference", False,
                                    f"no saved reference {ref}; a non-default environment does not record one")
                     else:
-                        same = exists and all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read()
-                                              for f in os.listdir(ref))
+                        out_files = sorted(os.listdir(plain_dir)) if os.path.isdir(plain_dir) else []
+                        ref_files = sorted(os.listdir(ref)) if exists else []
+                        missing_files = sorted(set(out_files) - set(ref_files))
+                        extra_files = sorted(set(ref_files) - set(out_files))
+                        same = (exists and bool(out_files) and not missing_files and not extra_files and
+                                all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read()
+                                    for f in out_files))
                         ok, overwrite, detail = reference_action(exists, same, self.args.update_baseline,
                                                                  self.args.allow_drift)
+                        if exists and not same and (missing_files or extra_files or not out_files):
+                            detail = ("reference file set differs: " +
+                                      (f"missing {', '.join(missing_files)}" if missing_files else
+                                       f"extra {', '.join(extra_files)}" if extra_files else "no output files"))
                         self.check(stage, f"plain {s} vs reference", ok, detail)
                         if ok and overwrite and not self.plan_meta:
                             shutil.rmtree(ref, ignore_errors=True)
@@ -4059,7 +4087,11 @@ class Gate:
             # themselves: no workspace build, so a lease-less unit run does not relink
             # the binaries another checkout's gate may be executing.
             plan_no_build = bool(self.plan_meta) and bool(self.plan_meta.get("no_build"))
-            if not a.no_build and not plan_no_build and self.stages != ["unit"]:
+            plan_build = bool(self.plan_meta) and any(
+                c.get("id") == "build.cargo" or c.get("stage") == "build"
+                for c in self.plan_meta.get("checks", []))
+            need_build = plan_build if self.plan_meta else self.stages != ["unit"]
+            if not a.no_build and not plan_no_build and need_build:
                 self.cur_stage = "build"
                 rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
                 self.check("build", "cargo build --release", rc == 0,
@@ -4199,19 +4231,33 @@ class Gate:
         scope = None
         if self.plan_meta:
             scope = dict(self.plan_meta)
-            completed, missing = [], []
+            inventory_rows, inventory_metrics = self._evidence_inventory()
+            completed, missing_details = [], []
             for c in scope.get("checks", []):
-                if c.get("stage") == "perf" and c.get("metrics"):
-                    ev = any(re.fullmatch(p, k) for p in c["metrics"] for k in self.metrics)
+                st = c.get("stage")
+                missing = []
+                if st == "perf" and c.get("metrics"):
+                    expected = [k for k in inventory_metrics
+                                if any(re.fullmatch(p, k) for p in c["metrics"])]
+                    missing = [f"metric {k}" for k in expected if k not in self.metrics]
+                if c.get("rows"):
+                    inv = inventory_rows.get(st)
+                    if inv is not None:
+                        expected_rows = [n for n in inv
+                                         if any(re.fullmatch(p, n) for p in c["rows"])]
+                    else:
+                        expected_rows = [p for p in c["rows"]
+                                         if not any(ch in p for ch in ".*?[](){}|\\^$+")]
+                    executed = {n for stage, n, _, _ in self.checks if stage == st}
+                    missing += [f"{st} row {n}" for n in expected_rows if n not in executed]
+                if missing:
+                    missing_details.append((c.get("id"), st, ", ".join(missing[:4])))
                 else:
-                    ev = any(st == c.get("stage") and any(re.fullmatch(p, n) for p in c.get("rows", []))
-                             for st, n, _, _ in self.checks)
-                (completed if ev else missing).append(c.get("id"))
-            for cid in missing:
-                st = next((c.get("stage") for c in scope.get("checks", []) if c.get("id") == cid), "plan")
-                self.check(st, f"plan evidence missing: {cid}", False, "no selected check or metric ran")
+                    completed.append(c.get("id"))
+            for cid, st, detail in missing_details:
+                self.check(st or "plan", f"plan evidence missing: {cid}", False, detail[:110])
             scope["completed"] = completed
-            scope["complete"] = bool(scope.get("complete")) and not missing
+            scope["complete"] = bool(scope.get("complete")) and not missing_details
         # a held step whose rows do not look at rc must still fail the run
         ok = all(c[2] for c in self.checks) and not self.holder_failed
         internal = env_str(self.env_internal) or "none"
@@ -4375,6 +4421,7 @@ def _plan_cli(verb, argv):
     ap.add_argument("--tier", choices=("pr", "full"), default="pr")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--run", action="store_true", help="execute the plan")
+    ap.add_argument("--escalate", action="store_true", help="run an over-budget plan (maintainer-approved)")
     ap.add_argument("--plan-only", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if verb == "pr" and not a.diff and not a.paths:
@@ -4389,6 +4436,11 @@ def _plan_cli(verb, argv):
     run = a.run or (verb == "pr" and not a.plan_only)
     if not run:
         return 0 if plan["within_budget"] else 1
+    if not plan["within_budget"] and not a.escalate:
+        print(f"gate {verb}: plan exceeds budget ({plan['estimate_s']:.0f} s > {plan['budget_s']} s); "
+              "refusing to execute. Request the full gate, narrow the change, or pass --escalate.",
+              file=sys.stderr)
+        return 3
     plan["no_build"] = all(c["id"].startswith("docs.") for c in plan["checks"])
     stages = []
     for c in plan["checks"]:

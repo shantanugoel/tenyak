@@ -191,6 +191,29 @@ def check_gate_report(root, gate_run):
         missing_ids = sorted(expected - completed)
         if missing_ids:
             raise Refuse(f"{rel}: planned full run is missing completed check id(s): {', '.join(missing_ids[:8])}")
+        # Verify the report's actual rows and metrics, not only the declared IDs.
+        try:
+            with open(os.path.join(root, "bench", "check-costs.json"), encoding="utf-8") as f:
+                inventory = json.load(f).get("check_rows", {})
+            with open(os.path.join(root, "bench", "baseline.json"), encoding="utf-8") as f:
+                baseline_keys = list(json.load(f).get("metrics", {}))
+        except (OSError, ValueError) as x:
+            raise Refuse(f"bench/check-costs.json or bench/baseline.json: {x}") from None
+        check_rows = {(c[0], c[1]) for c in report.get("checks", []) if isinstance(c, (list, tuple)) and len(c) >= 2}
+        metric_keys = set(report.get("metrics", {}))
+        missing_ev = []
+        for c in checks:
+            if c.get("id") not in completed:
+                continue
+            if c.get("stage") == "perf" and c.get("metrics"):
+                for k in baseline_keys:
+                    if any(re.fullmatch(p, k) for p in c["metrics"]) and k not in metric_keys:
+                        missing_ev.append(f"{c['id']}:{k}")
+            for n in inventory.get(c.get("stage"), []):
+                if any(re.fullmatch(p, n) for p in c.get("match", [])) and (c["stage"], n) not in check_rows:
+                    missing_ev.append(f"{c['id']}:{n}")
+        if missing_ev:
+            raise Refuse(f"{rel}: planned full run is missing evidence: {', '.join(missing_ev[:8])}")
     metrics = report.get("metrics")
     if not isinstance(metrics, dict):
         raise Refuse(f"{rel}: metrics is missing or not an object")

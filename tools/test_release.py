@@ -53,7 +53,8 @@ class ReleaseTest(unittest.TestCase):
 
     def make_tree(self, name="root"):
         root = os.path.join(self.tmp, name)
-        for rel in ("bench/models.toml", "bench/baseline.json", "bench/headlines.toml", "bench/checks.toml"):
+        for rel in ("bench/models.toml", "bench/baseline.json", "bench/headlines.toml", "bench/checks.toml",
+                    "bench/check-costs.json"):
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             shutil.copy2(os.path.join(REAL_ROOT, rel), os.path.join(root, rel))
         os.makedirs(os.path.join(root, "tools"), exist_ok=True)
@@ -252,6 +253,12 @@ class ReleaseTest(unittest.TestCase):
         def incomplete_plan_ids(r):
             r["scope"] = {"tier": "full", "complete": True, "completed": ["fast.qwen"]}
 
+        def incomplete_plan_evidence(r):
+            with open(os.path.join(REAL_ROOT, "bench/checks.toml"), "rb") as f:
+                checks = tomllib.load(f).get("check", [])
+            ids = [c["id"] for c in checks if c.get("tier") not in ("manual", "retired")]
+            r["scope"] = {"tier": "full", "complete": True, "completed": ids}
+
         cases.append(("dirty run", dirty, "dirty"))
         cases.append(("non-default env", nondefault, "nondefault"))
         cases.append(("missing stage", missing_stage, "missing stage"))
@@ -259,6 +266,7 @@ class ReleaseTest(unittest.TestCase):
         cases.append(("no perf verdict", no_perf_verdict, "perf, all metrics"))
         cases.append(("partial plan", partial_plan, "partial planned run"))
         cases.append(("incomplete planned ids", incomplete_plan_ids, "missing completed check id"))
+        cases.append(("incomplete planned evidence", incomplete_plan_evidence, "missing evidence"))
         for name, mutate, needle in cases:
             with self.subTest(name):
                 root = self.make_tree(name.replace(" ", "_"))

@@ -201,7 +201,7 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
             extra_ids = (
                 "fast.shared", "fast.qwen", "fast.inkling", "fast.nemochonk",
                 "sanitize.pr_smoke", "sanitize.sched",
-                "correct.qwen.arch", "correct.qwen.kv", "serve.correct",
+                "correct.qwen.arch", "correct.qwen.kv", "correct.qwen.kvpool", "serve.correct", "serve.perf",
                 "inkling.correct", "nemochonk.correct",
                 "exact.qwen", "inkling.exact", "nemochonk.exact", "fp8.checkpoint",
                 "perf.qwen_bf16", "perf.qwen_fp8", "perf.inkling", "perf.nemochonk",
@@ -226,14 +226,28 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         selected_rows[st] = list(dict.fromkeys(selected_rows[st]))
     selected_metrics = sorted(set(selected_metrics))
 
+    measured = {}
+    if reg.get("costs_file"):
+        try:
+            with open(os.path.join(root, reg["costs_file"]), encoding="utf-8") as f:
+                costs = json.load(f)
+            measured = costs.get("entry_times_s", {})
+        except (OSError, ValueError):
+            measured = {}
     affected_models = sorted({m for e in chosen for m in e["models"]})
     gpu = any(e["gpu"] for e in chosen)
     mem_gib = max([e["mem_gib"] for e in chosen] or [0])
     # `fast` runs its items in parallel lanes, so its slice estimate is the slowest
     # lane; the other stages run their selected entries serially.
     stage_estimates = {}
+    estimates = {}
     for e in chosen:
-        st, v = e["stage"], float(e["estimate_s"])
+        m = measured.get(e["id"])
+        st = e["stage"]
+        # `fast` step totals overlap across parallel lanes; use its calibrated lane
+        # estimate for feasibility while still reporting measured_s.
+        v = float(m) if m is not None and st != "fast" else float(e["estimate_s"])
+        estimates[e["id"]] = v
         if st == "fast":
             stage_estimates[st] = max(stage_estimates.get(st, 0.0), v)
         else:
@@ -246,14 +260,6 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
     shared = bool(shared_hits) or any(e["tier"] == "full" and e["gpu"] for e in chosen)
     budgets = reg["policy"]["budgets_s"]
     budget = budgets.get("full" if tier == "full" else ("shared_kernel" if shared else "pr"), 900)
-    measured = {}
-    if reg.get("costs_file"):
-        try:
-            with open(os.path.join(root, reg["costs_file"]), encoding="utf-8") as f:
-                costs = json.load(f)
-            measured = costs.get("entry_times_s", {})
-        except (OSError, ValueError):
-            measured = {}
     complete = tier == "full"
     return {
         "base": base,
@@ -263,7 +269,9 @@ def build_plan(root=ROOT, paths=(), base=None, tier="pr", registry=None, diff=Fa
         "unknown_paths": unknown,
         "checks": [{
             "id": e["id"], "title": e["title"], "stage": e["stage"], "tier": e["tier"],
-            "gpu": e["gpu"], "mem_gib": e["mem_gib"], "estimate_s": e["estimate_s"],
+            "gpu": e["gpu"], "mem_gib": e["mem_gib"],
+            "estimate_s": round(estimates.get(e["id"], e["estimate_s"]), 1),
+            "registry_estimate_s": e["estimate_s"],
             "measured_s": measured.get(e["id"]),
             "models": e["models"], "rows": e["match"], "metrics": e["metrics"],
             "prereqs": e["prereqs"], "reason": reasons.get(e["id"], ""),
