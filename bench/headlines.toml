@@ -84,7 +84,8 @@ set = "1x"
 metric = "multi_1x_dflash_tps"
 set = "1x"
 [rows.decode_1x.cells.inkling]
-nongate = "inkling_chat_1x_dspark_tps"
+metric = "inkling_multi_1x_dspark_tps"
+set = "1x"
 [rows.decode_1x.cells.nemochonk]
 metric = "nemochonk_multi_1x_mtp_tps"
 set = "1x"
@@ -103,7 +104,8 @@ set = "4x"
 metric = "multi_4x_dflash_tps"
 set = "4x"
 [rows.decode_4x.cells.inkling]
-nongate = "inkling_chat_4x_dspark_tps"
+metric = "inkling_multi_4x_dspark_tps"
+set = "4x"
 [rows.decode_4x.cells.nemochonk]
 metric = "nemochonk_multi_4x_mtp_tps"
 set = "4x"
@@ -168,27 +170,27 @@ display = "1M"
 
 [nongate.headroom_qwen_fp8_bf16]
 result = "nongate.headroom_qwen_fp8_bf16"
-display = "13.0"
+display = "13.3"
 
 [nongate.headroom_qwen_fp8_fp8]
 result = "nongate.headroom_qwen_fp8_fp8"
-display = "20.9"
+display = "20.7"
 
 [nongate.headroom_qwen_bf16_bf16]
 result = "nongate.headroom_qwen_bf16_bf16"
-display = "9.6"
+display = "9.9"
 
 [nongate.headroom_qwen_bf16_fp8]
 result = "nongate.headroom_qwen_bf16_fp8"
-display = "9.9"
+display = "9.6"
 
 [nongate.headroom_inkling_bf16]
 result = "nongate.headroom_inkling_bf16"
-display = "10.8"
+display = "10.7"
 
 [nongate.headroom_inkling_fp8]
 result = "nongate.headroom_inkling_fp8"
-display = "8.6"
+display = "8.4"
 
 [nongate.qwen_ttft_fp8_cached]
 result = "nongate.qwen_ttft_fp8_cached"
@@ -196,7 +198,7 @@ display = "0.21"
 
 [nongate.qwen_ttft_fp8_cold]
 result = "nongate.qwen_ttft_fp8_cold"
-display = "13.3"
+display = "13.1"
 
 [nongate.qwen_ttft_bf16_cached]
 result = "nongate.qwen_ttft_bf16_cached"
@@ -204,25 +206,15 @@ display = "0.30"
 
 [nongate.qwen_ttft_bf16_cold]
 result = "nongate.qwen_ttft_bf16_cold"
-display = "13.4"
+display = "12.8"
 
 [nongate.inkling_ttft_cached]
 result = "nongate.inkling_ttft_cached"
-display = "0.47"
+display = "0.32"
 
 [nongate.inkling_ttft_cold]
 result = "nongate.inkling_ttft_cold"
-display = "29.6"
-
-[nongate.inkling_chat_1x_dspark_tps]
-result = "nongate.inkling_chat_1x_dspark_tps"
-display = "42.0"
-prompt_set = "32-token chat"
-
-[nongate.inkling_chat_4x_dspark_tps]
-result = "nongate.inkling_chat_4x_dspark_tps"
-display = "132.9"
-prompt_set = "32-token chat"
+display = "23.7"
 
 [nongate.max_context_nemochonk_bf16]
 result = "nongate.max_context_nemochonk_bf16"
@@ -234,15 +226,15 @@ display = "1M"
 
 [nongate.headroom_nemochonk_bf16]
 result = "nongate.headroom_nemochonk_bf16"
-display = "16.0"
+display = "15.0"
 
 [nongate.headroom_nemochonk_fp8]
 result = "nongate.headroom_nemochonk_fp8"
-display = "22.9"
+display = "22.4"
 
 [nongate.nemochonk_ttft_cached]
 result = "nongate.nemochonk_ttft_cached"
-display = "0.31"
+display = "0.30"
 
 [nongate.nemochonk_ttft_cold]
 result = "nongate.nemochonk_ttft_cold"

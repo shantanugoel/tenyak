@@ -41,7 +41,7 @@ BUDGETS = {
     "docs/bench/qwen4-35b-a3b.md": 100,
     "docs/bench/inkling-2-mini.md": 80,
     "docs/bench/nemochonk-nano-95b-a7b.md": 80,
-    "docs/bench/current.md": 120,
+    "docs/bench/current.md": 130,
     "docs/bench/coverage.md": 320,
     "docs/bench/audit.md": 160,
     "docs/recipes/README.md": 80,

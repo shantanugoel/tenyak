@@ -30,7 +30,7 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertEqual(bw.check(REAL_ROOT), 0)
         cov = json.load(open(os.path.join(REAL_ROOT, "bench/coverage.json")))
         cells = cov["cells"]
-        self.assertEqual(cells["qwen_bf16|published|max_context|max|4"]["status"], "historical")
+        self.assertEqual(cells["qwen_bf16|published|max_context|max|4"]["status"], "measured")
         self.assertEqual(cells["qwen_bf16|regression|long_context|1m|1"]["status"], "unsupported")
         self.assertEqual(cells["qwen_bf16|published|short_chat|short|1"]["status"], "not measured")
         self.assertIn("3-run", cells["qwen_bf16|published|short_chat|short|1"]["reason"])
@@ -64,9 +64,9 @@ class BenchWorkloadsTest(unittest.TestCase):
         self.assertEqual(res["baseline.decode_8k_ms"]["mode"], "regression")
         self.assertEqual(res["nongate.max_context_qwen_fp8_fp8"]["mode"], "published")
         self.assertEqual(res["baseline.multi_4x_dflash_tps"]["mode"], "regression")
-        self.assertEqual(res["baseline.decode_8k_ms"]["workload"], "legacy_synthetic_context")
-        self.assertEqual(res["baseline.decode_8k_ms"]["status"], "historical")
-        self.assertEqual(res["nongate.max_context_qwen_fp8_fp8"]["status"], "historical")
+        self.assertEqual(res["baseline.decode_8k_ms"]["workload"], "long_context")
+        self.assertEqual(res["baseline.decode_8k_ms"]["status"], "measured")
+        self.assertEqual(res["nongate.max_context_qwen_fp8_fp8"]["status"], "measured")
         self.assertNotIn("<", res["baseline.multi_4x_dflash_tps"]["command"])
         self.assertIn("--drafter dflash2", res["baseline.multi_4x_dflash_tps"]["command"])
         self.assertIn("--spec-k 0", res["baseline.multi_4x_plain_tps"]["command"])
@@ -80,9 +80,13 @@ class BenchWorkloadsTest(unittest.TestCase):
         headlines = bw.load_toml(REAL_ROOT, "bench/headlines.toml")
         doc = bw.load_json(REAL_ROOT, "bench/results.json")
         r = doc["results"]["nongate.max_context_qwen_fp8_fp8"]
+        # use a throughput workload for the 3-run rule; capacity (max_context) is one run
+        r["workload"] = "short_chat"
+        r["length"] = "short"
         r["status"] = "measured"
         r["value"] = 1048576
         r["runs"] = 1
+        r["provenance"] = {"note": "test"}
         workloads = bw.validate_workloads(REAL_ROOT, w, catalog)
         with self.assertRaises(bw.BenchError) as x:
             bw.validate_results(REAL_ROOT, doc, workloads, catalog, baseline, headlines, w)

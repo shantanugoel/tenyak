@@ -228,8 +228,12 @@ def validate_results(root, results_doc, workloads, catalog, baseline, headlines,
             if r["unit"] in ("tok/s", "ms", "ms/token", "s") and r["input_tokens"] <= 0:
                 raise BenchError(f"{key}.input_tokens: speed/TTFT result needs actual input tokens")
             if r["mode"] == "published":
-                if not isinstance(r.get("runs"), int) or r["runs"] < 3:
-                    raise BenchError(f"{key}.runs: published measured result needs at least 3 clean runs")
+                # Capacity (tools/maxctx) is a single clean verification run per
+                # docs/bench/README.md; throughput/TTFT/mixed published numbers need 3.
+                need_runs = 1 if r["workload"] == "max_context" else 3
+                if not isinstance(r.get("runs"), int) or r["runs"] < need_runs:
+                    noun = "run" if need_runs == 1 else "runs"
+                    raise BenchError(f"{key}.runs: published measured result needs at least {need_runs} clean {noun}")
                 if prov.get("hardware") != pub_hw:
                     raise BenchError(f"{key}.provenance.hardware: must be canonical {pub_hw!r}")
                 if prov.get("quiet_window") is not True:
@@ -281,6 +285,9 @@ def expected_drafters(catalog, mid, wid, mode):
     model = catalog["models"][mid]
     rec = catalog["presets"][mid].get("mixed_drafter", "")
     all_d = list(model["drafters"])
+    if wid == "max_context":
+        # Capacity verification runs the published preset's recommended drafter only.
+        return [rec] if rec else []
     if mode == "published":
         # Published tables always compare plain (no speculation) with the
         # recommended drafter on identical inputs, so both are required.
@@ -289,7 +296,7 @@ def expected_drafters(catalog, mid, wid, mode):
         return ["off"]
     if wid == "gate_prompt_set":
         return all_d
-    if wid in ("mixed_load", "max_context", "conversation_short"):
+    if wid in ("mixed_load", "conversation_short"):
         return [rec] if rec else []
     if wid in ("short_chat", "multi_turn_agent"):
         return all_d

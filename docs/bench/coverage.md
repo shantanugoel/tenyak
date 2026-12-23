@@ -14,8 +14,8 @@ Machine-readable reasons: [`../bench/coverage.json`](../../bench/coverage.json).
 | qwen_bf16 | 4 | not measured |
 | qwen_fp8 | 1 | not measured |
 | qwen_fp8 | 4 | not measured |
-| inkling | 1 | historical |
-| inkling | 4 | historical |
+| inkling | 1 | partial |
+| inkling | 4 | partial |
 | nemochonk | 1 | not measured |
 | nemochonk | 4 | not measured |
 
@@ -53,27 +53,27 @@ Machine-readable reasons: [`../bench/coverage.json`](../../bench/coverage.json).
 
 | model | streams | 8k | 64k |
 |---|---|---|---|
-| qwen_bf16 | 1 | historical | historical |
+| qwen_bf16 | 1 | not measured | not measured |
 | qwen_bf16 | 4 | not measured | not measured |
-| qwen_fp8 | 1 | historical | historical |
+| qwen_fp8 | 1 | not measured | not measured |
 | qwen_fp8 | 4 | not measured | not measured |
-| inkling | 1 | historical | historical |
+| inkling | 1 | not measured | not measured |
 | inkling | 4 | not measured | not measured |
-| nemochonk | 1 | historical | historical |
-| nemochonk | 4 | historical | not measured |
+| nemochonk | 1 | not measured | not measured |
+| nemochonk | 4 | not measured | not measured |
 
 ### long_context
 
 | model | streams | 2k | 8k | 32k | 64k | 128k | max | 256k | 512k | 1m |
 |---|---|---|---|---|---|---|---|---|---|---|
-| qwen_bf16 | 1 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | unsupported |
+| qwen_bf16 | 1 | not measured | partial | not measured | partial | not measured | not measured | not measured | not measured | unsupported |
 | qwen_bf16 | 4 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | unsupported |
-| qwen_fp8 | 1 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
+| qwen_fp8 | 1 | not measured | partial | not measured | partial | not measured | not measured | not measured | not measured | not measured |
 | qwen_fp8 | 4 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
-| inkling | 1 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
+| inkling | 1 | not measured | partial | not measured | partial | not measured | not measured | not measured | not measured | not measured |
 | inkling | 4 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
-| nemochonk | 1 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
-| nemochonk | 4 | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
+| nemochonk | 1 | not measured | partial | not measured | partial | not measured | not measured | not measured | not measured | not measured |
+| nemochonk | 4 | not measured | partial | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
 
 ### mixed_load
 
@@ -97,10 +97,10 @@ Machine-readable reasons: [`../bench/coverage.json`](../../bench/coverage.json).
 
 | model | streams | short | 8k | 32k | 64k |
 |---|---|---|---|---|---|
-| qwen_bf16 | 1 | not measured | not measured | not measured | historical |
-| qwen_fp8 | 1 | not measured | not measured | not measured | historical |
-| inkling | 1 | not measured | not measured | not measured | historical |
-| nemochonk | 1 | not measured | not measured | not measured | historical |
+| qwen_bf16 | 1 | not measured | not measured | not measured | partial |
+| qwen_fp8 | 1 | not measured | not measured | not measured | partial |
+| inkling | 1 | not measured | not measured | not measured | partial |
+| nemochonk | 1 | not measured | not measured | not measured | partial |
 
 ## published
 
@@ -204,10 +204,10 @@ Machine-readable reasons: [`../bench/coverage.json`](../../bench/coverage.json).
 
 | model | streams | max |
 |---|---|---|
-| qwen_bf16 | 4 | historical |
-| qwen_fp8 | 4 | historical |
-| inkling | 4 | historical |
-| nemochonk | 4 | historical |
+| qwen_bf16 | 4 | measured |
+| qwen_fp8 | 4 | measured |
+| inkling | 4 | measured |
+| nemochonk | 4 | measured |
 
 ## pooled 32-stream KV
 

@@ -315,7 +315,7 @@ def render_block(root, cfg, baseline, nongate, results):
     if regression:
         lines += ["**Regression gate (binary benches; `tools/gate` baseline)**", ""] + render_table(regression)
     if published:
-        lines += ["", "**Published presets (`tenyak-serve` with preset flags; legacy cells historical until 3-run re-measurement)**", ""] + render_table(published)
+        lines += ["", "**Published presets (`tenyak-serve` with preset flags)**", ""] + render_table(published)
     lines += ["", _provenance_line(baseline), END]
     return "\n".join(lines)
 
@@ -338,8 +338,7 @@ def _provenance_line(baseline):
     else:
         pcs = "none (all at the baseline commit)"
     return (f"_Baseline `{str(top)[:9]}` recorded {date}; per-metric commits: {pcs}. Non-gate rows are backed by "
-            "`bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; "
-            "coverage and gaps: `docs/bench/coverage.md`._")
+            "`bench/results.json`; coverage and gaps: `docs/bench/coverage.md`._")
 
 
 def render(root, cfg=None, baseline=None, results=None):

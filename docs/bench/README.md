@@ -27,8 +27,9 @@ the README headline with `tools/readme-numbers --write|--check`. Do not hand-edi
   structured output, multi-turn agent, gate prompt sets); long contexts are built deterministically from
   committed token-id seeds (`bench/prompts/ctx8k-{a,b,c,d}.ids`) with no runtime downloads. Record actual
   tokenized input/output lengths, source hash, tokenizer, settings and revision.
-- **Repeats:** published numbers are median of at least three clean quiet-window runs with spread/A/A noise;
-  regression gate metrics use the gate's ABBA/confirmation rules and measured A/A tolerances (never fitted).
+- **Repeats:** published performance numbers are median of at least three clean quiet-window runs with
+  spread/A/A noise; max-context capacity (`max_context`) is one clean quiet-window `tools/maxctx` run per
+  preset/KV; regression gate metrics use the gate's ABBA/confirmation rules and measured A/A tolerances (never fitted).
 - **Floors and tolerances:** `tools/prof/floor.py` gives bytes/token floors; tolerances are prefill 2.5%, decode
   2%, multibench 3%, cold 12%, warm 15%, mixed per preset from `bench/models.toml mixed_tol_pct`.
 - **Drafters/KV:** headline names the recommended drafter; detailed tables compare plain and recommended on

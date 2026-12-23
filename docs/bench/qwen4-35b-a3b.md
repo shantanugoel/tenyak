@@ -11,17 +11,27 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
 | `baseline.cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.4282 | s | 8bc84099d05c |
-| `baseline.cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 8.24 | s | 8bc84099d05c |
+| `baseline.cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 8.31 | s | 54da2c3039e2 |
 | `baseline.warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 1.6735 | s | 8bc84099d05c |
-| `baseline.multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 52.05 | tok/s | 8bc84099d05c |
+| `nongate.qwen_ttft_bf16_cached` | conversation_short | regression | mtp | bf16 | 1 | 64k | 65856 | 1 | 0.297 | s | 54da2c3039e2 |
+| `nongate.qwen_ttft_bf16_cold` | conversation_short | regression | mtp | bf16 | 1 | 64k | 65856 | 1 | 12.826 | s | 54da2c3039e2 |
+| `baseline.multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 52.19 | tok/s | 54da2c3039e2 |
 | `baseline.multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 1 | short | 51 | 256 | 49 | tok/s | 8bc84099d05c |
 | `baseline.multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 37.76 | tok/s | 8bc84099d05c |
 | `baseline.multi_2x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 2 | short | 118 | 256 | 81.41 | tok/s | 8bc84099d05c |
 | `baseline.multi_2x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 2 | short | 118 | 256 | 73.51 | tok/s | 8bc84099d05c |
 | `baseline.multi_2x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 2 | short | 118 | 256 | 55.04 | tok/s | 8bc84099d05c |
-| `baseline.multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 87.7 | tok/s | 8bc84099d05c |
+| `baseline.multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 87.41 | tok/s | 54da2c3039e2 |
 | `baseline.multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 4 | short | 7196 | 256 | 80.71 | tok/s | 8bc84099d05c |
 | `baseline.multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 73.49 | tok/s | 8bc84099d05c |
+| `baseline.decode_64k_ms` | long_context | regression | off | bf16 | 1 | 64k | 65536 | 256 | 27.371 | ms/token | 54da2c3039e2 |
+| `baseline.prefill_64k_tps` | long_context | regression | off | bf16 | 1 | 64k | 65536 | 0 | 5289.3 | tok/s | 54da2c3039e2 |
+| `baseline.decode_8k_ms` | long_context | regression | off | bf16 | 1 | 8k | 8192 | 256 | 26.817 | ms/token | 54da2c3039e2 |
+| `baseline.prefill_8k_tps` | long_context | regression | off | bf16 | 1 | 8k | 8192 | 0 | 5338.4 | tok/s | 54da2c3039e2 |
+| `nongate.headroom_qwen_bf16_bf16` | max_context | published | dflash | bf16 | 4 | max | 229212 | 0 | 9.91 | GiB | 54da2c3039e2 |
+| `nongate.max_context_qwen_bf16_bf16` | max_context | published | dflash | bf16 | 4 | max | 229212 | 0 | 327680 | tokens | 54da2c3039e2 |
+| `nongate.headroom_qwen_bf16_fp8` | max_context | published | dflash | fp8 | 4 | max | 410362 | 0 | 9.59 | GiB | 54da2c3039e2 |
+| `nongate.max_context_qwen_bf16_fp8` | max_context | published | dflash | fp8 | 4 | max | 410362 | 0 | 589824 | tokens | 54da2c3039e2 |
 | `baseline.mixed_itl_mean_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 282.8 | ms | 8bc84099d05c |
 | `baseline.mixed_itl_p99_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 512.2 | ms | 8bc84099d05c |
 | `baseline.mixed_ttft_long_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 36346.4 | ms | 8bc84099d05c |
@@ -32,17 +42,27 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
 | `baseline.fp8_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.3498 | s | 8bc84099d05c |
-| `baseline.fp8_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 5.18 | s | 8bc84099d05c |
+| `baseline.fp8_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 5.22 | s | 54da2c3039e2 |
 | `baseline.fp8_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 1.3795 | s | 8bc84099d05c |
-| `baseline.fp8_multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 73.38 | tok/s | 8bc84099d05c |
+| `nongate.qwen_ttft_fp8_cached` | conversation_short | regression | mtp | bf16 | 1 | 64k | 65856 | 1 | 0.208 | s | 54da2c3039e2 |
+| `nongate.qwen_ttft_fp8_cold` | conversation_short | regression | mtp | bf16 | 1 | 64k | 65856 | 1 | 13.088 | s | 54da2c3039e2 |
+| `baseline.fp8_multi_1x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 1 | short | 51 | 256 | 72.48 | tok/s | 54da2c3039e2 |
 | `baseline.fp8_multi_1x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 1 | short | 51 | 256 | 66.1 | tok/s | 8bc84099d05c |
 | `baseline.fp8_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 51 | 256 | 44.82 | tok/s | 8bc84099d05c |
 | `baseline.fp8_multi_2x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 2 | short | 118 | 256 | 102.22 | tok/s | 8bc84099d05c |
 | `baseline.fp8_multi_2x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 2 | short | 118 | 256 | 97.97 | tok/s | 8bc84099d05c |
 | `baseline.fp8_multi_2x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 2 | short | 118 | 256 | 71.95 | tok/s | 8bc84099d05c |
-| `baseline.fp8_multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 115.08 | tok/s | 8bc84099d05c |
+| `baseline.fp8_multi_4x_dflash_tps` | gate_prompt_set | regression | dflash | bf16 | 4 | short | 7196 | 256 | 114.7 | tok/s | 54da2c3039e2 |
 | `baseline.fp8_multi_4x_mtp_tps` | gate_prompt_set | regression | mtp | bf16 | 4 | short | 7196 | 256 | 110.17 | tok/s | 8bc84099d05c |
 | `baseline.fp8_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7196 | 256 | 102.9 | tok/s | 8bc84099d05c |
+| `baseline.fp8_decode_64k_ms` | long_context | regression | off | bf16 | 1 | 64k | 65536 | 256 | 23.165 | ms/token | 54da2c3039e2 |
+| `baseline.fp8_prefill_64k_tps` | long_context | regression | off | bf16 | 1 | 64k | 65536 | 0 | 5226.6 | tok/s | 54da2c3039e2 |
+| `baseline.fp8_decode_8k_ms` | long_context | regression | off | bf16 | 1 | 8k | 8192 | 256 | 22.954 | ms/token | 54da2c3039e2 |
+| `baseline.fp8_prefill_8k_tps` | long_context | regression | off | bf16 | 1 | 8k | 8192 | 0 | 5479.2 | tok/s | 54da2c3039e2 |
+| `nongate.headroom_qwen_fp8_bf16` | max_context | published | dflash | bf16 | 4 | max | 455879 | 0 | 13.31 | GiB | 54da2c3039e2 |
+| `nongate.max_context_qwen_fp8_bf16` | max_context | published | dflash | bf16 | 4 | max | 455879 | 0 | 655360 | tokens | 54da2c3039e2 |
+| `nongate.headroom_qwen_fp8_fp8` | max_context | published | dflash | fp8 | 4 | max | 737215 | 0 | 20.74 | GiB | 54da2c3039e2 |
+| `nongate.max_context_qwen_fp8_fp8` | max_context | published | dflash | fp8 | 4 | max | 737215 | 0 | 1048576 | tokens | 54da2c3039e2 |
 | `baseline.fp8_mixed_itl_mean_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 209.1 | ms | 8bc84099d05c |
 | `baseline.fp8_mixed_itl_p99_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 389.4 | ms | 8bc84099d05c |
 | `baseline.fp8_mixed_ttft_long_ms` | mixed_load | regression | dflash | bf16 | 4 | 64k | 65536 | 32 | 27037.9 | ms | 8bc84099d05c |

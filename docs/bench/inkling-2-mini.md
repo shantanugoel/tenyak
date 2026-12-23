@@ -11,15 +11,27 @@ Generated from `bench/results.json`; measured rows only (historical and gap entr
 | result | workload | mode | drafter | kv | streams | length | in tok | out tok | value | unit | revision |
 |---|---|---|---|---|---:|---|---:|---:|---:|---|---|
 | `baseline.inkling_cold_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.939 | s | 8bc84099d05c |
-| `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 2.98 | s | 8bc84099d05c |
+| `baseline.inkling_cold_resident_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 3.09 | s | 54da2c3039e2 |
 | `baseline.inkling_warm_first_s` | boot | regression | off | bf16 | 1 | short | 8 | 1 | 0.9839 | s | 8bc84099d05c |
-| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.75 | tok/s | 8bc84099d05c |
+| `nongate.inkling_ttft_cached` | conversation_short | regression | dspark | bf16 | 1 | 64k | 65856 | 1 | 0.319 | s | 54da2c3039e2 |
+| `nongate.inkling_ttft_cold` | conversation_short | regression | dspark | bf16 | 1 | 64k | 65856 | 1 | 23.691 | s | 54da2c3039e2 |
+| `baseline.inkling_multi_1x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 1 | short | 45 | 256 | 39.76 | tok/s | 54da2c3039e2 |
 | `baseline.inkling_multi_1x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 1 | short | 45 | 256 | 38.28 | tok/s | 8bc84099d05c |
-| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.45 | tok/s | 8bc84099d05c |
+| `baseline.inkling_multi_4x_dspark_tps` | gate_prompt_set | regression | dspark | bf16 | 4 | short | 7671 | 256 | 80.44 | tok/s | 54da2c3039e2 |
 | `baseline.inkling_multi_4x_plain_tps` | gate_prompt_set | regression | plain | bf16 | 4 | short | 7671 | 256 | 79.66 | tok/s | 8bc84099d05c |
+| `baseline.inkling_decode_64k_ms` | long_context | regression | off | bf16 | 1 | 64k | 65536 | 256 | 36.75 | ms/token | 54da2c3039e2 |
+| `baseline.inkling_prefill_64k_tps` | long_context | regression | off | bf16 | 1 | 64k | 65536 | 0 | 2776.9 | tok/s | 54da2c3039e2 |
+| `baseline.inkling_decode_8k_ms` | long_context | regression | off | bf16 | 1 | 8k | 8192 | 256 | 27.984 | ms/token | 54da2c3039e2 |
+| `baseline.inkling_prefill_8k_tps` | long_context | regression | off | bf16 | 1 | 8k | 8192 | 0 | 3479.2 | tok/s | 54da2c3039e2 |
+| `nongate.headroom_inkling_bf16` | max_context | published | dspark | bf16 | 4 | max | 367141 | 0 | 10.67 | GiB | 54da2c3039e2 |
+| `nongate.max_context_inkling_bf16` | max_context | published | dspark | bf16 | 4 | max | 367141 | 0 | 524288 | tokens | 54da2c3039e2 |
+| `nongate.headroom_inkling_fp8` | max_context | published | dspark | fp8 | 4 | max | 740902 | 0 | 8.39 | GiB | 54da2c3039e2 |
+| `nongate.max_context_inkling_fp8` | max_context | published | dspark | fp8 | 4 | max | 740902 | 0 | 1048576 | tokens | 54da2c3039e2 |
 | `baseline.inkling_mixed_itl_mean_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 293.7 | ms | 8bc84099d05c |
 | `baseline.inkling_mixed_itl_p99_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 601.2 | ms | 8bc84099d05c |
 | `baseline.inkling_mixed_ttft_long_ms` | mixed_load | regression | dspark | bf16 | 4 | 64k | 65536 | 32 | 35694.7 | ms | 8bc84099d05c |
+| `nongate.inkling_chat_1x_dspark_tps` | short_chat | regression | dspark | bf16 | 1 | short | 32 | 128 | 60.7 | tok/s | 54da2c3039e2 |
+| `nongate.inkling_chat_4x_dspark_tps` | short_chat | regression | dspark | bf16 | 4 | short | 128 | 512 | 83 | tok/s | 54da2c3039e2 |
 <!-- /bench-current -->
 
 ## Method and reproduction

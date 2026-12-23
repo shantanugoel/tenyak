@@ -64,7 +64,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertEqual(readme.count(RN.END), 1)
         self.assertIn("**Regression gate (binary benches", readme)
         self.assertIn("**Published presets (`tenyak-serve`", readme)
-        # 14 gate cells, 18 baseline metrics (4 cold + 3 + 3 decode + 8 prefill)
+        # 16 gate cells, 20 baseline metrics (4 cold + 4 + 4 decode + 8 prefill)
         cols = [c["id"] for c in cfg["columns"]]
         gate_cells = metrics = 0
         for rid, row in cfg["rows"].items():
@@ -76,22 +76,22 @@ class ReadmeNumbersTest(unittest.TestCase):
                 elif "metrics" in cell:
                     gate_cells += 1
                     metrics += len(cell["metrics"])
-        self.assertEqual((gate_cells, metrics), (14, 18))
+        self.assertEqual((gate_cells, metrics), (16, 20))
         b = baseline["metrics"]
         def f(k, nd=1, th=False):
             return RN.fmt_num(b[k]["value"], nd, th)
         self.assertIn(f("prefill_8k_tps", 0, True), readme)
         self.assertIn(f"**{f('fp8_multi_1x_dflash_tps')} tok/s** (gate 1x)", readme)
         self.assertIn(f"{f('multi_1x_dflash_tps')} tok/s (gate 1x)", readme)
-        self.assertIn("42.0 tok/s (32-token chat, v0.8.1) (historical)", readme)
+        self.assertIn(f"{f('inkling_multi_1x_dspark_tps')} tok/s (gate 1x)", readme)
         self.assertIn(f"**{f('fp8_multi_4x_dflash_tps')} tok/s** (gate 4x)", readme)
-        self.assertIn("132.9 tok/s (32-token chat, v0.8.1) (historical)", readme)
-        self.assertNotIn("**132.9 tok/s**", readme)
+        self.assertIn(f"{f('inkling_multi_4x_dspark_tps')} tok/s (gate 4x)", readme)
+        self.assertNotIn("(historical)", readme)
         for name, e in cfg["nongate"].items():
             self.assertIn(e["display"], readme, name)
-        self.assertIn("13.0 / 20.9 GiB", readme)
-        self.assertIn("9.6 / 9.9 GiB", readme)
-        self.assertIn("**0.21 s** (cold: 13.3 s) (historical)", readme)
+        self.assertIn("13.3 / 20.7 GiB", readme)
+        self.assertIn("9.9 / 9.6 GiB", readme)
+        self.assertIn("**0.21 s** (cold: 13.1 s)", readme)
         recorded = baseline["recorded"].split("T")[0]
         self.assertIn(f"_Baseline `{baseline['commit'][:9]}` recorded {recorded}; per-metric commits:", readme)
 
@@ -131,7 +131,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         cases.append(("not measured status", r, "not measured"))
 
         r = self.tree("rounding")
-        t = self.read(r, "bench/headlines.toml").replace('display = "13.0"', 'display = "13.1"', 1)
+        t = self.read(r, "bench/headlines.toml").replace('display = "13.3"', 'display = "13.4"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("wrong display", r, "rounds to"))
 
@@ -154,8 +154,8 @@ class ReadmeNumbersTest(unittest.TestCase):
 
         r = self.tree("duplicate_field")
         t = self.read(r, "bench/headlines.toml").replace(
-            '[nongate.headroom_qwen_fp8_bf16]\nresult = "nongate.headroom_qwen_fp8_bf16"\ndisplay = "13.0"',
-            '[nongate.headroom_qwen_fp8_bf16]\nresult = "nongate.headroom_qwen_fp8_bf16"\ndisplay = "13.0"\nvalue = "13.02"', 1)
+            '[nongate.headroom_qwen_fp8_bf16]\nresult = "nongate.headroom_qwen_fp8_bf16"\ndisplay = "13.3"',
+            '[nongate.headroom_qwen_fp8_bf16]\nresult = "nongate.headroom_qwen_fp8_bf16"\ndisplay = "13.3"\nvalue = "13.31"', 1)
         self.write(r, "bench/headlines.toml", t)
         cases.append(("duplicated value", r, "must not duplicate"))
         for name, root, needle in cases:

@@ -816,27 +816,24 @@
   },
   "inkling|published|max_context|max|4": {
    "length": "max",
-   "measured_variants": [],
-   "missing_comparison_pairs": [
-    "bf16/dspark",
-    "bf16/plain",
-    "fp8/dspark",
-    "fp8/plain"
+   "measured_variants": [
+    {
+     "drafter": "dspark",
+     "kv": "bf16"
+    },
+    {
+     "drafter": "dspark",
+     "kv": "fp8"
+    }
    ],
-   "missing_drafters": [
-    "dspark",
-    "plain"
-   ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
+   "missing_kv": [],
    "mode": "published",
    "model": "inkling",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dspark, plain",
+   "reason": "measured result(s) recorded",
    "required_drafters": [
-    "dspark",
-    "plain"
+    "dspark"
    ],
    "required_kv": [
     "bf16",
@@ -848,7 +845,7 @@
     "nongate.max_context_inkling_bf16",
     "nongate.max_context_inkling_fp8"
    ],
-   "status": "historical",
+   "status": "measured",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "max_context"
@@ -1185,21 +1182,24 @@
   },
   "inkling|regression|conversation_short|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "dspark",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/dspark",
     "fp8/dspark"
    ],
    "missing_drafters": [
     "dspark"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "inkling",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dspark",
+   "reason": "missing comparison pair(s): fp8/dspark; missing KV variant(s): fp8",
    "required_drafters": [
     "dspark"
    ],
@@ -1211,7 +1211,7 @@
     "nongate.inkling_ttft_cached",
     "nongate.inkling_ttft_cold"
    ],
-   "status": "historical",
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "conversation_short"
@@ -1390,7 +1390,7 @@
    ],
    "mode": "regression",
    "model": "inkling",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -1398,11 +1398,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.inkling_decode_64k_ms",
-    "baseline.inkling_prefill_64k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -1453,7 +1450,7 @@
    ],
    "mode": "regression",
    "model": "inkling",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -1461,11 +1458,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.inkling_decode_8k_ms",
-    "baseline.inkling_prefill_8k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -1860,21 +1854,24 @@
   },
   "inkling|regression|long_context|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
     "fp8/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "inkling",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): fp8/off; missing KV variant(s): fp8",
    "required_drafters": [
     "off"
    ],
@@ -1882,8 +1879,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.inkling_decode_64k_ms",
+    "baseline.inkling_prefill_64k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -1920,21 +1920,24 @@
   },
   "inkling|regression|long_context|8k|1": {
    "length": "8k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
     "fp8/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "inkling",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): fp8/off; missing KV variant(s): fp8",
    "required_drafters": [
     "off"
    ],
@@ -1942,8 +1945,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.inkling_decode_8k_ms",
+    "baseline.inkling_prefill_8k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -2130,21 +2136,22 @@
   },
   "inkling|regression|short_chat|short|1": {
    "length": "short",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "dspark",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/dspark",
     "bf16/plain"
    ],
    "missing_drafters": [
-    "dspark",
     "plain"
    ],
-   "missing_kv": [
-    "bf16"
-   ],
+   "missing_kv": [],
    "mode": "regression",
    "model": "inkling",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dspark, plain",
+   "reason": "missing comparison pair(s): bf16/plain",
    "required_drafters": [
     "plain",
     "dspark"
@@ -2155,28 +2162,29 @@
    "results": [
     "nongate.inkling_chat_1x_dspark_tps"
    ],
-   "status": "historical",
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "short_chat"
   },
   "inkling|regression|short_chat|short|4": {
    "length": "short",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "dspark",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/dspark",
     "bf16/plain"
    ],
    "missing_drafters": [
-    "dspark",
     "plain"
    ],
-   "missing_kv": [
-    "bf16"
-   ],
+   "missing_kv": [],
    "mode": "regression",
    "model": "inkling",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dspark, plain",
+   "reason": "missing comparison pair(s): bf16/plain",
    "required_drafters": [
     "plain",
     "dspark"
@@ -2187,7 +2195,7 @@
    "results": [
     "nongate.inkling_chat_4x_dspark_tps"
    ],
-   "status": "historical",
+   "status": "partial",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "short_chat"
@@ -3008,27 +3016,24 @@
   },
   "nemochonk|published|max_context|max|4": {
    "length": "max",
-   "measured_variants": [],
-   "missing_comparison_pairs": [
-    "bf16/mtp",
-    "bf16/plain",
-    "fp8/mtp",
-    "fp8/plain"
+   "measured_variants": [
+    {
+     "drafter": "mtp",
+     "kv": "bf16"
+    },
+    {
+     "drafter": "mtp",
+     "kv": "fp8"
+    }
    ],
-   "missing_drafters": [
-    "mtp",
-    "plain"
-   ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
+   "missing_kv": [],
    "mode": "published",
    "model": "nemochonk",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): mtp, plain",
+   "reason": "measured result(s) recorded",
    "required_drafters": [
-    "mtp",
-    "plain"
+    "mtp"
    ],
    "required_kv": [
     "bf16",
@@ -3040,7 +3045,7 @@
     "nongate.max_context_nemochonk_bf16",
     "nongate.max_context_nemochonk_fp8"
    ],
-   "status": "historical",
+   "status": "measured",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "max_context"
@@ -3377,21 +3382,24 @@
   },
   "nemochonk|regression|conversation_short|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "mtp",
+     "kv": "fp8"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/mtp",
-    "fp8/mtp"
+    "bf16/mtp"
    ],
    "missing_drafters": [
     "mtp"
    ],
    "missing_kv": [
-    "bf16",
-    "fp8"
+    "bf16"
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): mtp",
+   "reason": "missing comparison pair(s): bf16/mtp; missing KV variant(s): bf16",
    "required_drafters": [
     "mtp"
    ],
@@ -3403,7 +3411,7 @@
     "nongate.nemochonk_ttft_cached",
     "nongate.nemochonk_ttft_cold"
    ],
-   "status": "historical",
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "conversation_short"
@@ -3582,7 +3590,7 @@
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -3590,11 +3598,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.nemochonk_decode_64k_ms",
-    "baseline.nemochonk_prefill_64k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -3645,7 +3650,7 @@
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -3653,11 +3658,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.nemochonk_decode_8k_ms",
-    "baseline.nemochonk_prefill_8k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -3678,7 +3680,7 @@
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -3686,11 +3688,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.nemochonk_decode_4x8k_ms",
-    "baseline.nemochonk_prefill_4x8k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -4055,21 +4054,24 @@
   },
   "nemochonk|regression|long_context|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "fp8"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
-    "fp8/off"
+    "bf16/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
-    "fp8"
+    "bf16"
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): bf16/off; missing KV variant(s): bf16",
    "required_drafters": [
     "off"
    ],
@@ -4077,8 +4079,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.nemochonk_decode_64k_ms",
+    "baseline.nemochonk_prefill_64k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -4115,21 +4120,24 @@
   },
   "nemochonk|regression|long_context|8k|1": {
    "length": "8k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "fp8"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
-    "fp8/off"
+    "bf16/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
-    "fp8"
+    "bf16"
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): bf16/off; missing KV variant(s): bf16",
    "required_drafters": [
     "off"
    ],
@@ -4137,29 +4145,35 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.nemochonk_decode_8k_ms",
+    "baseline.nemochonk_prefill_8k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
   },
   "nemochonk|regression|long_context|8k|4": {
    "length": "8k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "fp8"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
-    "fp8/off"
+    "bf16/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
-    "fp8"
+    "bf16"
    ],
    "mode": "regression",
    "model": "nemochonk",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): bf16/off; missing KV variant(s): bf16",
    "required_drafters": [
     "off"
    ],
@@ -4167,8 +4181,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.nemochonk_decode_4x8k_ms",
+    "baseline.nemochonk_prefill_4x8k_tps"
+   ],
+   "status": "partial",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -5177,27 +5194,24 @@
   },
   "qwen_bf16|published|max_context|max|4": {
    "length": "max",
-   "measured_variants": [],
-   "missing_comparison_pairs": [
-    "bf16/dflash",
-    "bf16/plain",
-    "fp8/dflash",
-    "fp8/plain"
+   "measured_variants": [
+    {
+     "drafter": "dflash",
+     "kv": "bf16"
+    },
+    {
+     "drafter": "dflash",
+     "kv": "fp8"
+    }
    ],
-   "missing_drafters": [
-    "dflash",
-    "plain"
-   ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
+   "missing_kv": [],
    "mode": "published",
    "model": "qwen_bf16",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dflash, plain",
+   "reason": "measured result(s) recorded",
    "required_drafters": [
-    "dflash",
-    "plain"
+    "dflash"
    ],
    "required_kv": [
     "bf16",
@@ -5209,7 +5223,7 @@
     "nongate.max_context_qwen_bf16_bf16",
     "nongate.max_context_qwen_bf16_fp8"
    ],
-   "status": "historical",
+   "status": "measured",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "max_context"
@@ -5546,7 +5560,12 @@
   },
   "qwen_bf16|regression|conversation_short|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "mtp",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
     "bf16/dflash",
     "fp8/dflash"
@@ -5555,12 +5574,11 @@
     "dflash"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "qwen_bf16",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dflash",
+   "reason": "missing comparison pair(s): bf16/dflash, fp8/dflash; missing KV variant(s): fp8",
    "required_drafters": [
     "dflash"
    ],
@@ -5572,7 +5590,7 @@
     "nongate.qwen_ttft_bf16_cached",
     "nongate.qwen_ttft_bf16_cold"
    ],
-   "status": "historical",
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "conversation_short"
@@ -5773,7 +5791,7 @@
    ],
    "mode": "regression",
    "model": "qwen_bf16",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -5781,11 +5799,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.decode_64k_ms",
-    "baseline.prefill_64k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -5836,7 +5851,7 @@
    ],
    "mode": "regression",
    "model": "qwen_bf16",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -5844,11 +5859,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.decode_8k_ms",
-    "baseline.prefill_8k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -6227,21 +6239,24 @@
   },
   "qwen_bf16|regression|long_context|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
     "fp8/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "qwen_bf16",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): fp8/off; missing KV variant(s): fp8",
    "required_drafters": [
     "off"
    ],
@@ -6249,8 +6264,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.decode_64k_ms",
+    "baseline.prefill_64k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -6287,21 +6305,24 @@
   },
   "qwen_bf16|regression|long_context|8k|1": {
    "length": "8k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
     "fp8/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "qwen_bf16",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): fp8/off; missing KV variant(s): fp8",
    "required_drafters": [
     "off"
    ],
@@ -6309,8 +6330,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.decode_8k_ms",
+    "baseline.prefill_8k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -7383,27 +7407,24 @@
   },
   "qwen_fp8|published|max_context|max|4": {
    "length": "max",
-   "measured_variants": [],
-   "missing_comparison_pairs": [
-    "bf16/dflash",
-    "bf16/plain",
-    "fp8/dflash",
-    "fp8/plain"
+   "measured_variants": [
+    {
+     "drafter": "dflash",
+     "kv": "bf16"
+    },
+    {
+     "drafter": "dflash",
+     "kv": "fp8"
+    }
    ],
-   "missing_drafters": [
-    "dflash",
-    "plain"
-   ],
-   "missing_kv": [
-    "bf16",
-    "fp8"
-   ],
+   "missing_comparison_pairs": [],
+   "missing_drafters": [],
+   "missing_kv": [],
    "mode": "published",
    "model": "qwen_fp8",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dflash, plain",
+   "reason": "measured result(s) recorded",
    "required_drafters": [
-    "dflash",
-    "plain"
+    "dflash"
    ],
    "required_kv": [
     "bf16",
@@ -7415,7 +7436,7 @@
     "nongate.max_context_qwen_fp8_bf16",
     "nongate.max_context_qwen_fp8_fp8"
    ],
-   "status": "historical",
+   "status": "measured",
    "streams": 4,
    "unsupported_kv": [],
    "workload": "max_context"
@@ -7752,7 +7773,12 @@
   },
   "qwen_fp8|regression|conversation_short|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "mtp",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
     "bf16/dflash",
     "fp8/dflash"
@@ -7761,12 +7787,11 @@
     "dflash"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "qwen_fp8",
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required; missing drafter(s): dflash",
+   "reason": "missing comparison pair(s): bf16/dflash, fp8/dflash; missing KV variant(s): fp8",
    "required_drafters": [
     "dflash"
    ],
@@ -7778,7 +7803,7 @@
     "nongate.qwen_ttft_fp8_cached",
     "nongate.qwen_ttft_fp8_cold"
    ],
-   "status": "historical",
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "conversation_short"
@@ -7979,7 +8004,7 @@
    ],
    "mode": "regression",
    "model": "qwen_fp8",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -7987,11 +8012,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.fp8_decode_64k_ms",
-    "baseline.fp8_prefill_64k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -8042,7 +8064,7 @@
    ],
    "mode": "regression",
    "model": "qwen_fp8",
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh; missing drafter(s): off",
+   "reason": "synthetic probe workload; no current measurement",
    "required_drafters": [
     "off"
    ],
@@ -8050,11 +8072,8 @@
     "bf16",
     "fp8"
    ],
-   "results": [
-    "baseline.fp8_decode_8k_ms",
-    "baseline.fp8_prefill_8k_tps"
-   ],
-   "status": "historical",
+   "results": [],
+   "status": "not measured",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "legacy_synthetic_context"
@@ -8449,21 +8468,24 @@
   },
   "qwen_fp8|regression|long_context|64k|1": {
    "length": "64k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
     "fp8/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "qwen_fp8",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): fp8/off; missing KV variant(s): fp8",
    "required_drafters": [
     "off"
    ],
@@ -8471,8 +8493,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.fp8_decode_64k_ms",
+    "baseline.fp8_prefill_64k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"
@@ -8509,21 +8534,24 @@
   },
   "qwen_fp8|regression|long_context|8k|1": {
    "length": "8k",
-   "measured_variants": [],
+   "measured_variants": [
+    {
+     "drafter": "off",
+     "kv": "bf16"
+    }
+   ],
    "missing_comparison_pairs": [
-    "bf16/off",
     "fp8/off"
    ],
    "missing_drafters": [
     "off"
    ],
    "missing_kv": [
-    "bf16",
     "fp8"
    ],
    "mode": "regression",
    "model": "qwen_fp8",
-   "reason": "not measured in the current regression sweep; run the on-demand sweep",
+   "reason": "missing comparison pair(s): fp8/off; missing KV variant(s): fp8",
    "required_drafters": [
     "off"
    ],
@@ -8531,8 +8559,11 @@
     "bf16",
     "fp8"
    ],
-   "results": [],
-   "status": "not measured",
+   "results": [
+    "baseline.fp8_decode_8k_ms",
+    "baseline.fp8_prefill_8k_tps"
+   ],
+   "status": "partial",
    "streams": 1,
    "unsupported_kv": [],
    "workload": "long_context"

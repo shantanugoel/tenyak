@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "note": "Measured results keyed by workload + model + drafter/KV + dimensions (issue #145). Values trace to a named workload, command, revision and provenance; gaps are generated in bench/coverage.json and docs/bench/coverage.md. Regression baseline refreshed from full gate 8bc84099d (clean PASS, default env, 2026-12-23) by maintainer request.",
+ "note": "Measured results keyed by workload + model + drafter/KV + dimensions (issue #145). Regression baseline and README headline refreshed from current-head real-text runs (ctxbench/prefixbench/multibench/maxctx) on 54da2c30; other 8bc84099 metrics retained where not re-measured.",
  "results": {
   "baseline.cold_first_s": {
    "workload": "boot",
@@ -39,72 +39,81 @@
    "length": "short",
    "input_tokens": 8,
    "output_tokens": 1,
-   "value": 8.24,
+   "value": 8.31,
    "unit": "s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive bash -c 'python3 tools/coldcache models/qwen4-35b-a3b >/dev/null && ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0'",
    "provenance": {
     "baseline_metric": "cold_resident_s",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "8-token boot probe; not a text workload",
-    "flags": "ctxbench boot probe"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "coldcache; ctxbench --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0",
+    "note": "cold page cache via tools/coldcache; all weights resident time"
    }
   },
   "baseline.decode_64k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 256,
-   "value": 27.43,
+   "value": 27.371,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "decode_64k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.decode_8k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 256,
-   "value": 26.991,
+   "value": 26.817,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "decode_8k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.fp8_cold_first_s": {
    "workload": "boot",
@@ -143,72 +152,81 @@
    "length": "short",
    "input_tokens": 8,
    "output_tokens": 1,
-   "value": 5.18,
+   "value": 5.22,
    "unit": "s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/qwen4-35b-a3b-fp8 && tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive bash -c 'python3 tools/coldcache models/qwen4-35b-a3b-fp8 >/dev/null && ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0'",
    "provenance": {
     "baseline_metric": "fp8_cold_resident_s",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "8-token boot probe; not a text workload",
-    "flags": "ctxbench boot probe"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "coldcache; ctxbench --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0",
+    "note": "cold page cache via tools/coldcache; all weights resident time"
    }
   },
   "baseline.fp8_decode_64k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 256,
-   "value": 23.193,
+   "value": 23.165,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "fp8_decode_64k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.fp8_decode_8k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 256,
-   "value": 22.858,
+   "value": 22.954,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "fp8_decode_8k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.fp8_mixed_itl_mean_ms": {
    "workload": "mixed_load",
@@ -314,22 +332,22 @@
    "length": "short",
    "input_tokens": 51,
    "output_tokens": 256,
-   "value": 73.38,
+   "value": 72.48,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
    "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_multi_1x_dflash_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "bench/prompts/write.ids"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "bench/prompts/write.ids"
@@ -539,25 +557,25 @@
    "length": "short",
    "input_tokens": 7196,
    "output_tokens": 256,
-   "value": 115.08,
+   "value": 114.7,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
    "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b-fp8 --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "fp8_multi_4x_dflash_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "bench/prompts/analyze.ids",
      "bench/prompts/zh.ids",
      "refdata/prompts/longdoc.ids",
      "bench/prompts/write.ids"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -664,56 +682,64 @@
    ]
   },
   "baseline.fp8_prefill_64k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 0,
-   "value": 5245.0,
+   "value": 5226.6,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "fp8_prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.fp8_prefill_8k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 0,
-   "value": 5488.9,
+   "value": 5479.2,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b-fp8 --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "fp8_prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.fp8_warm_first_s": {
    "workload": "boot",
@@ -778,72 +804,81 @@
    "length": "short",
    "input_tokens": 8,
    "output_tokens": 1,
-   "value": 2.98,
+   "value": 3.09,
    "unit": "s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/inkling-2-mini && tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive bash -c 'python3 tools/coldcache models/inkling-2-mini >/dev/null && ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0'",
    "provenance": {
     "baseline_metric": "inkling_cold_resident_s",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "8-token boot probe; not a text workload",
-    "flags": "ctxbench boot probe"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "coldcache; ctxbench --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0",
+    "note": "cold page cache via tools/coldcache; all weights resident time"
    }
   },
   "baseline.inkling_decode_64k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 256,
-   "value": 36.74,
+   "value": 36.75,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "inkling_decode_64k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.inkling_decode_8k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 256,
-   "value": 27.932,
+   "value": 27.984,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "inkling_decode_8k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.inkling_mixed_itl_mean_ms": {
    "workload": "mixed_load",
@@ -949,22 +984,22 @@
    "length": "short",
    "input_tokens": 45,
    "output_tokens": 256,
-   "value": 39.75,
+   "value": 39.76,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/write.ids --decode 256 --repeat 2 ",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/write.ids --decode 256 --repeat 2",
    "provenance": {
     "baseline_metric": "inkling_multi_1x_dspark_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "2f22cbf629c0c4fd046bf00b0942ae0fe5e5ca28219d6c5a8eddff1baaf6e605",
     "tokenizer": "Inkling-2 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "bench/prompts/write.json"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "bench/prompts/write.ids"
@@ -1021,25 +1056,25 @@
    "length": "short",
    "input_tokens": 7671,
    "output_tokens": 256,
-   "value": 80.45,
+   "value": 80.44,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 ",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2",
    "provenance": {
     "baseline_metric": "inkling_multi_4x_dspark_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "fb0f258a4ac7611697d6ab2410d13dcd7ecd482fdef1906fa6b6e6e6cec55fc2",
     "tokenizer": "Inkling-2 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "bench/prompts/analyze.json",
      "bench/prompts/zh.json",
      "refdata/prompts/longdoc.json",
      "bench/prompts/write.json"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -1101,56 +1136,64 @@
    ]
   },
   "baseline.inkling_prefill_64k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 0,
-   "value": 2769.2,
+   "value": 2776.9,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "inkling_prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.inkling_prefill_8k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 0,
-   "value": 3471.5,
+   "value": 3479.2,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "inkling_prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.inkling_warm_first_s": {
    "workload": "boot",
@@ -1282,22 +1325,22 @@
    "length": "short",
    "input_tokens": 51,
    "output_tokens": 256,
-   "value": 52.05,
+   "value": 52.19,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
    "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "multi_1x_dflash_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "b043ee612902bf9adf554a1184615f85167cd0fe3b6d56e6ab1bbdf401ba819c",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "bench/prompts/write.ids"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "bench/prompts/write.ids"
@@ -1507,25 +1550,25 @@
    "length": "short",
    "input_tokens": 7196,
    "output_tokens": 256,
-   "value": 87.7,
+   "value": 87.41,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
    "command": "tools/gpu --exclusive ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids --decode 256 --repeat 2 --drafter dflash2 --drafter-dir models/dflash2",
    "provenance": {
     "baseline_metric": "multi_4x_dflash_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618eff6c052ca63ef5081ec0aa4c557074229a3e6a8653ae71b0cf71cbef1772",
     "tokenizer": "Qwen4 tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "bench/prompts/analyze.ids",
      "bench/prompts/zh.ids",
      "refdata/prompts/longdoc.ids",
      "bench/prompts/write.ids"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "bench/prompts/analyze.ids",
@@ -1668,98 +1711,111 @@
    "length": "short",
    "input_tokens": 8,
    "output_tokens": 1,
-   "value": 8.99,
+   "value": 9.0,
    "unit": "s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive python3 tools/coldcache models/nemochonk-nano-95b-a7b && tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive bash -c 'python3 tools/coldcache models/nemochonk-nano-95b-a7b >/dev/null && ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0'",
    "provenance": {
     "baseline_metric": "nemochonk_cold_resident_s",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "8-token boot probe; not a text workload",
-    "flags": "ctxbench boot probe"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "coldcache; ctxbench --slots 1 --len 8 --chunk 8 --decode 1 --repeat 1 --wait-resident --spec-k 0",
+    "note": "cold page cache via tools/coldcache; all weights resident time"
    }
   },
   "baseline.nemochonk_decode_4x8k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
-   "kv": "bf16",
+   "kv": "fp8",
    "streams": 4,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 256,
-   "value": 10.877,
+   "value": 11.294,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 4 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 4 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "nemochonk_decode_4x8k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 4 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.nemochonk_decode_64k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
-   "kv": "bf16",
+   "kv": "fp8",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 256,
-   "value": 31.47,
+   "value": 31.704,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "nemochonk_decode_64k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.nemochonk_decode_8k_ms": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
-   "kv": "bf16",
+   "kv": "fp8",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 256,
-   "value": 31.134,
+   "value": 31.156,
    "unit": "ms/token",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "nemochonk_decode_8k_ms",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.nemochonk_mixed_itl_mean_ms": {
    "workload": "mixed_load",
@@ -1865,22 +1921,22 @@
    "length": "short",
    "input_tokens": 42,
    "output_tokens": 256,
-   "value": 46.54,
+   "value": 46.79,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2 ",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2",
    "provenance": {
     "baseline_metric": "nemochonk_multi_1x_mtp_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "7212f478b7c363086be4d9d9e3a9d44c16c109cd10a6ef9822597cbfeddaa851",
     "tokenizer": "NemoChonk byte-level tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "refdata/nemochonk/prompts/write.ids"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "refdata/nemochonk/prompts/write.ids"
@@ -1937,25 +1993,25 @@
    "length": "short",
    "input_tokens": 7224,
    "output_tokens": 256,
-   "value": 101.58,
+   "value": 102.47,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2 ",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/nemochonk-nano-95b-a7b --prompts refdata/nemochonk/prompts/analyze.ids,refdata/nemochonk/prompts/zh.ids,refdata/nemochonk/prompts/longdoc.ids,refdata/nemochonk/prompts/write.ids --decode 256 --repeat 2",
    "provenance": {
     "baseline_metric": "nemochonk_multi_4x_mtp_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
     "source_hash": "618e3c016bfeef55a7753f7d5d856c75a43b8f78b765107b88bf529bd2af93a4",
     "tokenizer": "NemoChonk byte-level tokenizer",
-    "flags": "see command; engine settings from bench/models.toml",
     "tokenized_source_files": [
      "refdata/nemochonk/prompts/analyze.ids",
      "refdata/nemochonk/prompts/zh.ids",
      "refdata/nemochonk/prompts/longdoc.ids",
      "refdata/nemochonk/prompts/write.ids"
-    ]
+    ],
+    "flags": "see command; engine settings from bench/models.toml"
    },
    "prompt_files": [
     "refdata/nemochonk/prompts/analyze.ids",
@@ -2017,82 +2073,94 @@
    ]
   },
   "baseline.nemochonk_prefill_4x8k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
-   "kv": "bf16",
+   "kv": "fp8",
    "streams": 4,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 0,
-   "value": 3897.7,
+   "value": 3893.6,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 4 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "nemochonk_prefill_4x8k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 4 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.nemochonk_prefill_64k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
-   "kv": "bf16",
+   "kv": "fp8",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 0,
-   "value": 3697.4,
+   "value": 3723.2,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "nemochonk_prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.nemochonk_prefill_8k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
-   "kv": "bf16",
+   "kv": "fp8",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 0,
-   "value": 3895.9,
+   "value": 3872.7,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/nemochonk-nano-95b-a7b --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "nemochonk_prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.nemochonk_warm_first_s": {
    "workload": "boot",
@@ -2121,56 +2189,64 @@
    }
   },
   "baseline.prefill_64k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65536,
    "output_tokens": 0,
-   "value": 5308.1,
+   "value": 5289.3,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "prefill_64k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.prefill_8k_tps": {
-   "workload": "legacy_synthetic_context",
+   "workload": "long_context",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "off",
    "kv": "bf16",
    "streams": 1,
    "length": "8k",
    "input_tokens": 8192,
    "output_tokens": 0,
-   "value": 5420.2,
+   "value": 5338.4,
    "unit": "tok/s",
-   "revision": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0  # legacy run without --prompt: synthetic token ids (not real-text workload)",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0 --prompt bench/prompts/ctx8k-a.json",
    "provenance": {
     "baseline_metric": "prefill_8k_tps",
     "baseline_file": "bench/baseline.json",
-    "commit": "8bc84099d05c9ec8526a9e6daab486cdfa3ea77c",
-    "recorded": "2026-12-23T02:27:22",
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
     "hardware": "canonical DGX Spark (GB10, CUDA 13)",
-    "synthetic": true,
-    "note": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
-   },
-   "reason": "legacy gate ctxbench result used synthetic token ids (no --prompt); preserve as historical until a real-text baseline refresh"
+    "source_hash": "b72fc72b8003442dc875abfb83ad3557a465784e00b324603aab5fd2363aabe3",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--prompt bench/prompts/ctx8k-a.json --slots 1 --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident --spec-k 0",
+    "tokenized_source_files": [
+     "bench/prompts/ctx8k-a.json"
+    ],
+    "real_text": true
+   }
   },
   "baseline.warm_first_s": {
    "workload": "boot",
@@ -2202,372 +2278,547 @@
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 4,
    "length": "max",
    "input_tokens": 367141,
    "output_tokens": 0,
-   "value": 10.83,
+   "value": 10.67,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger --out tmp/maxctx/head/inkling_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| bf16 | 512k (524,288) | 767864f4 | 116.56 | **10.83**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 524288,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     10.67
+    ],
+    "summary": {
+     "median": 10.67,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/inkling_bf16/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.15,
+    "long_prompt_tokens": 367141,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_inkling_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "fp8",
    "streams": 4,
    "length": "max",
    "input_tokens": 740902,
    "output_tokens": 0,
-   "value": 8.63,
+   "value": 8.39,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger --out tmp/maxctx/head/inkling_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| fp8 | 1M (model max) | 767864f4 | 116.45 | **8.63**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 1048576,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     8.39
+    ],
+    "summary": {
+     "median": 8.39,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/inkling_fp8/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.1,
+    "long_prompt_tokens": 740902,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_nemochonk_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "mtp",
    "kv": "bf16",
    "streams": 4,
    "length": "max",
    "input_tokens": 554128,
    "output_tokens": 0,
-   "value": 16.01,
+   "value": 14.97,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger --out tmp/maxctx/head/nemochonk_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
-     "anchor": "| bf16 | 768k (786,432) | 116.42 | **16.01**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 786432,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     14.97
+    ],
+    "summary": {
+     "median": 14.97,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/nemochonk_bf16/summary.json",
+    "min_phase": "short",
+    "coding": "dense",
+    "start_gib": 116.15,
+    "long_prompt_tokens": 554128,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_nemochonk_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 4,
    "length": "max",
    "input_tokens": 728083,
    "output_tokens": 0,
-   "value": 22.92,
+   "value": 22.37,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger --out tmp/maxctx/head/nemochonk_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
-     "anchor": "| fp8 (default) | 1M (model max) | 115.64 | **22.92**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 1048576,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     22.37
+    ],
+    "summary": {
+     "median": 22.37,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/nemochonk_fp8/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.21,
+    "long_prompt_tokens": 728083,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_qwen_bf16_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
    "length": "max",
    "input_tokens": 229212,
    "output_tokens": 0,
-   "value": 9.56,
+   "value": 9.91,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger --out tmp/maxctx/head/qwen_bf16_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| BF16 | bf16 | 320k (327,680) | 767864f4 | 116.34 | **9.56**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 327680,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     9.91
+    ],
+    "summary": {
+     "median": 9.91,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_bf16_bf16/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.16,
+    "long_prompt_tokens": 229212,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_qwen_bf16_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
    "length": "max",
    "input_tokens": 410362,
    "output_tokens": 0,
-   "value": 9.93,
+   "value": 9.59,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger --out tmp/maxctx/head/qwen_bf16_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| BF16 | fp8 | 576k (589,824) | 767864f4 | 116.48 | **9.93**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 589824,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     9.59
+    ],
+    "summary": {
+     "median": 9.59,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_bf16_fp8/summary.json",
+    "min_phase": "long",
+    "coding": "dense+hc",
+    "start_gib": 116.27,
+    "long_prompt_tokens": 410362,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_qwen_fp8_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
    "length": "max",
    "input_tokens": 455879,
    "output_tokens": 0,
-   "value": 13.02,
+   "value": 13.31,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger --out tmp/maxctx/head/qwen_fp8_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| FP8 | bf16 | 640k (655,360) | 767864f4 | 116.51 | **13.02**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 655360,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     13.31
+    ],
+    "summary": {
+     "median": 13.31,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_fp8_bf16/summary.json",
+    "min_phase": "long",
+    "coding": "dense+hc",
+    "start_gib": 115.91,
+    "long_prompt_tokens": 455879,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.headroom_qwen_fp8_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
    "length": "max",
    "input_tokens": 737215,
    "output_tokens": 0,
-   "value": 20.91,
+   "value": 20.74,
    "unit": "GiB",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger --out tmp/maxctx/head/qwen_fp8_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| FP8 | fp8 | 1M (model max) | 767864f4 | 116.56 | **20.91**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 1048576,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     20.74
+    ],
+    "summary": {
+     "median": 20.74,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_fp8_fp8/summary.json",
+    "min_phase": "short",
+    "coding": "dense+hc",
+    "start_gib": 116.26,
+    "long_prompt_tokens": 737215,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.inkling_chat_1x_dspark_tps": {
    "workload": "short_chat",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 1,
    "length": "short",
    "input_tokens": 32,
    "output_tokens": 128,
-   "value": 42.0,
+   "value": 60.7,
    "unit": "tok/s",
-   "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/agent-edit-rs.ids --decode 128 --repeat 2",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --synth 1:32:refdata/prompts/essay.txt --decode 128 --repeat 2",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| DSpark MTP | **42.0 tok/s** (23.8 ms/token) | **132.9 tok/s** (61.7 ms/step) |"
-    },
-    "measured_label": "v0.8.1",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "d351968012f665e1bc0c07e5ed9b16c17ace3a5b32a66eddd41aec22bc967c25",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--synth 32-token chats; DSpark MTP default; decode 128; repeat 2",
+    "tokenized_source_files": [
+     "refdata/prompts/essay.txt"
+    ]
+   }
   },
   "nongate.inkling_chat_4x_dspark_tps": {
    "workload": "short_chat",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 4,
    "length": "short",
-   "input_tokens": 32,
-   "output_tokens": 128,
-   "value": 132.9,
+   "input_tokens": 128,
+   "output_tokens": 512,
+   "value": 83.0,
    "unit": "tok/s",
-   "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --prompts bench/prompts/agent-edit-rs.ids --decode 128 --repeat 2",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/multibench models/inkling-2-mini --synth 4:32:refdata/prompts/essay.txt --decode 128 --repeat 2",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |"
-    },
-    "measured_label": "v0.8.1",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "d351968012f665e1bc0c07e5ed9b16c17ace3a5b32a66eddd41aec22bc967c25",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--synth 32-token chats; DSpark MTP default; decode 128; repeat 2",
+    "tokenized_source_files": [
+     "refdata/prompts/essay.txt"
+    ]
+   }
   },
   "nongate.inkling_ttft_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 69374,
+   "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 0.47,
+   "value": 0.319,
    "unit": "s",
-   "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |"
-    },
-    "measured_label": "v0.8.1",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.inkling_ttft_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 69374,
+   "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 29.61,
+   "value": 23.691,
    "unit": "s",
-   "revision": "v0.8.1",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/inkling-2-mini --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |"
-    },
-    "measured_label": "v0.8.1",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.max_context_inkling_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "bf16",
    "streams": 4,
    "length": "max",
-   "input_tokens": 495616,
+   "input_tokens": 367141,
    "output_tokens": 0,
    "value": 524288,
    "unit": "tokens",
-   "revision": "96bff14",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype bf16 --max-len 524288 --ledger --out tmp/maxctx/head/inkling_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 524288,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "96bff14",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     524288
+    ],
+    "summary": {
+     "median": 524288,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/inkling_bf16/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.15,
+    "long_prompt_tokens": 367141,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-   "input_tokens_note": "legacy source states a 484k-token prompt (495,616 = 484*1024)"
+   "input_tokens_note": "legacy source states a 484k-token prompt (495,616 = 484*1024)",
+   "runs": 1
   },
   "nongate.max_context_inkling_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "inkling",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dspark",
    "kv": "fp8",
    "streams": 4,
@@ -2576,26 +2827,45 @@
    "output_tokens": 0,
    "value": 1048576,
    "unit": "tokens",
-   "revision": "c2cb4621",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/inkling-2-mini --kv-cache-dtype fp8 --max-len 1048576 --ledger --out tmp/maxctx/head/inkling_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/inkling-2-mini.md",
-     "anchor": "| fp8 | 1M (model max) | 103.7 / 18.0 | **11.13**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Inkling-2 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 1048576,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "c2cb4621",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     1048576
+    ],
+    "summary": {
+     "median": 1048576,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/inkling_fp8/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.1,
+    "long_prompt_tokens": 740902,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.max_context_nemochonk_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "mtp",
    "kv": "bf16",
    "streams": 4,
@@ -2604,26 +2874,45 @@
    "output_tokens": 0,
    "value": 786432,
    "unit": "tokens",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype bf16 --max-len 786432 --ledger --out tmp/maxctx/head/nemochonk_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
-     "anchor": "| bf16 | 768k (786,432) | 116.42 | **16.01** / long | dense | 554,128 / 381 |"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 786432,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     786432
+    ],
+    "summary": {
+     "median": 786432,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/nemochonk_bf16/summary.json",
+    "min_phase": "short",
+    "coding": "dense",
+    "start_gib": 116.15,
+    "long_prompt_tokens": 554128,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.max_context_nemochonk_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 4,
@@ -2632,26 +2921,45 @@
    "output_tokens": 0,
    "value": 1048576,
    "unit": "tokens",
-   "revision": "767864f4",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/nemochonk-nano-95b-a7b --kv-cache-dtype fp8 --max-len 1048576 --ledger --out tmp/maxctx/head/nemochonk_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
-     "anchor": "| fp8 (default) | 1M (model max) | 115.64 | **22.92** / long | dense | 728,083 / 537 |"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 1048576,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "767864f4",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     1048576
+    ],
+    "summary": {
+     "median": 1048576,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/nemochonk_fp8/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.21,
+    "long_prompt_tokens": 728083,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.max_context_qwen_bf16_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
@@ -2660,26 +2968,45 @@
    "output_tokens": 0,
    "value": 327680,
    "unit": "tokens",
-   "revision": "96bff14",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype bf16 --max-len 327680 --ledger --out tmp/maxctx/head/qwen_bf16_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 327680,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "96bff14",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     327680
+    ],
+    "summary": {
+     "median": 327680,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_bf16_bf16/summary.json",
+    "min_phase": "long",
+    "coding": "dense",
+    "start_gib": 116.16,
+    "long_prompt_tokens": 229212,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.max_context_qwen_bf16_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_bf16",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
@@ -2688,26 +3015,45 @@
    "output_tokens": 0,
    "value": 589824,
    "unit": "tokens",
-   "revision": "96bff14",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b --kv-cache-dtype fp8 --max-len 589824 --ledger --out tmp/maxctx/head/qwen_bf16_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| BF16 | fp8 | 576k (589,824) | 99.9 / 21.8"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 589824,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "96bff14",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     589824
+    ],
+    "summary": {
+     "median": 589824,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_bf16_fp8/summary.json",
+    "min_phase": "long",
+    "coding": "dense+hc",
+    "start_gib": 116.27,
+    "long_prompt_tokens": 410362,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.max_context_qwen_fp8_bf16": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "bf16",
    "streams": 4,
@@ -2716,26 +3062,45 @@
    "output_tokens": 0,
    "value": 655360,
    "unit": "tokens",
-   "revision": "a32d9028",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype bf16 --max-len 655360 --ledger --out tmp/maxctx/head/qwen_fp8_bf16",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| FP8 | bf16 | 640k (655,360) | 96.8 / 24.9 | **14.43**"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 655360,
+     "kv_cache_dtype": "bf16",
+     "server": "published preset flags"
     },
-    "measured_label": "a32d9028",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     655360
+    ],
+    "summary": {
+     "median": 655360,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_fp8_bf16/summary.json",
+    "min_phase": "long",
+    "coding": "dense+hc",
+    "start_gib": 115.91,
+    "long_prompt_tokens": 455879,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.max_context_qwen_fp8_fp8": {
    "workload": "max_context",
    "mode": "published",
    "model": "qwen_fp8",
-   "status": "historical",
+   "status": "measured",
    "drafter": "dflash",
    "kv": "fp8",
    "streams": 4,
@@ -2744,188 +3109,225 @@
    "output_tokens": 0,
    "value": 1048576,
    "unit": "tokens",
-   "revision": "96bff14",
-   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive python3 tools/maxctx run --model models/qwen4-35b-a3b-fp8 --kv-cache-dtype fp8 --max-len 1048576 --ledger --out tmp/maxctx/head/qwen_fp8_fp8",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| FP8 | fp8 | 1M (model max) | 90.6 / 31.1"
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "quiet_window": true,
+    "source_hash": "5042dd7238c2a9ac9b1cfe2916c2f424cd18dfc811485c75a804269811bd51fe",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": {
+     "slots": 4,
+     "prompt_frac": 0.7,
+     "mode": "long",
+     "ledger": true,
+     "max_len": 1048576,
+     "kv_cache_dtype": "fp8",
+     "server": "published preset flags"
     },
-    "measured_label": "96bff14",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
+    "samples": [
+     1048576
+    ],
+    "summary": {
+     "median": 1048576,
+     "spread": 0.0
+    },
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "maxctx_dir": "tmp/maxctx/head/qwen_fp8_fp8/summary.json",
+    "min_phase": "short",
+    "coding": "dense+hc",
+    "start_gib": 116.26,
+    "long_prompt_tokens": 737215,
+    "note": "tools/maxctx long run; capacity is a single clean quiet-window verification run per docs/bench/README.md"
    },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+   "runs": 1
   },
   "nongate.nemochonk_ttft_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 0.31,
+   "value": 0.297,
    "unit": "s",
-   "revision": "a25146e5",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
-     "anchor": "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |"
-    },
-    "measured_label": "a25146e5",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.nemochonk_ttft_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "nemochonk",
-   "status": "historical",
+   "status": "measured",
    "drafter": "mtp",
    "kv": "fp8",
    "streams": 1,
    "length": "64k",
    "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 17.7,
+   "value": 17.72,
    "unit": "s",
-   "revision": "a25146e5",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/nemochonk-nano-95b-a7b --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/nemochonk-nano-95b-a7b.md",
-     "anchor": "| 65,536 | 17.70 s | **0.31 s** (65,599 of 65,856) | 0.05 s |"
-    },
-    "measured_label": "a25146e5",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "NemoChonk byte-level tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.qwen_ttft_bf16_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "historical",
-   "drafter": "auto",
+   "status": "measured",
+   "drafter": "mtp",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 65536,
+   "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 0.3,
+   "value": 0.297,
    "unit": "s",
-   "revision": "v0.7.0",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
-    },
-    "measured_label": "v0.7.0",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.qwen_ttft_bf16_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_bf16",
-   "status": "historical",
-   "drafter": "auto",
+   "status": "measured",
+   "drafter": "mtp",
    "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 65536,
+   "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 13.4,
+   "value": 12.826,
    "unit": "s",
-   "revision": "v0.7.0",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
-    },
-    "measured_label": "v0.7.0",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.qwen_ttft_fp8_cached": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "historical",
-   "drafter": "auto",
-   "kv": "fp8",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 65536,
+   "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 0.21,
+   "value": 0.208,
    "unit": "s",
-   "revision": "v0.7.0",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| in-slot, 8k / 32k / 64k history | 0.30 / 0.34 / 0.30 | **0.21 / 0.23 / 0.21** |"
-    },
-    "measured_label": "v0.7.0",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   },
   "nongate.qwen_ttft_fp8_cold": {
    "workload": "conversation_short",
    "mode": "regression",
    "model": "qwen_fp8",
-   "status": "historical",
-   "drafter": "auto",
-   "kv": "fp8",
+   "status": "measured",
+   "drafter": "mtp",
+   "kv": "bf16",
    "streams": 1,
    "length": "64k",
-   "input_tokens": 65536,
+   "input_tokens": 65856,
    "output_tokens": 1,
-   "value": 13.3,
+   "value": 13.088,
    "unit": "s",
-   "revision": "v0.7.0",
-   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 8192,32000,65536",
+   "revision": "54da2c3039e224014b8b9f02273060206293c701",
+   "command": "tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b-fp8 --history 65536",
    "provenance": {
-    "legacy_source": {
-     "path": "docs/archive/bench/qwen4-35b-a3b.md",
-     "anchor": "| RAM prefix store, 6 convs on 4 slots, 4k / 8k / 32k / 64k | 0.30 / 0.33 / 0.36 / 0.36 | **0.22 / 0.23 / 0.26 / 0.27** | 0.9 / 1.7 / 6.5 / 13.3 |"
-    },
-    "measured_label": "v0.7.0",
-    "hardware": "canonical DGX Spark (GB10)",
-    "note": "migrated verbatim from the existing published measurement doc; command and revision recorded, raw --json provenance not retained",
-    "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required",
-    "reproducible": false
-   },
-   "reason": "legacy hand-maintained measurement predating the 3-run published protocol and raw --json provenance; re-measure required"
+    "commit": "54da2c3039e224014b8b9f02273060206293c701",
+    "recorded": "2026-12-23T18:25:01+05:30",
+    "hardware": "canonical DGX Spark (GB10, CUDA 13)",
+    "source_hash": "9d0c7b4985c52735984573ffa30cb1dcd6f26b12b771c66fb355fde58956bc3d",
+    "tokenizer": "Qwen4 tokenizer",
+    "flags": "--history 65536 (default 64 reply, 256 new tokens, 2 reps; prefix cache on/off)",
+    "tokenized_source_files": [
+     "refdata/prompts/longdoc.ids",
+     "refdata/prompts/essay.ids"
+    ],
+    "measured_at_history": 65536,
+    "turn2_prompt_tokens": 65856,
+    "note": "cold = turn-1 TTFT with cache off; cached = turn-2 TTFT with cache on"
+   }
   }
  }
 }

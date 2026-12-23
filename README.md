@@ -17,8 +17,7 @@ Tested per-model launch configurations: [`docs/recipes/`](docs/recipes/README.md
 
 Daily 4-slot multi-agent server on one canonical DGX Spark (GB10, CUDA 13), prefix cache on, measured under
 `tools/gpu --exclusive`. Regression mode uses binary benches; published mode uses `tenyak-serve` preset flags.
-Cells marked `(historical)` are legacy records pending re-measurement; published headline/TTFT/mixed-load
-sweeps are not measured yet. Every model × mode × length × stream cell is explicit in
+Every model × mode × length × stream cell is explicit in
 [`docs/bench/coverage.md`](docs/bench/coverage.md); provenance and commands are in
 [`bench/results.json`](bench/results.json).
 
@@ -27,21 +26,21 @@ sweeps are not measured yet. Every model × mode × length × stream cell is exp
 
 | model | cold boot, every weight on the device | 1-stream decode, best drafter | 4-stream decode, total | prefill, 8k / 64k | next-turn TTFT, cached, about 64k history |
 |---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B FP8 | 5.2 s | **73.4 tok/s** (gate 1x) | **115.1 tok/s** (gate 4x) | 5,489 / 5,245 tok/s (historical) | **0.21 s** (cold: 13.3 s) (historical) |
-| Qwen4-35B-A3B BF16 | 8.2 s | 52.1 tok/s (gate 1x) | 87.7 tok/s (gate 4x) | 5,420 / 5,308 tok/s (historical) | 0.30 s (cold: 13.4 s) (historical) |
-| Inkling-2-Mini | 3.0 s | 42.0 tok/s (32-token chat, v0.8.1) (historical) | 132.9 tok/s (32-token chat, v0.8.1) (historical) | 3,472 / 2,769 tok/s (historical) | 0.47 s (cold: 29.6 s) (historical) |
-| NemoChonk-Nano-95B-A7B | 9.0 s | 46.5 tok/s (gate 1x) | 101.6 tok/s (gate 4x) | 3,896 / 3,697 tok/s (historical) | 0.31 s (cold: 17.7 s) (historical) |
+| Qwen4-35B-A3B FP8 | 5.2 s | **72.5 tok/s** (gate 1x) | **114.7 tok/s** (gate 4x) | 5,479 / 5,227 tok/s | **0.21 s** (cold: 13.1 s) |
+| Qwen4-35B-A3B BF16 | 8.3 s | 52.2 tok/s (gate 1x) | 87.4 tok/s (gate 4x) | 5,338 / 5,289 tok/s | 0.30 s (cold: 12.8 s) |
+| Inkling-2-Mini | 3.1 s | 39.8 tok/s (gate 1x) | 80.4 tok/s (gate 4x) | 3,479 / 2,777 tok/s | 0.32 s (cold: 23.7 s) |
+| NemoChonk-Nano-95B-A7B | 9.0 s | 46.8 tok/s (gate 1x) | 102.5 tok/s (gate 4x) | 3,873 / 3,723 tok/s | 0.30 s (cold: 17.7 s) |
 
-**Published presets (`tenyak-serve` with preset flags; legacy cells historical until 3-run re-measurement)**
+**Published presets (`tenyak-serve` with preset flags)**
 
 | model | max context per slot, 4 slots, bf16 KV | max context per slot, 4 slots, fp8 KV | memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV |
 |---|---:|---:|---:|
-| Qwen4-35B-A3B FP8 | 640k (historical) | 1M (historical) | 13.0 / 20.9 GiB (historical) |
-| Qwen4-35B-A3B BF16 | 320k (historical) | 576k (historical) | 9.6 / 9.9 GiB (historical) |
-| Inkling-2-Mini | 512k (historical) | 1M (historical) | 10.8 / 8.6 GiB (historical) |
-| NemoChonk-Nano-95B-A7B | 768k (historical) | 1M (historical) | 16.0 / 22.9 GiB (historical) |
+| Qwen4-35B-A3B FP8 | 640k | 1M | 13.3 / 20.7 GiB |
+| Qwen4-35B-A3B BF16 | 320k | 576k | 9.9 / 9.6 GiB |
+| Inkling-2-Mini | 512k | 1M | 10.7 / 8.4 GiB |
+| NemoChonk-Nano-95B-A7B | 768k | 1M | 15.0 / 22.4 GiB |
 
-_Baseline `8bc84099d` recorded 2026-12-23; per-metric commits: none (all at the baseline commit). Non-gate rows are backed by `bench/results.json`; cells marked `(historical)` are legacy records pending re-measurement; coverage and gaps: `docs/bench/coverage.md`._
+_Baseline `8bc84099d` recorded 2026-12-23; per-metric commits: `54da2c303`: `cold_resident_s`, `decode_64k_ms`, `decode_8k_ms`, `fp8_cold_resident_s`, `fp8_decode_64k_ms`, `fp8_decode_8k_ms`, `fp8_multi_1x_dflash_tps`, `fp8_multi_4x_dflash_tps`, `fp8_prefill_64k_tps`, `fp8_prefill_8k_tps`, `inkling_cold_resident_s`, `inkling_decode_64k_ms`, `inkling_decode_8k_ms`, `inkling_multi_1x_dspark_tps`, `inkling_multi_4x_dspark_tps`, `inkling_prefill_64k_tps`, `inkling_prefill_8k_tps`, `multi_1x_dflash_tps`, `multi_4x_dflash_tps`, `nemochonk_cold_resident_s`, `nemochonk_decode_4x8k_ms`, `nemochonk_decode_64k_ms`, `nemochonk_decode_8k_ms`, `nemochonk_multi_1x_mtp_tps`, `nemochonk_multi_4x_mtp_tps`, `nemochonk_prefill_4x8k_tps`, `nemochonk_prefill_64k_tps`, `nemochonk_prefill_8k_tps`, `prefill_64k_tps`, `prefill_8k_tps`. Non-gate rows are backed by `bench/results.json`; coverage and gaps: `docs/bench/coverage.md`._
 <!-- /headline -->
 
 Speculative decoding is exact (token-identical to plain) except a request still prefilling beside decoders,
