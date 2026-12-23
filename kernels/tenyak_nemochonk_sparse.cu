@@ -1193,6 +1193,440 @@ __global__ __launch_bounds__(512) void k_nemo_select_rows(
     for (int e = tid; e < idx_width; e += nth) orow[e] = e < topk ? outb[e] : -1;
 }
 
+// Extracts the exact surviving 8-key tile IDs per row from tmax (identical
+// tile-selection logic to k_nemo_select_rows) for union-MMA rescoring.
+__global__ __launch_bounds__(512) void k_nemo_select_surv_tiles(
+    const unsigned *__restrict__ tmax, const int *__restrict__ positions,
+    int *__restrict__ surv_tiles, int *__restrict__ surv_cnt, int ntile_max, int topk, int tile) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    const int cap_sort = sel_next_pow2(topk);
+    const int tile_shift = __ffs(tile) - 1;
+    const int tile_mask = tile - 1;
+    int *hist = reinterpret_cast<int *>(smem_raw);
+    int *sw = hist + SelHistBins;
+    int *meta = sw + 32;
+    int *outb = meta + 8;
+    int *surv = outb + cap_sort;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nth = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5, nwarps = nth >> 5;
+    const int vis = positions[row] + 1;
+    if (vis <= topk) {
+        if (tid == 0) surv_cnt[row] = 0;
+        return;
+    }
+    if (tid == 0) {
+        meta[0] = 0;
+        meta[1] = 0;
+    }
+    const unsigned *trow = tmax + (size_t)row * ntile_max;
+    const int n_tiles = (vis + tile_mask) >> tile_shift;
+    int S;
+    if (n_tiles <= topk) {
+        S = n_tiles;
+        for (int e = tid; e < S; e += nth) surv[e] = e;
+        __syncthreads();
+    } else {
+        unsigned U;
+        int above_tiles, tie_tiles;
+        sel_tile_threshold(trow, n_tiles, topk, hist, sw, tid, nth, U, above_tiles, tie_tiles);
+        __syncthreads();
+        const int need_tiles = topk - above_tiles;
+        const int nsteps = (n_tiles + nth * 8 - 1) / (nth * 8);
+        if (tie_tiles == need_tiles) {
+            const int n4 = n_tiles >> 2;
+            const int tail = n_tiles - (n4 << 2);
+            const int groups = nth * 4;
+            const int nsteps4 = (n4 + groups - 1) / groups;
+            for (int it = 0; it < nsteps4; ++it) {
+                const int base = it * groups + tid;
+                uint4 vs[4];
+                bool ok4[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int g = base + u * nth;
+                    ok4[u] = g < n4;
+                    vs[u] = ok4[u] ? sel_load_tile_keys(trow + 4 * g)
+                                   : make_uint4(0u, 0u, 0u, 0u);
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    if (!ok4[u]) continue;
+                    const int g = base + u * nth;
+                    const unsigned ks[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (ks[j] >= U) {
+                            const int slot = atomicAdd(&meta[0], 1);
+                            surv[slot] = (g << 2) + j;
+                        }
+                    }
+                }
+            }
+            if (tid < tail) {
+                const int e = (n4 << 2) + tid;
+                if (trow[e] >= U) {
+                    const int slot = atomicAdd(&meta[0], 1);
+                    surv[slot] = e;
+                }
+            }
+            __syncthreads();
+        } else if (tie_tiles <= SelHistBins) {
+            if (tid == 0) meta[1] = 0;
+            __syncthreads();
+            for (int it = 0; it < nsteps; ++it) {
+                const int base = it * nth * 8 + tid;
+                unsigned ks[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int e = base + u * nth;
+                    ks[u] = e < n_tiles ? trow[e] : 0u;
+                }
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int e = base + u * nth;
+                    if (e >= n_tiles) continue;
+                    if (ks[u] > U) {
+                        const int slot = atomicAdd(&meta[0], 1);
+                        surv[slot] = e;
+                    } else if (ks[u] == U) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        hist[slot] = e;
+                    }
+                }
+            }
+            __syncthreads();
+            const int tc = meta[1];
+            const int cap_t = sel_next_pow2(tc);
+            for (int e = tc + tid; e < cap_t; e += nth) hist[e] = INT_MAX;
+            __syncthreads();
+            sel_bitonic_sort(hist, cap_t, tid, nth);
+            for (int e = tid; e < need_tiles; e += nth) surv[above_tiles + e] = hist[e];
+            __syncthreads();
+        } else {
+            const int seg = (n_tiles + nwarps - 1) / nwarps;
+            const int wlo = warp * seg, whi = min(n_tiles, wlo + seg);
+            int my_ties = 0;
+            for (int base = wlo; base < whi; base += 32) {
+                const int e = base + lane;
+                if (e < whi) {
+                    const unsigned key = trow[e];
+                    if (key > U) {
+                        const int slot = atomicAdd(&meta[0], 1);
+                        surv[slot] = e;
+                    } else if (key == U) {
+                        ++my_ties;
+                    }
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1)
+                my_ties += __shfl_xor_sync(0xffffffffu, my_ties, off);
+            if (lane == 0) sw[warp] = my_ties;
+            __syncthreads();
+            int warp_base = 0;
+            for (int w = 0; w < warp; ++w) warp_base += sw[w];
+            int tie_seen = warp_base;
+            for (int base = wlo; base < whi; base += 32) {
+                const int e = base + lane;
+                const bool is_tie = e < whi && trow[e] == U;
+                const unsigned mask = __ballot_sync(0xffffffffu, is_tie);
+                if (is_tie) {
+                    const int rank = __popc(mask & ((1u << lane) - 1u));
+                    const int block_rank = tie_seen + rank;
+                    if (block_rank < need_tiles) surv[above_tiles + block_rank] = e;
+                }
+                tie_seen += __popc(mask);
+            }
+            __syncthreads();
+        }
+        S = topk;
+    }
+    int *dst = surv_tiles + (size_t)row * topk;
+    for (int e = tid; e < S; e += nth) dst[e] = surv[e];
+    if (tid == 0) surv_cnt[row] = S;
+}
+
+// Same score-selection pass as k_nemo_select_rows, but consumes pre-computed
+// surv_tiles / surv_cnt so tmax is never scanned twice.
+__global__ __launch_bounds__(512) void k_nemo_select_rows_from_surv(
+    const float *__restrict__ scores, const int *__restrict__ surv_tiles,
+    const int *__restrict__ surv_cnt, const int *__restrict__ positions, int *__restrict__ out,
+    int score_stride, int topk, int idx_width, int tile) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    const int cap_sort = sel_next_pow2(topk);
+    const int tile_shift = __ffs(tile) - 1;
+    const int tile_mask = tile - 1;
+    int *hist = reinterpret_cast<int *>(smem_raw);
+    int *sw = hist + SelHistBins;
+    int *meta = sw + 32;
+    int *outb = meta + 8;
+    int *surv = outb + cap_sort;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nth = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5, nwarps = nth >> 5;
+    const int vis = positions[row] + 1;
+    int *orow = out + (size_t)row * idx_width;
+    if (vis <= topk) {
+        for (int e = tid; e < idx_width; e += nth) orow[e] = e < vis ? e : -1;
+        return;
+    }
+    const int S = surv_cnt[row];
+    const int *ssrc = surv_tiles + (size_t)row * topk;
+    for (int e = tid; e < S; e += nth) surv[e] = ssrc[e];
+    __syncthreads();
+
+    const float *srow = scores + (size_t)row * score_stride;
+    const int C = S << tile_shift;
+    auto cpos = [&](int e) -> int {
+        return (surv[e >> tile_shift] << tile_shift) + (e & tile_mask);
+    };
+    unsigned v = 0u, vmask = 0u;
+    int above = 0;
+    int tie_total = 0;
+    const int cpt = tile >> 2;
+    const int cpt_shift = tile_shift - 2;
+    const int cpt_mask = cpt - 1;
+    const int nchunks = C >> 2;
+    const int nsteps4 = (nchunks + nth * 4 - 1) / (nth * 4);
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+        const int nb = pass == 2 ? 10 : 11;
+        const unsigned bm = (1u << nb) - 1u;
+        for (int b = tid; b < SelHistBins; b += nth) hist[b] = 0;
+        __syncthreads();
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * nth * 4 + tid;
+            float4 vs[4];
+            int p4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                const bool gok = g < nchunks;
+                int pos4 = -1000000;
+                if (gok) {
+                    const int tileid = surv[g >> cpt_shift];
+                    pos4 = (tileid << tile_shift) + ((g & cpt_mask) << 2);
+                }
+                p4[u] = pos4;
+                float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (gok && pos4 < vis) val = sel_load_scores(srow + pos4, vis - pos4);
+                vs[u] = val;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vals[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos = p4[u] + j;
+                    if (p4[u] >= 0 && pos < vis) {
+                        const unsigned key = nemo::sortable_key(vals[j]);
+                        const bool match = ((key & vmask) == v);
+                        sel_hist_add(hist, (key >> sh) & bm, match);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        int found, higher, equal;
+        sel_hist_pick(hist, sw, tid, nth, topk - above, &found, &higher, &equal);
+        above += higher;
+        v |= (unsigned)found << sh;
+        vmask |= bm << sh;
+        if (pass == 2) tie_total = equal;
+        __syncthreads();
+    }
+    const int need = topk - above;
+    if (tid == 0) {
+        meta[1] = 0;
+        meta[2] = 0;
+    }
+    __syncthreads();
+    if (need == tie_total) {
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * nth * 4 + tid;
+            float4 vs[4];
+            int p4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                const bool gok = g < nchunks;
+                int pos4 = -1000000;
+                if (gok) {
+                    const int tileid = surv[g >> cpt_shift];
+                    pos4 = (tileid << tile_shift) + ((g & cpt_mask) << 2);
+                }
+                p4[u] = pos4;
+                float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (gok && pos4 < vis) val = sel_load_scores(srow + pos4, vis - pos4);
+                vs[u] = val;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vals[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos = p4[u] + j;
+                    if (p4[u] >= 0 && pos < vis && nemo::sortable_key(vals[j]) >= v) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        outb[slot] = pos;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    } else if (tie_total <= SelHistBins) {
+        if (tid == 0) meta[2] = 0;
+        __syncthreads();
+        for (int it = 0; it < nsteps4; ++it) {
+            const int base = it * nth * 4 + tid;
+            float4 vs[4];
+            int p4[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int g = base + u * nth;
+                const bool gok = g < nchunks;
+                int pos4 = -1000000;
+                if (gok) {
+                    const int tileid = surv[g >> cpt_shift];
+                    pos4 = (tileid << tile_shift) + ((g & cpt_mask) << 2);
+                }
+                p4[u] = pos4;
+                float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (gok && pos4 < vis) val = sel_load_scores(srow + pos4, vis - pos4);
+                vs[u] = val;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vals[4] = {vs[u].x, vs[u].y, vs[u].z, vs[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos = p4[u] + j;
+                    if (p4[u] < 0 || pos >= vis) continue;
+                    const unsigned key = nemo::sortable_key(vals[j]);
+                    if (key > v) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        outb[slot] = pos;
+                    } else if (key == v) {
+                        const int slot = atomicAdd(&meta[2], 1);
+                        hist[slot] = pos;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int tc = meta[2];
+        const int cap_t = sel_next_pow2(tc);
+        for (int e = tc + tid; e < cap_t; e += nth) hist[e] = INT_MAX;
+        __syncthreads();
+        sel_bitonic_sort(hist, cap_t, tid, nth);
+        for (int e = tid; e < need; e += nth) outb[above + e] = hist[e];
+        __syncthreads();
+    } else {
+        for (int e = S + tid; e < cap_sort; e += nth) surv[e] = INT_MAX;
+        __syncthreads();
+        sel_bitonic_sort(surv, cap_sort, tid, nth);
+        __syncthreads();
+        const int seg = (C + nwarps - 1) / nwarps;
+        const int wlo = warp * seg, whi = min(C, wlo + seg);
+        int my_ties = 0;
+        for (int base = wlo; base < whi; base += 32) {
+            const int e = base + lane;
+            if (e < whi) {
+                const int pos = cpos(e);
+                if (pos < vis) {
+                    const unsigned key = nemo::sortable_key(srow[pos]);
+                    if (key > v) {
+                        const int slot = atomicAdd(&meta[1], 1);
+                        outb[slot] = pos;
+                    } else if (key == v) {
+                        ++my_ties;
+                    }
+                }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            my_ties += __shfl_xor_sync(0xffffffffu, my_ties, off);
+        if (lane == 0) sw[warp] = my_ties;
+        __syncthreads();
+        int warp_base = 0;
+        for (int w = 0; w < warp; ++w) warp_base += sw[w];
+        int tie_seen = warp_base;
+        for (int base = wlo; base < whi; base += 32) {
+            const int e = base + lane;
+            bool is_tie = false;
+            if (e < whi) {
+                const int pos = cpos(e);
+                if (pos < vis) is_tie = nemo::sortable_key(srow[pos]) == v;
+            }
+            const unsigned mask = __ballot_sync(0xffffffffu, is_tie);
+            if (is_tie) {
+                const int pos = cpos(e);
+                const int rank = __popc(mask & ((1u << lane) - 1u));
+                const int block_rank = tie_seen + rank;
+                if (block_rank < need) outb[above + block_rank] = pos;
+            }
+            tie_seen += __popc(mask);
+        }
+        __syncthreads();
+    }
+    for (int e = topk + tid; e < cap_sort; e += nth) outb[e] = INT_MAX;
+    __syncthreads();
+    sel_bitonic_sort(outb, cap_sort, tid, nth);
+    for (int e = tid; e < idx_width; e += nth) orow[e] = e < topk ? outb[e] : -1;
+}
+
+// Unions surviving 8-key tile IDs across each query block of qblock_rows (32 or 64)
+// rows, writing the dense row bitmask union_masks[qb * n_tiles + t] and compacting
+// non-zero tile IDs into union_tiles[qb * n_tiles + 0..union_cnt[qb]].
+__global__ __launch_bounds__(512) void k_nemo_build_union_tiles(
+    const int *__restrict__ surv_tiles, const int *__restrict__ surv_cnt,
+    int *__restrict__ union_tiles, uint64_t *__restrict__ union_masks,
+    int *__restrict__ union_cnt, int rows, int topk, int n_tiles, int qblock_rows) {
+    __shared__ int s_cnt;
+    const int qb = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nth = blockDim.x;
+    const int r0 = qb * qblock_rows;
+    const int nr = min(qblock_rows, rows - r0);
+    uint64_t *umasks = union_masks + (size_t)qb * n_tiles;
+    int *utiles = union_tiles + (size_t)qb * n_tiles;
+
+    for (int i = tid; i < n_tiles; i += nth) umasks[i] = 0ull;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    const int total_e = nr * topk;
+    for (int idx = tid; idx < total_e; idx += nth) {
+        const int r = idx / topk;
+        const int e = idx - r * topk;
+        if (e < surv_cnt[r0 + r]) {
+            const int t = surv_tiles[(size_t)(r0 + r) * topk + e];
+            atomicOr(reinterpret_cast<unsigned long long *>(&umasks[t]), 1ull << r);
+        }
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    for (int base = 0; base < n_tiles; base += nth) {
+        const int t = base + tid;
+        const bool nz = (t < n_tiles) && (umasks[t] != 0ull);
+        const unsigned m = __ballot_sync(0xffffffffu, nz);
+        if (m) {
+            int wbase = 0;
+            if (lane == 0) wbase = atomicAdd(&s_cnt, __popc(m));
+            wbase = __shfl_sync(0xffffffffu, wbase, 0);
+            if (nz) {
+                const int off = __popc(m & ((1u << lane) - 1u));
+                utiles[wbase + off] = t;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) union_cnt[qb] = s_cnt;
+}
+
 
 } // namespace
 
@@ -1215,6 +1649,58 @@ extern "C" int ty_nemo_select_rows(const float *scores, const int *tmax,
     k_nemo_select_rows<<<rows, threads, smem, (cudaStream_t)stream>>>(
         scores, reinterpret_cast<const unsigned *>(tmax), positions, out, score_stride,
         ntile_max, topk, idx_width, tile);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_select_surv_tiles(const int *tmax, const int *positions, int *surv_tiles,
+                                         int *surv_cnt, int rows, int ntile_max, int topk,
+                                         int tile, void *stream) {
+    if (rows <= 0) return 0;
+    if (topk <= 0 || topk > 2048) return -1;
+    const size_t smem = select_smem_bytes(topk);
+    const size_t max_smem = select_smem_bytes(2048);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_select_surv_tiles,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      (int)max_smem));
+        attr = true;
+    }
+    k_nemo_select_surv_tiles<<<rows, 512, smem, (cudaStream_t)stream>>>(
+        reinterpret_cast<const unsigned *>(tmax), positions, surv_tiles, surv_cnt, ntile_max,
+        topk, tile);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_select_rows_from_surv(const float *scores, const int *surv_tiles,
+                                             const int *surv_cnt, const int *positions, int *out,
+                                             int rows, int score_stride, int topk, int idx_width,
+                                             int tile, void *stream) {
+    if (rows <= 0) return 0;
+    if (topk <= 0 || topk > 2048 || idx_width < topk) return -1;
+    const size_t smem = select_smem_bytes(topk);
+    const size_t max_smem = select_smem_bytes(2048);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_select_rows_from_surv,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      (int)max_smem));
+        attr = true;
+    }
+    k_nemo_select_rows_from_surv<<<rows, 512, smem, (cudaStream_t)stream>>>(
+        scores, surv_tiles, surv_cnt, positions, out, score_stride, topk, idx_width, tile);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int ty_nemo_build_union_tiles(const int *surv_tiles, const int *surv_cnt,
+                                         int *union_tiles, void *union_masks, int *union_cnt,
+                                         int rows, int topk, int n_tiles, int qblock_rows,
+                                         void *stream) {
+    if (rows <= 0 || n_tiles <= 0) return 0;
+    const int qblocks = (rows + qblock_rows - 1) / qblock_rows;
+    k_nemo_build_union_tiles<<<qblocks, 512, 0, (cudaStream_t)stream>>>(
+        surv_tiles, surv_cnt, union_tiles, reinterpret_cast<uint64_t *>(union_masks), union_cnt,
+        rows, topk, n_tiles, qblock_rows);
     return (int)cudaGetLastError();
 }
 

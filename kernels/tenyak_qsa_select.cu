@@ -578,8 +578,10 @@ static size_t tm_smem(int npow2_pairs) {
 
 __global__ __launch_bounds__(256) void k_qsa_select_tm(
     const int *__restrict__ slot, const int *__restrict__ pos, const float *__restrict__ scores,
-    const unsigned *__restrict__ tmax, int ntile_max, int *__restrict__ out_idx, int ratio,
-    int budget, int group_budget, int max_groups, int idx_width, int npow2_pairs) {
+    const unsigned *__restrict__ tmax, const int *__restrict__ only_if_flag, int ntile_max,
+    int *__restrict__ out_idx, int ratio, int budget, int group_budget, int max_groups,
+    int idx_width, int npow2_pairs) {
+    if (only_if_flag && *only_if_flag == 0) return;
     pdl_trigger();
     pdl_wait_launder(slot, pos, scores, tmax, out_idx);
     extern __shared__ __align__(16) unsigned char smem_tm[];
@@ -682,15 +684,250 @@ __global__ __launch_bounds__(256) void k_qsa_select_tm(
 
 cudaError_t qsa_tm_select_launch(const int *slot, const int *pos, const float *scores,
                                  const unsigned *tmax, int ntile_max, int *out_idx, int T,
-                                 const QsaSelShape &sh, cudaStream_t st) {
+                                 const QsaSelShape &sh, cudaStream_t st,
+                                 const int *only_if_flag) {
     if (T < 1 || sh.npow2_pairs > QSA_MAX_NPOW2) return cudaErrorInvalidValue;
     const size_t smem = tm_smem(sh.npow2_pairs);
     static size_t cur = 0;
     cudaError_t e = set_dyn_smem(k_qsa_select_tm, smem, cur);
     if (e != cudaSuccess) return e;
     return launch_pdl(k_qsa_select_tm, dim3(T), dim3(256), smem, st, slot, pos, scores, tmax,
-                      ntile_max, out_idx, sh.ratio, sh.budget, sh.group_budget, sh.max_groups,
-                      sh.idx_width, sh.npow2_pairs);
+                      only_if_flag, ntile_max, out_idx, sh.ratio, sh.budget, sh.group_budget,
+                      sh.max_groups, sh.idx_width, sh.npow2_pairs);
+}
+
+// ---- lossless tmax-only + union-MMA rescore helpers ----
+
+__global__ __launch_bounds__(256) void k_qsa_tm_surv(
+    const int *__restrict__ pos, const unsigned *__restrict__ tmax, int ntile_max,
+    int *__restrict__ surv_tiles, int *__restrict__ surv_cnt, int *__restrict__ overflow_flag,
+    int ratio, int group_budget, int max_groups) {
+    extern __shared__ __align__(16) unsigned char smem_s[];
+    int *hist = (int *)smem_s;
+    int *sw = hist + QSA_HIST_BINS;
+    int *scan = sw + 32;
+    int *cnt = scan + 256;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int cg = row_cg(pos, t, ratio, max_groups);
+    const int k_sel = min(group_budget, cg);
+    const int ntiles = (cg + QSA_TM_TILE - 1) / QSA_TM_TILE;
+    if (k_sel <= 0 || ntiles <= k_sel) {
+        if (tid == 0) {
+            surv_cnt[t] = 0;
+            atomicExch(overflow_flag, 1);
+        }
+        return;
+    }
+    const unsigned *trow = tmax + (size_t)t * ntile_max;
+    unsigned U;
+    int dummy;
+    radix_kth([&](int e, bool &valid, unsigned &key) { valid = true; key = trow[e]; }, ntiles,
+              k_sel, hist, sw, scan, U, dummy);
+    if (tid == 0) cnt[0] = 0;
+    __syncthreads();
+    int *dst = surv_tiles + (size_t)t * QSA_TM_SURV_CAP;
+    for (int m = tid; m < ntiles; m += 256) {
+        if (trow[m] >= U) {
+            const int q = atomicAdd(&cnt[0], 1);
+            if (q < QSA_TM_SURV_CAP) dst[q] = m;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int nsurv = cnt[0];
+        if (nsurv > QSA_TM_SURV_CAP) {
+            surv_cnt[t] = 0;
+            atomicExch(overflow_flag, 1);
+        } else {
+            surv_cnt[t] = nsurv;
+        }
+    }
+}
+
+__global__ __launch_bounds__(512) void k_qsa_tm_build_union(
+    const int *__restrict__ slot, const int *__restrict__ surv_tiles_in,
+    const int *__restrict__ surv_cnt_in, int *__restrict__ surv_tiles_out,
+    int *__restrict__ surv_cnt_out, int *__restrict__ union_tiles,
+    unsigned long long *__restrict__ union_masks, int *__restrict__ union_cnt,
+    int *__restrict__ union_slot, int *__restrict__ overflow_flag, int T, int ntile_max,
+    int qblock_rows) {
+    if (*overflow_flag != 0) return;
+    __shared__ int s_cnt;
+    __shared__ int s_mixed;
+    const int qb = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nth = blockDim.x;
+    const int r0 = qb * qblock_rows;
+    const int nr = min(qblock_rows, T - r0);
+    if (nr <= 0) return;
+    const int s0 = slot[r0];
+    if (tid == 0) {
+        s_cnt = 0;
+        s_mixed = 0;
+    }
+    __syncthreads();
+    if (tid < nr && slot[r0 + tid] != s0) atomicExch(&s_mixed, 1);
+    __syncthreads();
+    if (s_mixed != 0) {
+        if (tid == 0) atomicExch(overflow_flag, 1);
+        return;
+    }
+    unsigned long long *umasks = union_masks + (size_t)qb * ntile_max;
+    int *utiles = union_tiles + (size_t)qb * ntile_max;
+    for (int i = tid; i < ntile_max; i += nth) umasks[i] = 0ull;
+    __syncthreads();
+
+    // Copy surv_tiles / surv_cnt out of scores into tmax and accumulate row masks.
+    if (tid < nr) surv_cnt_out[r0 + tid] = surv_cnt_in[r0 + tid];
+    for (int r = 0; r < nr; ++r) {
+        const int nsurv = surv_cnt_in[r0 + r];
+        const int *src = surv_tiles_in + (size_t)(r0 + r) * QSA_TM_SURV_CAP;
+        int *dst = surv_tiles_out + (size_t)(r0 + r) * QSA_TM_SURV_CAP;
+        const unsigned long long bit = 1ull << r;
+        for (int e = tid; e < nsurv; e += nth) {
+            const int m = src[e];
+            dst[e] = m;
+            atomicOr(&umasks[m], bit);
+        }
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    for (int base = 0; base < ntile_max; base += nth) {
+        const int m = base + tid;
+        const bool nz = (m < ntile_max) && (umasks[m] != 0ull);
+        const unsigned bm = __ballot_sync(0xffffffffu, nz);
+        if (bm) {
+            int wbase = 0;
+            if (lane == 0) wbase = atomicAdd(&s_cnt, __popc(bm));
+            wbase = __shfl_sync(0xffffffffu, wbase, 0);
+            if (nz) {
+                const int off = __popc(bm & ((1u << lane) - 1u));
+                utiles[wbase + off] = m;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        union_cnt[qb] = s_cnt;
+        union_slot[qb] = s0;
+    }
+}
+
+__global__ __launch_bounds__(256) void k_qsa_select_from_surv(
+    const int *__restrict__ slot, const int *__restrict__ pos, const float *__restrict__ scores,
+    const int *__restrict__ surv_tiles, const int *__restrict__ surv_cnt,
+    int *__restrict__ overflow_flag, int *__restrict__ out_idx, int ratio, int budget,
+    int group_budget, int max_groups, int idx_width, int npow2_pairs) {
+    if (*overflow_flag != 0) return;
+    extern __shared__ __align__(16) unsigned char smem_tm[];
+    const int tiecap = qsa_tiecap(npow2_pairs);
+    unsigned long long *pairs = (unsigned long long *)smem_tm;
+    unsigned long long *tk = pairs + npow2_pairs;
+    int *hist = (int *)tk;
+    int *sw = (int *)((unsigned char *)tk + tm_alias_bytes(npow2_pairs));
+    int *scan = sw + 32;
+    int *cnt = scan + 256;
+    int *surv = cnt + 4;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int query_count = pos[t] + 1;
+    const int cg = row_cg(pos, t, ratio, max_groups);
+    const int k_sel = min(group_budget, cg);
+    const float *srow = scores + (size_t)t * max_groups;
+    int *orow = out_idx + (size_t)t * idx_width;
+    const int nsurv = surv_cnt[t];
+    const int *ssrc = surv_tiles + (size_t)t * QSA_TM_SURV_CAP;
+    for (int i = tid; i < nsurv; i += 256) surv[i] = ssrc[i];
+    __syncthreads();
+
+    const int nel = nsurv * QSA_TM_TILE;
+    unsigned v;
+    int above;
+    radix_kth(
+        [&](int e, bool &valid, unsigned &key) {
+            const int g = surv[e >> 3] * QSA_TM_TILE + (e & 7);
+            valid = g < cg;
+            key = valid ? fkey(srow[g]) : 0u;
+        },
+        nel, k_sel, hist, sw, scan, v, above);
+    const int need = k_sel - above;
+    const int chunk = (cg + 7) / 8;
+    if (tid == 0) { cnt[0] = 0; cnt[2] = 0; }
+    __syncthreads();
+    for (int e = tid; e < nel; e += 256) {
+        const int g = surv[e >> 3] * QSA_TM_TILE + (e & 7);
+        if (g < cg) {
+            const unsigned key = fkey(srow[g]);
+            if (key > v) {
+                const int q = atomicAdd(&cnt[0], 1);
+                pairs[q] = ((unsigned long long)(~key) << 32) | (unsigned)g;
+            } else if (key == v) {
+                const int q = atomicAdd(&cnt[2], 1);
+                if (q < tiecap) tk[q] = canon_key(g, chunk);
+            }
+        }
+    }
+    __syncthreads();
+    const int n_eq = cnt[2];
+    if (n_eq == need) {
+        for (int i = tid; i < n_eq; i += 256)
+            pairs[above + i] = ((unsigned long long)(~v) << 32) | (unsigned)canon_g(tk[i], chunk);
+    } else if (n_eq <= tiecap) {
+        int np = 1;
+        while (np < n_eq) np <<= 1;
+        for (int i = n_eq + tid; i < np; i += 256) tk[i] = 0xffffffffffffffffull;
+        __syncthreads();
+        bitonic_sort_ull(tk, np, tid, 256);
+        for (int i = tid; i < need; i += 256)
+            pairs[above + i] = ((unsigned long long)(~v) << 32) | (unsigned)canon_g(tk[i], chunk);
+    } else {
+        if (tid == 0) atomicExch(overflow_flag, 1);
+        return;
+    }
+    __syncthreads();
+    finish_row(pairs, k_sel, cg, query_count, ratio, budget, idx_width, npow2_pairs, orow, tid, 256);
+}
+
+cudaError_t qsa_tm_surv_launch(const int *pos, const unsigned *tmax, int ntile_max,
+                               int *surv_tiles, int *surv_cnt, int *overflow_flag, int T,
+                               const QsaSelShape &sh, cudaStream_t st) {
+    if (T < 1) return cudaErrorInvalidValue;
+    const size_t smem = (size_t)(QSA_HIST_BINS + 32 + 256 + 4) * sizeof(int);
+    k_qsa_tm_surv<<<dim3(T), dim3(256), smem, st>>>(pos, tmax, ntile_max, surv_tiles, surv_cnt,
+                                                    overflow_flag, sh.ratio, sh.group_budget,
+                                                    sh.max_groups);
+    return cudaGetLastError();
+}
+
+cudaError_t qsa_tm_build_union_launch(const int *slot, const int *surv_tiles_in,
+                                      const int *surv_cnt_in, int *surv_tiles_out,
+                                      int *surv_cnt_out, int *union_tiles,
+                                      unsigned long long *union_masks, int *union_cnt,
+                                      int *union_slot, int *overflow_flag, int T, int ntile_max,
+                                      int qblock_rows, cudaStream_t st) {
+    if (T < 1 || ntile_max < 1) return cudaErrorInvalidValue;
+    const int nq = (T + qblock_rows - 1) / qblock_rows;
+    k_qsa_tm_build_union<<<dim3(nq), dim3(512), 0, st>>>(
+        slot, surv_tiles_in, surv_cnt_in, surv_tiles_out, surv_cnt_out, union_tiles, union_masks,
+        union_cnt, union_slot, overflow_flag, T, ntile_max, qblock_rows);
+    return cudaGetLastError();
+}
+
+cudaError_t qsa_tm_select_from_surv_launch(const int *slot, const int *pos, const float *scores,
+                                           const int *surv_tiles, const int *surv_cnt,
+                                           int *overflow_flag, int *out_idx, int T,
+                                           const QsaSelShape &sh, cudaStream_t st) {
+    if (T < 1 || sh.npow2_pairs > QSA_MAX_NPOW2) return cudaErrorInvalidValue;
+    const size_t smem = tm_smem(sh.npow2_pairs);
+    static size_t cur = 0;
+    cudaError_t e = set_dyn_smem(k_qsa_select_from_surv, smem, cur);
+    if (e != cudaSuccess) return e;
+    k_qsa_select_from_surv<<<dim3(T), dim3(256), smem, st>>>(
+        slot, pos, scores, surv_tiles, surv_cnt, overflow_flag, out_idx, sh.ratio, sh.budget,
+        sh.group_budget, sh.max_groups, sh.idx_width, sh.npow2_pairs);
+    return cudaGetLastError();
 }
 
 // the 8-group maxima of a finished score matrix (what the scorer writes)
