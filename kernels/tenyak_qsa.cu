@@ -1137,11 +1137,13 @@ __global__ __launch_bounds__(QSM_HQ * 32) void k_qsa_prep_q(
     for (int i = lane; i < QSM_D; i += 32) dst[i] = qh[i];
 }
 
+template <bool WriteScores>
 __global__ __launch_bounds__(128) void k_qsa_score_mma(
     const bf16 *__restrict__ qprep, const bf16 *__restrict__ idx_k_cache,
     const int *__restrict__ slot, const int *__restrict__ pos, float *__restrict__ scores,
-    unsigned *__restrict__ tmax, int ntile_max, int T, int compress_ratio, int max_groups,
-    int nchunks) {
+    unsigned *__restrict__ tmax, const int *__restrict__ only_if_flag, int ntile_max, int T,
+    int compress_ratio, int max_groups, int nchunks) {
+    if (only_if_flag && *only_if_flag == 0) return;
     extern __shared__ __align__(16) unsigned char qsm_smem[];
     bf16 *sQ = (bf16 *)qsm_smem;                    // [BQ][QS]
     bf16 *sK = sQ + QSM_BQ * QSM_QS;                // [2][KG][KS]
@@ -1276,12 +1278,12 @@ __global__ __launch_bounds__(128) void k_qsa_score_mma(
                 for (int j = 0; j < 2; ++j) {
                     if (w0 && g + j < g1 && g + j < c0) {
                         const float sv = sum[n][j] * inv_sqrt_d;
-                        scores[(size_t)t0 * max_groups + g + j] = sv;
+                        if constexpr (WriteScores) scores[(size_t)t0 * max_groups + g + j] = sv;
                         m0 = max(m0, fkey(sv));
                     }
                     if (w1 && g + j < g1 && g + j < c1) {
                         const float sv = sum[n][2 + j] * inv_sqrt_d;
-                        scores[(size_t)t1 * max_groups + g + j] = sv;
+                        if constexpr (WriteScores) scores[(size_t)t1 * max_groups + g + j] = sv;
                         m1 = max(m1, fkey(sv));
                     }
                 }
@@ -1308,6 +1310,136 @@ __global__ __launch_bounds__(128) void k_qsa_score_mma(
 static inline size_t qsa_score_mma_smem() {
     return (size_t)QSM_BQ * QSM_QS * sizeof(bf16) + (size_t)2 * QSM_KG * QSM_KS * sizeof(bf16) +
            (size_t)(3 * QSM_BQ + 1) * sizeof(int);
+}
+
+// Lossless union-tile rescorer for QSA: packs 4 surviving 8-group tiles (= 32 groups = QSM_KG)
+// per iteration for a 64-row single-slot query block and runs the exact same BF16 MMA as
+// k_qsa_score_mma, writing scores only for (row, tile) pairs whose bit is set in union_masks.
+__global__ __launch_bounds__(128) void k_qsa_rescore_union(
+    const bf16 *__restrict__ qprep, const bf16 *__restrict__ idx_k_cache,
+    const int *__restrict__ pos, const int *__restrict__ union_tiles,
+    const unsigned long long *__restrict__ union_masks, const int *__restrict__ union_cnt,
+    const int *__restrict__ union_slot, const int *__restrict__ overflow_flag,
+    float *__restrict__ scores, int T, int compress_ratio, int max_groups, int ntile_max,
+    int nchunks) {
+    if (*overflow_flag != 0) return;
+    const int qb = blockIdx.x;
+    const int ucnt = union_cnt[qb];
+    const int ugroups = (ucnt + 3) >> 2;
+    if (ugroups <= 0) return;
+    const int per = (ugroups + nchunks - 1) / nchunks;
+    const int g_start = blockIdx.y * per;
+    const int g_end = min(ugroups, g_start + per);
+    if (g_start >= g_end) return;
+
+    extern __shared__ __align__(16) unsigned char qsm_smem[];
+    bf16 *sQ = (bf16 *)qsm_smem;
+    bf16 *sK = sQ + QSM_BQ * QSM_QS;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tbase = qb * QSM_BQ;
+    for (int c = tid; c < QSM_BQ * QSM_HQ * QSM_D / 8; c += 128) {
+        const int i = c / (QSM_HQ * QSM_D / 8), ch = c % (QSM_HQ * QSM_D / 8);
+        const int t = tbase + i;
+        qsm_cp16(sQ + (size_t)i * QSM_QS + ch * 8,
+                 qprep + (size_t)(t < T ? t : 0) * QSM_HQ * QSM_D + ch * 8, t < T);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    const int s = union_slot[qb];
+    const bf16 *kbase = idx_k_cache + (size_t)s * max_groups * QSM_D;
+    const int *utiles = union_tiles + (size_t)qb * ntile_max;
+    const unsigned long long *umasks = union_masks + (size_t)qb * ntile_max;
+    const float inv_sqrt_d = ty_rsqrt((float)QSM_D);
+
+    const int r0 = warp * 16 + (lane >> 2), r1 = r0 + 8;
+    const int t0 = tbase + r0, t1 = tbase + r1;
+    const int c0 = t0 < T ? min((pos[t0] + 1) / compress_ratio, max_groups) : 0;
+    const int c1 = t1 < T ? min((pos[t1] + 1) / compress_ratio, max_groups) : 0;
+    const unsigned long long bit0 = 1ull << r0;
+    const unsigned long long bit1 = 1ull << r1;
+
+    auto load_group = [&](int ug, int buf) {
+        bf16 *dst = sK + (size_t)buf * QSM_KG * QSM_KS;
+#pragma unroll
+        for (int i = 0; i < QSM_KG / 8; ++i) {
+            const int c = i * 128 + tid;
+            const int row = c >> 4, ch = c & 15;
+            const int ui = (ug << 2) + (row >> 3);
+            const int grp = ui < ucnt ? ((utiles[ui] << 3) + (row & 7)) : max_groups;
+            const bool ok = grp < max_groups;
+            qsm_cp16(dst + row * QSM_KS + ch * 8, kbase + (size_t)(ok ? grp : 0) * QSM_D + ch * 8,
+                     ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    int buf = 0;
+    load_group(g_start, 0);
+    for (int ug = g_start; ug < g_end; ++ug) {
+        if (ug + 1 < g_end) {
+            load_group(ug + 1, buf ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        const bf16 *kt = sK + (size_t)buf * QSM_KG * QSM_KS;
+        float sum[QSM_KG / 8][4];
+#pragma unroll
+        for (int n = 0; n < QSM_KG / 8; ++n)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) sum[n][q] = 0.f;
+#pragma unroll
+        for (int h = 0; h < QSM_HQ; ++h) {
+            float acc[QSM_KG / 8][4];
+#pragma unroll
+            for (int n = 0; n < QSM_KG / 8; ++n)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[n][q] = 0.f;
+#pragma unroll
+            for (int ks = 0; ks < QSM_D / 16; ++ks) {
+                uint32_t af[4];
+                qsm_ldsm_x4(af, sQ + (size_t)(warp * 16 + (lane & 15)) * QSM_QS + h * QSM_D +
+                                    ks * 16 + (lane >> 4) * 8);
+#pragma unroll
+                for (int hb = 0; hb < QSM_KG / 16; ++hb) {
+                    uint32_t bfr[4];
+                    qsm_ldsm_x4(bfr,
+                                kt + (size_t)(hb * 16 + (lane & 7) + ((lane >> 4) << 3)) * QSM_KS +
+                                    ks * 16 + ((lane >> 3) & 1) * 8);
+                    const uint32_t b0[2] = {bfr[0], bfr[1]}, b1[2] = {bfr[2], bfr[3]};
+                    qsm_mma(acc[2 * hb], af, b0);
+                    qsm_mma(acc[2 * hb + 1], af, b1);
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < QSM_KG / 8; ++n)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) sum[n][q] += acc[n][q] > 0.f ? acc[n][q] : 0.f;
+        }
+#pragma unroll
+        for (int n = 0; n < QSM_KG / 8; ++n) {
+            const int ui = (ug << 2) + n;
+            if (ui >= ucnt) continue;
+            const int m = utiles[ui];
+            const unsigned long long rmask = umasks[m];
+            const int g = (m << 3) + 2 * (lane & 3);
+            const bool need0 = (t0 < T) && ((rmask & bit0) != 0ull);
+            const bool need1 = (t1 < T) && ((rmask & bit1) != 0ull);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                if (need0 && g + j < c0)
+                    scores[(size_t)t0 * max_groups + g + j] = sum[n][j] * inv_sqrt_d;
+                if (need1 && g + j < c1)
+                    scores[(size_t)t1 * max_groups + g + j] = sum[n][2 + j] * inv_sqrt_d;
+            }
+        }
+        __syncthreads();
+        buf ^= 1;
+    }
 }
 
 // Deterministic top-k over the scores `k_qsa_score` wrote, one block per query.
@@ -1814,7 +1946,10 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 
     // ---- the scorers, over rows [t0, t0 + Rb) into `sc` (row 0 = row t0) ----
     static bool mattr = false;
-    auto score_rows = [&](float *sc, unsigned *tm, int t0, int Rb) -> cudaError_t {
+    static bool mattr_tm = false;
+    static bool mattr_rescore = false;
+    auto score_rows = [&](float *sc, unsigned *tm, int t0, int Rb,
+                          const int *only_if_flag = nullptr) -> cudaError_t {
         const int *slot_b = slot + t0, *pos_b = pos + t0, *rpos_b = rpos + t0;
         const bf16 *qk_b = (const bf16 *)qk_raw + (size_t)t0 * (Hq_idx + Hkv_idx) * D_idx;
         const int nchunks = score_chunks(Rb);
@@ -1828,16 +1963,33 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             if (mchunk > max_mchunk) mchunk = max_mchunk;
             if (mchunk < 1) mchunk = 1;
             const size_t msmem = qsa_score_mma_smem();
-            if (!mattr) {
-                const cudaError_t e = cudaFuncSetAttribute(
-                    k_qsa_score_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)msmem);
-                if (e != cudaSuccess) return e;
-                mattr = true;
+            if (sc != nullptr) {
+                if (!mattr) {
+                    const cudaError_t e = cudaFuncSetAttribute(
+                        k_qsa_score_mma<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        (int)msmem);
+                    if (e != cudaSuccess) return e;
+                    mattr = true;
+                }
+                return launch_pdl(k_qsa_score_mma<true>, dim3(nq, mchunk), dim3(128), msmem,
+                                  (cudaStream_t)(st),
+                                  (const bf16 *)(qprep + (size_t)t0 * QSM_HQ * QSM_D),
+                                  (const bf16 *)idx_k_cache, slot_b, pos_b, sc, tm, only_if_flag,
+                                  L.ntile_max, Rb, compress_ratio, max_groups, mchunk);
+            } else {
+                if (!mattr_tm) {
+                    const cudaError_t e = cudaFuncSetAttribute(
+                        k_qsa_score_mma<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        (int)msmem);
+                    if (e != cudaSuccess) return e;
+                    mattr_tm = true;
+                }
+                return launch_pdl(k_qsa_score_mma<false>, dim3(nq, mchunk), dim3(128), msmem,
+                                  (cudaStream_t)(st),
+                                  (const bf16 *)(qprep + (size_t)t0 * QSM_HQ * QSM_D),
+                                  (const bf16 *)idx_k_cache, slot_b, pos_b, nullptr, tm, nullptr,
+                                  L.ntile_max, Rb, compress_ratio, max_groups, mchunk);
             }
-            return launch_pdl(k_qsa_score_mma, dim3(nq, mchunk), dim3(128), msmem, (cudaStream_t)(st),
-                              (const bf16 *)(qprep + (size_t)t0 * QSM_HQ * QSM_D),
-                              (const bf16 *)idx_k_cache, slot_b, pos_b, sc, tm, L.ntile_max, Rb,
-                              compress_ratio, max_groups, mchunk);
         }
         if (!tiled_ok) {
             if (dec_ok) {
@@ -2022,29 +2174,104 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     if (ref_scores && ref_idx) sb_host.resize((size_t)T * (size_t)max_groups);
     for (int t0 = 0; t0 < T; t0 += R) {
         const int Rb = std::min(R, T - t0);
-        TY_CHECK(score_rows(scores, tmax, t0, Rb));
-        if (qsa_timing) {
-            evs.resize(evs.size() + 2);
-            cudaEventCreate(&evs[evs.size() - 2]);
-            cudaEventCreate(&evs[evs.size() - 1]);
-            cudaEventRecord(evs[evs.size() - 2], st);
-        }
         const int *slot_b = slot + t0, *pos_b = pos + t0;
         int *out_b = out_idx + (size_t)t0 * idx_width;
-        if (bsearch) {
-            TY_CHECK(qsa_select_bsearch_launch(slot_b, pos_b, scores, out_b, Rb, shape, st));
-        } else if (use_tm) {
-            TY_CHECK(qsa_tm_select_launch(slot_b, pos_b, scores, tmax, L.ntile_max, out_b, Rb, shape, st));
-        } else if (use_mb) {
-            TY_CHECK(qsa_mb_select_launch(slot_b, pos_b, scores, out_b, sel_state, Rb, shape, st));
+
+        // Lossless tmax-only + union-MMA rescore at long context (>= 256k tokens):
+        // skips dense score writes, extracts surviving 8-group tiles from tmax,
+        // unions them per 64-row block inside the now-dead tmax buffer, rescores
+        // only the union on BF16 tensor cores, and falls back to dense on overflow
+        // or multi-slot blocks with zero host sync.
+        const int nq_u = (Rb + QSM_BQ - 1) / QSM_BQ;
+        auto al16 = [](size_t x) { return (x + 15) & ~(size_t)15; };
+        const size_t off_scnt_tm = al16((size_t)Rb * QSA_TM_SURV_CAP * sizeof(int));
+        const size_t off_ucnt_tm = al16(off_scnt_tm + (size_t)Rb * sizeof(int));
+        const size_t off_uslot_tm = al16(off_ucnt_tm + (size_t)nq_u * sizeof(int));
+        const size_t off_utiles_tm = al16(off_uslot_tm + (size_t)nq_u * sizeof(int));
+        const size_t off_umasks_tm =
+            al16(off_utiles_tm + (size_t)nq_u * (size_t)L.ntile_max * sizeof(int));
+        const size_t union_tm_bytes =
+            off_umasks_tm + (size_t)nq_u * (size_t)L.ntile_max * sizeof(unsigned long long);
+        const size_t tmax_bytes = (size_t)R * (size_t)L.ntile_max * sizeof(unsigned);
+        const size_t scores_bytes = (size_t)R * (size_t)max_groups * sizeof(float);
+        const size_t surv_in_bytes = off_scnt_tm + (size_t)Rb * sizeof(int);
+        const bool use_tm_rescore = use_tm && !bsearch && !selfcheck_run &&
+                                    max_groups >= 65536 && tmax_bytes >= union_tm_bytes &&
+                                    scores_bytes >= surv_in_bytes;
+
+        if (use_tm_rescore) {
+            int *overflow_flag = (int *)sel_state;
+            TY_CHECK(cudaMemsetAsync(overflow_flag, 0, sizeof(int), st));
+            TY_CHECK(score_rows(nullptr, tmax, t0, Rb));
+            if (qsa_timing) {
+                evs.resize(evs.size() + 2);
+                cudaEventCreate(&evs[evs.size() - 2]);
+                cudaEventCreate(&evs[evs.size() - 1]);
+                cudaEventRecord(evs[evs.size() - 2], st);
+            }
+            unsigned char *sbase = (unsigned char *)scores;
+            int *surv_tiles_in = (int *)sbase;
+            int *surv_cnt_in = (int *)(sbase + off_scnt_tm);
+            TY_CHECK(qsa_tm_surv_launch(pos_b, tmax, L.ntile_max, surv_tiles_in, surv_cnt_in,
+                                        overflow_flag, Rb, shape, st));
+            unsigned char *tbase = (unsigned char *)tmax;
+            int *surv_tiles_out = (int *)tbase;
+            int *surv_cnt_out = (int *)(tbase + off_scnt_tm);
+            int *union_cnt = (int *)(tbase + off_ucnt_tm);
+            int *union_slot = (int *)(tbase + off_uslot_tm);
+            int *union_tiles = (int *)(tbase + off_utiles_tm);
+            unsigned long long *union_masks = (unsigned long long *)(tbase + off_umasks_tm);
+            TY_CHECK(qsa_tm_build_union_launch(slot_b, surv_tiles_in, surv_cnt_in, surv_tiles_out,
+                                               surv_cnt_out, union_tiles, union_masks, union_cnt,
+                                               union_slot, overflow_flag, Rb, L.ntile_max, QSM_BQ,
+                                               st));
+            const size_t msmem = qsa_score_mma_smem();
+            if (!mattr_rescore) {
+                const cudaError_t e = cudaFuncSetAttribute(
+                    k_qsa_rescore_union, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)msmem);
+                if (e != cudaSuccess) return e;
+                mattr_rescore = true;
+            }
+            const int rchunks = std::max(1, (QSM_BLOCK_TARGET + nq_u - 1) / nq_u);
+            k_qsa_rescore_union<<<dim3(nq_u, rchunks), dim3(128), msmem, st>>>(
+                (const bf16 *)(qprep + (size_t)t0 * QSM_HQ * QSM_D), (const bf16 *)idx_k_cache,
+                pos_b, union_tiles, union_masks, union_cnt, union_slot, overflow_flag, scores, Rb,
+                compress_ratio, max_groups, L.ntile_max, rchunks);
+            TY_CHECK(cudaGetLastError());
+            TY_CHECK(qsa_tm_select_from_surv_launch(slot_b, pos_b, scores, surv_tiles_out,
+                                                    surv_cnt_out, overflow_flag, out_b, Rb, shape,
+                                                    st));
+            // Zero-sync exact fallback if any row overflowed or a block had multiple slots.
+            TY_CHECK(score_rows(scores, tmax, t0, Rb, overflow_flag));
+            TY_CHECK(qsa_tm_select_launch(slot_b, pos_b, scores, tmax, L.ntile_max, out_b, Rb,
+                                          shape, st, overflow_flag));
+            if (qsa_timing) cudaEventRecord(evs.back(), st);
         } else {
-            TY_CHECK(qsa_select_legacy_launch(slot_b, pos_b, scores, out_b, Rb, shape, st));
-        }
-        if (qsa_timing) cudaEventRecord(evs.back(), st);
-        if (!sb_host.empty()) {
-            TY_CHECK(cudaStreamSynchronize(st));
-            TY_CHECK(cudaMemcpy(sb_host.data() + (size_t)t0 * max_groups, scores,
-                                (size_t)Rb * max_groups * sizeof(float), cudaMemcpyDeviceToHost));
+            TY_CHECK(score_rows(scores, tmax, t0, Rb));
+            if (qsa_timing) {
+                evs.resize(evs.size() + 2);
+                cudaEventCreate(&evs[evs.size() - 2]);
+                cudaEventCreate(&evs[evs.size() - 1]);
+                cudaEventRecord(evs[evs.size() - 2], st);
+            }
+            if (bsearch) {
+                TY_CHECK(qsa_select_bsearch_launch(slot_b, pos_b, scores, out_b, Rb, shape, st));
+            } else if (use_tm) {
+                TY_CHECK(qsa_tm_select_launch(slot_b, pos_b, scores, tmax, L.ntile_max, out_b, Rb,
+                                              shape, st));
+            } else if (use_mb) {
+                TY_CHECK(qsa_mb_select_launch(slot_b, pos_b, scores, out_b, sel_state, Rb, shape,
+                                              st));
+            } else {
+                TY_CHECK(qsa_select_legacy_launch(slot_b, pos_b, scores, out_b, Rb, shape, st));
+            }
+            if (qsa_timing) cudaEventRecord(evs.back(), st);
+            if (!sb_host.empty()) {
+                TY_CHECK(cudaStreamSynchronize(st));
+                TY_CHECK(cudaMemcpy(sb_host.data() + (size_t)t0 * max_groups, scores,
+                                    (size_t)Rb * max_groups * sizeof(float),
+                                    cudaMemcpyDeviceToHost));
+            }
         }
     }
 

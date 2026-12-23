@@ -67,7 +67,22 @@ cudaError_t qsa_mb_select_launch(const int *slot, const int *pos, const float *s
 // tile-max select over `tmax` [T][ntile_max] (the scorer's 8-group maxima)
 cudaError_t qsa_tm_select_launch(const int *slot, const int *pos, const float *scores,
                                  const unsigned *tmax, int ntile_max, int *out_idx, int T,
-                                 const QsaSelShape &sh, cudaStream_t st);
+                                 const QsaSelShape &sh, cudaStream_t st,
+                                 const int *only_if_flag = nullptr);
+// lossless tmax-only + union-MMA rescore helpers (used at long context)
+cudaError_t qsa_tm_surv_launch(const int *pos, const unsigned *tmax, int ntile_max,
+                               int *surv_tiles, int *surv_cnt, int *overflow_flag, int T,
+                               const QsaSelShape &sh, cudaStream_t st);
+cudaError_t qsa_tm_build_union_launch(const int *slot, const int *surv_tiles_in,
+                                      const int *surv_cnt_in, int *surv_tiles_out,
+                                      int *surv_cnt_out, int *union_tiles,
+                                      unsigned long long *union_masks, int *union_cnt,
+                                      int *union_slot, int *overflow_flag, int T, int ntile_max,
+                                      int qblock_rows, cudaStream_t st);
+cudaError_t qsa_tm_select_from_surv_launch(const int *slot, const int *pos, const float *scores,
+                                           const int *surv_tiles, const int *surv_cnt,
+                                           int *overflow_flag, int *out_idx, int T,
+                                           const QsaSelShape &sh, cudaStream_t st);
 // derive the 8-group maxima from a finished score matrix (the tests' stand-in for the scorer)
 cudaError_t qsa_tmax_from_scores_launch(const int *pos, const float *scores, unsigned *tmax,
                                         int ntile_max, int T, const QsaSelShape &sh,

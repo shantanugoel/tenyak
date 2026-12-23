@@ -459,44 +459,153 @@ impl SparseWorkspace {
             let ntile_max = self.ntile_max;
             let q = unsafe { (self.q_fp8.as_ptr() as *const u8).add(b0 * 512) };
             let sw = unsafe { (self.scaled_w.as_ptr() as *const f32).add(b0 * 4) };
-            if max_vis > topk {
-                cuda("sparse ", 
-                    "score prefill",
-                    nemochonk::score_prefill(
+            let pos0 = offset + b0;
+            let n_tiles_vis = max_vis.div_ceil(SCORE_TILE).max(1);
+            let qblock_rows = 32;
+            let qblocks = n.div_ceil(qblock_rows);
+            let align16 = |x: usize| (x + 15) & !15;
+            let off_surv_cnt = align16(n * topk * 4);
+            let off_union_cnt = align16(off_surv_cnt + n * 4);
+            let off_union_tiles = align16(off_union_cnt + qblocks * 4);
+            let off_union_masks = align16(off_union_tiles + qblocks * n_tiles_vis * 4);
+            let union_needed = off_union_masks + qblocks * n_tiles_vis * 8;
+            let out = unsafe { (self.selected.as_ptr() as *mut i32).add(b0 * topk) };
+            // Lossless tmax-only + union-MMA rescore: avoids dense score writes at
+            // long context (>= 192k), where the union of surviving 8-key tiles is a
+            // small fraction of the sequence.
+            if max_vis > 196608 && topk == 2048 && union_needed <= self.union_ws.bytes() {
+                let ubase = self.union_ws.as_ptr() as *mut u8;
+                let surv_tiles = ubase as *mut i32;
+                let surv_cnt = unsafe { ubase.add(off_surv_cnt) as *mut i32 };
+                let union_cnt = unsafe { ubase.add(off_union_cnt) as *mut i32 };
+                let union_tiles = unsafe { ubase.add(off_union_tiles) as *mut i32 };
+                let union_masks = unsafe { ubase.add(off_union_masks) as *mut c_void };
+                cuda(
+                    "sparse ",
+                    "score prefill tmax",
+                    nemochonk::score_prefill_tmax(
                         stream,
                         q.cast(),
                         sw,
                         state.indexer,
                         state.index_slot_bytes,
                         slot,
-                        offset + b0,
+                        pos0,
                         n,
                         max_vis,
                         ntiles,
-                        self.scores.as_ptr().cast(),
                         self.tmax.as_ptr().cast(),
-                        self.max_len,
                         ntile_max,
                     ),
                 )?;
+                cuda(
+                    "sparse ",
+                    "select surv tiles",
+                    nemochonk::select_surv_tiles(
+                        stream,
+                        self.tmax.as_ptr().cast(),
+                        self.positions.as_ptr().cast(),
+                        surv_tiles,
+                        surv_cnt,
+                        n,
+                        ntile_max,
+                        topk,
+                        SCORE_TILE,
+                    ),
+                )?;
+                cuda(
+                    "sparse ",
+                    "build union tiles",
+                    nemochonk::build_union_tiles(
+                        stream,
+                        surv_tiles,
+                        surv_cnt,
+                        union_tiles,
+                        union_masks,
+                        union_cnt,
+                        n,
+                        topk,
+                        n_tiles_vis,
+                        qblock_rows,
+                    ),
+                )?;
+                cuda(
+                    "sparse ",
+                    "rescore union",
+                    nemochonk::rescore_union(
+                        stream,
+                        q.cast(),
+                        sw,
+                        state.indexer,
+                        state.index_slot_bytes,
+                        slot,
+                        pos0,
+                        n,
+                        max_vis,
+                        union_tiles,
+                        union_masks,
+                        union_cnt,
+                        n_tiles_vis,
+                        self.scores.as_ptr().cast(),
+                        self.max_len,
+                    ),
+                )?;
+                cuda(
+                    "sparse ",
+                    "select prefill from surv",
+                    nemochonk::select_rows_from_surv(
+                        stream,
+                        self.scores.as_ptr().cast(),
+                        surv_tiles,
+                        surv_cnt,
+                        self.positions.as_ptr().cast(),
+                        out,
+                        n,
+                        self.max_len,
+                        topk,
+                        topk,
+                        SCORE_TILE,
+                    ),
+                )?;
+            } else {
+                if max_vis > topk {
+                    cuda("sparse ", 
+                        "score prefill",
+                        nemochonk::score_prefill(
+                            stream,
+                            q.cast(),
+                            sw,
+                            state.indexer,
+                            state.index_slot_bytes,
+                            slot,
+                            pos0,
+                            n,
+                            max_vis,
+                            ntiles,
+                            self.scores.as_ptr().cast(),
+                            self.tmax.as_ptr().cast(),
+                            self.max_len,
+                            ntile_max,
+                        ),
+                    )?;
+                }
+                cuda("sparse ", 
+                    "select prefill",
+                    nemochonk::select_rows(
+                        stream,
+                        self.scores.as_ptr().cast(),
+                        self.tmax.as_ptr().cast(),
+                        self.positions.as_ptr().cast(),
+                        out,
+                        n,
+                        self.max_len,
+                        ntile_max,
+                        topk,
+                        topk,
+                        SCORE_TILE,
+                    ),
+                )?;
             }
-            let out = unsafe { (self.selected.as_ptr() as *mut i32).add(b0 * topk) };
-            cuda("sparse ", 
-                "select prefill",
-                nemochonk::select_rows(
-                    stream,
-                    self.scores.as_ptr().cast(),
-                    self.tmax.as_ptr().cast(),
-                    self.positions.as_ptr().cast(),
-                    out,
-                    n,
-                    self.max_len,
-                    ntile_max,
-                    topk,
-                    topk,
-                    SCORE_TILE,
-                ),
-            )?;
             b0 += n;
         }
         Ok(())
@@ -850,5 +959,4 @@ impl SparseWorkspace {
             true,
         )
     }
-
 }

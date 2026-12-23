@@ -159,6 +159,14 @@ int ty_nemo_score_decode(const void *q_fp8, const float *scaled_w, const void *i
 int ty_nemo_select_rows(const float *scores, const int *tmax, const int *positions, int *out,
                         int rows, int score_stride, int ntile_max, int topk, int idx_width,
                         int tile, void *stream);
+int ty_nemo_select_surv_tiles(const int *tmax, const int *positions, int *surv_tiles, int *surv_cnt,
+                              int rows, int ntile_max, int topk, int tile, void *stream);
+int ty_nemo_select_rows_from_surv(const float *scores, const int *surv_tiles, const int *surv_cnt,
+                                  const int *positions, int *out, int rows, int score_stride,
+                                  int topk, int idx_width, int tile, void *stream);
+int ty_nemo_build_union_tiles(const int *surv_tiles, const int *surv_cnt, int *union_tiles,
+                              void *union_masks, int *union_cnt, int rows, int topk, int n_tiles,
+                              int qblock_rows, void *stream);
 int ty_nemo_select_rows_tree(int *out, const int *masks, int rows, int base, int idx_width,
                              void *stream);
 
@@ -197,6 +205,13 @@ int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w, const void *
                           long long index_slot_bytes, int slot, int pos0, int nrows, int max_vis,
                           int ntiles, float *scores, int *tmax, int score_stride, int ntile_max,
                           void *stream);
+int ty_nemo_score_prefill_tmax(const void *q_fp8, const float *scaled_w, const void *index_layer,
+                               long long index_slot_bytes, int slot, int pos0, int nrows,
+                               int max_vis, int ntiles, int *tmax, int ntile_max, void *stream);
+int ty_nemo_rescore_union(const void *q_fp8, const float *scaled_w, const void *index_layer,
+                          long long index_slot_bytes, int slot, int pos0, int nrows, int max_vis,
+                          const int *union_tiles, const void *union_masks, const int *union_cnt,
+                          int n_tiles, float *scores, int score_stride, void *stream);
 int ty_nemo_attention_prefill(const void *q, const void *kv, const void *k_bank,
                               const void *v_bank, long long kv_slot_bytes, int slot,
                               const int *selected, int rows, int idx_width, int fp8_kv,

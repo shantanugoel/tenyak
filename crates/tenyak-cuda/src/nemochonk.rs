@@ -427,6 +427,39 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_score_prefill_tmax(
+        q_fp8: *const c_void,
+        scaled_w: *const f32,
+        index_layer: *const c_void,
+        index_slot_bytes: i64,
+        slot: c_int,
+        pos0: c_int,
+        nrows: c_int,
+        max_vis: c_int,
+        ntiles: c_int,
+        tmax: *mut i32,
+        ntile_max: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_rescore_union(
+        q_fp8: *const c_void,
+        scaled_w: *const f32,
+        index_layer: *const c_void,
+        index_slot_bytes: i64,
+        slot: c_int,
+        pos0: c_int,
+        nrows: c_int,
+        max_vis: c_int,
+        union_tiles: *const c_int,
+        union_masks: *const c_void,
+        union_cnt: *const c_int,
+        n_tiles: c_int,
+        scores: *mut f32,
+        score_stride: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
     fn ty_nemo_attention_decode(
         q: *const c_void,
         kv: *const c_void,
@@ -539,6 +572,45 @@ extern "C" {
         topk: c_int,
         idx_width: c_int,
         tile: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_select_surv_tiles(
+        tmax: *const i32,
+        positions: *const i32,
+        surv_tiles: *mut c_int,
+        surv_cnt: *mut c_int,
+        rows: c_int,
+        ntile_max: c_int,
+        topk: c_int,
+        tile: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_select_rows_from_surv(
+        scores: *const f32,
+        surv_tiles: *const c_int,
+        surv_cnt: *const c_int,
+        positions: *const i32,
+        out: *mut i32,
+        rows: c_int,
+        score_stride: c_int,
+        topk: c_int,
+        idx_width: c_int,
+        tile: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn ty_nemo_build_union_tiles(
+        surv_tiles: *const c_int,
+        surv_cnt: *const c_int,
+        union_tiles: *mut c_int,
+        union_masks: *mut c_void,
+        union_cnt: *mut c_int,
+        rows: c_int,
+        topk: c_int,
+        n_tiles: c_int,
+        qblock_rows: c_int,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_nemo_select_rows_tree(
@@ -1555,6 +1627,93 @@ pub fn select_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn select_surv_tiles(
+    stream: &Stream,
+    tmax: *const i32,
+    positions: *const i32,
+    surv_tiles: *mut i32,
+    surv_cnt: *mut i32,
+    rows: usize,
+    ntile_max: usize,
+    topk: usize,
+    tile: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_nemo_select_surv_tiles(
+            tmax,
+            positions,
+            surv_tiles,
+            surv_cnt,
+            rows as c_int,
+            ntile_max as c_int,
+            topk as c_int,
+            tile as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_rows_from_surv(
+    stream: &Stream,
+    scores: *const f32,
+    surv_tiles: *const i32,
+    surv_cnt: *const i32,
+    positions: *const i32,
+    out: *mut i32,
+    rows: usize,
+    score_stride: usize,
+    topk: usize,
+    idx_width: usize,
+    tile: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_nemo_select_rows_from_surv(
+            scores,
+            surv_tiles,
+            surv_cnt,
+            positions,
+            out,
+            rows as c_int,
+            score_stride as c_int,
+            topk as c_int,
+            idx_width as c_int,
+            tile as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_union_tiles(
+    stream: &Stream,
+    surv_tiles: *const i32,
+    surv_cnt: *const i32,
+    union_tiles: *mut i32,
+    union_masks: *mut c_void,
+    union_cnt: *mut i32,
+    rows: usize,
+    topk: usize,
+    n_tiles: usize,
+    qblock_rows: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_nemo_build_union_tiles(
+            surv_tiles,
+            surv_cnt,
+            union_tiles,
+            union_masks,
+            union_cnt,
+            rows as c_int,
+            topk as c_int,
+            n_tiles as c_int,
+            qblock_rows as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn select_rows_tree(
     stream: &Stream,
     out: *mut i32,
@@ -1663,6 +1822,78 @@ pub fn score_prefill(
         )
     };
     check(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score_prefill_tmax(
+    stream: &Stream,
+    q_fp8: *const c_void,
+    scaled_w: *const f32,
+    index_layer: *const c_void,
+    index_slot_bytes: usize,
+    slot: usize,
+    pos0: usize,
+    nrows: usize,
+    max_vis: usize,
+    ntiles: usize,
+    tmax: *mut i32,
+    ntile_max: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_nemo_score_prefill_tmax(
+            q_fp8,
+            scaled_w,
+            index_layer,
+            index_slot_bytes as i64,
+            slot as c_int,
+            pos0 as c_int,
+            nrows as c_int,
+            max_vis as c_int,
+            ntiles as c_int,
+            tmax,
+            ntile_max as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rescore_union(
+    stream: &Stream,
+    q_fp8: *const c_void,
+    scaled_w: *const f32,
+    index_layer: *const c_void,
+    index_slot_bytes: usize,
+    slot: usize,
+    pos0: usize,
+    nrows: usize,
+    max_vis: usize,
+    union_tiles: *const i32,
+    union_masks: *const c_void,
+    union_cnt: *const i32,
+    n_tiles: usize,
+    scores: *mut f32,
+    score_stride: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_nemo_rescore_union(
+            q_fp8,
+            scaled_w,
+            index_layer,
+            index_slot_bytes as i64,
+            slot as c_int,
+            pos0 as c_int,
+            nrows as c_int,
+            max_vis as c_int,
+            union_tiles,
+            union_masks,
+            union_cnt,
+            n_tiles as c_int,
+            scores,
+            score_stride as c_int,
+            stream.as_ptr(),
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

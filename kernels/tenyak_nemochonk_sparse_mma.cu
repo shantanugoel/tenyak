@@ -26,7 +26,7 @@ __host__ __device__ __forceinline__ size_t score_prefill_smem(int sbm) {
            (size_t)8 * sbm * sizeof(float);
 }
 
-template <int SBM>
+template <int SBM, bool WriteScores>
 __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
     const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
     const uint8_t *__restrict__ index_base, float *__restrict__ scores,
@@ -186,12 +186,12 @@ __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
                 const int pos = pos0c + j;
                 if (qrow_lo < nrows && pos < vis_lo) {
                     const float v = score_acc[ni][j];
-                    scores[(size_t)qrow_lo * score_stride + pos] = v;
+                    if constexpr (WriteScores) scores[(size_t)qrow_lo * score_stride + pos] = v;
                     mlo = fmaxf(mlo, v);
                 }
                 if (qrow_hi < nrows && pos < vis_hi) {
                     const float v = score_acc[ni][2 + j];
-                    scores[(size_t)qrow_hi * score_stride + pos] = v;
+                    if constexpr (WriteScores) scores[(size_t)qrow_hi * score_stride + pos] = v;
                     mhi = fmaxf(mhi, v);
                 }
             }
@@ -221,6 +221,209 @@ __global__ __launch_bounds__(SNT) void k_nemo_score_prefill(
         }
         __syncthreads();
         if (tile + 1 < tile_end) {
+            ty_cp_async_wait<0>();
+            __syncthreads();
+        }
+        buf ^= 1;
+    }
+}
+
+// Lossless union-tile rescorer: packs 8 surviving 8-key tiles (= 64 keys) per
+// iteration for a query block of SBM rows and runs the identical MXFP8 MMA
+// arithmetic as k_nemo_score_prefill, writing scores only for (row, tile) pairs
+// whose bit is set in union_masks.
+__host__ __device__ __forceinline__ size_t rescore_union_smem(int sbm) {
+    return (size_t)IdxHeads * sbm * SROW + (size_t)2 * SBN * SROW + (size_t)2 * SBN * 8;
+}
+
+template <int SBM>
+__global__ __launch_bounds__(SNT) void k_nemo_rescore_union(
+    const uint8_t *__restrict__ q_fp8, const float *__restrict__ scaled_w,
+    const uint8_t *__restrict__ index_base, const int *__restrict__ union_tiles,
+    const uint64_t *__restrict__ union_masks, const int *__restrict__ union_cnt, int nrows,
+    int pos0, int max_vis, int n_tiles, int chunks, float *__restrict__ scores, int score_stride) {
+    constexpr int SNWM = SBM / 16;
+    constexpr int SNWN = SNT / 32 / SNWM;
+    constexpr int SWM = SBM / SNWM;
+    constexpr int SWN = SBN / SNWN;
+    constexpr int SNI = SWN / 8;
+    const int qb = blockIdx.x;
+    const int ucnt = union_cnt[qb];
+    const int ugroups = (ucnt + 7) >> 3;
+    if (ugroups <= 0) return;
+    const int chunk = blockIdx.y;
+    const int g_per = (ugroups + chunks - 1) / chunks;
+    const int g_start = chunk * g_per;
+    const int g_end = min(ugroups, g_start + g_per);
+    if (g_start >= g_end) return;
+
+    const int *utiles = union_tiles + (size_t)qb * n_tiles;
+    const uint64_t *umasks = union_masks + (size_t)qb * n_tiles;
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    uint8_t *sQ = smem;
+    uint8_t *sB = sQ + (size_t)IdxHeads * SBM * SROW;
+    uint8_t *sBs = sB + (size_t)2 * SBN * SROW;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3;
+    const int wm = warp / SNWN, wn = warp % SNWN;
+    const int qbase = qb * SBM;
+
+    for (int i = 0; i < IdxHeads * SBM * 8 / SNT; ++i) {
+        const int idx = i * SNT + tid;
+        const int q = idx >> 5;
+        const int rem = idx & 31;
+        const int h = rem >> 3;
+        const int ch = rem & 7;
+        const int qr = qbase + q;
+        const bool ok = qr < nrows;
+        const uint8_t *src =
+            q_fp8 + (size_t)(ok ? qr : 0) * (IdxHeads * IdxD) + h * IdxD + ch * 16;
+        ty_cp_async_16(&sQ[(size_t)(h * SBM + q) * SROW + ch * 16], src, ok);
+    }
+    ty_cp_async_commit();
+
+    auto load_group = [&](int g, int buf) {
+        uint8_t *dstB = sB + (size_t)buf * SBN * SROW;
+        uint8_t *dstS = sBs + (size_t)buf * SBN * 8;
+        for (int i = 0; i < SBN * 32 / SNT; ++i) {
+            const int idx = i * SNT + tid;
+            const int r = idx >> 5;
+            const int ch = idx & 31;
+            const int ui = (g << 3) + (r >> 3);
+            const int pos = ui < ucnt ? ((utiles[ui] << 3) + (r & 7)) : max_vis;
+            const bool ok = pos < max_vis;
+            const int use = ok ? pos : 0;
+            ty_cp_async_4(&dstB[(size_t)r * SROW + ch * 4],
+                          index_base + (size_t)use * 132 + ch * 4, ok);
+        }
+        if (tid < SBN) {
+            uint32_t code = 127u;
+            const int ui = (g << 3) + (tid >> 3);
+            const int pos = ui < ucnt ? ((utiles[ui] << 3) + (tid & 7)) : max_vis;
+            if (pos < max_vis) {
+                const float ks =
+                    *reinterpret_cast<const float *>(index_base + (size_t)pos * 132 + 128);
+                if (ks != 0.f) {
+                    const uint32_t bits = __float_as_uint(ks);
+                    const uint32_t e = (bits >> 23) & 0xffu;
+                    if (e >= 1u && e <= 254u) code = e;
+                }
+            }
+            const uint32_t packed = code | (code << 8) | (code << 16) | (code << 24);
+            *reinterpret_cast<uint32_t *>(&dstS[tid * 8]) = packed;
+        }
+    };
+
+    ty_cp_async_wait<0>();
+    __syncthreads();
+    load_group(g_start, 0);
+    ty_cp_async_commit();
+    ty_cp_async_wait<0>();
+    __syncthreads();
+
+    const int m_lo = wm * SWM + gid;
+    const int m_hi = m_lo + 8;
+    const int qrow_lo = qbase + m_lo;
+    const int qrow_hi = qbase + m_hi;
+    const int vis_lo = qrow_lo < nrows ? pos0 + qrow_lo + 1 : 0;
+    const int vis_hi = qrow_hi < nrows ? pos0 + qrow_hi + 1 : 0;
+    const uint64_t bit_lo = 1ull << m_lo;
+    const uint64_t bit_hi = 1ull << m_hi;
+
+    int buf = 0;
+    for (int g = g_start; g < g_end; ++g) {
+        if (g + 1 < g_end) {
+            load_group(g + 1, buf ^ 1);
+            ty_cp_async_commit();
+        }
+        const uint8_t *Ab = sQ;
+        const uint8_t *Bb = sB + (size_t)buf * SBN * SROW;
+        const uint8_t *Bs = sBs + (size_t)buf * SBN * 8;
+        float acc[IdxHeads][SNI][4];
+#pragma unroll
+        for (int h = 0; h < IdxHeads; ++h)
+#pragma unroll
+            for (int ni = 0; ni < SNI; ++ni)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[h][ni][q] = 0.f;
+        const uint32_t sfa = 0x7f7f7f7fu;
+        uint32_t sfb[SNI];
+#pragma unroll
+        for (int ni = 0; ni < SNI; ++ni) {
+            const int c0 = wn * SWN + ni * 8 + gid;
+            sfb[ni] = (tig == 0) ? *reinterpret_cast<const uint32_t *>(&Bs[c0 * 8]) : 0u;
+        }
+        auto run_kb = [&](int kb, auto bid_tag) {
+            constexpr int BID = decltype(bid_tag)::value;
+            uint32_t bf[SNI][2];
+#pragma unroll
+            for (int ni = 0; ni < SNI; ++ni) {
+                const int c0 = wn * SWN + ni * 8 + gid;
+                bf[ni][0] =
+                    *reinterpret_cast<const uint32_t *>(&Bb[(size_t)c0 * SROW + kb + tig * 4]);
+                bf[ni][1] =
+                    *reinterpret_cast<const uint32_t *>(&Bb[(size_t)c0 * SROW + kb + 16 + tig * 4]);
+            }
+#pragma unroll
+            for (int h = 0; h < IdxHeads; ++h) {
+                uint32_t af[4];
+                af[0] = *reinterpret_cast<const uint32_t *>(
+                    &Ab[(size_t)(h * SBM + m_lo) * SROW + kb + tig * 4]);
+                af[1] = *reinterpret_cast<const uint32_t *>(
+                    &Ab[(size_t)(h * SBM + m_hi) * SROW + kb + tig * 4]);
+                af[2] = *reinterpret_cast<const uint32_t *>(
+                    &Ab[(size_t)(h * SBM + m_lo) * SROW + kb + 16 + tig * 4]);
+                af[3] = *reinterpret_cast<const uint32_t *>(
+                    &Ab[(size_t)(h * SBM + m_hi) * SROW + kb + 16 + tig * 4]);
+#pragma unroll
+                for (int ni = 0; ni < SNI; ++ni) {
+                    const uint32_t bv[2] = {bf[ni][0], bf[ni][1]};
+                    nemo::mma_m16n8k32_mxfp8<BID>(acc[h][ni], af, bv, sfa, sfb[ni]);
+                }
+            }
+        };
+        run_kb(0, std::integral_constant<int, 0>{});
+        run_kb(32, std::integral_constant<int, 1>{});
+        run_kb(64, std::integral_constant<int, 2>{});
+        run_kb(96, std::integral_constant<int, 3>{});
+        float score_acc[SNI][4];
+#pragma unroll
+        for (int ni = 0; ni < SNI; ++ni)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) score_acc[ni][q] = 0.f;
+#pragma unroll
+        for (int h = 0; h < IdxHeads; ++h) {
+            const float w_lo = qrow_lo < nrows ? scaled_w[(size_t)qrow_lo * IdxHeads + h] : 0.f;
+            const float w_hi = qrow_hi < nrows ? scaled_w[(size_t)qrow_hi * IdxHeads + h] : 0.f;
+#pragma unroll
+            for (int ni = 0; ni < SNI; ++ni) {
+                score_acc[ni][0] = fmaf(fmaxf(acc[h][ni][0], 0.f), w_lo, score_acc[ni][0]);
+                score_acc[ni][1] = fmaf(fmaxf(acc[h][ni][1], 0.f), w_lo, score_acc[ni][1]);
+                score_acc[ni][2] = fmaf(fmaxf(acc[h][ni][2], 0.f), w_hi, score_acc[ni][2]);
+                score_acc[ni][3] = fmaf(fmaxf(acc[h][ni][3], 0.f), w_hi, score_acc[ni][3]);
+            }
+        }
+#pragma unroll
+        for (int ni = 0; ni < SNI; ++ni) {
+            const int st = wn * SNI + ni;
+            const int ui = (g << 3) + st;
+            if (ui >= ucnt) continue;
+            const int tid8 = utiles[ui];
+            const uint64_t rmask = umasks[tid8];
+            const int pos0c = (tid8 << 3) + 2 * tig;
+            const bool need_lo = (qrow_lo < nrows) && ((rmask & bit_lo) != 0ull);
+            const bool need_hi = (qrow_hi < nrows) && ((rmask & bit_hi) != 0ull);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int pos = pos0c + j;
+                if (need_lo && pos < vis_lo)
+                    scores[(size_t)qrow_lo * score_stride + pos] = score_acc[ni][j];
+                if (need_hi && pos < vis_hi)
+                    scores[(size_t)qrow_hi * score_stride + pos] = score_acc[ni][2 + j];
+            }
+        }
+        if (g + 1 < g_end) {
             ty_cp_async_wait<0>();
             __syncthreads();
         }
@@ -821,7 +1024,7 @@ __global__ __launch_bounds__(AttnNT) void k_nemo_attn_prefill_row(
 
 } // namespace
 
-template <int SBM>
+template <int SBM, bool WriteScores>
 static int launch_score_prefill(const uint8_t *q_fp8, const float *scaled_w,
                                 const uint8_t *index_base, float *scores, int *tmax, int nrows,
                                 int pos0, int max_vis, int ntiles, int score_stride,
@@ -832,13 +1035,34 @@ static int launch_score_prefill(const uint8_t *q_fp8, const float *scaled_w,
     const size_t smem = score_prefill_smem(SBM);
     static bool attr = false;
     if (!attr) {
-        TY_CHECK(cudaFuncSetAttribute(k_nemo_score_prefill<SBM>,
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_score_prefill<SBM, WriteScores>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
         attr = true;
     }
-    k_nemo_score_prefill<SBM><<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
+    k_nemo_score_prefill<SBM, WriteScores><<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
         q_fp8, scaled_w, index_base, scores, reinterpret_cast<unsigned *>(tmax), nrows, pos0,
         max_vis, ntiles, chunk_tiles, score_stride, ntile_max);
+    return (int)cudaGetLastError();
+}
+
+template <int SBM>
+static int launch_rescore_union(const uint8_t *q_fp8, const float *scaled_w,
+                                const uint8_t *index_base, const int *union_tiles,
+                                const uint64_t *union_masks, const int *union_cnt, int nrows,
+                                int pos0, int max_vis, int n_tiles, float *scores,
+                                int score_stride, void *stream) {
+    const int qblocks = (nrows + SBM - 1) / SBM;
+    const int chunks = max(1, (96 + qblocks - 1) / qblocks);
+    const size_t smem = rescore_union_smem(SBM);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_nemo_rescore_union<SBM>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        attr = true;
+    }
+    k_nemo_rescore_union<SBM><<<dim3(qblocks, chunks), SNT, smem, (cudaStream_t)stream>>>(
+        q_fp8, scaled_w, index_base, union_tiles, union_masks, union_cnt, nrows, pos0, max_vis,
+        n_tiles, chunks, scores, score_stride);
     return (int)cudaGetLastError();
 }
 
@@ -851,9 +1075,36 @@ extern "C" int ty_nemo_score_prefill(const void *q_fp8, const float *scaled_w,
     const uint8_t *index_base =
         (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
     // Near 1M positions a score batch is under 32 rows: a 64-row query tile would be half empty.
-    const auto launch = nrows <= 32 ? launch_score_prefill<32> : launch_score_prefill<64>;
+    const auto launch =
+        nrows <= 32 ? launch_score_prefill<32, true> : launch_score_prefill<64, true>;
     return launch((const uint8_t *)q_fp8, scaled_w, index_base, scores, tmax, nrows, pos0, max_vis,
                   ntiles, score_stride, ntile_max, stream);
+}
+
+extern "C" int ty_nemo_score_prefill_tmax(const void *q_fp8, const float *scaled_w,
+                                          const void *index_layer, long long index_slot_bytes,
+                                          int slot, int pos0, int nrows, int max_vis, int ntiles,
+                                          int *tmax, int ntile_max, void *stream) {
+    if (nrows <= 0 || ntiles <= 0) return 0;
+    const uint8_t *index_base =
+        (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
+    const auto launch =
+        nrows <= 32 ? launch_score_prefill<32, false> : launch_score_prefill<64, false>;
+    return launch((const uint8_t *)q_fp8, scaled_w, index_base, nullptr, tmax, nrows, pos0,
+                  max_vis, ntiles, 0, ntile_max, stream);
+}
+
+extern "C" int ty_nemo_rescore_union(const void *q_fp8, const float *scaled_w,
+                                     const void *index_layer, long long index_slot_bytes, int slot,
+                                     int pos0, int nrows, int max_vis, const int *union_tiles,
+                                     const void *union_masks, const int *union_cnt, int n_tiles,
+                                     float *scores, int score_stride, void *stream) {
+    if (nrows <= 0 || n_tiles <= 0) return 0;
+    const uint8_t *index_base =
+        (const uint8_t *)index_layer + (size_t)slot * (size_t)index_slot_bytes;
+    return launch_rescore_union<32>((const uint8_t *)q_fp8, scaled_w, index_base, union_tiles,
+                                    reinterpret_cast<const uint64_t *>(union_masks), union_cnt,
+                                    nrows, pos0, max_vis, n_tiles, scores, score_stride, stream);
 }
 
 __global__ __launch_bounds__(AttnNT) void k_nemo_attn_decode_part(
