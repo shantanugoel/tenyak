@@ -751,87 +751,77 @@ __global__ void k_nemo_stacked_split(const float *__restrict__ tmp, float *__res
 }
 
 // Decode grouping for rows <= 16: expert -> (start, count) and pair -> sorted
-// slot, in one block without tile metadata.
+// slot, in one block.  Each of 256 threads owns two expert bins and scans the
+// packed (count, unique-expert) prefix in one pass; scatter is parallel.  The
+// order of slots within one expert is unspecified (atomic scatter); downstream
+// decode kernels write each pair's result at its original pair index.
+__device__ __forceinline__ unsigned nemo_warp_add_u32(unsigned v) {
+    unsigned r;
+    asm("redux.sync.add.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+    return r;
+}
+
 __global__ __launch_bounds__(256) void k_nemo_decode_group(
     const int *__restrict__ topk_ids, int *__restrict__ dst2src,
     int *__restrict__ pair_token, int *__restrict__ list, int *__restrict__ used_count,
     int p, int topk, int experts) {
-    __shared__ int s_cnt[1024];
-    __shared__ int s_off[1024];
-    __shared__ int s_wsum[32];
-    __shared__ int s_wuse[32];
-    __shared__ int s_run[2];
-    __shared__ int s_tot[2];
+    __shared__ unsigned s_cnt[1024];
+    __shared__ unsigned s_wsum[32];
+    __shared__ unsigned s_run;
     const int tid = threadIdx.x;
     const int nth = blockDim.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int nw = nth >> 5;
-    for (int e = tid; e < experts; e += nth) s_cnt[e] = 0;
+    for (int e = tid; e < experts; e += nth) s_cnt[e] = 0u;
     __syncthreads();
     for (int i = tid; i < p; i += nth) {
         const int e = topk_ids[i];
-        if (e >= 0 && e < experts) atomicAdd(&s_cnt[e], 1);
+        if ((unsigned)e < (unsigned)experts) atomicAdd(&s_cnt[e], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
-        s_run[0] = 0;
-        s_run[1] = 0;
-    }
-    __syncthreads();
-    for (int base = 0; base < experts; base += nth) {
-        const int e = base + tid;
-        const int c = (e < experts) ? s_cnt[e] : 0;
-        const int u = (c > 0) ? 1 : 0;
-        int vc = c, vu = u;
+    unsigned carry = 0u;
+    for (int base = 0; base < experts; base += 512) {
+        const int e0 = base + (tid << 1);
+        const int e1 = e0 + 1;
+        const unsigned c0 = (e0 < experts) ? s_cnt[e0] : 0u;
+        const unsigned c1 = (e1 < experts) ? s_cnt[e1] : 0u;
+        const unsigned inc0 = c0 ? (0x10000u + c0) : 0u;
+        const unsigned inc1 = c1 ? (0x10000u + c1) : 0u;
+        unsigned prefix = inc0 + inc1;
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-            const int nc = __shfl_up_sync(0xffffffffu, vc, off);
-            const int nu = __shfl_up_sync(0xffffffffu, vu, off);
-            if (lane >= off) {
-                vc += nc;
-                vu += nu;
-            }
+            const unsigned t = __shfl_up_sync(0xffffffffu, prefix, off);
+            if (lane >= off) prefix += t;
         }
-        if (lane == 31) {
-            s_wsum[warp] = vc;
-            s_wuse[warp] = vu;
-        }
+        if (lane == 31) s_wsum[warp] = prefix;
         __syncthreads();
-        if (tid == 0) {
-            int ac = 0, au = 0;
-            for (int w = 0; w < nw; ++w) {
-                const int tc = s_wsum[w], tu = s_wuse[w];
-                s_wsum[w] = ac;
-                s_wuse[w] = au;
-                ac += tc;
-                au += tu;
-            }
-            s_tot[0] = ac;
-            s_tot[1] = au;
+        const unsigned y = (lane < warp) ? s_wsum[lane] : 0u;
+        prefix += nemo_warp_add_u32(y) + carry;
+        unsigned run = prefix - inc0 - inc1;
+        if (e0 < experts) s_cnt[e0] = run & 0xffffu;
+        if (c0) {
+            const unsigned u = run >> 16;
+            list[3 * u] = e0;
+            list[3 * u + 1] = (int)(run & 0xffffu);
+            list[3 * u + 2] = (int)c0;
         }
-        __syncthreads();
-        const int exc = s_run[0] + s_wsum[warp] + vc - c;
-        const int exu = s_run[1] + s_wuse[warp] + vu - u;
-        if (e < experts) s_off[e] = exc;
-        if (e < experts && c > 0) {
-            list[3 * exu] = e;
-            list[3 * exu + 1] = exc;
-            list[3 * exu + 2] = c;
+        run += inc0;
+        if (e1 < experts) s_cnt[e1] = run & 0xffffu;
+        if (c1) {
+            const unsigned u = run >> 16;
+            list[3 * u] = e1;
+            list[3 * u + 1] = (int)(run & 0xffffu);
+            list[3 * u + 2] = (int)c1;
         }
+        if (tid == 255) s_run = prefix;
         __syncthreads();
-        if (tid == 0) {
-            s_run[0] += s_tot[0];
-            s_run[1] += s_tot[1];
-        }
-        __syncthreads();
+        carry = s_run;
     }
-    if (tid == 0) {
-        used_count[0] = s_run[1];
-        for (int i = 0; i < p; ++i) {
-            const int e = topk_ids[i];
-            if (e < 0 || e >= experts) continue;
-            const int slot = s_off[e]++;
+    if (tid == 0) used_count[0] = (int)(carry >> 16);
+    for (int i = tid; i < p; i += nth) {
+        const int e = topk_ids[i];
+        if ((unsigned)e < (unsigned)experts) {
+            const unsigned slot = atomicAdd(&s_cnt[e], 1u);
             dst2src[slot] = i;
             pair_token[slot] = i / topk;
         }
@@ -1589,78 +1579,106 @@ __global__ __launch_bounds__(MtpNormThreads) void k_nemo_mtp_add_norm(
     }
 }
 
-__device__ __forceinline__ unsigned long long nemo_warp_max64(unsigned long long v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, off);
-        if (o > v) v = o;
-    }
-    return v;
+__device__ __forceinline__ unsigned nemo_warp_max_u32(unsigned v) {
+    unsigned r;
+    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+    return r;
 }
 
-// Same sigmoid+bias top-k and weight arithmetic as the shared router kernel,
-// with the candidate scores and keys computed once instead of per pick and
-// one barrier per pick.  Decode only (E <= 512, top_k <= 32).
+__device__ __forceinline__ unsigned nemo_warp_min_u32(unsigned v) {
+    unsigned r;
+    asm("redux.sync.min.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+    return r;
+}
+
 __global__ __launch_bounds__(128) void k_nemo_router_topk(
     const float *__restrict__ logits, const float *__restrict__ bias,
     float *__restrict__ weights, int *__restrict__ indices, int E, int top_k,
     float route_scale) {
-    __shared__ float sv[32];
-    __shared__ unsigned long long wm[2][8];
-    __shared__ float red[33];
+    __shared__ float s_scores[512];
+    __shared__ unsigned s_keys[512];
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const int nw = blockDim.x >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const float *lr = logits + (size_t)t * E;
-    unsigned long long key[4];
-    bool used[4];
-    int nl = 0;
     for (int e = tid; e < E; e += 128) {
         const float sg = 1.0f / (1.0f + expf(-lr[e]));
         const float score = (bias != nullptr) ? (sg + bias[e]) : sg;
-        key[nl] = ((unsigned long long)nemo::sortable_key(score) << 32) |
-                  (unsigned long long)(unsigned)(~e);
-        used[nl] = false;
-        ++nl;
+        s_scores[e] = sg;
+        s_keys[e] = nemo::sortable_key(score);
     }
-    for (int k = 0; k < top_k; ++k) {
-        unsigned long long best = 0ull;
-        for (int i = 0; i < nl; ++i)
-            if (!used[i] && key[i] > best) best = key[i];
-        best = nemo_warp_max64(best);
-        const int buf = k & 1;
-        if (lane == 0) wm[buf][warp] = best;
-        __syncthreads();
-        unsigned long long bm = 0ull;
-        for (int w = 0; w < nw; ++w)
-            if (wm[buf][w] > bm) bm = wm[buf][w];
-        for (int i = 0; i < nl; ++i)
-            if (key[i] == bm) used[i] = true;
-        if (tid == 0) {
-            const int sel = ~(int)(unsigned)(bm & 0xffffffffu);
-            indices[(size_t)t * top_k + k] = sel;
-            sv[k] = 1.0f / (1.0f + expf(-lr[sel]));
+    __syncthreads();
+    if (warp != 0) return;
+    unsigned key[16];
+    int id[16];
+    const int n = (E + 31) >> 5;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + (j << 5);
+        if (j < n && e < E) {
+            key[j] = s_keys[e];
+            id[j] = e;
+        } else {
+            key[j] = 0u;
+            id[j] = INT_MAX;
         }
     }
-    __syncthreads();
-    float ssum = 0.0f;
-    for (int k = tid; k < top_k; k += 128) ssum += sv[k];
-    ssum = ty_warp_sum(ssum);
-    __syncthreads();
-    if (lane == 0) red[warp] = ssum;
-    __syncthreads();
-    if (warp == 0) {
-        float x = (lane < nw) ? red[lane] : 0.0f;
-        x = ty_warp_sum(x);
-        if (lane == 0) red[32] = x;
+    float my_score = 0.f;
+    for (int k = 0; k < top_k; ++k) {
+        unsigned mkey[8];
+        int mid[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned ka = key[2 * j], kb = key[2 * j + 1];
+            const int ia = id[2 * j], ib = id[2 * j + 1];
+            const bool take_a = (ka > kb) || (ka == kb && ia < ib);
+            mkey[j] = take_a ? ka : kb;
+            mid[j] = take_a ? ia : ib;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned ka = mkey[2 * j], kb = mkey[2 * j + 1];
+            const int ia = mid[2 * j], ib = mid[2 * j + 1];
+            const bool take_a = (ka > kb) || (ka == kb && ia < ib);
+            mkey[j] = take_a ? ka : kb;
+            mid[j] = take_a ? ia : ib;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const unsigned ka = mkey[2 * j], kb = mkey[2 * j + 1];
+            const int ia = mid[2 * j], ib = mid[2 * j + 1];
+            const bool take_a = (ka > kb) || (ka == kb && ia < ib);
+            mkey[j] = take_a ? ka : kb;
+            mid[j] = take_a ? ia : ib;
+        }
+        const bool take_a = (mkey[0] > mkey[1]) ||
+                            (mkey[0] == mkey[1] && mid[0] < mid[1]);
+        const unsigned local_key = take_a ? mkey[0] : mkey[1];
+        const int local_id = take_a ? mid[0] : mid[1];
+        const unsigned best = nemo_warp_max_u32(local_key);
+        int pick = (local_key == best) ? local_id : INT_MAX;
+        pick = (int)nemo_warp_min_u32((unsigned)pick);
+        const float score = s_scores[pick];
+        if (lane == k) {
+            my_score = score;
+            indices[(size_t)t * top_k + k] = pick;
+        }
+        if (k + 1 < top_k) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (id[j] == pick) {
+                    key[j] = 0u;
+                    id[j] = INT_MAX;
+                }
+            }
+        }
     }
-    __syncthreads();
-    const float total = red[32];
-    __syncthreads();
-    const float denom = total + 1e-20f;
-    for (int k = tid; k < top_k; k += 128) {
-        weights[(size_t)t * top_k + k] = route_scale * sv[k] / denom;
+    float ssum = ty_warp_sum(my_score);
+    ssum = ty_warp_sum(lane == 0 ? ssum : 0.0f);
+    const float denom = ssum + 1e-20f;
+    if (lane < top_k) {
+        weights[(size_t)t * top_k + lane] = route_scale * my_score / denom;
     }
 }
 
@@ -1895,7 +1913,7 @@ extern "C" int ty_nemo_decode_group(const int *topk_ids, int *dst2src, int *pair
                                     int *list, int *used_count, int rows, int topk,
                                     int experts, void *stream) {
     if (rows <= 0 || rows > TY_ROW_INVARIANT_MAX_T || topk <= 0 || experts <= 0 ||
-        experts > 1024)
+        experts > 1024 || (long long)rows * topk > 65535)
         return -1;
     k_nemo_decode_group<<<1, 256, 0, (cudaStream_t)stream>>>(
         topk_ids, dst2src, pair_token, list, used_count, rows * topk, topk, experts);
