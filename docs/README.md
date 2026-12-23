@@ -13,7 +13,7 @@
 | [`references.md`](references.md) · [`optimization.md`](optimization.md) | curated prior-art shelf and optimization loop |
 | [`research/`](research/README.md) | what was tried, kept or rejected, and why — read before optimising |
 | [`archive/`](archive/bench/README.md) | historical benchmark/method detail moved out of current pages |
-| [`releases/`](releases/) | release notes, including [v0.11.1](releases/v0.11.1.md), with generated release tables |
+| [`releases/`](releases/) | release notes, including [v0.11.2](releases/v0.11.2.md), with generated release tables |
 
 Rules that keep this folder small:
 
